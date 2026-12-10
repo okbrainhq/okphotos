@@ -62,7 +62,7 @@ func OpenRoot(path fsx.RootPath, libraryID string) (fsx.Volume, error) {
 	switch {
 	case errors.Is(err, fsx.ErrStalled):
 		return nil, newErr(CodeRootOffline, err, "the backup root %s is stalled", path)
-	case m == nil && st.Reason == "marker missing":
+	case m == nil && errors.Is(err, fsx.ErrMarkerMissing):
 		return nil, newErr(CodeMarkerMissing, err, "%s has no OKPhotos marker", path)
 	case m == nil:
 		return nil, newErr(CodeRootOffline, err, "the marker of %s cannot be read: %s", path, st.Reason)

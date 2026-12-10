@@ -546,7 +546,7 @@ func (c *call) checkMarker(fresh bool) error {
 	if err != nil {
 		prob = &markerProblem{reason: "marker unreadable", cause: err}
 		if errors.Is(err, fs.ErrNotExist) {
-			prob = &markerProblem{reason: "marker missing"}
+			prob = &markerProblem{reason: "marker missing", missing: true}
 		}
 	} else {
 		m, prob = parseMarker(raw, d.cfg.LibraryID, d.cfg.Role)

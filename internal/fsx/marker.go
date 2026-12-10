@@ -59,6 +59,7 @@ func ValidLibraryID(id string) bool { return len(id) == 32 && isLowerHex(id) }
 // markerProblem says why a marker does not make the root online.
 type markerProblem struct {
 	foreign bool // a well-formed marker of another library or role
+	missing bool // no marker file (ErrMarkerMissing)
 	reason  string
 	cause   error
 }
@@ -70,6 +71,9 @@ func (m *markerProblem) Error() string {
 	return m.reason
 }
 func (m *markerProblem) Unwrap() error { return m.cause }
+
+// Is makes errors.Is(err, ErrMarkerMissing) true for a missing marker.
+func (m *markerProblem) Is(target error) bool { return target == ErrMarkerMissing && m.missing }
 
 // parseMarker checks raw marker bytes against the configured library and role.
 func parseMarker(b []byte, libraryID string, role Role) (*Marker, *markerProblem) {
