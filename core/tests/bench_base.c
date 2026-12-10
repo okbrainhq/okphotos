@@ -1,6 +1,6 @@
 /*
- * bench_base.c - building the base image, stages 1-6 (WP-A4). Reports only; the PLAN 7.7
- * pass/fail budgets are WP-A6's. The row to watch is "Open a cached 47 MP photo in Develop
+ * bench_base.c - building the base image, stages 1-6 (WP-A4). Always exits 0; `make
+ * bench-gate` compares its lines with tests/bench/budgets.txt (base.*, WP-A6). The row to watch is "Open a cached 47 MP photo in Develop
  * (preview base) <= 300 ms": the Develop view's 2048 px preview renders from the scale-4 base
  * of a 47 MP file (docs/PIPELINE.md section 13), so that is the scale-4 line of the Q2 file.
  * Since WP-A6 every case runs four times: the scalar reference kernels on one thread and on
