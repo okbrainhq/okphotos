@@ -26,6 +26,8 @@ static void str_or_null(jw *w, const char *s)
 
 static void num(jw *w, double v)
 {
+    /* okp__buf_json_num writes float32 values: keep them inside its finite range. */
+    if (!(fabs(v) <= 3.0e38)) v = 0;
     if (w->rc == OKP_OK) w->rc = okp__buf_json_num(w->b, v);
 }
 

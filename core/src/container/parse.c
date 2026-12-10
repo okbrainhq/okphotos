@@ -260,6 +260,15 @@ static int rggb_index(const okp__raw *r, uint32_t row, uint32_t col)
     return row % 2 == 0 ? 1 : 2;
 }
 
+/* A black or white level: value i of e, finite and within the range of 32-bit samples. */
+static int get_level(const okp__tiff *t, const okp__tiff_entry *e, uint32_t i, double *v)
+{
+    double x;
+    if (okp__tiff_get_f64(t, e, i, &x) != 0 || !(x >= 0 && x <= 4294967295.0)) return -1;
+    *v = x;
+    return 0;
+}
+
 static int read_levels(okp__container *ct, okp_err *err)
 {
     okp__raw *r = &ct->raw;
@@ -275,11 +284,11 @@ static int read_levels(okp__container *ct, okp_err *err)
         uint32_t spp = r->samples_per_pixel ? r->samples_per_pixel : 1;
         if (rh && rw && rh <= OKP__CT_MAX_CFA && rw <= OKP__CT_MAX_CFA && spp == 1 && bl->count == rh * rw) {
             int ok = 1;
-            for (uint32_t i = 0; i < rh * rw; i++) ok &= okp__tiff_get_f64(t, bl, i, &r->black[i]) == 0;
+            for (uint32_t i = 0; i < rh * rw; i++) ok &= get_level(t, bl, i, &r->black[i]) == 0;
             if (ok) { r->black_w = rw; r->black_h = rh; }
-            else r->black[0] = 0;
+            else memset(r->black, 0, sizeof r->black);
         } else if (bl->count >= 1) {
-            okp__tiff_get_f64(t, bl, 0, &r->black[0]);
+            if (get_level(t, bl, 0, &r->black[0]) != 0) r->black[0] = 0;
         }
         /* BlackLevelDeltaH (one per active column) and DeltaV (one per active row). */
         const okp__tiff_entry *dh = okp__tiff_find(t, raw_or_ifd0(ct, 0xC61B), 0xC61B);
@@ -289,7 +298,7 @@ static int read_levels(okp__container *ct, okp_err *err)
             if (!r->black_delta_h) return okp__fail(err, OKP_E_NOMEM, "out of memory");
             for (uint32_t i = 0; i < dh->count; i++) {
                 double v = 0;
-                if (okp__tiff_get_f64(t, dh, i, &v) != 0) v = 0;
+                if (okp__tiff_get_f64(t, dh, i, &v) != 0 || !(fabs(v) <= 65535)) v = 0;
                 r->black_delta_h[i] = (float)v;
             }
         }
@@ -298,7 +307,7 @@ static int read_levels(okp__container *ct, okp_err *err)
             if (!r->black_delta_v) return okp__fail(err, OKP_E_NOMEM, "out of memory");
             for (uint32_t i = 0; i < dv->count; i++) {
                 double v = 0;
-                if (okp__tiff_get_f64(t, dv, i, &v) != 0) v = 0;
+                if (okp__tiff_get_f64(t, dv, i, &v) != 0 || !(fabs(v) <= 65535)) v = 0;
                 r->black_delta_v[i] = (float)v;
             }
         }
@@ -307,7 +316,7 @@ static int read_levels(okp__container *ct, okp_err *err)
         const okp__tiff_entry *sb = okp__tiff_find(t, r->ifd, 0x7310);
         double v[4];
         int ok = sb && sb->count >= 4;
-        for (int i = 0; ok && i < 4; i++) ok = okp__tiff_get_f64(t, sb, (uint32_t)i, &v[i]) == 0;
+        for (int i = 0; ok && i < 4; i++) ok = get_level(t, sb, (uint32_t)i, &v[i]) == 0;
         if (ok && r->cfa_w == 2 && r->cfa_h == 2) {
             r->black_w = r->black_h = 2;
             for (uint32_t i = 0; i < 4; i++) r->black[i] = v[rggb_index(r, i / 2, i % 2)];
@@ -322,7 +331,7 @@ static int read_levels(okp__container *ct, okp_err *err)
     const okp__tiff_entry *wl = okp__tiff_find(t, raw_or_ifd0(ct, 0xC61D), 0xC61D);
     for (uint32_t i = 0; wl && i < 4 && i < wl->count; i++) {
         double v;
-        if (okp__tiff_get_f64(t, wl, i, &v) == 0 && v > 0) r->white[i] = v;
+        if (get_level(t, wl, i, &v) == 0 && v > 0) r->white[i] = v;
     }
     for (uint32_t i = wl && wl->count ? wl->count : 1; i < 4; i++) r->white[i] = r->white[0];
 

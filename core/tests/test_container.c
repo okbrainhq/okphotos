@@ -377,7 +377,11 @@ static void test_mutations(void)
                 okp_err err;
                 if (okp_open_mem(ctx, q, n, &img, &err) == OKP_OK) {
                     okp_buf b = OKP_BUF_INIT;
-                    okp_meta_json(img, &b, &err);
+                    okp__json_doc *doc = NULL;
+                    okp__json *root;
+                    CHECK_EQ_INT(okp_meta_json(img, &b, &err), OKP_OK);
+                    CHECK_EQ_INT(okp__json_parse((const char *)b.data, b.len, &doc, &root, &err), OKP_OK);
+                    okp__json_free(doc);
                     okp__container_dump_json(okp__image_container(img), &b);
                     okp_buf_free(&b);
                     okp_close(img);
@@ -455,6 +459,41 @@ static void test_strings(void)
             CHECK_STR(jstr(m, "model"), "Cam\"era\\");
             okp__json_free(doc);
         }
+        okp_close(img);
+    }
+    free(p);
+    free(x);
+}
+
+/* Levels outside the range of 32-bit samples (here 1e30) are ignored, so the JSON stays valid. */
+static void test_huge_levels(void)
+{
+    tb_fixture *x = calloc(1, sizeof *x);
+    size_t n;
+    uint8_t *p = tb_make_dng(x, 0, &n);
+    /* BlackLevel / WhiteLevel replaced by FLOAT values in a fresh file */
+    tb_file *f = &x->f;
+    for (int i = 0; i < f->ifd[1].n; i++) {
+        tb_entry *e = &f->ifd[1].e[i];
+        if (e->tag == 0xC61A || e->tag == 0xC61D) {
+            float v = 1e30f;
+            e->type = 11;
+            for (uint32_t k = 0; k < e->count; k++) memcpy(e->val + 4 * k, &v, 4);
+            e->vlen = 4 * (size_t)e->count;
+        }
+    }
+    free(p);
+    p = tb_layout(f, &n);
+    okp_image *img = NULL;
+    okp_err err;
+    CHECK_EQ_INT(okp_open_mem(ctx, p, n, &img, &err), OKP_OK);
+    if (img) {
+        const okp__container *ct = okp__image_container(img);
+        CHECK_NEAR(ct->raw.black[0], 0, 0);
+        CHECK_NEAR(ct->raw.white[0], 16383, 0); /* 2^14 - 1 from BitsPerSample */
+        okp__json *m;
+        okp__json_doc *doc = meta_of(img, &m);
+        okp__json_free(doc);
         okp_close(img);
     }
     free(p);
@@ -556,6 +595,7 @@ int main(int argc, char **argv)
     RUN(test_truncated);
     RUN(test_malformed);
     RUN(test_strings);
+    RUN(test_huge_levels);
     RUN(test_open_path);
     RUN(test_mutations);
     rmdir(tmpdir);
