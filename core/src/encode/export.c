@@ -21,7 +21,7 @@
  *
  * Every stage works on a batch of rows at a time (at most BATCH) and keeps only the window of
  * rows the next stage reads, in ring buffers indexed by absolute row number. Within a batch,
- * rows are independent and run on the context's threads (okp__parallel_ranges). Memory is
+ * rows are independent and run on the context's worker pool (okp__pool_ranges). Memory is
  * therefore a few windows of output-width rows, the render strip and the tile cache of the
  * export's own scale-1 base, whose bound is lowered to what one strip of the render reads.
  */
@@ -35,6 +35,7 @@
 #include "decode/tiffrgb.h"
 #include "pipeline/stages.h"
 #include "profile/profile.h"
+#include "util/pool.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -117,6 +118,7 @@ struct exporter {
     const okp_export_opts   *opts;
     const okp_cancel        *cancel;
     uint32_t                 threads;
+    okp__pool               *pool;   /* the context's worker pool (WP-A6) */
     uint32_t                 W0, H0; /* developed (source) size */
     uint32_t                 W, H;   /* output size             */
     int                      linear; /* the source delivers linear light (a resize follows) */
@@ -240,7 +242,7 @@ static int render_view(exporter *x, uint32_t y0, uint32_t n, int *done)
         r.job.stride = (size_t)x->W0 * 6;
         r.job.cancel = x->cancel;
         r.scratch_floats = okp__render_scratch_floats(&s);
-        rc = okp__parallel_ranges(n, 4, x->threads, rows_range, &r, x->cancel);
+        rc = okp__pool_ranges(x->pool, n, 4, x->threads, rows_range, &r, x->cancel);
         if (rc == OKP_E_CANCELLED) okp__fail(x->err, rc, "cancelled");
         else if (rc != OKP_OK) okp__fail(x->err, rc, "out of memory");
         else *done = 1;
@@ -431,7 +433,7 @@ static int decode_bands(exporter *x, uint32_t first, uint32_t n, uint8_t *dst)
     j.first = first;
     j.dst = dst;
     pthread_mutex_init(&j.mu, NULL);
-    int rc = okp__parallel_ranges(n, 1, x->threads, band_range, &j, x->cancel);
+    int rc = okp__pool_ranges(x->pool, n, 1, x->threads, band_range, &j, x->cancel);
     pthread_mutex_destroy(&j.mu);
     x->tm.render += now() - t0;
     if (rc == OKP_E_CANCELLED) return okp__fail(x->err, OKP_E_CANCELLED, "cancelled");
@@ -496,12 +498,12 @@ static int source_rows(exporter *x, uint32_t y0, uint32_t n, const ring *dst)
             k = x->strip_y0 + x->strip_n - y;
             if (k > n - done) k = n - done;
             const double t0 = now();
-            rc = okp__parallel_ranges(k, 8, x->threads, render_conv_range, &j, x->cancel);
+            rc = okp__pool_ranges(x->pool, k, 8, x->threads, render_conv_range, &j, x->cancel);
             x->tm.convert += now() - t0;
         } else {
             if ((rc = tiff_prepare(x, y, n - done, &k)) != OKP_OK) return rc;
             const double t0 = now();
-            rc = okp__parallel_ranges(k, 4, x->threads, tiff_conv_range, &j, x->cancel);
+            rc = okp__pool_ranges(x->pool, k, 4, x->threads, tiff_conv_range, &j, x->cancel);
             x->tm.convert += now() - t0;
         }
         if (rc == OKP_E_CANCELLED) return okp__fail(x->err, rc, "cancelled");
@@ -571,7 +573,7 @@ static int emit(exporter *x, uint32_t y0, uint32_t n)
 {
     out_job j = {x, y0};
     double t0 = now();
-    int rc = okp__parallel_ranges(n, 4, x->threads, out_range, &j, x->cancel);
+    int rc = okp__pool_ranges(x->pool, n, 4, x->threads, out_range, &j, x->cancel);
     double t1 = now();
     x->tm.output += t1 - t0;
     if (rc == OKP_E_CANCELLED) return okp__fail(x->err, rc, "cancelled");
@@ -605,7 +607,7 @@ static int encoded_ready(exporter *x, uint32_t y0, uint32_t n)
     if (!x->sharpen) return OKP_OK;
     luma_job j = {x, y0};
     const double t0 = now();
-    int rc = okp__parallel_ranges(n, 4, x->threads, luma_range, &j, x->cancel);
+    int rc = okp__pool_ranges(x->pool, n, 4, x->threads, luma_range, &j, x->cancel);
     x->tm.sharpen += now() - t0;
     return rc == OKP_OK ? OKP_OK : okp__fail(x->err, rc, "cancelled");
 }
@@ -691,7 +693,7 @@ static int run(exporter *x)
         if (n > 0) {
             vjob j = {x, next_enc};
             const double t0 = now();
-            int rc = okp__parallel_ranges(n, 2, x->threads, v_range, &j, x->cancel);
+            int rc = okp__pool_ranges(x->pool, n, 2, x->threads, v_range, &j, x->cancel);
             x->tm.resize += now() - t0;
             if (rc != OKP_OK) return okp__fail(x->err, rc, "cancelled");
             if ((rc = encoded_ready(x, next_enc, n)) != OKP_OK) return rc;
@@ -709,7 +711,7 @@ static int run(exporter *x)
         if (rc != OKP_OK) return rc;
         hjob hj = {x, next_src};
         const double t0 = now();
-        rc = okp__parallel_ranges(m, 2, x->threads, h_range, &hj, x->cancel);
+        rc = okp__pool_ranges(x->pool, m, 2, x->threads, h_range, &hj, x->cancel);
         x->tm.resize += now() - t0;
         if (rc != OKP_OK) return okp__fail(x->err, rc, "cancelled");
         next_src += m;
@@ -926,7 +928,8 @@ int okp__export_ex(okp_image *img, const okp_params *params, const okp_export_op
     x->opts = opts;
     x->cancel = opts->cancel;
     x->err = err;
-    x->threads = img->ctx && img->ctx->opts.threads ? img->ctx->opts.threads : 1;
+    x->threads = okp__ctx_threads(img->ctx);
+    x->pool = okp__ctx_pool(img->ctx);
     x->oetf_lut = okp__cs()->oetf;
 
     const okp__container *ct = okp__image_container(img);
