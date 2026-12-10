@@ -1,56 +1,1059 @@
-// modules/develop.js - D1 placeholder for the Develop module (WP-D3 replaces this file).
-// It keeps the WP-00 synthetic chart reachable: GET /api/dev/chart, rendered by the C core
-// through cgo and painted as raw RGBA8, with at most one request in flight and one pending
-// (API.md 6.3). The chart always asks the daemon first, even under the mock, because its point
-// is to prove the cgo path; the mock's chart is used only when the daemon cannot be reached.
-import {placeholderPage} from "./placeholder.js";
-import {slider} from "../lib/components.js";
-import {setText} from "../lib/dom.js";
+// modules/develop.js - the Develop module (WP-D3): canvas, panels, histogram, before/after, WB
+// picker, crop tool, copy/paste/sync, presets, history, edit persistence (docs/API.md 6,
+// docs/PARAMS.md). The parts live in modules/develop/*.js; this file holds the state and wires
+// them to the API, the keyboard and the route.
+//
+// Route: #develop?id=<asset>[&ids=<id,id,…>][&<scope and filter params of API.md 3>]
+//   id      the photo to develop. Without it the module shows its start page (a few photos to
+//           pick from and the WP-00 chart), or the photo developed last in this tab.
+//   ids     the Library selection: the filmstrip, Left/Right, and the targets of Sync.
+//   folder, recursive, rating, flag, … , sort
+//           without ids: the filmstrip lists GET /api/assets with these (the Library's current
+//           filter). With neither, the filmstrip shows the photo's folder.
+//
+// State flow: a control changes `S.params` (the full document, PARAMS.md 1) and asks for a
+// render. While a slider or a pan is dragged, renders are interactive (half resolution, never
+// cancelling the one in flight); on release a full-quality render follows, the step goes into
+// the history and the canonical document goes to the saver (debounced PUT with base_rev).
+import {el, setText} from "../lib/dom.js";
+import {icon} from "../lib/icons.js";
+import {iconButton, segmented, sidebar, setTip, spinner, contextMenu} from "../lib/components.js";
+import {
+  PARAM, GROUPS, GROUP_NAMES, GROUP_LABELS, clone, fullParams, canonical, getPath, setPath, wbValues, pasteGroups, changedGroups,
+  beforeParams, check,
+} from "./develop/schema.js";
+import * as G from "./develop/geometry.js";
+import {createHistory} from "./develop/history.js";
+import {createLatestWins} from "./develop/scheduler.js";
+import {createSaver} from "./develop/saver.js";
+import {createView} from "./develop/view.js";
+import {createCropTool} from "./develop/crop-tool.js";
+import {buildPanels} from "./develop/panels.js";
+import {histogramView} from "./develop/histogram.js";
+import {buildLeft} from "./develop/left.js";
+import {buildFilmstrip} from "./develop/filmstrip.js";
+import {chooseGroups, presetDialog, DEFAULT_COPY_GROUPS} from "./develop/dialogs.js";
+import {chartCard} from "./develop/chart.js";
+
+const FILTER_KEYS = ["folder", "recursive", "stacks", "trashed", "rating", "flag", "label", "tier", "pending", "camera", "lens", "kind", "edited", "damaged", "from", "to", "iso", "focal", "aperture", "keyword", "collection", "q", "sort"];
+const CLIPBOARD_KEY = "okphotos.develop.clipboard";
+const LOG_MAX = 2000;
+const now = () => performance.now();
+
+// Module-level: survives leaving and re-entering Develop (not a reload).
+let lastPhoto = null;   // {id, search}: what #develop without an id goes back to
+let aspectId = "free";
+let portrait = false;
+let current = null;     // the mounted instance
+
+function loadClipboard() {
+  try { return JSON.parse(localStorage.getItem(CLIPBOARD_KEY) || "null"); } catch { return null; }
+}
+
+// Debug and test hook (like globalThis.okphotosMock): state, request log, frame timings.
+const debug = {
+  requests: [], paints: [], timings: [], histograms: [], saves: [], errors: [],
+  get state() { return current?.state() ?? null; },
+  push(list, item) { const a = debug[list]; a.push(item); if (a.length > LOG_MAX) a.splice(0, a.length - LOG_MAX); },
+  reset() { for (const k of ["requests", "paints", "timings", "histograms", "saves", "errors"]) debug[k].length = 0; },
+};
+globalThis.okDevelop = debug;
 
 export default {
   async mount(root, ctx) {
-    const card = document.getElementById("tpl-dev-chart").content.firstElementChild.cloneNode(true);
-    root.append(placeholderPage("develop", {extra: [card]}));
-    const canvas = card.querySelector("#chart");
-    const g = canvas.getContext("2d");
-    const badge = card.querySelector("[data-chart-badge]");
-    const timing = card.querySelector("[data-chart-timing]");
-    const exposure = slider({label: "Exposure", min: -5, max: 5, step: 0.05, value: 0, reset: 0, format: (v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)} EV`, onInput: () => renderChart()});
-    card.querySelector("[data-chart-controls]").prepend(exposure);
-    card.querySelector("[data-chart-reset]").addEventListener("click", () => { exposure.set(0); renderChart(); });
-
-    let inFlight = null;
-    let pending = false;
-    let useReal = true;
-    const setBadge = (cls, text) => { badge.className = `badge ${cls}`.trim(); setText(badge, text); };
-
-    async function renderChart() {
-      if (inFlight) { pending = true; inFlight.abort(); return; }
-      inFlight = new AbortController();
-      const ev = exposure.get();
-      const started = performance.now();
-      const path = `/api/dev/chart?w=960&h=640&exposure=${ev}`;
-      try {
-        let frame;
-        try {
-          frame = await ctx.api.apiFrame("GET", path, undefined, {signal: inFlight.signal, real: useReal, quiet: true});
-        } catch (err) {
-          if (err?.name === "AbortError" || !useReal || ctx.api.backendMode() !== "mock") throw err;
-          useReal = false; // no daemon behind the mock: use the mock's chart
-          frame = await ctx.api.apiFrame("GET", path, undefined, {signal: inFlight.signal, quiet: true});
-        }
-        if (canvas.width !== frame.width || canvas.height !== frame.height) { canvas.width = frame.width; canvas.height = frame.height; }
-        g.putImageData(new ImageData(frame.pixels, frame.width, frame.height), 0, 0);
-        setBadge("good", useReal ? "rendered through cgo" : "mock chart");
-        setText(timing, `${frame.width}×${frame.height} · ${(performance.now() - started).toFixed(0)} ms round trip`);
-      } catch (err) {
-        if (err?.name !== "AbortError") { setBadge("error", "failed"); setText(timing, err.message); }
-      } finally {
-        inFlight = null;
-        if (pending && !ctx.signal.aborted) { pending = false; renderChart(); }
-      }
-    }
-    ctx.onCleanup(() => inFlight?.abort());
-    renderChart();
+    current = createDevelop(root, ctx);
+    debug.instance = current;
+    await current.start();
   },
+  async unmount() {
+    const c = current;
+    current = null;
+    debug.instance = null;
+    if (c) await c.stop();
+  },
+  onRoute(route) { return current?.route(route); },
 };
+
+function createDevelop(root, ctx) {
+  const api = ctx.api;
+  ctx.css("./static/modules/develop.css");
+  let clipboard = loadClipboard();
+
+  const S = {
+    route: ctx.route,
+    id: null, asset: null, open: null, session: null, caps: null, sha: null,
+    defaults: null, params: null, reset: false, W: 1, H: 1,
+    history: null, saver: null, saved: [],
+    tool: null, draft: null, angleBase: null,
+    before: false, clipping: false,
+    paintedSeq: -1, lastFinalKey: null, baseState: null,
+    loadToken: 0, mode: "empty", selection: [], stripKey: null,
+    stopped: false, presets: null,
+  };
+
+  // ---- layout ---------------------------------------------------------------------------------
+  const view = createView({onViewChange: (o) => onViewChange(o), onPick: (x, y) => pickWB(x, y)});
+  const cropTool = createCropTool(view, {
+    getDraft: () => S.draft || {crop: S.params.crop, rotate: S.params.rotate, flip_h: S.params.flip_h},
+    getSize: () => ({W: S.W, H: S.H}),
+    getRatio: () => cropRatio(),
+    onChange: (crop, o) => onCropDraft(crop, o),
+  });
+  const hist = histogramView({onToggleClipping: () => toggleClipping()});
+  const panels = buildPanels({
+    params: () => S.params,
+    defaults: () => S.defaults || fullParams(null),
+    onParam: (key, value, o) => onParam(key, value, o),
+    onPanelReset: (panel, keys, title) => resetPanel(panel, keys, title),
+    onPickWB: () => togglePicker(),
+    crop: {
+      toggle: () => toggleCrop(),
+      done: () => commitCrop(),
+      cancel: () => cancelCrop(),
+      rotate: (dir) => rotateBy(dir),
+      flip: () => flip(),
+      aspect: (id) => setAspectId(id),
+      portrait: () => { portrait = !portrait; setAspectId(aspectId); },
+      reset: () => resetCrop(),
+    },
+  });
+  const left = buildLeft({
+    onUndo: () => undo(), onRedo: () => redo(), onHistory: (i) => goHistory(i), onSavedHistory: (s) => restoreSaved(s),
+    onPreset: (p) => applyPreset(p), onPresetMenu: (p, at) => presetMenu(p, at), onSavePreset: () => savePreset(),
+    onCopy: () => copySettings(), onPaste: () => pasteSettings(), onSync: () => syncSettings(), onReset: () => resetAll(),
+  });
+  const strip = buildFilmstrip({thumbURL: (a) => api.thumbURL(a), onSelect: (id) => goTo(id), onStep: (d) => step(d)});
+
+  // toolbar
+  const title = el("span.dev-title", "");
+  const sub = el("span.dev-sub.muted", "");
+  const zoomSeg = segmented([{value: "fit", label: "Fit"}, {value: "fill", label: "Fill"}, {value: "1:1", label: "1:1"}], {value: "fit", label: "Zoom", onChange: (v) => view.setMode(v)});
+  const zoomPct = el("span.dev-zoom.muted", "");
+  const beforeBtn = iconButton("swap", "Before and after", () => toggleBefore(), {keys: "\\", pressed: false, cls: "small"});
+  const cropBtn = iconButton("crop", "Crop tool", () => toggleCrop(), {keys: "R", pressed: false, cls: "small"});
+  const pickBtn = iconButton("eyedropper", "White-balance picker", () => togglePicker(), {keys: "W", pressed: false, cls: "small"});
+  const clipBtn = iconButton("clip", "Show clipping", () => toggleClipping(), {keys: "J", pressed: false, cls: "small"});
+  const saveBadge = el("button.dev-save.badge", {type: "button", dataset: {state: "idle"}}, "–");
+  saveBadge.addEventListener("click", () => S.saver?.flush());
+  const toolbar = el("div.dev-toolbar",
+    el("div.dev-heading", title, sub),
+    el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, clipBtn, el("span.sep"), saveBadge));
+
+  const stageMsg = el("div.dev-stage-msg", {hidden: true, role: "status"});
+  const beforeBadge = el("span.dev-before-badge", {hidden: true}, "Before");
+  const baseBadge = el("span.dev-base-badge", {hidden: true}, spinner("Loading"), el("span", "Loading"));
+  const toolHint = el("div.dev-tool-hint", {hidden: true});
+  view.node.append(beforeBadge, baseBadge, toolHint, stageMsg);
+
+  const leftPanel = sidebar(left.node, {side: "left", width: 240, min: 200, max: 420, storageKey: "okphotos.develop.left", label: "Develop: presets and history"});
+  const rightScroll = el("div.dev-right", hist.node, panels.node);
+  const rightPanel = sidebar(rightScroll, {side: "right", width: 310, min: 260, max: 520, storageKey: "okphotos.develop.right", label: "Develop panels"});
+  const center = el("div.dev-center", toolbar, view.node, strip.node);
+  const editor = el("div.develop", leftPanel, center, rightPanel);
+  const startPage = el("div.page.dev-start", {hidden: true});
+  root.append(editor, startPage);
+  view.paintNow();
+
+  // ---- rendering -----------------------------------------------------------------------------
+  const renderLW = createLatestWins({
+    send: async (payload, seq, signal, job) => {
+      const body = {...payload.body, seq};
+      debug.push("requests", {seq, t: now(), interactive: job.interactive, body});
+      const res = await api.raw("POST", "/api/develop/render", body, {signal, quiet: true});
+      job.tHeaders = now();
+      const w = Number(res.headers.get("X-OKPhotos-Width"));
+      const h = Number(res.headers.get("X-OKPhotos-Height"));
+      const buf = await res.arrayBuffer();
+      if (res.headers.get("X-OKPhotos-Format") !== "rgba8" || !(w > 0) || !(h > 0) || buf.byteLength !== w * h * 4) {
+        throw Object.assign(new Error("The daemon returned a malformed frame."), {code: "bad_frame"});
+      }
+      return {w, h, buf, scale: Number(res.headers.get("X-OKPhotos-Scale")) || null};
+    },
+    deliver: async (r, job) => {
+      job.tBody = now();
+      const pixels = new Uint8ClampedArray(r.buf);
+      const bitmap = await createImageBitmap(new ImageData(pixels, r.w, r.h));
+      job.tDecoded = now();
+      if (S.stopped || job.payload.token !== S.loadToken || job.seq <= S.paintedSeq) { bitmap.close?.(); return; }
+      S.paintedSeq = job.seq;
+      const v = job.payload.body.view;
+      view.present({bitmap, rect: {x: v.x, y: v.y, w: v.w, h: v.h}, w: r.w, h: r.h, seq: job.seq, geomKey: job.payload.geomKey, pixels});
+      job.tPainted = now();
+      view.canvas.dataset.seq = String(job.seq);
+      view.canvas.dataset.frames = String(Number(view.canvas.dataset.frames || 0) + 1);
+      stageMsg.hidden = true;
+      baseBadge.hidden = true;
+      const rec = {
+        seq: job.seq, interactive: job.interactive, t0: job.t0, tQueued: job.tQueued, tSent: job.tSent, tHeaders: job.tHeaders, tBody: job.tBody,
+        tDecoded: job.tDecoded, tPainted: job.tPainted, waited: job.waited, w: r.w, h: r.h, scale: r.scale,
+      };
+      // Client time: from the input handler to the request (less any wait for the previous
+      // request, which is server time), plus from the response headers to the painted canvas.
+      // eventDelay (event timestamp → handler) is how long the main thread was busy elsewhere:
+      // with the in-browser mock that includes the mock's own rendering (server time).
+      rec.tHandler = job.meta?.tHandler ?? rec.tQueued;
+      rec.eventDelay = Math.max(0, rec.tHandler - rec.t0);
+      rec.issue = Math.max(0, rec.tSent - rec.tHandler - rec.waited);
+      rec.server = rec.tHeaders - rec.tSent;
+      rec.paint = rec.tPainted - rec.tHeaders;
+      rec.client = rec.issue + rec.paint;
+      debug.push("paints", {seq: job.seq, t: job.tPainted, params: job.payload.body.params, view: v});
+      debug.push("timings", rec);
+      requestAnimationFrame(() => { rec.tFrame = now(); });
+      setText(zoomPct, `${view.zoomPercent()} %`);
+    },
+    fail: (err, job) => renderFailed(err, job),
+  });
+
+  const histLW = createLatestWins({
+    send: async (payload, seq, signal) => {
+      const body = {...payload.body, seq};
+      return api.post("/api/develop/histogram", body, {signal, quiet: true});
+    },
+    deliver: async (h, job) => {
+      if (S.stopped || job.payload.token !== S.loadToken) return;
+      hist.set(h);
+      panels.curve()?.setHistogram(h);
+      debug.push("histograms", {seq: job.seq, t: now()});
+    },
+    fail: (err, job) => { if (err?.code === "session_gone") reopenSession(); else debug.push("errors", {where: "histogram", code: err?.code, message: err?.message, seq: job.seq}); },
+  });
+
+  // The params the canvas shows: the "before" picture, or the crop tool's draft geometry.
+  function shownParams() {
+    let p = S.before ? beforeParams(S.params, S.defaults) : S.params;
+    if (S.tool === "crop" && S.draft) p = {...p, crop: S.draft.crop, rotate: S.draft.rotate, flip_h: S.draft.flip_h};
+    return p;
+  }
+
+  // t0: the input event's timestamp; th: when its handler started (event-loop delay = th − t0).
+  function requestRender({interactive = false, t0 = null, th = null} = {}) {
+    if (!S.session || !view.ready || S.stopped) return;
+    const rect = view.request(interactive ? 0.5 : 1);
+    const flags = S.tool === "crop" ? ["no_crop"] : [];
+    const body = {session: S.session, params: canonical(shownParams()), view: {...rect, flags}, fmt: "rgba8"};
+    // A final request equal to the last final one (a click that changed nothing) is skipped;
+    // any interactive request in between makes the next final one necessary again.
+    if (interactive) S.lastFinalKey = null;
+    else {
+      const key = JSON.stringify([body.session, body.params, body.view]);
+      if (key === S.lastFinalKey && S.paintedSeq >= 0) return;
+      S.lastFinalKey = key;
+    }
+    renderLW.request({body, geomKey: view.geomKey, token: S.loadToken}, {interactive, t0, meta: {tHandler: th ?? now()}});
+  }
+
+  let histTimer = 0;
+  let histLast = 0;
+  function requestHistogram({interactive = false} = {}) {
+    if (!S.session || S.stopped) return;
+    clearTimeout(histTimer);
+    const go = () => {
+      histLast = now();
+      const p = S.before ? beforeParams(S.params, S.defaults) : S.params;
+      histLW.request({body: {session: S.session, params: canonical(p)}, token: S.loadToken}, {interactive});
+    };
+    if (interactive && now() - histLast < 150) { histTimer = setTimeout(go, 150); return; }
+    go();
+  }
+
+  let notReadyTimer = 0;
+  function renderFailed(err, job) {
+    S.lastFinalKey = null;
+    debug.push("errors", {where: "render", code: err?.code, message: err?.message, seq: job?.seq});
+    if (job?.payload.token !== S.loadToken || S.stopped) return;
+    if (err?.code === "session_gone") { reopenSession(); return; }
+    if (err?.code === "not_ready") {
+      baseBadge.hidden = false;
+      clearTimeout(notReadyTimer);
+      notReadyTimer = setTimeout(() => requestRender(), 1000);
+      return;
+    }
+    showStageMessage(err?.code === "decode_failed" ? "This photo could not be decoded." : "The photo could not be rendered.", err);
+  }
+
+  let reopening = null;
+  async function reopenSession() {
+    if (reopening || !S.id) return reopening;
+    const token = S.loadToken;
+    reopening = (async () => {
+      try {
+        const open = await api.post("/api/develop/open", {id: S.id}, {quiet: true});
+        if (token !== S.loadToken) return;
+        S.session = open.session;
+        S.lastFinalKey = null;
+        requestRender();
+        requestHistogram();
+      } catch (err) {
+        if (token === S.loadToken) showStageMessage("The Develop session could not be reopened.", err);
+      } finally {
+        reopening = null;
+      }
+    })();
+    return reopening;
+  }
+
+  function showStageMessage(text, err = null) {
+    stageMsg.hidden = false;
+    stageMsg.replaceChildren(el("span.tile", icon(err ? "warn" : "info")), el("strong", text), err ? el("p.muted", `${err.code ? `${err.code}: ` : ""}${err.message || err}`) : null);
+  }
+
+  // ---- view and geometry -----------------------------------------------------------------------
+  function onViewChange({interactive, t0, reason}) {
+    const th = now();
+    if (!interactive) zoomSeg.set(view.view.mode || "");
+    setText(zoomPct, `${view.zoomPercent()} %`);
+    if (reason === "resize" && S.tool === "crop") cropTool.redraw();
+    requestRender({interactive, t0, th});
+  }
+
+  function updateGeometry({reset = false} = {}) {
+    if (!S.params) return;
+    const crop = S.tool === "crop";
+    const p = crop ? {...S.params, rotate: S.draft.rotate, flip_h: S.draft.flip_h} : S.params;
+    const D = G.developedSize(p, S.W, S.H, {noCrop: crop});
+    const key = crop ? `nc:${p.rotate}:${p.flip_h}` : `c:${JSON.stringify(p.crop)}:${p.rotate}:${p.flip_h}`;
+    view.setGeometry(D, key, {reset});
+    zoomSeg.set(view.view.mode || "");
+  }
+
+  // ---- params ---------------------------------------------------------------------------------
+  const desired = () => (S.reset ? null : canonical(S.params));
+
+  function onParam(key, value, {final = true, t0 = null, index = null, label = null} = {}) {
+    const th = now();
+    if (!S.params || S.mode !== "edit") return;
+    if (key === "crop.angle") return onAngle(value, {final, t0});
+    const p = S.params;
+    let resync = false;
+    if (key === "wb.temp" || key === "wb.tint") {
+      if (p.wb.mode !== "custom") {
+        // PARAMS.md 3: moving a WB slider switches to custom, starting from the mode's values.
+        const v = wbValues(p.wb, S.caps?.wb_as_shot);
+        p.wb = {mode: "custom", temp: v.temp, tint: v.tint};
+        resync = true;
+      }
+      p.wb[key === "wb.temp" ? "temp" : "tint"] = value;
+    } else if (key === "wb.mode") {
+      const prev = wbValues(p.wb, S.caps?.wb_as_shot);
+      p.wb = value === "custom" ? {mode: "custom", temp: prev.temp, tint: prev.tint} : {mode: value, temp: 5500, tint: 0};
+      resync = true;
+    } else if (index !== null) {
+      getPath(p, key)[index] = value;
+    } else {
+      setPath(p, key, value);
+    }
+    S.reset = false;
+    if (S.before) setBefore(false);
+    if (!final) {
+      if (resync) panels.sync(S.params, S.caps, {asShot: S.caps?.wb_as_shot});
+      requestRender({interactive: true, t0, th});
+      requestHistogram({interactive: true});
+      return;
+    }
+    commit(label || PARAM[key]?.label || "Edit", index === null ? key : `${key}[${index}]`);
+  }
+
+  // A finished change: history step, save, full render, panels.
+  function commit(label, key = null) {
+    const bad = check(S.params);
+    if (bad) { debug.push("errors", {where: "check", ...bad}); console.warn("develop: invalid params kept local", bad); }
+    S.history.push(label, clone(S.params), {key, reset: S.reset});
+    S.saver.set(desired(), label);
+    afterChange();
+  }
+
+  function afterChange({geometry = false} = {}) {
+    if (geometry) updateGeometry();
+    panels.sync(S.params, S.caps, {asShot: S.caps?.wb_as_shot});
+    paintHistory();
+    paintCropInfo();
+    requestRender();
+    requestHistogram();
+  }
+
+  function applyState(params, reset, label) {
+    if (S.tool === "crop") closeCrop();
+    const geoBefore = JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h]);
+    S.params = clone(params);
+    S.reset = !!reset;
+    S.saver.set(desired(), label);
+    afterChange({geometry: geoBefore !== JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h])});
+  }
+
+  function undo() { if (!S.history) return; const e = S.history.undo(); if (e) applyState(e.params, e.reset, `Undo`); }
+  function redo() { if (!S.history) return; const e = S.history.redo(); if (e) applyState(e.params, e.reset, `Redo`); }
+  function goHistory(i) { const e = S.history?.go(i); if (e) applyState(e.params, e.reset, `History: ${e.label}`.slice(0, 60)); }
+  function restoreSaved(item) {
+    if (!S.params) return;
+    if (S.tool === "crop") closeCrop();
+    S.params = item.params ? fullParams(item.params) : clone(S.defaults);
+    S.reset = item.params === null;
+    commit(`Restore: ${item.label}`.slice(0, 60));
+    updateGeometry();
+  }
+
+  function paintHistory() {
+    if (!S.history) return;
+    left.setHistory(S.history.list(), S.history.index, S.saved);
+  }
+
+  function resetPanel(panel, keys, title) {
+    if (!S.params || S.mode !== "edit") return;
+    if (panel === "crop" && S.tool === "crop") { S.draft.crop = clone(S.defaults.crop); S.draft.rotate = S.defaults.rotate; S.draft.flip_h = S.defaults.flip_h; updateGeometry({reset: true}); cropTool.redraw(); requestRender(); return; }
+    const tops = new Set(keys.map((k) => k.split(".")[0]));
+    for (const t of tops) S.params[t] = clone(S.defaults[t]);
+    S.reset = false;
+    commit(`Reset ${title}`);
+    if (panel === "crop") updateGeometry();
+  }
+
+  function resetAll() {
+    if (!S.params || S.mode !== "edit") return;
+    if (S.tool === "crop") closeCrop();
+    S.params = clone(S.defaults);
+    S.reset = true;
+    commit("Reset");
+    updateGeometry();
+  }
+
+  // ---- before / after, clipping ---------------------------------------------------------------------
+  function setBefore(on) {
+    S.before = on;
+    beforeBtn.setAttribute("aria-pressed", String(on));
+    beforeBadge.hidden = !on;
+    view.node.classList.toggle("before", on);
+  }
+  function toggleBefore() {
+    if (S.mode !== "edit") return;
+    setBefore(!S.before);
+    requestRender();
+    requestHistogram();
+  }
+  function toggleClipping() {
+    S.clipping = !S.clipping;
+    clipBtn.setAttribute("aria-pressed", String(S.clipping));
+    hist.setClipping(S.clipping);
+    view.setClipping(S.clipping);
+  }
+
+  // ---- white-balance picker --------------------------------------------------------------------------
+  function setTool(t) {
+    S.tool = t;
+    view.setTool(t);
+    view.setInset(t === "crop" ? 18 : 0);
+    cropBtn.setAttribute("aria-pressed", String(t === "crop"));
+    pickBtn.setAttribute("aria-pressed", String(t === "wb"));
+    panels.setPicking(t === "wb");
+    toolHint.hidden = !t;
+    if (t === "wb") toolHint.replaceChildren(icon("eyedropper"), el("span", "Click a neutral grey or white point. "), el("kbd", "Esc"), el("span", " to stop."));
+    if (t === "crop") toolHint.replaceChildren(icon("crop"), el("span", "Drag the corners or edges, drag inside to move, outside to straighten. "), el("kbd", "Enter"), el("span", " apply, "), el("kbd", "Esc"), el("span", " cancel."));
+  }
+  function togglePicker() {
+    if (S.mode !== "edit") return;
+    if (S.tool === "crop") { ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop, then pick the white balance."}); return; }
+    setTool(S.tool === "wb" ? null : "wb");
+  }
+  async function pickWB(x, y) {
+    if (S.tool !== "wb" || !S.session) return;
+    const token = S.loadToken;
+    try {
+      const res = await api.post("/api/develop/wb-pick", {session: S.session, params: canonical(shownParams()), x, y, flags: []}, {quiet: true});
+      if (token !== S.loadToken) return;
+      if (!res.wb) {
+        ctx.ui.toast({kind: "warn", id: "dev-wb", title: "Pick another point", message: res.reason === "clipped" ? "That point is clipped: a channel is at the white level." : "That point is too dark to judge its colour."});
+        return;
+      }
+      S.params.wb = {mode: res.wb.mode, temp: res.wb.temp, tint: res.wb.tint};
+      S.reset = false;
+      if (S.before) setBefore(false);
+      setTool(null);
+      commit("White balance picker", "wb.pick");
+    } catch (err) {
+      if (err?.code === "session_gone") { reopenSession(); return; }
+      ctx.ui.toast({kind: "error", id: "dev-wb", title: "White-balance picker failed", message: err?.message || String(err)});
+    }
+  }
+
+  // ---- crop tool ------------------------------------------------------------------------------------
+  function cropRatio() {
+    const a = G.ASPECTS.find((x) => x.id === aspectId);
+    const rot = S.draft ? S.draft.rotate : S.params.rotate;
+    return G.uprightRatio(a, {W: S.W, H: S.H, rotate: rot, portrait});
+  }
+  function paintCropInfo() {
+    if (!S.params) return;
+    const c = S.tool === "crop" && S.draft ? S.draft : S.params;
+    const D = G.developedSize(c, S.W, S.H);
+    panels.setCropInfo({aspect: aspectId, portrait, text: `${D.w} × ${D.h}`});
+  }
+  function toggleCrop() {
+    if (S.mode !== "edit") return;
+    if (S.tool === "crop") return commitCrop();
+    if (S.tool === "wb") setTool(null);
+    if (S.before) setBefore(false);
+    S.draft = {crop: clone(S.params.crop), rotate: S.params.rotate, flip_h: S.params.flip_h};
+    setTool("crop");
+    panels.setCropActive(true);
+    updateGeometry({reset: true});
+    cropTool.open();
+    paintCropInfo();
+    requestRender();
+  }
+  function closeCrop() {
+    S.draft = null;
+    S.angleBase = null;
+    cropTool.close();
+    setTool(null);
+    panels.setCropActive(false);
+    updateGeometry({reset: true});
+    panels.sync(S.params, S.caps, {asShot: S.caps?.wb_as_shot});
+    paintCropInfo();
+  }
+  function commitCrop() {
+    if (S.tool !== "crop") return;
+    const d = S.draft;
+    const changed = JSON.stringify([d.crop, d.rotate, d.flip_h]) !== JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h]);
+    S.params.crop = clone(d.crop);
+    S.params.rotate = d.rotate;
+    S.params.flip_h = d.flip_h;
+    closeCrop();
+    if (changed) { S.reset = false; commit("Crop"); } else requestRender();
+  }
+  function cancelCrop() {
+    if (S.tool !== "crop") return;
+    closeCrop();
+    requestRender();
+  }
+  function onCropDraft(crop, {final}) {
+    if (!S.draft) return;
+    S.draft.crop = crop;
+    cropTool.redraw();
+    panels.sliders.get("crop.angle")?.set(crop.angle);
+    if (final) paintCropInfo();
+  }
+  function onAngle(value, {final}) {
+    const target = S.tool === "crop" ? S.draft : S.params;
+    if (!S.angleBase) S.angleBase = G.cropToFrame(target.crop, S.W, S.H);
+    const f = G.setAngle(S.angleBase, value, S.W, S.H);
+    target.crop = G.frameToCrop(f, S.W, S.H);
+    if (S.tool === "crop") {
+      cropTool.redraw();
+      if (final) { S.angleBase = null; paintCropInfo(); }
+      return;
+    }
+    S.reset = false;
+    if (!final) { updateGeometry(); requestRender({interactive: true}); return; }
+    S.angleBase = null;
+    updateGeometry();
+    commit("Straighten", "crop.angle");
+  }
+  function rotateBy(dir) {
+    if (S.mode !== "edit") return;
+    const t = S.tool === "crop" ? S.draft : S.params;
+    t.rotate = (t.rotate + (dir > 0 ? 90 : 270)) % 360;
+    if (S.tool === "crop") { updateGeometry({reset: true}); cropTool.redraw(); paintCropInfo(); requestRender(); return; }
+    S.reset = false;
+    updateGeometry({reset: true});
+    commit(dir > 0 ? "Rotate right" : "Rotate left");
+  }
+  function flip() {
+    if (S.mode !== "edit") return;
+    const t = S.tool === "crop" ? S.draft : S.params;
+    t.flip_h = !t.flip_h;
+    if (S.tool === "crop") { updateGeometry(); cropTool.redraw(); requestRender(); return; }
+    S.reset = false;
+    updateGeometry();
+    commit("Flip horizontal");
+  }
+  function setAspectId(id) {
+    aspectId = id;
+    if (S.mode !== "edit") return;
+    if (S.tool !== "crop") toggleCrop();
+    const r = cropRatio();
+    if (r) {
+      const f = G.setAspect(G.cropToFrame(S.draft.crop, S.W, S.H), r, S.W, S.H);
+      S.draft.crop = G.frameToCrop(f, S.W, S.H);
+    }
+    cropTool.redraw();
+    paintCropInfo();
+  }
+  function resetCrop() {
+    if (S.mode !== "edit") return;
+    if (S.tool === "crop") {
+      S.draft = {crop: clone(S.defaults.crop), rotate: S.defaults.rotate, flip_h: S.defaults.flip_h};
+      updateGeometry({reset: true});
+      cropTool.redraw();
+      paintCropInfo();
+      requestRender();
+      return;
+    }
+    resetPanel("crop", ["crop", "rotate", "flip_h"], "Crop");
+  }
+
+  // ---- presets ------------------------------------------------------------------------------------
+  async function loadPresets() {
+    left.setPresets(null, {busy: true});
+    try {
+      const res = await api.get("/api/presets", {quiet: true, signal: ctx.signal});
+      S.presets = res.presets;
+      left.setPresets(res.presets);
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      S.presets = null;
+      left.setPresets(null);
+    }
+  }
+  function applyPreset(p) {
+    if (S.mode !== "edit") return;
+    if (S.tool === "crop") closeCrop();
+    const geo = JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h]);
+    S.params = pasteGroups(S.params, p.params, p.groups);
+    S.reset = false;
+    commit(`Preset: ${p.name}`.slice(0, 60));
+    if (geo !== JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h])) updateGeometry();
+  }
+  const others = () => S.selection.filter((id) => id !== S.id);
+  function presetMenu(p, at) {
+    const n = others().length;
+    contextMenu(at, [
+      {label: "Apply to this photo", glyph: "check", run: () => applyPreset(p)},
+      {label: n ? `Apply to the ${n} other selected` : "Apply to the selection (none)", glyph: "copy", disabled: !n, run: () => applyPresetToSelection(p)},
+      {label: "Update with current settings", glyph: "refresh", disabled: S.mode !== "edit", run: () => updatePreset(p)},
+      "-",
+      {label: "Delete preset", glyph: "trash", danger: true, run: () => deletePreset(p)},
+    ], {label: `Preset ${p.name}`});
+  }
+  async function savePreset() {
+    if (S.mode !== "edit") return;
+    const changed = changedGroups(S.params, S.defaults);
+    const res = await presetDialog({
+      initial: changed.length ? changed.filter((g) => g !== "crop") : DEFAULT_COPY_GROUPS, changed,
+      submit: async ({name, groups}) => {
+        try {
+          await api.post("/api/presets", {name, groups, params: canonical(S.params)}, {quiet: true});
+        } catch (err) {
+          throw new Error(err?.code === "conflict" ? `A preset named "${name}" exists already.` : err?.message || String(err));
+        }
+      },
+    });
+    if (res) { ctx.ui.toast({kind: "success", title: `Preset "${res.name}" saved`, message: res.groups.map((g) => GROUP_LABELS[g]).join(", ")}); loadPresets(); }
+  }
+  async function updatePreset(p) {
+    try {
+      await api.post("/api/presets", {id: p.id, name: p.name, groups: p.groups, params: canonical(S.params)}, {quiet: true});
+      ctx.ui.toast({kind: "success", title: `Preset "${p.name}" updated`});
+      loadPresets();
+    } catch (err) {
+      ctx.ui.toast({kind: "error", title: "Could not update the preset", message: err?.message || String(err)});
+    }
+  }
+  async function deletePreset(p) {
+    const ok = await ctx.ui.confirm({title: `Delete preset "${p.name}"?`, message: "Photos it was applied to keep their settings.", confirmLabel: "Delete", destructive: true});
+    if (!ok) return;
+    try {
+      await api.del(`/api/presets/${p.id}`, {quiet: true});
+      ctx.ui.toast({kind: "success", title: `Preset "${p.name}" deleted`});
+    } catch (err) {
+      ctx.ui.toast({kind: "error", title: "Could not delete the preset", message: err?.message || String(err)});
+    }
+    loadPresets();
+  }
+  async function applyPresetToSelection(p) {
+    await pasteTo(others(), {params: p.params, groups: p.groups}, `Preset "${p.name}"`);
+  }
+
+  // ---- copy / paste / sync ----------------------------------------------------------------------------
+  function clipboardText(c) {
+    return c ? `Clipboard: ${c.groups.length === GROUP_NAMES.length ? "all settings" : c.groups.map((g) => GROUP_LABELS[g]).join(", ")}${c.name ? ` from ${c.name}` : ""}` : "";
+  }
+  async function copySettings() {
+    if (S.mode !== "edit") return;
+    const changed = changedGroups(S.params, S.defaults);
+    const groups = await chooseGroups({title: "Copy settings", message: "Choose the settings to copy from this photo.", confirmLabel: "Copy", initial: clipboard?.groups || DEFAULT_COPY_GROUPS, changed, cls: "copy-dialog"});
+    if (!groups) return;
+    clipboard = {params: canonical(S.params), groups, from: S.id, name: S.asset?.name || null};
+    try { localStorage.setItem(CLIPBOARD_KEY, JSON.stringify(clipboard)); } catch { /* private mode */ }
+    left.setClipboard(clipboardText(clipboard));
+    ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings copied", message: groups.map((g) => GROUP_LABELS[g]).join(", ")});
+  }
+  function pasteSettings() {
+    if (S.mode !== "edit") return;
+    if (!clipboard) { ctx.ui.toast({kind: "info", id: "dev-clip", title: "Nothing to paste", message: `Copy settings first (${ctx.keys.format("Mod+Shift+C")}).`}); return; }
+    if (S.tool === "crop") closeCrop();
+    const geo = JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h]);
+    S.params = pasteGroups(S.params, clipboard.params, clipboard.groups);
+    S.reset = false;
+    commit("Paste settings");
+    if (geo !== JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h])) updateGeometry();
+    ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings pasted", message: clipboard.groups.map((g) => GROUP_LABELS[g]).join(", ")});
+  }
+  async function syncSettings() {
+    if (S.mode !== "edit") return;
+    const targets = others();
+    if (!targets.length) { ctx.ui.toast({kind: "info", id: "dev-sync", title: "Nothing to sync to", message: "Select several photos in the Library, then open Develop: the selection appears in the filmstrip."}); return; }
+    const changed = changedGroups(S.params, S.defaults);
+    const groups = await chooseGroups({title: `Sync settings to ${targets.length} photo${targets.length === 1 ? "" : "s"}`, message: "The chosen settings of this photo replace theirs; their other settings stay.", confirmLabel: "Synchronize", initial: changed.length ? changed.filter((g) => g !== "crop") : DEFAULT_COPY_GROUPS, changed, cls: "sync-dialog"});
+    if (!groups) return;
+    await pasteTo(targets, {params: canonical(S.params), groups}, "Settings");
+  }
+  async function pasteTo(ids, {params, groups}, what) {
+    if (!ids.length) return;
+    try {
+      let updated = [];
+      let skipped = [];
+      for (let i = 0; i < ids.length; i += 10000) {
+        const res = await api.post("/api/edits/paste", {params, to: ids.slice(i, i + 10000), groups}, {quiet: true});
+        updated = updated.concat(res.updated);
+        skipped = skipped.concat(res.skipped);
+      }
+      for (const u of updated.slice(0, 200)) strip.update({id: u.id, edit_rev: u.edit_rev});
+      const unsupported = skipped.filter((s) => s.reason === "unsupported_file").length;
+      ctx.ui.toast({kind: "success", id: "dev-sync", title: `${what} applied to ${updated.length} photo${updated.length === 1 ? "" : "s"}`,
+        message: [skipped.length - unsupported ? `${skipped.length - unsupported} unchanged` : null, unsupported ? `${unsupported} cannot be developed` : null].filter(Boolean).join(", ")});
+    } catch (err) {
+      ctx.ui.toast({kind: "error", id: "dev-sync", title: "Sync failed", message: err?.message || String(err)});
+    }
+  }
+
+  // ---- saving ---------------------------------------------------------------------------------------
+  const SAVE_TEXT = {saved: "Saved", pending: "Unsaved", saving: "Saving…", error: "Not saved", idle: "–"};
+  const SAVE_TONE = {saved: "good", pending: "attention", saving: "attention", error: "error", idle: "dim"};
+  function paintSave(state, info) {
+    saveBadge.dataset.state = state;
+    saveBadge.className = `dev-save badge ${SAVE_TONE[state] || ""}`;
+    setText(saveBadge, SAVE_TEXT[state] || state);
+    setTip(saveBadge, state === "error" ? `Saving failed: ${info?.error?.message || S.saver?.error?.message || ""}. Click to retry.` : state === "saved" ? `Saved (revision ${S.saver?.rev ?? 0})` : "Saving automatically");
+  }
+
+  // ---- photos ---------------------------------------------------------------------------------------
+  function routeSearch(route, id) {
+    const p = new URLSearchParams(route.params);
+    p.set("id", String(id));
+    return p.toString();
+  }
+  function goTo(id) {
+    if (id === S.id) return;
+    ctx.navigate(`#develop?${routeSearch(S.route, id)}`);
+  }
+  function step(d) {
+    const n = strip.neighbour(d);
+    if (n) goTo(n.id);
+  }
+
+  async function closePhoto() {
+    const saver = S.saver;
+    if (S.tool === "crop") commitCrop();
+    renderLW.cancel();
+    histLW.cancel();
+    clearTimeout(notReadyTimer);
+    clearTimeout(histTimer);
+    if (saver) {
+      await Promise.race([saver.flush(), new Promise((r) => setTimeout(r, 5000))]);
+      saver.close();
+    }
+    if (S.session) api.post("/api/develop/close", {session: S.session}, {quiet: true}).catch(() => {});
+    S.session = null;
+    S.saver = null;
+  }
+
+  function setMode(mode) {
+    S.mode = mode;
+    editor.hidden = mode === "empty";
+    startPage.hidden = mode !== "empty";
+    const editable = mode === "edit";
+    panels.setDisabled(!editable);
+    left.setDisabled(!editable);
+    for (const b of [beforeBtn, cropBtn, pickBtn]) b.disabled = !editable;
+    if (editable) panels.sync(S.params, S.caps, {asShot: S.caps?.wb_as_shot});
+    root.dataset.state = mode;
+  }
+
+  async function openPhoto(id) {
+    const token = ++S.loadToken;
+    await closePhoto();
+    if (token !== S.loadToken || S.stopped) return;
+    Object.assign(S, {id, asset: null, open: null, caps: null, params: null, defaults: null, history: null, saved: [], before: false, paintedSeq: -1, lastFinalKey: null});
+    setBefore(false);
+    if (S.tool) setTool(null);
+    view.clear();
+    hist.set(null);
+    setText(title, `Photo ${id}`);
+    setText(sub, "");
+    paintSave("idle");
+    setMode("loading");
+    stageMsg.hidden = false;
+    stageMsg.replaceChildren(spinner(), el("span.muted", "Opening…"));
+    lastPhoto = {id, search: routeSearch(S.route, id)};
+    root.dataset.id = String(id);
+
+    const detailP = api.get(`/api/assets/${id}`, {quiet: true}).then((r) => r.asset, (err) => ({error: err}));
+    let open;
+    try {
+      open = await api.post("/api/develop/open", {id}, {quiet: true});
+    } catch (err) {
+      if (token !== S.loadToken) return;
+      const asset = await detailP;
+      if (!asset.error) setAsset(asset);
+      setMode("error");
+      showStageMessage(err?.code === "not_implemented" ? "Develop is not available from the daemon yet." : err?.code === "root_offline" ? "The original is on a storage root that is offline." : "This photo could not be opened.", err);
+      debug.push("errors", {where: "open", code: err?.code, message: err?.message});
+      loadStrip(null);
+      return;
+    }
+    const asset = await detailP;
+    if (token !== S.loadToken || S.stopped) return;
+    if (!asset.error) setAsset(asset);
+    S.open = open;
+    S.caps = open.capabilities;
+    S.sha = open.sha;
+    loadStrip(asset.error ? null : asset);
+    if (!open.capabilities?.develop) {
+      setMode("unsupported");
+      const reason = open.capabilities?.reason || "other";
+      stageMsg.hidden = false;
+      const msg = {jpeg: "JPEG files are not developed in v1.", tiff: "TIFF files are not developed in v1.", video: "Videos cannot be developed.", other: "This file cannot be developed.", unsupported_raw: "This RAW format has no decoder in v1.", damaged: "This file is damaged."}[reason] || "This file cannot be developed.";
+      const preview = asset.error ? null : el("img.dev-preview", {alt: asset.name || "", src: api.previewURL(asset) || ""});
+      stageMsg.replaceChildren(preview, el("strong", msg), el("p.muted", `Reason: ${reason}`));
+      return;
+    }
+    S.session = open.session;
+    S.defaults = fullParams(open.defaults);
+    S.reset = open.params === null;
+    S.params = open.params ? fullParams(open.params) : clone(S.defaults);
+    const up = G.uprightSize(open.full, S.params.rotate);
+    S.W = up.w;
+    S.H = up.h;
+    S.history = createHistory({label: "Open", params: clone(S.params), reset: S.reset});
+    S.saver = createSaver({
+      rev: open.edit_rev, stored: open.params,
+      put: async (body) => {
+        const t = now();
+        const res = await api.put(`/api/assets/${id}/edit`, body, {quiet: true, expect: ["edit_conflict"]});
+        debug.push("saves", {t, dt: now() - t, body, rev: res.edit_rev});
+        return res;
+      },
+      onState: (st, info) => paintSave(st, info),
+      onSaved: (res) => {
+        if (S.asset && S.asset.id === res.id) { S.asset.edit_rev = res.edit_rev; strip.update({id: res.id, edit_rev: res.edit_rev}); }
+      },
+      onConflict: (data) => {
+        ctx.ui.toast({kind: "warn", id: "dev-conflict", title: "This photo was changed elsewhere", message: "Your settings were kept and saved over the other change.",
+          actions: [{label: "Use the other version", run: () => { restoreSaved({params: data.params, label: "Changed elsewhere"}); }}]});
+      },
+      onError: (err) => debug.push("errors", {where: "save", code: err?.code, message: err?.message}),
+    });
+    paintSave("saved");
+    S.baseState = open.base?.state || null;
+    baseBadge.hidden = S.baseState === "ready" || !S.baseState;
+    baseBadge.lastChild.textContent = S.baseState === "fetching" ? "Fetching the original…" : "Decoding…";
+    setMode("edit");
+    stageMsg.hidden = true;
+    updateGeometry({reset: true});
+    paintHistory();
+    paintCropInfo();
+    left.setClipboard(clipboardText(clipboard));
+    requestRender();
+    requestHistogram();
+    // History saved before this session (6.1), shown below the session's steps.
+    api.get(`/api/assets/${id}/edit/history?limit=50`, {quiet: true}).then((res) => {
+      if (token !== S.loadToken) return;
+      S.saved = res.items || [];
+      paintHistory();
+    }).catch(() => {});
+  }
+
+  function setAsset(a) {
+    S.asset = a;
+    setText(title, a.name || `Photo ${a.id}`);
+    const exp = [a.iso ? `ISO ${a.iso}` : null, a.shutter ? (a.shutter >= 1 ? `${a.shutter} s` : `1/${Math.round(1 / a.shutter)} s`) : null, a.aperture ? `f/${a.aperture}` : null, a.focal ? `${a.focal} mm` : null].filter(Boolean).join("  ");
+    setText(sub, [a.model, exp].filter(Boolean).join(" · "));
+    hist.setInfo(exp);
+    ctx.setTitle(`${a.name} · Develop`);
+    left.setInfo([
+      ["File", a.name], ["Folder", a.folder || null], ["Camera", a.model || "–"], ["Lens", a.lens || "–"], ["Exposure", exp || "–"],
+      ["Captured", a.captured_at ? a.captured_at.replace("T", " ") : "–"], ["Size", a.width ? `${a.width} × ${a.height}` : "–"],
+    ]);
+  }
+
+  // The filmstrip and the selection for Sync, from the route (see the header).
+  async function loadStrip(asset) {
+    const params = S.route.params;
+    const ids = (params.get("ids") || "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    const filter = {};
+    for (const k of FILTER_KEYS) if (params.has(k)) filter[k] = params.get(k);
+    const key = JSON.stringify([ids, filter, Object.keys(filter).length || ids.length ? null : asset?.folder_id ?? null]);
+    S.selection = ids;
+    left.setSync(others().length);
+    if (key === S.stripKey && !strip.nearEdge(S.id)) { strip.setCurrent(S.id); return; }
+    S.stripKey = key;
+    try {
+      let items = [];
+      let windowInfo = null;
+      if (ids.length) {
+        const list = ids.slice(0, 5000);
+        for (let i = 0; i < list.length; i += 1000) {
+          items = items.concat((await api.post("/api/assets/batch", {ids: list.slice(i, i + 1000)}, {quiet: true})).items);
+        }
+      } else if (Object.keys(filter).length || asset?.folder_id) {
+        // The whole ordered id list (API.md 4.3), then the summaries of a window around the photo.
+        const scope = Object.keys(filter).length ? filter : {folder: asset.folder_id};
+        const all = (await api.get(`/api/assets/ids${api.query(scope)}`, {quiet: true})).ids;
+        const at = all.indexOf(S.id);
+        const from = Math.max(0, (at < 0 ? 0 : at) - 300);
+        const win = all.slice(from, from + 600);
+        for (let i = 0; i < win.length; i += 1000) items = items.concat((await api.post("/api/assets/batch", {ids: win.slice(i, i + 1000)}, {quiet: true})).items);
+        windowInfo = {offset: from, total: all.length};
+      }
+      if (S.stripKey !== key) return;
+      strip.set(items, S.id, windowInfo);
+    } catch {
+      if (S.stripKey === key) strip.set([], S.id);
+    }
+  }
+
+  // ---- start page (no photo) -----------------------------------------------------------------------
+  let chart = null;
+  async function showStart() {
+    setMode("empty");
+    ctx.setTitle("Develop");
+    if (startPage.childElementCount) return;
+    const grid = el("div.dev-pick-grid", spinner());
+    const head = el("header.page-head", el("div", el("p.eyebrow", "Module"), el("h1", {tabindex: "-1"}, "Develop"), el("p", "Non-destructive RAW development. Open a photo from the Library, or pick one below.")));
+    const pick = el("div.card", el("div.card-head", el("h2", "Open a photo"), el("p", "Recent RAW photos. In the Library, select photos and press D to develop them with the selection as the filmstrip.")), el("div.inset", grid));
+    chart = chartCard(ctx);
+    startPage.append(head, pick, chart);
+    try {
+      const res = await api.get(`/api/assets${api.query({kind: "raw", limit: 24})}`, {quiet: true, signal: ctx.signal});
+      grid.replaceChildren();
+      if (!res.items.length) grid.append(el("p.muted", "No RAW photos in the library yet. Import some first."));
+      for (const a of res.items) {
+        const img = el("img", {alt: "", loading: "lazy", src: api.thumbURL(a) || ""});
+        const b = el("button.dev-pick", {type: "button", dataset: {id: String(a.id)}}, img, el("span", a.name));
+        b.addEventListener("click", () => ctx.navigate(`#develop?id=${a.id}`));
+        grid.append(b);
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      grid.replaceChildren(el("p.muted", `Photos cannot be listed yet: ${err?.code ? `${err.code}: ` : ""}${err?.message || err}`));
+    }
+  }
+
+  // ---- route --------------------------------------------------------------------------------------
+  async function route(r) {
+    S.route = r;
+    const id = Number(r.params.get("id"));
+    if (!Number.isInteger(id) || id <= 0) {
+      if (lastPhoto) { ctx.navigate(`#develop?${lastPhoto.search}`, {replace: true}); return; }
+      await closePhoto();
+      S.id = null;
+      return showStart();
+    }
+    if (id !== S.id || S.mode === "empty") return openPhoto(id);
+    loadStrip(S.asset);
+  }
+
+  // ---- keys ---------------------------------------------------------------------------------------
+  const editing = () => S.mode === "edit";
+  const keys = [
+    {keys: "\\", label: "Before and after", group: "View", run: () => toggleBefore(), when: editing},
+    {keys: "R", label: "Crop tool", group: "Tools", run: () => toggleCrop(), when: editing},
+    {keys: "W", label: "White-balance picker", group: "Tools", run: () => togglePicker(), when: editing},
+    {keys: "J", label: "Show clipping", group: "View", run: () => toggleClipping()},
+    {keys: "Z", label: "Zoom: fit or 1:1", group: "View", run: () => view.toggleZoom(), when: () => editing() && S.tool !== "crop"},
+    {keys: "Enter", label: "Apply the crop", group: "Tools", run: () => commitCrop(), when: () => S.tool === "crop"},
+    {keys: "Esc", label: "Cancel the crop or the picker", group: "Tools", run: () => (S.tool === "crop" ? cancelCrop() : setTool(null)), when: () => !!S.tool},
+    {keys: "Mod+Shift+C", label: "Copy settings", group: "Settings", run: () => copySettings(), when: editing},
+    {keys: "Mod+Shift+V", label: "Paste settings", group: "Settings", run: () => pasteSettings(), when: editing},
+    {keys: "Mod+Shift+S", label: "Sync settings to the selection", group: "Settings", run: () => syncSettings(), when: editing},
+    {keys: "Mod+Shift+N", label: "New preset", group: "Settings", run: () => savePreset(), when: editing},
+    {keys: "Mod+Z", label: "Undo the last edit", group: "Settings", run: () => undo(), when: editing},
+    {keys: ["Mod+Shift+Z", "Mod+Y"], label: "Redo", group: "Settings", run: () => redo(), when: editing},
+    {keys: "Left", label: "Previous photo", group: "Photos", run: () => step(-1), when: () => S.mode !== "empty" && S.tool !== "crop"},
+    {keys: "Right", label: "Next photo", group: "Photos", run: () => step(1), when: () => S.mode !== "empty" && S.tool !== "crop"},
+  ];
+  for (const k of keys) ctx.keys.register(k);
+
+  // ---- events -------------------------------------------------------------------------------------
+  let assetsTimer = 0;
+  ctx.events.on("assets", (data) => {
+    if (data.reason !== "edit" || !S.id) return;
+    if (data.ids && !data.ids.includes(S.id)) {
+      const mine = data.ids.filter((id) => strip.items.some((a) => a.id === id)).slice(0, 1000);
+      if (mine.length) api.post("/api/assets/batch", {ids: mine}, {quiet: true}).then((r) => r.items.forEach((a) => strip.update(a))).catch(() => {});
+      return;
+    }
+    clearTimeout(assetsTimer);
+    assetsTimer = setTimeout(() => checkExternalEdit(), 400);
+  });
+  async function checkExternalEdit() {
+    const saver = S.saver;
+    if (!saver || saver.dirty || S.mode !== "edit") return;
+    const token = S.loadToken;
+    try {
+      const res = await api.get(`/api/assets/${S.id}/edit`, {quiet: true});
+      if (token !== S.loadToken || saver !== S.saver || saver.dirty || res.edit_rev <= saver.rev) return;
+      saver.adopt(res.edit_rev, res.params);
+      if (S.tool === "crop") closeCrop();
+      S.params = res.params ? fullParams(res.params) : clone(S.defaults);
+      S.reset = res.params === null;
+      S.history.push("Changed elsewhere", clone(S.params), {reset: S.reset});
+      updateGeometry();
+      afterChange();
+      paintSave("saved");
+    } catch { /* the next event or save will tell */ }
+  }
+  ctx.events.on("develop", (data) => {
+    if (!S.session || data.session !== S.session) return;
+    S.baseState = data.state;
+    baseBadge.hidden = data.state === "ready";
+    if (data.state === "fetching") baseBadge.lastChild.textContent = "Fetching the original…";
+    if (data.state === "decoding") baseBadge.lastChild.textContent = "Decoding…";
+    if (data.state === "failed") showStageMessage("The photo could not be decoded.", {code: "decode_failed", message: data.error || ""});
+  });
+  ctx.events.on("reconnect", () => { if (S.mode === "edit") { S.lastFinalKey = null; requestRender(); requestHistogram(); } });
+
+  // A reload or a closed tab must not lose the last change: send it with keepalive.
+  const onPageHide = () => {
+    const body = S.saver?.pendingBody();
+    if (!body || !S.id) return;
+    if (api.backendMode() === "real") {
+      try {
+        fetch(`/api/assets/${S.id}/edit`, {method: "PUT", keepalive: true, credentials: "omit", headers: {"X-OKPhotos": "1", "Content-Type": "application/json"}, body: JSON.stringify(body)});
+      } catch { /* nothing more can be done at unload */ }
+    } else {
+      S.saver.flush();
+    }
+  };
+  addEventListener("pagehide", onPageHide);
+  ctx.onCleanup(() => removeEventListener("pagehide", onPageHide));
+
+  return {
+    async start() {
+      setMode("empty");
+      editor.hidden = true;
+      loadPresets();
+      await route(ctx.route);
+    },
+    async stop() {
+      S.stopped = true;
+      chart?.stop();
+      clearTimeout(assetsTimer);
+      await closePhoto();
+      view.destroy();
+      hist.destroy();
+      panels.destroy();
+    },
+    route,
+    // For tests and the debug hook.
+    state: () => ({
+      id: S.id, mode: S.mode, session: S.session, params: S.params && clone(S.params), canonical: S.params && canonical(S.params), reset: S.reset,
+      defaults: S.defaults && clone(S.defaults), tool: S.tool, draft: S.draft && clone(S.draft), before: S.before, clipping: S.clipping,
+      saveState: S.saver?.state ?? null, rev: S.saver?.rev ?? null, history: S.history ? {index: S.history.index, labels: S.history.list().map((e) => e.label)} : null,
+      view: {...view.view, C: view.C, D: view.D}, paintedSeq: S.paintedSeq, selection: S.selection.slice(), W: S.W, H: S.H,
+      render: renderLW.stats(), histogram: histLW.stats(), renderBusy: !renderLW.idle, clipboard: clipboard && clone(clipboard), aspect: aspectId,
+    }),
+    setParam: (key, value, opts) => onParam(key, value, {final: true, ...opts}),
+    flush: () => S.saver?.flush(),
+  };
+}
