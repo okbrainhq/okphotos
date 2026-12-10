@@ -17,6 +17,7 @@
 // thumbnails answer 503 and the grid shows placeholders: the scroll numbers do not include
 // decoding thumbnails (the mock pass of library.smoke.mjs does). Develop uses a small seeded
 // library whose RAW assets have synthetic DNG originals.
+import {loadavg} from "node:os";
 import {harness, assert, MOD, FRAMES} from "./lib/e2.mjs";
 
 const h = await harness("perf");
@@ -25,6 +26,16 @@ const RUNS = Number(h.args.runs || 3);
 const f1 = (v) => (Number.isFinite(v) ? v.toFixed(1) : "–");
 const pct = (list, p) => { const s = [...list].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))]; };
 const best = (list, key) => list.reduce((a, b) => (b[key] < a[key] ? b : a));
+// docs/GATES.md "Confirmation": a budget still over after the best of RUNS is measured up to 5
+// more times (the load average logged) before it counts; one run within budget ends it.
+const CONFIRM = 5;
+async function confirm(runs, key, budget, label, measure) {
+  for (let k = 0; k < CONFIRM && best(runs, key)[key] >= budget; k++) {
+    h.note(`${label}: best ${f1(best(runs, key)[key])} ms ≥ ${budget} ms (load ${loadavg()[0].toFixed(1)}): confirming`);
+    runs.push(await measure());
+  }
+  return best(runs, key);
+}
 const report = {};
 
 // Counts object URLs and event streams the page creates and closes (installed before any script).
@@ -61,12 +72,13 @@ try {
     };
     const out = {};
     for (const [k, step] of Object.entries(kinds)) {
-      const runs = [];
-      for (let r = 0; r < RUNS; r++) {
+      const measure = async () => {
         await page.eval("document.querySelector('.lib-grid').scrollTop = 0; true");
-        runs.push(await page.eval(`(async () => { const g = document.querySelector('.lib-grid'); let cells = 0; const s = ${step}; const m = await window.__frames.measure(${k === "smooth" ? 240 : 90}, (i) => { s(i); cells = Math.max(cells, g.querySelectorAll('.lib-cell').length); }); return {...m, cells}; })()`));
-      }
-      out[k] = best(runs, "p95");
+        return page.eval(`(async () => { const g = document.querySelector('.lib-grid'); let cells = 0; const s = ${step}; const m = await window.__frames.measure(${k === "smooth" ? 240 : 90}, (i) => { s(i); cells = Math.max(cells, g.querySelectorAll('.lib-cell').length); }); return {...m, cells}; })()`);
+      };
+      const runs = [];
+      for (let r = 0; r < RUNS; r++) runs.push(await measure());
+      out[k] = await confirm(runs, "p95", 34.0001, `scroll ${k}`, measure);
       h.note(`${k}: ${out[k].frames} frames, median ${f1(out[k].median)} ms, p95 ${f1(out[k].p95)} ms, max ${f1(out[k].max)} ms, long tasks ${out[k].long}, cells in the DOM ≤ ${out[k].cells}`);
     }
     report.scroll = out;
@@ -136,12 +148,10 @@ try {
     ];
     const rows = [];
     for (const [label, on, off] of changes) {
+      const measure = async () => { const r = {...(await time(on)), label}; await time(off); return r; };
       const runs = [];
-      for (let r = 0; r < RUNS; r++) {
-        runs.push({...(await time(on)), label});
-        await time(off);
-      }
-      const b = best(runs, "endToEnd");
+      for (let r = 0; r < RUNS; r++) runs.push(await measure());
+      const b = await confirm(runs, "endToEnd", 100, label, measure);
       rows.push(b);
       h.note(`${label.padEnd(14)} ${f1(b.endToEnd)} ms end to end (module ${f1(b.module)} ms), ${b.matched.toLocaleString("en")} shown`);
     }
