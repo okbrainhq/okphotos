@@ -116,6 +116,7 @@ STATE  (--state; default Linux ~/.local/share/okphotos, macOS ~/Library/Applicat
   inbox/<import-id>/tmp/      copies still being hashed
   snapshots/                  local staging for catalog backups
   config.json                 root paths, schedules, cache caps
+  jobs/<job-id>.json, .log    job history and logs (API.md 2.3), the last 500 jobs
   lock                        flock, one daemon per state dir
 
 CACHE  (--cache; default Linux ~/.cache/okphotos, macOS ~/Library/Caches/OKPhotos)

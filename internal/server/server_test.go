@@ -6,23 +6,55 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 // startServer runs a server on a free loopback port with scratch state and cache directories.
-func startServer(t *testing.T) *Server {
+func startServer(t *testing.T) *Server { return startServerWith(t, nil, nil) }
+
+// syncBuffer is a goroutine-safe log sink: the server may log after a test's last statement.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// startServerWith lets a test adjust the Config and register handlers before Serve.
+func startServerWith(t *testing.T, cfg func(*Config), before func(*Server)) *Server {
 	t.Helper()
-	s, err := New(Config{StateDir: t.TempDir(), CacheDir: t.TempDir(), Port: 0})
+	c := Config{StateDir: t.TempDir(), CacheDir: t.TempDir(), Port: 0,
+		Logger: log.New(&syncBuffer{}, "", 0)}
+	if cfg != nil {
+		cfg(&c)
+	}
+	s, err := New(c)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if before != nil {
+		before(s)
 	}
 	if err := s.Listen(); err != nil {
 		t.Fatal(err)
@@ -196,6 +228,9 @@ func TestGuards(t *testing.T) {
 		{"same-site fetch", "GET", "/api/status", []reqOpt{withHeader("Sec-Fetch-Site", "same-site")}, 403, "cross_site_request"},
 		{"cross-site image", "GET", "/api/dev/chart", []reqOpt{withHeader("Sec-Fetch-Site", "cross-site")}, 403, "cross_site_request"},
 		{"cross-site with the header", "POST", "/api/assets/marks", []reqOpt{withHeader("Sec-Fetch-Site", "cross-site"), hdr}, 403, "cross_site_request"},
+		{"cross-site as a second value", "GET", "/api/status", []reqOpt{withHeader("Sec-Fetch-Site", "same-origin"), func(r *http.Request) { r.Header.Add("Sec-Fetch-Site", "cross-site") }}, 403, "cross_site_request"},
+		{"second foreign origin", "GET", "/api/status", []reqOpt{withHeader("Origin", "http://"+good), func(r *http.Request) { r.Header.Add("Origin", "http://evil.example") }}, 403, "origin_not_allowed"},
+		{"PATCH without the header", "PATCH", "/api/storage/roots", nil, 403, "header_required"},
 
 		{"POST without the header", "POST", "/api/assets/marks", []reqOpt{withJSON(`{"ids":[1],"rating":3}`)}, 403, "header_required"},
 		{"POST with a wrong header value", "POST", "/api/assets/marks", []reqOpt{withHeader(HeaderName, "yes")}, 403, "header_required"},
@@ -278,21 +313,33 @@ func TestResponseHeaders(t *testing.T) {
 	}
 }
 
+// The embedded UI (owned by WP-D1) is served with the right types and works under the strict
+// CSP. The checks are generic so that D1 can change the files freely.
 func TestStaticShell(t *testing.T) {
 	s := startServer(t)
 	res, body := do(t, s, "GET", "/")
-	if res.StatusCode != 200 || !strings.HasPrefix(res.Header.Get("Content-Type"), "text/html") {
+	if res.StatusCode != 200 || res.Header.Get("Content-Type") != "text/html; charset=utf-8" {
 		t.Fatalf("GET / = %d %s", res.StatusCode, res.Header.Get("Content-Type"))
 	}
 	page := string(body)
-	for _, want := range []string{"<title>OKPhotos</title>", `href="./static/theme.css"`, `type="module" src="./static/app.js"`, `id="chart"`} {
-		if !strings.Contains(page, want) {
-			t.Errorf("index.html lacks %s", want)
-		}
+	if !strings.Contains(page, "<title>") || !regexp.MustCompile(`<script[^>]+type="module"[^>]+src="\./static/[^"]+\.js"`).MatchString(page) {
+		t.Errorf("index.html does not load a module script from ./static/")
 	}
-	// The strict CSP forbids inline script and style; the page must not rely on either.
-	if regexp.MustCompile(`(?i)<script(\s[^>]*)?>\s*[^<\s]`).MatchString(page) || regexp.MustCompile(`(?i)<style|\sstyle=|\son[a-z]+=`).MatchString(page) {
-		t.Error("index.html contains inline script, style or event handlers")
+	files := staticFiles()
+	if len(files) == 0 {
+		t.Fatal("nothing embedded")
+	}
+	// The strict CSP forbids inline script and style; no page may rely on either.
+	inlineScript := regexp.MustCompile(`(?i)<script(\s[^>]*)?>\s*[^<\s]`)
+	inlineStyle := regexp.MustCompile(`(?i)<style|\sstyle=|\son[a-z]+=|javascript:`)
+	for _, name := range files {
+		if path.Ext(name) != ".html" {
+			continue
+		}
+		data, _ := staticFS.ReadFile("static/" + name)
+		if inlineScript.Match(data) || inlineStyle.Match(data) {
+			t.Errorf("%s contains inline script, style or event handlers", name)
+		}
 	}
 	// Everything the page references is served.
 	for _, m := range regexp.MustCompile(`(?:href|src)="\./(static/[^"]+)"`).FindAllStringSubmatch(page, -1) {
@@ -300,43 +347,29 @@ func TestStaticShell(t *testing.T) {
 			t.Errorf("GET /%s = %d", m[1], res.StatusCode)
 		}
 	}
-
-	wantTypes := map[string]string{
-		"index.html":           "text/html; charset=utf-8",
-		"theme.css":            "text/css; charset=utf-8",
-		"shell.css":            "text/css; charset=utf-8",
-		"app.js":               "text/javascript; charset=utf-8",
-		"api.js":               "text/javascript; charset=utf-8",
-		"jetbrains-mono.woff2": "font/woff2",
-	}
-	files := staticFiles()
-	for name, ctype := range wantTypes {
-		found := false
-		for _, f := range files {
-			found = found || f == name
-		}
-		if !found {
-			t.Errorf("static file %s is not embedded", name)
+	// Every embedded file with a known extension is served with its type and the base headers.
+	for _, name := range files {
+		ctype, known := staticTypes[path.Ext(name)]
+		res, body := do(t, s, "GET", "/static/"+name)
+		if !known {
+			if res.StatusCode != 404 {
+				t.Errorf("GET /static/%s (unknown type) = %d", name, res.StatusCode)
+			}
 			continue
 		}
-		res, body := do(t, s, "GET", "/static/"+name)
-		if res.StatusCode != 200 || res.Header.Get("Content-Type") != ctype || len(body) == 0 {
-			t.Errorf("GET /static/%s = %d %q (%d bytes)", name, res.StatusCode, res.Header.Get("Content-Type"), len(body))
+		if res.StatusCode != 200 || res.Header.Get("Content-Type") != ctype || res.Header.Get("Content-Length") != strconv.Itoa(len(body)) ||
+			res.Header.Get("Cache-Control") != "no-store" || res.Header.Get("Content-Security-Policy") != CSP {
+			t.Errorf("GET /static/%s = %d %q (%d bytes) %v", name, res.StatusCode, res.Header.Get("Content-Type"), len(body), res.Header)
+		}
+		res, body = do(t, s, "HEAD", "/static/"+name)
+		if res.StatusCode != 200 || len(body) != 0 || res.Header.Get("Content-Type") != ctype {
+			t.Errorf("HEAD /static/%s = %d, %d body bytes", name, res.StatusCode, len(body))
 		}
 	}
 
-	// The theme carries the OKDisk tokens (PLAN.md 2.1).
-	_, css := do(t, s, "GET", "/static/theme.css")
-	for _, want := range []string{"--bg: #191919", "--field: #111", "--panel: #222", "--amber: #e8c76c", "--green: #75efa0",
-		"--red: #e07a6c", "--radius: 0px", "JetBrains Mono", "border-radius: 0"} {
-		if !strings.Contains(string(css), want) {
-			t.Errorf("theme.css lacks %q", want)
-		}
-	}
-
-	for _, path := range []string{"/static/", "/static/missing.css", "/static/../server.go", "/static/%2e%2e/static.go",
-		"/static/theme.css/", "/static//theme.css", "/index.html", "/favicon.ico", "/static"} {
-		res, body := do(t, s, "GET", path)
+	for _, p := range []string{"/static/", "/static/missing.css", "/static/../server.go", "/static/%2e%2e/static.go",
+		"/static/theme.css/", "/static//theme.css", "/index.html", "/favicon.ico", "/static", "/static/.hidden.js"} {
+		res, body := do(t, s, "GET", p)
 		wantError(t, res, body, 404, "not_found")
 	}
 	res, body = do(t, s, "POST", "/", withHeader(HeaderName, "1"))
@@ -416,6 +449,9 @@ func TestRouting(t *testing.T) {
 	hdr := withHeader(HeaderName, "1")
 	// Every planned endpoint answers 501 with its owner until its package lands.
 	for _, p := range planned {
+		if s.Implemented(p.method, p.pattern) {
+			continue
+		}
 		path := regexp.MustCompile(`\{[a-z_]+\}`).ReplaceAllString(p.pattern, "7")
 		res, body := do(t, s, p.method, path, hdr)
 		obj := wantError(t, res, body, 501, "not_implemented")
