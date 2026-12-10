@@ -47,8 +47,12 @@
  *   OKP_E_TRUNCATED    the file is truncated (okp__raw.truncated, A1): nothing is decoded
  *   OKP_E_FORMAT       the strip / tile table does not hold the bytes the rows need
  *   OKP_E_NOMEM, OKP_E_CANCELLED
- * Corrupt pixel data cannot be detected in either format (every bit pattern decodes to some
- * value); it never makes a decoder read outside the mapped file or write outside `dst`.
+ * Corrupt pixel data cannot be detected in the packed and ARW2 formats (every bit pattern
+ * decodes to some value); it never makes a decoder read outside the mapped file or write
+ * outside `dst`. In the lossless JPEG formats it can (a code no table holds, a missing restart
+ * marker, data that ends early): okp__decode_check validates the headers of every chunk, not
+ * their data, so a decode or region read that touches a corrupt chunk returns OKP_E_FORMAT
+ * after a check that returned OKP_OK, naming the strip or tile.
  *
  * Threads: every function may be called from several threads at once (the container is
  * immutable). The output does not depend on the thread count.
