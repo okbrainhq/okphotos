@@ -93,7 +93,7 @@ branch's code (the final commit adds only this file).
 ## Budgets not enforced (`tests/bench/budgets.txt`)
 
 - No row is `expected-fail` any more. `import.renditions_q2` (250 ms: thumbnail + 2048 px
-  preview from a 47 MP embedded JPEG) is **enforced** and measures 174 ms on one thread (672 ms
+  preview from a 47 MP embedded JPEG) is **enforced** and measures 161–174 ms on one thread (640–670 ms
   through `image/jpeg`, the only path before): the core's JPEG decoder (`okp_jpeg_decode`,
   docs/PIPELINE.md 13.1) decodes the frame at 1/4 size in the DCT domain. Real previews of the
   sample set take 66 ms (Q2), 75 ms (A7C II), 107 ms (A7 IV) and 29 ms (RX100 VII) on a quiet

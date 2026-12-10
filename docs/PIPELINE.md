@@ -578,8 +578,8 @@ of it. Every full-resolution tile of a 47 MP file develops in about 50 ms, the d
 the 1.5 s export (WP-A8b has the rest; its JPEG encode of 47 MP takes 85–115 ms).
 
 **Thumbnail + preview during import** is met since the core has a JPEG decoder (section 13.1):
-`internal/ingest` BenchmarkRenditionsQ2 (`import.renditions_q2`, enforced) takes 174–179 ms on
-one thread, against 672 ms through `image/jpeg`; real camera previews take 29–107 ms.
+`internal/ingest` BenchmarkRenditionsQ2 (`import.renditions_q2`, enforced) takes 159–179 ms on
+one thread, against 640–670 ms through `image/jpeg`; real camera previews take 29–107 ms.
 
 `core/tests/bench_export.c` (WP-A8b) measures the whole export, decode to JPEG: 340–490 ms for a
 47 MP Q2 file on all threads, 0.95–1.2 s on one; with the lens warp every real Q2 file carries
@@ -649,9 +649,9 @@ Measured on the embedded previews of the sample set (`TestSamplesRenditionTiming
 
 The budget's benchmark (BenchmarkRenditionsQ2) is harder than a camera file: a synthetic
 8368 × 5584 picture that Go's encoder turns into 35 MB of entropy-coded data (a Q2 preview is
-1–3 MB). It takes 174–179 ms (`make bench-gate`: 174 ms, best of three), of which the core's
+1–3 MB). It takes 159–179 ms (`make bench-gate`: 161 and 174 ms in two runs, the best of three each), of which the core's
 decode is about 80 ms; the same picture through the `image/jpeg` path
-(BenchmarkRenditionsQ2ImageJPEG) takes 672 ms. With the machine busy (load 5–6) the same
+(BenchmarkRenditionsQ2ImageJPEG) takes 640–670 ms. With the machine busy (load 5–6) the same
 measurements were 225 ms for the benchmark and 93, 104, 136 and 45 ms for the four cameras.
 
 Quality (`TestSamplesJPEGDecoder`): PSNR of the 2048 px preview of both paths against a

@@ -154,7 +154,7 @@
 // EncodeGo is the alternative). A Q2 photo therefore costs about 0.07 s of one core, inside the
 // 250 ms per photo of PLAN 7.7. The budget's benchmark (BenchmarkRenditionsQ2: a synthetic
 // 47 MP JPEG with 35 MB of entropy-coded data, far more than a camera preview's 1-3 MB) takes
-// 174-179 ms, of which the core's decode is about 80 ms, against 672 ms through image/jpeg
+// 159-179 ms, of which the core's decode is about 80 ms, against 640-670 ms through image/jpeg
 // (BenchmarkRenditionsQ2ImageJPEG, same machine state); `make bench-gate` enforces it. The
 // decoder runs on the worker's own thread: the import renders Config.Workers photos in
 // parallel, and no camera of the sample set writes restart markers that would let one photo
