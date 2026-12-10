@@ -14,7 +14,7 @@ Contents: 1 camera support (1.1 the formats of WP-A2b) · 2 camera profiles · 3
 chart · 10 `okphotoctl` · 11 source layout and build · 12 C rules · 13 performance targets ·
 14 what is a stub today · 15 decisions beyond PLAN.md · 16 stages 7–13 in detail
 (16.10 the white-balance picker) · 17 stages 1–6 in detail · 18 lens corrections · 19 export,
-stage 14 and the TIFF reader · 20 proxies
+stage 14 and the TIFF reader · 20 proxies · 21 the full-resolution demosaic (RCD)
 
 ---
 
@@ -130,7 +130,8 @@ Float32, linear, scene-referred until the output transform. Working space: linea
  1 unpack CFA (uint16)
  2 linearize: black subtract, white normalise, (DNG linearization table)
  3 pre-demosaic gain: DNG GainMap, as-shot white balance, highlight clip handling
- 4 demosaic: 2x2 binning for preview scales; Malvar-He-Cutler for full resolution (v1)
+ 4 demosaic: 2x2 binning for preview scales; RCD (ratio-corrected, directional) for full
+   resolution since wave 5 (section 21; Malvar-He-Cutler in v1, kept as the compare path)
  5 lens geometry: distortion and CA warp, vignetting gain
  6 camera RGB → XYZ (profile, dual-illuminant) → working space
  ───────────────────────────────────────────── base image (section 5)
@@ -162,8 +163,9 @@ Design points:
 - Full resolution is tile based. For 1:1 only the visible tiles are demosaiced and cached; a
   47 MP float image is never held whole in memory.
 - Every stage has a scalar reference implementation. SIMD versions are tested against it.
-- A better demosaic is a later upgrade behind the same parameters. Highlights and shadows are
-  locally adaptive since wave 5 (section 16.3), behind the same two parameters.
+- Both wave 5 upgrades are behind the same parameters. The better demosaic is done (section
+  21): no parameter, no API and no preview pixel changed with it. Highlights and shadows are
+  locally adaptive (section 16.3), behind the same two parameters.
 - **Order of execution in a render.** The numbers above are the order in which the stages are
   *defined*. `okp_render` runs stage 12 first (it resamples the base to the output grid once, in
   scene-linear light) and then stages 7–11 and 13 on output pixels only. Stages 7 and 8 are linear
@@ -1018,11 +1020,13 @@ from the context (`base/base_simd.h`):
 |---|---|---|
 | 2 | `okp__k_linearize` | `linearize.c` |
 | 3 | `okp__k_pregain` (white balance and the highlight rule) | `pregain.c` |
-| 4 | `okp__k_mhc` (scale 1), `okp__k_bin2` (scale 2), `okp__k_box2` (scales 4, 8) | `demosaic.c` |
+| 4 | scale 1: the six `okp__k_rcd_*` kernels, driven by `okp__rcd_rows` (section 21) | `rcd.c`, `develop.c` |
+| 4 | `okp__k_bin2` (scale 2), `okp__k_box2` (scales 4, 8); `okp__k_mhc` (scale 1, compare path) | `demosaic.c` |
 | 6 | `okp__k_cam_to_work` | `colour6.c` |
 
-Scratch is about 10 bytes per photosite read, from a small pool on the develop state: nothing
-is allocated per pixel, row or (after warm-up) tile.
+Scratch is about 10 bytes per photosite read (26 at scale 1: the four planes of section 21.3),
+from a small pool on the develop state: nothing is allocated per pixel, row or (after warm-up)
+tile.
 
 ### 17.1 What the base covers
 
@@ -1038,8 +1042,9 @@ crop of the base: DNG `DefaultUserCrop` (the Leica Q2's 35 / 50 / 75 mm crop mod
 in-camera crop of the A7 IV samples). The base always covers the whole rectangle, so the user
 can widen such a crop again.
 
-Stages 3 and 4 read up to three photosites past the edge of the rectangle (one for the 3 × 3
-highlight stencil, two for the 5 × 5 demosaic filter). Inside the active area they read the
+Stages 3 and 4 read up to eleven photosites past the edge of the rectangle at scale 1 (one for
+the 3 × 3 highlight stencil, ten for the RCD demosaic, section 21.3; three with
+Malvar-He-Cutler's 5 × 5 filter) and one at the preview scales. Inside the active area they read the
 real photosites; past it the CFA is mirrored about its last row or column, which keeps the
 Bayer phase. A pixel's value therefore never depends on the rectangle it was computed in:
 **tiles are bit-identical to a whole-image build**, for all four Bayer phases (tested).
@@ -1108,10 +1113,13 @@ stage 10 maps everything from 1.0 up to white, so a blown area renders as pure w
 
 ### 17.4 Stage 4: demosaic and the scales
 
-- **Scale 1**: Malvar-He-Cutler (the 5 × 5 linear filters of the 2004 paper, gains 1/2, 5/8,
-  3/4), written as "bilinear estimate plus a correction that is a sum of differences", so a
-  field that is constant per colour comes out exactly constant. No clamp: negative values and
-  overshoot at edges are kept (stage 10 clamps).
+- **Scale 1**: RCD, a ratio-corrected directional demosaic (section 21), since wave 5. Like the
+  filter it replaced it returns a field that is constant per colour exactly constant and does
+  not clamp: negative values and values above 1.0 are kept (stage 10 clamps).
+  Malvar-He-Cutler (the 5 × 5 linear filters of the 2004 paper, gains 1/2, 5/8, 3/4, written
+  as "bilinear estimate plus a correction that is a sum of differences") stays in the library
+  as the path to compare with: `OKPHOTOS_DEMOSAIC=mhc` in the environment of a process, for
+  tests and benches only. It is not a parameter.
 - **Scale 2**: 2 × 2 binning. Base pixel `(i, j)` is the Bayer quad whose top-left photosite is
   `(2i, 2j)` of the scale-1 base: its red site, the mean of its two green sites, its blue site.
 - **Scales 4 and 8**: the 2 × 2 box reduction of scale 2, once or twice, in camera space
@@ -1184,7 +1192,7 @@ Rec.2020, D65; dual-illuminant for the Q2). Its rows sum to 1, and the kernel us
 - Kernels against closed forms: linearize (table, levels, deltas), white balance, the highlight
   rule (neutral at every exposure for the multipliers of all four bodies, never magenta,
   monotone ramps), MHC against the published 5 × 5 masks for all four Bayer phases, binning
-  and box reduction, stage 6.
+  and box reduction, stage 6. The RCD kernels: section 21.5.
 - The whole pipeline against an independent double-precision reference, per pixel, for every
   phase and scale; flat fields stay flat to the border; the margin past the base rectangle is
   really read; a neutral ramp stays neutral through stage 6 for every profile.
@@ -1662,3 +1670,167 @@ import builds its rendered preview in an `okphotoctl` child (WP-B5) within 250 m
 and a proxy there would add the write of 35 to 98 MB per photo and, worse, fill the 20 GB cap
 with every card imported (500 A7C II files are 49 GB of proxies), evicting the proxies of the
 photos actually being developed. Libraries are never proxied in the background.
+
+## 21. The full-resolution demosaic: RCD (wave 5)
+
+PLAN 7.3 names "a better demosaic (RCD class)" as an upgrade behind the same parameters. Since
+wave 5 stage 4 at scale 1 is a ratio-corrected, directional demosaic of that class
+(`core/src/base/rcd.c`, `rcd_vec.h`, `rcd_avx2.c`, `rcd_neon.c`; the driver `okp__rcd_rows` in
+`develop.c`). It applies to scale 1 only: 1:1 Develop tiles and export. The preview scales bin
+(section 17.4) and never run a demosaic.
+
+### 21.1 The method and where it comes from
+
+Written from the published description of *Ratio Corrected Demosaicing* by Luis Sanz
+Rodríguez (2017, v2.x; as described in its method notes and in the RawTherapee and darktable
+manuals). No source code of another implementation was copied or translated; the arrangement
+into row kernels, the exact-arithmetic forms and the handling of values outside 0..1 are this
+project's. Per photosite, on the white-balanced CFA of stage 3:
+
+1. **High-pass energies** in four directions (vertical, horizontal and the two diagonals): the
+   square of `(c[-3] - c[-1] - c[+1] + c[+3]) - 3 (c[-2] + c[+2]) + 6 c[0]` along the direction.
+2. **Direction maps**: `VH = sV / (sV + sH)` and `PQ = sP / (sP + sQ)`, where each `s` is the
+   sum of that energy at the site and its two neighbours along the direction (at least 1e-10).
+3. **Low-pass**: the 3 × 3 filter `1 2 1 / 2 4 2 / 1 2 1` over 16.
+4. **Green at a red or blue site**: from each of the four green neighbours an estimate
+   `g + g (lpf - lpf') / (1e-5 + |lpf| + |lpf'|)` (`lpf'` two sites further in that direction:
+   the ratio correction), the two of an axis blended towards the side with the smaller
+   gradient, the two axes blended by `VH` (the more decided of its value at the site and the
+   mean of its four diagonal neighbours).
+5. **Red at blue sites and blue at red sites**: colour differences to green along the two
+   diagonals, blended the same way with `PQ`.
+6. **Red and blue at green sites**: colour differences to green along the two axes, blended
+   with `VH`.
+
+Differences from the published method, all on purpose:
+
+- **No clamp to 0..1**, in or out. Stage 3 keeps values below black negative and highlight
+  headroom above 1.0 (sections 4 and 17.3), and so does this. The ratio correction divides by
+  `eps + |lpf| + |lpf'|` (the published form has no absolute values), so the factor applied to a
+  green neighbour stays within 0..2 where noise takes the low-pass through zero.
+- **Exactness.** Every blend is "one estimate plus a weight times the difference to the
+  other", every colour difference "neighbour plus (green here minus green there)". On a field
+  that is constant per colour all differences are exactly zero, so the field comes out exactly
+  constant whatever the direction maps say: a blown area stays exactly white (the highlight
+  rule of section 17.3 relies on it) and smooth areas gain no rounding noise.
+- The mean of a dark, noisy field is not moved (the method is not linear, so this is measured:
+  section 21.5).
+
+### 21.2 Kernels, SIMD, threads
+
+Six row kernels (`okp__k_rcd_hpf`, `_dir`, `_lpf`, `_green`, `_cross`, `_rgb`; `base.h` has
+what each reads and writes): `restrict` pointers, a row stride, no allocation, no state. The
+scalar ones are the reference. The AVX2 (8 sites) and NEON (4 sites) versions are one text,
+`rcd_vec.h`, compiled twice; they perform the scalar operations in the scalar order (no fused
+multiply-add; division is correctly rounded in both instruction sets) and are **bit-identical**
+to the scalar kernels, like every other base kernel (section 11, `base_simd.h`). They are in
+the base kernel table behind the runtime dispatch of WP-A6 (`OKP_CTX_NO_SIMD`,
+`OKPHOTOS_SIMD=scalar`).
+
+Threads: `okp__develop_rect` runs on its caller's thread, as before. Scale 1 is developed tile
+by tile (and, for a warped picture, block by block), and those tiles are spread over the
+context's worker pool by `okp__parallel_ranges` in `okp__base_read_rect` / `okp__base_prefetch`
+(section 17.6) and by the export's strips: the demosaic is as parallel as the tiles are.
+
+### 21.3 Neighbourhood, tile padding and memory
+
+An output pixel depends on the CFA up to **10 photosites** away in every direction
+(`OKP__RCD_MARGIN`): step 6 reads step 5 three sites away, step 5 reads green two sites away
+diagonally, green reads `VH` one site away diagonally, `VH` reads the CFA four sites away
+(3 + 2 + 1 + 4). The highlight rule adds one. `okp__develop_camera_rect` therefore reads the
+rectangle plus 11 photosites on every side (3 with Malvar-He-Cutler), real photosites inside
+the valid CFA and mirrored ones past it (section 17.1), and `okp__rcd_rows` computes each
+intermediate plane on exactly the margin the next step reads: the energies and the low-pass on
+7, `VH` on 6, green on 5, `PQ` on 4, step 5 on 3. No value depends on the rectangle it is
+computed in, and with bit-identical SIMD it does not depend on which lane or scalar tail
+computed it either: **tiles equal the whole image bit for bit** (tested, section 21.5).
+
+A 256 × 256 tile reads 278 × 278 photosites (262 × 262 before): 13 % more decode, linearize
+and stage 3 work per tile. Scratch per rectangle being developed: 26 bytes per photosite read
+(10 before): the four planes of the driver (`VH`, `PQ`, low-pass then step 5, green) and twelve
+rows. That is 2.0 MB per tile and thread instead of 0.7 MB, from the same pool of at most 64
+blocks; the tile cache and its bound (section 17.6) are untouched, so memory at scale 1 is
+bounded as before: `tile_cache_bytes` plus one tile and one scratch block per thread.
+
+### 21.4 Proxies and `OKP__BASE_REVISION`
+
+Not bumped (it stays 1), on purpose. A proxy holds a preview base only: `okp_proxy_write`
+refuses scale 1 and the reader refuses a header with any scale other than 2, 4, 8 (section
+20.2). The preview scales do not run the demosaic, and their bases are the same bits as before
+this change: the golden bases under `testdata/golden` did not change, `test_pipeline_reference`
+compares every preview scale under both demosaics, and the scale-8 goldens of all 48 real
+samples still match. So every proxy on disk is exactly what a new build gives, a stale one
+cannot exist, and 1:1 tiles are never served from a proxy (section 20.1). A bump would only
+have made every library rebuild its proxies.
+
+### 21.5 Quality, measured
+
+`core/tests/test_demosaic.c`: known linear RGB pictures rendered to a mosaic, demosaiced by
+both and compared with the picture. Mean of the four Bayer phases, 320 × 256 pixels, true
+photosites in the margin. PSNR in dB (peak 1.0); dE is the mean CIE 1976 difference; false
+colour is the mean error of R − G and B − G, × 1000; zipper the mean second difference of the
+green error, × 1000.
+
+| Picture | PSNR RCD / MHC | dE RCD / MHC | False colour RCD / MHC | Zipper RCD / MHC |
+|---|---|---|---|---|
+| Zone plate, below 0.5 of Nyquist | 39.46 / 31.84 | 1.69 / 4.29 | 20.0 / 37.2 | 43.6 / 98.9 |
+| Zone plate, 0.5–0.8 of Nyquist | 23.12 / 21.41 | 6.48 / 11.32 | 81.2 / 133.3 | 177.0 / 147.2 |
+| Zone plate, above 0.8 of Nyquist | 12.33 / 14.93 | 30.59 / 26.71 | 432.8 / 365.3 | 894.7 / 547.4 |
+| Slanted grey edges, seven angles | 49.16 / 34.31 | 0.073 / 0.947 | 0.78 / 8.58 | 2.72 / 16.95 |
+| Fine diagonal lines (1.2 photosites wide) | 30.00 / 24.35 | 5.19 / 14.86 | 59.9 / 115.6 | 120.6 / 198.0 |
+| Colour chart (saturated patches, soft borders) | 34.53 / 30.48 | 0.72 / 1.81 | 7.8 / 21.1 | 1.2 / 32.3 |
+| Smooth scene, no noise | 70.94 / 73.13 | 0.042 / 0.028 | 0.48 / 0.32 | 0.48 / 0.66 |
+| Smooth scene + noise, σ 0.5 % of white | 46.91 / 46.39 | 0.670 / 0.668 | 6.73 / 6.47 | 10.6 / 12.9 |
+| Smooth scene + noise, σ 2 % | 34.89 / 34.34 | 2.55 / 2.68 | 24.5 / 25.8 | 42.2 / 51.6 |
+| Smooth scene + noise, σ 5 % | 26.94 / 26.40 | 6.37 / 6.77 | 59.9 / 64.7 | 105.6 / 129.2 |
+
+RCD is clearly better where aliasing and false colour decide (edges + 15 dB with a tenth of
+the false colour; lines + 5.6 dB; colour edges + 4 dB; the zone plate + 7.6 dB up to half of
+Nyquist) and 0.5 dB better under noise at every level. Where it is **not** better, stated
+plainly:
+
+- **Above 0.8 of Nyquist** a Bayer mosaic no longer holds the picture. Both demosaics return
+  patterns that are not in the scene; the linear filter a low-contrast one, RCD a
+  higher-contrast one, so its error is larger there (− 2.6 dB). Zipper in the 0.5–0.8 band is
+  higher for the same reason while every other number of that band is better. The test bounds
+  the loss so that it cannot grow unseen.
+- **The noise-free smooth scene**: 70.9 against 73.1 dB, both below a quarter of an 8-bit code.
+- **Lateral CA.** Stage 4 runs before stage 5, on a mosaic whose red and blue are still
+  displaced. The linear filter leaves each plane where it was and the warp registers them
+  (0.045 px apart on the 0.9-pixel lines of `test_lens.c`, with 1.1 px of CA); RCD interpolates
+  red and blue as differences to green along green's direction, which pulls a thin line's red
+  and blue towards its green before the warp moves them: 0.156 px remain (the preview scales
+  carry 0.25 px by binning alone). Bounded by `RCD_CA_TOL` in `test_lens.c`. The cure is to
+  correct CA on the mosaic before the demosaic, which is a change of stage 5's place, not of
+  this kernel.
+
+A dark flat field under noise as large as itself (many photosites below zero): the mean of
+each channel stays within the sampling error of the truth for both, and RCD's output noise is
+12–18 % lower (`test_dark_noise_is_unbiased`).
+
+On the real samples (`TestSamplesDemosaicCompare`, the 512 × 512 window at 1:1 in the centre of
+each of the 48 intact RAW files, default render, 8-bit codes; numbers only, PLAN 10.1): edge
+chroma is the RMS of the 5 × 5 high-pass of Cb and Cr over the pixels with a luma edge, flat
+chroma the same over the others, acutance the mean gradient of luma reduced 2 × 2 over its
+edge pixels.
+
+| Body (samples with edges) | Edge chroma RCD / MHC | Ratio (per sample) | Flat chroma RCD / MHC | Acutance RCD / MHC |
+|---|---|---|---|---|
+| Leica Q2 (11 of 16) | 2.58 / 3.27 | 0.79 (0.47–0.96) | 1.72 / 1.76 | 11.08 / 11.62 |
+| A7C II (10 of 13) | 2.98 / 3.66 | 0.81 (0.67–0.98) | 1.93 / 2.11 | 11.16 / 11.64 |
+| A7 IV (4 of 5) | 1.35 / 1.39 | 0.97 (0.93–1.08) | 1.02 / 1.01 | 11.53 / 11.76 |
+| RX100 VII (15 of 15) | 3.22 / 3.51 | 0.92 (0.58–1.05) | 2.62 / 2.66 | 14.19 / 14.70 |
+
+Less colour along edges on every body (a fifth less on the Q2 and the A7C II), no more chroma
+noise in flat areas, and a luma gradient 2–5 % lower. Part of that last figure is overshoot
+that the linear filter's negative lobes add at an edge and RCD does not; a real photo cannot
+say how much, so it is reported as it is and bounded at 7 %. On individual samples of the A7 IV
+and the RX100 VII edge chroma is up to 8 % higher (2 of 4 and 6 of 15 samples).
+
+Also tested: scalar == AVX2 == (emulated) NEON for every kernel, bit for bit, on random,
+clipped, negative, denormal and flat data, every row length and alignment (`test_simd.c`
+`test_rcd_kernels`) and for the whole driver on every picture above; a rectangle equals that
+part of the whole (`test_demosaic.c`), tiles equal the whole image and the tile cache equals a
+whole build through the public API (`test_base.c`), for all four Bayer phases and with the
+base against the mirrored border; flat fields exactly flat to the border; the highlight tests
+of WP-A4 unchanged (`test_overexposed_renders_white`, `TestSamplesBaseHighlights`).
