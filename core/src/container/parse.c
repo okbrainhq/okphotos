@@ -25,6 +25,7 @@
  *                     0x74C8 SonyCropSize (public tag documentation; ExifTool names).
  */
 #include "container/container.h"
+#include "profile/profile.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -821,6 +822,7 @@ static void derive(okp__container *ct)
     else if ((r->codec != OKP__CODEC_DNG_PACKED && r->codec != OKP__CODEC_ARW2) || !rgb_bayer || !r->nchunks
              || r->samples_per_pixel != 1 || r->photometric != 32803)
         ct->reason = "unsupported_compression";
+    else if (!okp__profile_for_container(ct)) ct->reason = "unsupported_camera"; /* no profile (WP-A3) */
     else ct->reason = NULL;
     if (!ct->reason) ct->flags |= OKP_IMG_DEVELOPABLE;
 }

@@ -1,0 +1,62 @@
+{
+  "format": "okphotos-profile/1",
+  "id": "sony_dsc-rx100m7",
+  "name": "Sony RX100 VII",
+  "models": ["DSC-RX100M7"],
+  "color": {
+    "prefer_file": false,
+    "matrices": [
+      {
+        "illuminant": 21,
+        "color_matrix": [
+          1.0315, -0.439, -0.0937,
+          -0.4859, 1.2734, 0.2365,
+          -0.0734, 0.1537, 0.5997
+        ],
+        "forward_matrix": null,
+        "provenance": {
+          "sample_sha256": "f13b9e2b2d24997084fe4cb204f5ff3c8ff54ea21373738efd5c1a01977a3993",
+          "sample_id": "rx100m7-iso100",
+          "tool": "profile-dump/1",
+          "libraw": "0.22.3-Release",
+          "source": "LibRaw color.cam_xyz: LibRaw's built-in XYZ-to-camera matrix for the model, calibrated for D65 (EXIF LightSource 21)",
+          "date": "2026-12-10"
+        }
+      }
+    ]
+  },
+  "levels": {
+    "black": [800, 800, 800, 800],
+    "white": 16380,
+    "linear_max": [15360, 15360, 15360, 15360],
+    "provenance": {
+      "sample_sha256": "f13b9e2b2d24997084fe4cb204f5ff3c8ff54ea21373738efd5c1a01977a3993",
+      "sample_id": "rx100m7-iso100",
+      "tool": "profile-dump/1",
+      "libraw": "0.22.3-Release",
+      "source": "LibRaw color.black + color.cblack (per CFA position at the visible origin), color.maximum, color.linear_max, after libraw_unpack with default options",
+      "date": "2026-12-10"
+    }
+  },
+  "look": {
+    "baseline_exposure": null,
+    "tone_curve": "standard"
+  },
+  "wb_reference": {
+    "points": [
+      {"kelvin": 2500, "mul": [1172, 1024, 3488]},
+      {"kelvin": 3200, "mul": [1520, 1024, 2608]},
+      {"kelvin": 4500, "mul": [2020, 1024, 1936]},
+      {"kelvin": 6000, "mul": [2432, 1024, 1612]},
+      {"kelvin": 8500, "mul": [2880, 1024, 1372]}
+    ],
+    "provenance": {
+      "sample_sha256": "f13b9e2b2d24997084fe4cb204f5ff3c8ff54ea21373738efd5c1a01977a3993",
+      "sample_id": "rx100m7-iso100",
+      "tool": "profile-dump/1",
+      "libraw": "0.22.3-Release",
+      "source": "LibRaw color.WBCT_Coeffs: the camera's white-balance multipliers R, G, B per colour temperature, from the file's maker data",
+      "date": "2026-12-10"
+    }
+  }
+}

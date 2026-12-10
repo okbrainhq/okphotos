@@ -1,0 +1,62 @@
+{
+  "format": "okphotos-profile/1",
+  "id": "sony_ilce-7m4",
+  "name": "Sony A7 IV",
+  "models": ["ILCE-7M4"],
+  "color": {
+    "prefer_file": false,
+    "matrices": [
+      {
+        "illuminant": 21,
+        "color_matrix": [
+          0.746, -0.2365, -0.0588,
+          -0.5687, 1.3442, 0.2474,
+          -0.0624, 0.1156, 0.6584
+        ],
+        "forward_matrix": null,
+        "provenance": {
+          "sample_sha256": "d6ee4a50ff1d6b9bdd52b7717ee03551739e8d16c5aa1392491c680ba8150630",
+          "sample_id": "a7m4-iso100",
+          "tool": "profile-dump/1",
+          "libraw": "0.22.3-Release",
+          "source": "LibRaw color.cam_xyz: LibRaw's built-in XYZ-to-camera matrix for the model, calibrated for D65 (EXIF LightSource 21)",
+          "date": "2026-12-10"
+        }
+      }
+    ]
+  },
+  "levels": {
+    "black": [512, 512, 512, 512],
+    "white": 16383,
+    "linear_max": [15360, 15360, 15360, 15360],
+    "provenance": {
+      "sample_sha256": "d6ee4a50ff1d6b9bdd52b7717ee03551739e8d16c5aa1392491c680ba8150630",
+      "sample_id": "a7m4-iso100",
+      "tool": "profile-dump/1",
+      "libraw": "0.22.3-Release",
+      "source": "LibRaw color.black + color.cblack (per CFA position at the visible origin), color.maximum, color.linear_max, after libraw_unpack with default options",
+      "date": "2026-12-10"
+    }
+  },
+  "look": {
+    "baseline_exposure": null,
+    "tone_curve": "standard"
+  },
+  "wb_reference": {
+    "points": [
+      {"kelvin": 2500, "mul": [1429, 1024, 3204]},
+      {"kelvin": 3200, "mul": [1794, 1024, 2378]},
+      {"kelvin": 4500, "mul": [2273, 1024, 1756]},
+      {"kelvin": 6000, "mul": [2636, 1024, 1465]},
+      {"kelvin": 8500, "mul": [2984, 1024, 1235]}
+    ],
+    "provenance": {
+      "sample_sha256": "d6ee4a50ff1d6b9bdd52b7717ee03551739e8d16c5aa1392491c680ba8150630",
+      "sample_id": "a7m4-iso100",
+      "tool": "profile-dump/1",
+      "libraw": "0.22.3-Release",
+      "source": "LibRaw color.WBCT_Coeffs: the camera's white-balance multipliers R, G, B per colour temperature, from the file's maker data",
+      "date": "2026-12-10"
+    }
+  }
+}

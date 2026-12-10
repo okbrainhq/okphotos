@@ -146,7 +146,7 @@ static void check_dng(int be)
     if (doc) {
         CHECK_STR(jstr(m, "format"), "dng");
         CHECK_STR(jstr(m, "make"), "OKTEST CAMERA AG");
-        CHECK_STR(jstr(m, "model"), "OKTEST Q");
+        CHECK_STR(jstr(m, "model"), "LEICA Q2");
         CHECK_STR(jstr(m, "lens"), "OKTEST 1:1.7/28");
         CHECK_STR(jstr(m, "captured_at"), "2026-01-02T03:04:05");
         CHECK_STR(jstr(m, "utc_offset"), "+09:00");
@@ -176,7 +176,8 @@ static void check_dng(int be)
         CHECK_EQ_INT(jbool(m, "lens_data.vignette"), 0);
         CHECK_EQ_INT(jbool(m, "lens_data.ca"), 1);
         CHECK(jnull(m, "gps"));
-        CHECK(jnull(m, "profile"));
+        CHECK_STR(jstr(m, "profile"), "leica_q2");
+        CHECK(jnum(m, "wb_as_shot.temp") >= 2000 && jnum(m, "wb_as_shot.temp") <= 50000);
         CHECK_EQ_INT(jbool(m, "developable"), 1);
         CHECK(jnull(m, "reason"));
         CHECK_EQ_INT(jbool(m, "truncated"), 0);
@@ -257,6 +258,7 @@ static void test_arw(void)
         CHECK_NEAR(jnum(m, "default_crop.w"), 20.0 / 28, 1e-6);
         CHECK_NEAR(jnum(m, "default_crop.h"), 1, 0);
         CHECK_NEAR(jnum(m, "preview.width"), 28, 0);
+        CHECK_STR(jstr(m, "profile"), "sony_dsc-rx100m7");
         CHECK_EQ_INT(jbool(m, "developable"), 1);
         okp__json_free(doc);
     }
@@ -327,7 +329,7 @@ static void test_truncated(void)
             CHECK_EQ_INT(jbool(m, "developable"), 0);
             CHECK_STR(jstr(m, "reason"), "truncated");
             CHECK(jnull(m, "preview"));
-            CHECK_STR(jstr(m, "model"), "OKTEST Q");
+            CHECK_STR(jstr(m, "model"), "LEICA Q2");
             okp__json_free(doc);
         }
         okp_close(img);

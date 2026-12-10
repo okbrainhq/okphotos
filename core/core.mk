@@ -135,4 +135,8 @@ core-fuzz:
 core-clean:
 	rm -rf "$(CORE_OBJDIR)" "$(CORE_LIB)" "$(CORE_CLI)" "$(BUILD)/core-tests" "$(BUILD)/fuzz" "$(BUILD)/asan"
 
+# Camera profiles (WP-A3): the generated table core/src/profile/profile_table.c, its stale check
+# and the profile tools.
+include profiles/profiles.mk
+
 -include $(CORE_OBJ:.o=.d) $(CORE_CLI_OBJ:.o=.d)

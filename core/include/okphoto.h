@@ -439,8 +439,9 @@ int okp_render_size(const okp_base *base, const okp_params *params, uint32_t vie
  * 64-byte aligned buffer from okp_pixels_alloc is fastest. `dst` is not kept.
  * Errors: OKP_E_INVALID, OKP_E_UNSUPPORTED (colour space), OKP_E_CANCELLED, OKP_E_NOMEM,
  * OKP_E_NOT_IMPLEMENTED (a tile-based scale-1 base, until WP-A4 lands).
- * Real since WP-A5: every develop parameter except `profile`, the lens switches and `sharpen`
- * (docs/PIPELINE.md section 16). 8-bit formats are dithered; 16-bit formats are not.
+ * Real since WP-A5: every develop parameter except the lens switches and `sharpen`
+ * (docs/PIPELINE.md section 16; `profile` and the camera-based white balance since WP-A3).
+ * 8-bit formats are dithered; 16-bit formats are not.
  */
 int okp_render(okp_base *base, const okp_params *params, const okp_view *view, okp_pixfmt fmt,
                uint8_t *dst, size_t stride, const okp_cancel *cancel, okp_err *err);

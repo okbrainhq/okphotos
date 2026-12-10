@@ -118,23 +118,24 @@ void okp__oklab_to_work(const double lab[3], double rgb[3]);
 /* ---- stage 7: white balance delta (wb.c) ---- */
 
 /*
- * THE HOOK FOR WP-A3. Everything the renderer knows about white balance goes through these
- * three functions; A3 replaces their bodies with the profile-based dual-illuminant maths and the
- * renderer does not change.
+ * Everything the renderer knows about white balance goes through these three functions. Since
+ * WP-A3 they are thin: the maths is the camera profile's (profile/profile.h).
  */
 
-/* The as-shot white balance of an image on the scales of docs/PARAMS.md. Until WP-A3 lands every
- * image reports 5500 K, tint 0 (the generic default), so "custom 5500 / 0" is the identity. */
+/* The as-shot white balance of an image on the scales of docs/PARAMS.md: what the metadata JSON
+ * reports as wb_as_shot. An image without a camera (the synthetic chart) counts as shot at
+ * 5500 K, tint 0, so "custom 5500 / 0" is the identity for it. */
 void okp__wb_as_shot(const okp_image *img, double *temp, double *tint);
-/* CIE 1931 xy chromaticity of the light described by (temp, tint): the Planckian locus at `temp`
- * moved by tint / 3000 in CIE 1960 uv, at a right angle to the locus, towards green for a
- * positive tint (so a positive tint renders the picture more magenta). Towards green the offset
- * is rolled off so the light keeps z = 1 - x - y above 0.02; this only bites below about 4000 K,
- * where the locus is close to the edge of the diagram. */
+/* CIE 1931 xy chromaticity of the light described by (temp, tint): Robertson's isotherm for
+ * `temp`, moved by tint / 3000 in CIE 1960 uv along it, towards green for a positive tint (so
+ * a positive tint renders the picture more magenta). Towards green the offset is rolled off so
+ * the light keeps z = 1 - x - y above 0.02; this only bites at low temperatures, where the locus
+ * is close to the edge of the diagram (okp__cct_to_xy). */
 void okp__wb_illuminant_xy(double temp, double tint, double xy[2]);
 /* The stage 7 matrix in the working space for these params: maps the base (balanced for the
- * as-shot light) to the picture balanced for the light the params name. Returns 1 when it is
- * the identity (m is then exactly the unit matrix). */
+ * as-shot light, converted with the automatic profile) to the picture balanced for the light
+ * the params name, with the profile they name. Returns 1 when it is the identity (m is then
+ * exactly the unit matrix). */
 int okp__wb_matrix(const okp_base *base, const okp_params *params, double m[3][3]);
 
 /* ---- stage 9: tone (tone.c) ---- */

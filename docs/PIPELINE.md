@@ -58,8 +58,8 @@ generator (WP-A3).
 | Field | Leica Q2 | Sony bodies (A7C II, A7 IV, RX100 VII) |
 |---|---|---|
 | Colour matrices | read from the DNG (ColorMatrix1/2, ForwardMatrix, calibration illuminants); the profile holds fallbacks | per-model matrix in the profile |
-| White balance | AsShotNeutral | as-shot levels from the maker data (encrypted SR2 block) |
-| Black and white levels, active area | DNG tags | maker data, with profile fallbacks |
+| White balance | AsShotNeutral | the WB levels of raw-IFD tag 0x7313 (plain; the encrypted SR2 block is not needed, `tools/corpus/REPORT.md`) |
+| Black and white levels, active area | DNG tags, with profile fallbacks | raw-IFD tags 0x7310 and 0xC61D, with profile fallbacks; the level at which the sensor really clips (`linear_max`, 15360) is in no plain tag and comes from the profile |
 | Base look | BaselineExposure plus a standard tone curve | standard tone curve per model |
 | Lens corrections | DNG opcode lists | embedded distortion, vignetting and CA parameters |
 
@@ -67,7 +67,21 @@ generator (WP-A3).
   LibRaw at development time and dumps them from a sample file; the profile JSON records that
   provenance. LibRaw is a development-time oracle only and is never linked into the product.
 - Profile ids are lower-case `a-z 0-9 _ - .`, at most 31 characters (they are the values of the
-  `profile` parameter), for example `leica_q2` or `sony_ilce-7cm2`. WP-A3 fixes the four ids.
+  `profile` parameter). The four ids of v1: `leica_q2` (model string `LEICA Q2`),
+  `sony_ilce-7cm2` (`ILCE-7CM2`), `sony_ilce-7m4` (`ILCE-7M4`), `sony_dsc-rx100m7`
+  (`DSC-RX100M7`). A profile matches the EXIF Model string exactly; a RAW file whose model is
+  in no profile is not developable (`reason: "unsupported_camera"`).
+- The profile format (`okphotos-profile/1`), the provenance record every number carries, the
+  generator and the stale check are specified in `profiles/README.md`; the internal API
+  (lookup, stage 3 multipliers, stage 6 matrix, stage 7 matrix, levels) in
+  `core/src/profile/profile.h`.
+- **Temperature and tint** (PARAMS.md section 3) are defined by the profile maths: Robertson's
+  isotemperature lines in CIE 1960 uv pick the white for `temp`; `tint` moves along the
+  isotherm, 3000 units per unit of uv, positive towards green (so a higher tint renders more
+  magenta). The camera multipliers of that white follow from the profile's matrices, which for
+  two calibration illuminants are interpolated linearly in 1 / temperature (DNG 1.4,
+  chapter 6). Towards green the tint is rolled off near the edge of the chromaticity diagram, so
+  every pair of the parameter range is a real light (section 16.1).
 - Lens corrections are required for v1 (WP-A7): the Q2 and RX100 VII rely on software distortion
   correction.
 - The Q2 crop modes (35/50/75 mm) and Sony in-camera aspect crops become the image's default crop
@@ -286,8 +300,8 @@ files; the synthetic image already returns this shape.
 | `width`, `height` | the scale-1 base size: the active area after demosaicing, sensor orientation (equals `okp_image_info`) |
 | `raw` | `null` for non-RAW. `compression`: `dng_packed`, `arw2`, `dng_ljpeg`, `arw_uncompressed`, `arw_lossless`, `other`. `cfa`: the 2 × 2 pattern at the active area's origin, row-major (`RGGB`, `BGGR`, `GRBG`, `GBRG`). `active_area`: `[x, y, w, h]` in stored raw pixels. `black`: per CFA position in `cfa` order. `white`: the saturation level |
 | `default_crop` | the camera-recorded crop as a fraction of the upright image (`{0,0,1,1}` when none); the image-default `crop` of PARAMS.md section 7 |
-| `profile` | id of the matching camera profile, or `null` |
-| `wb_as_shot` | the as-shot white balance as `{temp, tint}` on the scales of PARAMS.md, or `null` (WP-A3) |
+| `profile` | id of the camera profile that matches the model of a RAW file, or `null` (no profile lists the model; not a RAW file) |
+| `wb_as_shot` | the as-shot white balance as `{temp, tint}` on the scales of PARAMS.md, or `null` (no profile, or the file records no white balance). The numbers are not rounded to whole kelvin: they are the 32-bit float values a params document holds, clamped to the ranges of PARAMS.md, so that `wb: {mode: "custom", temp, tint}` with exactly these values renders the same as `as_shot`. A UI rounds them for display |
 | `preview` | the largest embedded JPEG: pixel size and byte length, or `null` |
 | `lens_data` | which corrections the file carries data for |
 | `gps` | `{"lat": deg, "lon": deg, "alt": metres or null}` or `null` |
@@ -443,7 +457,7 @@ prints each kernel in ns per pixel.
 
 ## 14. What is a stub today
 
-`okp_capabilities()` after WP-00: `synthetic`, `params`. WP-A5 adds `render`.
+`okp_capabilities()` after WP-00: `synthetic`, `params`. WP-A5 adds `render`, WP-A3 `profiles`.
 
 | Function | State after WP-00 |
 |---|---|
@@ -453,7 +467,7 @@ prints each kernel in ns per pixel.
 | `okp_params_init/default/parse/json` | real (no image-specific defaults until A7) |
 | `okp_base_build`, `okp_base_free`, `okp_base_get_info` | real for synthetic images at all four scales; `not_implemented` for files (A4) |
 | `okp_render_size` | real |
-| `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8): stages 7–13, scalar and single-threaded (section 16). Still open: tile-based scale-1 bases give `not_implemented` (A4); white balance uses a provisional profile-free model and a fixed as-shot value (A3); `sharpen` is not applied (A8b, stage 14); `OKP_CTX_NO_SIMD` and `threads` have nothing to switch yet (A6) |
+| `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8): stages 7–13, scalar and single-threaded (section 16). Still open: tile-based scale-1 bases give `not_implemented` (A4); `sharpen` is not applied (A8b, stage 14); `OKP_CTX_NO_SIMD` and `threads` have nothing to switch yet (A6) |
 | `okp_open_path`, `okp_open_mem`, `okp_embedded_preview` | `not_implemented` (A1) |
 | `okp_jpeg_encode` | `not_implemented` (A8a) |
 | `okp_export` | `not_implemented` (A8b) |
@@ -501,8 +515,9 @@ prints each kernel in ns per pixel.
 20. **`curve.r/g/b` act on the channels of the sRGB primaries**, the ones the histogram shows,
     whatever the working or output space.
 21. **8-bit output is dithered** (section 4); 16-bit output is not.
-22. **White balance before WP-A3**: every image counts as shot at 5500 K, tint 0, and the
-    temp/tint scales are black body + Duv with a Bradford adaptation in the working space.
+22. **White balance without a camera**: an image with no camera profile behind it (the synthetic
+    chart) counts as shot at 5500 K, tint 0, and its white-balance delta is a Bradford adaptation
+    in the working space. Images with a profile use the profile's maths (section 16.1).
 23. **HSL hue shifts can cross** when two neighbouring bands are pushed hard towards each other
     (±30° each, centres as little as 24° apart). The result stays continuous; keeping hue order
     would have meant a much weaker slider.
@@ -529,24 +544,42 @@ output transform.
 
 ### 16.1 Stage 7: white balance delta
 
-The base is balanced for the as-shot light. A different choice is a chromatic adaptation in the
-working space from the as-shot white to the chosen one: linear Bradford (Lam 1985), diagonal
-`as-shot / chosen` in cone space.
+The base is balanced for the as-shot light and converted with the camera profile that `auto`
+selects. Stage 7 is one 3 × 3 matrix in the working space that turns it into the picture
+balanced for the light the params name, with the profile they name. Which light: `wb.c`; what
+a light means for an image: the profile maths of WP-A3 (`core/src/profile/`, section 2).
 
-- `(temp, tint)` → chromaticity: the Planckian locus at `temp` (Planck's law integrated against
-  the CIE 1931 observer; analytic fit of Wyman, Sloan and Shirley, JCGT 2013), moved by
-  `tint / 3000` in CIE 1960 uv at a right angle to the locus, towards green for a positive tint.
-  A higher temperature therefore renders warmer and a higher tint more magenta, over the whole
-  range (2000–50000 K, ±150). Below about 4000 K the locus runs close to the edge of the
-  chromaticity diagram, so the offset towards green is rolled off (plain up to half the distance
-  at which `z = 1 − x − y` would reach 0.02, exponential approach beyond): every pair in range is
-  a light with some blue in it and the gains stay positive and bounded.
+- `(temp, tint)` → chromaticity (`okp__cct_to_xy`): Robertson's isotemperature lines in CIE
+  1960 uv (the 31 lines of Wyszecki and Stiles, table 1(3.11), interpolated in reciprocal
+  megakelvin) give the point of the Planckian locus for `temp` and the direction of constant
+  temperature through it; `tint` moves along that direction by `tint / 3000`, towards green for
+  a positive tint. A higher temperature therefore renders warmer and a higher tint more
+  magenta, over the whole range (2000–50000 K, ±150). The inverse (`okp__cct_from_xy`) is exact.
+  Below about 4000 K the locus runs close to the edge of the chromaticity diagram, so the
+  offset towards green is rolled off (plain up to half the distance at which `z = 1 − x − y`
+  would reach 0.02, exponential approach beyond): every pair in range is a light with some blue
+  in it and the gains stay positive and bounded. The roll-off starts at tint +10 at 2000 K,
+  +30 at 2750 K, +65 at 3800 K and is out of range above about 5800 K.
+- **Image with a camera profile.** The as-shot camera neutral (`AsShotNeutral`, Sony WB levels)
+  and the neutral of the chosen light (XYZ → camera matrix of the profile, interpolated for that
+  light between the two calibration illuminants) give the relative gain of the camera
+  multipliers, green fixed at 1. The matrix is: the as-shot stage 6 conversion undone, that gain
+  applied in camera space, and the conversion redone with the matrices for the new light. A
+  grey patch shot under the chosen light renders with R = G = B, and exposure does not move.
+- **Reported as-shot values.** `wb_as_shot` of the metadata JSON is the as-shot white on these
+  scales, clamped to the parameter ranges and held as 32-bit floats; `custom` with exactly
+  those values is the identity (the unit matrix, bit for bit).
+- **`profile`.** A profile id other than the automatic one is honoured here without rebuilding
+  the base: the automatic profile's stage 6 matrix is undone and the named profile's applied
+  (for its reading of the as-shot neutral, or for the light asked for). An id that names no
+  profile renders as `auto`.
+- **Image without a camera** (the synthetic chart): it counts as shot at 5500 K, tint 0, and
+  the delta is a chromatic adaptation in the working space from the chosen white to the as-shot
+  one: linear Bradford (Lam 1985), diagonal `as-shot / chosen` in cone space. `custom 5500 / 0`
+  and `flash` are the identity.
 - `as_shot`: identity. Presets: the pairs of PARAMS.md section 3. `custom`: the params' pair.
 - `auto`: grey world on a grid of at most 256 × 256 base pixels (near-black and near-clipped
   pixels left out), as a diagonal gain that keeps the mean luminance, each gain within 0.25–4.
-- **Provisional until WP-A3**: `okp__wb_as_shot` reports 5500 K, tint 0 for every image, so
-  `custom 5500 / 0` and `flash` are the identity. A3 replaces the three `okp__wb_*` functions
-  (`stages.h`) with the profile's dual-illuminant maths; nothing else changes.
 
 ### 16.2 Stage 8: exposure
 
@@ -580,8 +613,9 @@ scene-linear → look curve → clamp 0..1 → sRGB encode → contrast → curv
 
 - **Look curve**: `y = (1 + s) xⁿ / (xⁿ + s)` (Naka–Rushton), `s` solved so that `0.18 → 0.18`;
   `0 → 0` and `1 → 1` always. `standard`: n = 1.4 (contrast 1.26 at middle grey); `neutral`:
-  n = 1.15 (1.09); `linear`: identity. Looks change contrast, never exposure. A profile's own
-  curve (WP-A3) replaces `standard` in `okp__look_curve`.
+  n = 1.15 (1.09); `linear`: identity. Looks change contrast, never exposure. A camera profile
+  names the built-in curve its look `standard` uses (`look.tone_curve`, `profiles/README.md`);
+  all four v1 profiles name `standard`, so there is nothing to switch yet.
 - **Contrast**, on encoded values with pivot `p = encode(0.18) = 0.461`:
   `p (e / p)^k` below and `1 − (1 − p)((1 − e) / (1 − p))^k` above, `k = 2^(0.8 · contrast / 100)`.
   Black, middle grey and white stay.

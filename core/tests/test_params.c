@@ -113,6 +113,18 @@ static void test_parse_values(void)
     okp_params zero;
     CHECK_EQ_INT(parse("{\"curve\":{\"r\":[[0,0],[1,0.5]]}}", &zero, &err), OKP_OK);
     CHECK(memcmp(&p, &zero, sizeof p) == 0);
+    /* So is a negative number too small for a float (it rounds to -0): the fuzzer again, with
+     * {"vibrance":-2e-70}. The canonical form of such an edit is the empty one. */
+    CHECK_EQ_INT(parse("{\"vibrance\":-2e-70,\"wb\":{\"mode\":\"custom\",\"tint\":-1e-300},\"hsl\":{\"s\":[-4e-320,0,0,0,0,0,0,0]}}", &p, &err), OKP_OK);
+    CHECK_EQ_INT(parse("{\"wb\":{\"mode\":\"custom\"}}", &zero, &err), OKP_OK);
+    CHECK(memcmp(&p, &zero, sizeof p) == 0);
+    /* Curve points are compared as held: x values that are the same float are not increasing,
+     * and the canonical form (which would write them equal) could not be read back. */
+    CHECK_EQ_INT(parse("{\"curve\":{\"rgb\":[[0,0],[1e-60,0.5],[1,1]]}}", &p, &err), OKP_E_PARAMS);
+    CHECK_STR(err.field, "curve.rgb");
+    CHECK_EQ_INT(parse("{\"curve\":{\"g\":[[0,0],[0.5,0.5],[0.5000000001,0.6],[1,1]]}}", &p, &err), OKP_E_PARAMS);
+    CHECK_STR(err.field, "curve.g");
+    CHECK_EQ_INT(parse("{\"curve\":{\"rgb\":[[0,0],[1e-30,0.5],[1,1]]}}", &p, &err), OKP_OK);
     /* The identity curve is the default and is stored as "no curve". */
     CHECK_EQ_INT(parse("{\"curve\":{\"rgb\":[[0,0],[1,1]]}}", &p, &err), OKP_OK);
     CHECK_EQ_INT(p.curve_rgb.n, 0);
