@@ -1,24 +1,47 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"syscall"
+
+	"okphotos/internal/backup"
 	"okphotos/internal/cache"
 	"okphotos/internal/develop"
+	"okphotos/internal/fsx"
+	"okphotos/internal/imaging"
 	"okphotos/internal/server"
 	"okphotos/internal/server/libraryapi"
+	"okphotos/internal/server/storageapi"
+)
+
+// Test hooks: a test daemon (main_test.go re-executes the test binary) opens its roots with
+// fault injection from the environment (fsx.OpenFromEnv) and may wrap the import hand-off.
+var (
+	openVolume  func(fsx.Config) (fsx.Volume, error)
+	storageOpts func(*storageapi.Options)
 )
 
 // registerModules installs the handlers of the API work packages on the server, replacing the
-// 501 placeholders of docs/API.md section 12. Each package adds one call here, for example
+// 501 placeholders of docs/API.md section 12, in this order (shutdown runs their hooks in the
+// reverse order: Develop's sessions, then the storage side, then the catalog):
 //
-//	library.Register(srv, cat)   // C2
-//	develop.Register(srv, opts)  // C3
-//	storageapi.Register(srv, …)  // C4
-//
-// and inside it calls srv.Handle for each endpoint it implements. srv.Events() is the event
-// publisher, srv.Jobs() / srv.StartJob the job manager, srv.Settings() config.json, and
-// srv.SetLibrary installs the catalog view used by GET /api/status and the no_library check.
+//  1. the SSD cache (shared by every package that reads or fills it);
+//  2. backup.Recover: a restore that a crash interrupted is completed or undone, before the
+//     catalog is opened (B6);
+//  3. C2: the catalog (STATE/catalog/okphotos.db, opened and migrated when it exists) and the
+//     library endpoints;
+//  4. C4: the storage side (roots, engine with its recovery, import with the resume of
+//     interrupted imports, backup with its scheduler, B7's reconciler per library session with
+//     its nightly deep verify, the quick verify of a restore whose reconcile did not complete)
+//     and the storage, import, backup and settings endpoints; the plan source and the status
+//     hook of C2;
+//  5. C3: Develop, with the originals from the SSD cache (fetched from their root through C4)
+//     once the core builds real bases, the synthetic chart before.
 func registerModules(srv *server.Server) error {
-	// The SSD cache, one per CACHE directory; shared by every package that reads or fills it.
 	caps := srv.Settings().Get().Settings.Cache
 	ssd, err := cache.Open(cache.Config{Dir: srv.CacheDir(), Caps: map[cache.Kind]int64{
 		cache.Originals: caps.OriginalsCapBytes, cache.Previews: caps.PreviewsCapBytes,
@@ -28,25 +51,82 @@ func registerModules(srv *server.Server) error {
 		return err
 	}
 
-	// C2: the catalog (STATE/catalog/okphotos.db, opened and migrated when it exists) and the
-	// library endpoints. lib.Create (first PUT /api/storage/roots, C4) and lib.Replace (restore,
-	// B6/C4) change it while the daemon runs.
+	did, err := backup.Recover(srv.StateDir(), srv.Settings(), nil)
+	if err != nil {
+		return fmt.Errorf("restore recovery: %w", err)
+	}
+	if did != "" {
+		srv.Logger().Printf("%s", did)
+	}
+
 	lib, err := libraryapi.OpenLibrary(srv.StateDir(), nil)
 	if err != nil {
 		return err
 	}
 	library := libraryapi.Register(srv, lib, libraryapi.Options{Cache: ssd})
 
-	// C3: Develop. The catalog through lib.Use (never held across a restore); edit writes ask
-	// for a plan event. Originals come from the synthetic chart until WP-A4 builds real bases;
-	// then switch Source to develop.CacheSource{Cache: ssd, Fetch: …} (Fetch from C4). Develop
-	// does not install renditions (library.SetRenditions): thumbnails and previews are B5's.
-	// Registered after the library so its shutdown hook (sessions, bases) runs before the
-	// catalog closes.
+	ctl := findCtl()
+	if ctl == "" {
+		srv.Logger().Printf("okphotoctl not found (set OKPHOTOS_CTL): imported RAW and TIFF files get no metadata or preview")
+	}
+	opt := storageapi.Options{Library: lib, API: library, Cache: ssd, Ctl: ctl, OpenVolume: openVolume,
+		Reconcile: newReconcileSeam(srv)}
+	if storageOpts != nil {
+		storageOpts(&opt)
+	}
+	st, err := storageapi.Register(srv, opt)
+	if err != nil {
+		return err
+	}
+
+	user := os.FileMode(startUmask()) & os.ModePerm
 	develop.Register(srv, develop.Options{
 		Catalog:      lib.Use,
 		EditsChanged: library.PlanChanged,
-		Source:       develop.SyntheticSource{},
+		Source:       developSource(ssd, st),
+		// Exports are the user's files outside the library: the permissions of their umask.
+		ExportFileMode: 0o666 &^ user,
+		ExportDirMode:  0o777 &^ user,
 	})
 	return nil
+}
+
+// startUmask sets the daemon's umask to 077 (the state, cache and library stay private to the
+// user) and returns the umask the process was started with, which export destinations get. It
+// sets it once per process: run may be called more than once in tests.
+var startUmask = sync.OnceValue(func() int { return syscall.Umask(0o077) })
+
+// developSource decides from what the core reports (the capability list of GET /api/status):
+// with real RAW decoding and base building (WP-A2, WP-A4) Develop opens the asset's original from
+// the SSD cache, fetched from its tier root on a miss (503 root_offline when that root is not
+// online); before that, every asset develops as the synthetic chart.
+func developSource(ssd *cache.Cache, st *storageapi.Service) develop.Source {
+	if realBases() {
+		return develop.CacheSource{Cache: ssd, Fetch: st.FetchOriginal, Inbox: st.InboxOriginal}
+	}
+	return develop.SyntheticSource{}
+}
+
+// realBases reports whether the core decodes RAW files and builds bases from them.
+func realBases() bool {
+	return imaging.HasCapability(imaging.CapDecode) && imaging.HasCapability(imaging.CapBase)
+}
+
+// findCtl locates okphotoctl, which runs the first decode of each imported RAW and TIFF file in
+// a child process: $OKPHOTOS_CTL, then beside the daemon's executable, then $PATH. Without it,
+// those files import without metadata and preview (logged).
+func findCtl() string {
+	if p := os.Getenv("OKPHOTOS_CTL"); p != "" {
+		return p
+	}
+	if exe, err := os.Executable(); err == nil {
+		p := filepath.Join(filepath.Dir(exe), "okphotoctl")
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			return p
+		}
+	}
+	if p, err := exec.LookPath("okphotoctl"); err == nil {
+		return p
+	}
+	return ""
 }

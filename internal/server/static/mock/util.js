@@ -139,6 +139,17 @@ export function isCleanAbs(p) {
   if (p.endsWith("/") || p.includes("//")) return false;
   return !p.split("/").slice(1).some((s) => s === "." || s === "..");
 }
+// An absolute path cleaned the way Go's filepath.Clean does it ("/a//b/../c/" is "/a/c"), or null
+// for one that is not absolute.
+export function cleanAbs(p) {
+  if (typeof p !== "string" || !p.startsWith("/") || p.includes("\0")) return null;
+  const out = [];
+  for (const s of p.split("/")) {
+    if (s === "" || s === ".") continue;
+    if (s === "..") out.pop(); else out.push(s);
+  }
+  return "/" + out.join("/");
+}
 export const isInside = (p, root) => p === root || p.startsWith(root === "/" ? "/" : root + "/");
 
 // Opaque cursors: base64url of a small JSON object.

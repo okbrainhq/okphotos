@@ -56,7 +56,7 @@ export class Jobs {
   }
 
   // Starts a job and returns its public object. Throws 409 job_running for a busy exclusive kind.
-  start(kind, {total = 0, unit = "steps", message = "", run}) {
+  start(kind, {total = 0, unit = "steps", message = "", refs = {}, run}) {
     if (EXCLUSIVE.has(kind)) {
       const busy = this.running(kind);
       if (busy) throw fail(409, "job_running", `a ${kind} job is already running`, {job_id: busy.job.id});
@@ -66,6 +66,7 @@ export class Jobs {
       id, kind, state: "queued",
       progress: {done: 0, total, unit, message},
       created_at: ts(this.now()), started_at: null, finished_at: null, error: null, result: null,
+      refs: {...refs},
     };
     const rec = {job, log: [], cancel: false, lastSent: 0, pendingSend: null};
     this.jobs.set(id, rec);

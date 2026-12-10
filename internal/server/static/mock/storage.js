@@ -171,7 +171,7 @@ export class Storage {
     const role = body.role;
     if (!this.online(role)) throw fail(503, "root_offline", `the ${role} root is not online`, {root: role});
     const names = ["mkdir", "put_small", "put_large", "fetch_small", "fetch_large", "mtime", "rename", "remove", "free_space"];
-    const job = this.m.jobs.start("storage_probe", {total: names.length, unit: "steps", run: async (ctx) => {
+    const job = this.m.jobs.start("storage_probe", {total: names.length, unit: "steps", refs: {role}, run: async (ctx) => {
       const steps = [];
       const fault = this.probeFail.get(role) || null;
       this.probeFail.delete(role);
@@ -265,7 +265,15 @@ export class Storage {
   }
   publicPlan(p) { const {_diff, _items, ...rest} = p; return rest; }
 
+  // API.md 8.2: no plan while a tier root is not configured (a library without roots).
+  needTierRoots() {
+    for (const r of ["working", "picked"]) {
+      if (this.roots[r].state === "unset") throw fail(503, "root_offline", "the working and picked roots are not both configured; set them in Storage", {root: r});
+    }
+  }
+
   getPlan(query) {
+    this.needTierRoots();
     const planId = query.find(([k]) => k === "plan_id")?.[1];
     if (planId !== undefined) {
       const rep = this.repair(planId);
@@ -280,6 +288,7 @@ export class Storage {
   }
 
   planItems(query) {
+    this.needTierRoots();
     const planId = query.find(([k]) => k === "plan_id")?.[1];
     const kind = query.find(([k]) => k === "kind")?.[1];
     if (!planId) throw badRequest("plan_id", "plan_id is required");
@@ -617,6 +626,7 @@ export class Storage {
   // ---- apply (8.3) ---------------------------------------------------------------------------
 
   apply(body) {
+    this.needTierRoots();
     for (const k of Object.keys(body)) if (!["plan_id", "kinds"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
     if (typeof body.plan_id !== "string" || !body.plan_id) throw badRequest("plan_id", "plan_id is required");
     const repair = body.plan_id.startsWith("r_");
@@ -669,8 +679,10 @@ export class Storage {
       const batchEvent = (phase) => {
         const r = tally();
         const running = ops.filter((o) => o.state === "running").length;
+        const retrying = ops.filter((o) => o.state === "retrying").length;
+        const blocked = ops.filter((o) => o.state === "blocked").length;
         this.m.bus.emit("batch", {batch_id: batchId, job_id: job.id, total: ops.length, done: r.done, failed: r.failed,
-          running, bytes_done: r.bytes, bytes_total: bytesTotal, phase});
+          running, retrying, blocked, bytes_done: r.bytes, bytes_total: bytesTotal, phase});
         lastBatch = Date.now();
       };
       try {

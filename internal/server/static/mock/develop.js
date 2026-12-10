@@ -5,7 +5,7 @@
 // the page's query string, stored edits, their history and the presets are kept in the tab's
 // sessionStorage, so a reload of the page finds them again (as it would on the daemon). Off by
 // default: every other mock user keeps the deterministic state of the seed.
-import {fail, badRequest, ts, isInt, isCleanAbs, isInside, hex8, fnv, reqIds} from "./util.js";
+import {fail, badRequest, ts, isInt, cleanAbs, isInside, hex8, fnv, reqIds} from "./util.js";
 import {DEFAULTS, GROUPS, parseParams, canonicalParams, normalise, pasteGroups, checkGroups, clone, f32} from "./params.js";
 import {renderFrame, buildBase, histogram, wbPick, developedSize, AS_SHOT} from "./render.js";
 import {parseFilterString, select} from "./filter.js";
@@ -446,7 +446,11 @@ export class Develop {
     if ((body.ids === undefined || body.ids === null) === (body.filter === undefined || body.filter === null)) throw badRequest("ids", "give exactly one of ids and filter");
     const useIds = body.ids !== undefined && body.ids !== null;
     if (useIds && (!Array.isArray(body.ids) || body.ids.length < 1 || body.ids.length > 50000)) throw badRequest("ids", "ids must list 1 to 50000 asset ids");
-    if (typeof body.dest !== "string" || !isCleanAbs(body.dest)) throw badRequest("dest", "dest must be an absolute, clean path");
+    // API.md 6.6: dest is cleaned (the result carries the cleaned path); a repeated id is exported once.
+    const dest = cleanAbs(body.dest);
+    if (dest === null) throw badRequest("dest", "dest must be an absolute path");
+    body = {...body, dest};
+    if (useIds && Array.isArray(body.ids)) body.ids = [...new Set(body.ids)];
     const roots = ["working", "picked", "backup"].map((r) => this.m.storage.roots[r].path).filter(Boolean);
     if ([...roots, this.m.stateDir, this.m.cacheDir].some((r) => isInside(body.dest, r))) {
       throw badRequest("dest", "dest must not be inside a storage root, the state or the cache directory");

@@ -134,7 +134,7 @@ const SHAPES = {
 
 const ASSET_SUMMARY = K("id,sha,kind,name,folder_id,size,captured_at,imported_at,model,lens,iso,shutter,aperture,focal,width,height,orientation,rating,flag,label,damaged,tier,want_tier,local,pending,edited,edit_rev,meta_rev,stack,embedded,develop,trashed_at");
 const ASSET_DETAIL = [...ASSET_SUMMARY, ...K("folder,make,captured_offset,stored_path,want_path,stored_verified_at,sidecar_rev_stored,source_path,import_id,keywords,collections,stack_members")];
-const JOB_KEYS = K("id,kind,state,progress,created_at,started_at,finished_at,error,result");
+const JOB_KEYS = K("id,kind,state,progress,created_at,started_at,finished_at,error,result,refs");
 const sorted = (a) => [...a].sort();
 
 describe("endpoint index (API.md section 12)", () => {

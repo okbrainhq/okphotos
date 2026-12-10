@@ -33,6 +33,10 @@ var (
 	// ErrRenameFailed marks any failed rename (EXDEV included). Permanent: a refused rename is
 	// reported, never worked around by copying.
 	ErrRenameFailed = errors.New("fsx: rename failed")
+	// ErrMarkerMissing: the root has no marker file at all (an empty mount point, or a folder
+	// never set up as a root). It comes with ErrOffline: errors.Is(err, ErrMarkerMissing) tells
+	// "no marker" apart from an unreadable or foreign one without reading State().Reason.
+	ErrMarkerMissing = errors.New("fsx: marker missing")
 	// ErrForeignRoot: InitRoot found a marker of another library or role.
 	ErrForeignRoot = errors.New("fsx: directory holds a marker of another library or role")
 	// ErrMismatch: Verify found a stored copy whose size or SHA-256 differs from the asset's.

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+
+	"okphotos/internal/fsx"
 )
 
 // Source is one shortcut of the source chooser (GET /api/import/sources).
@@ -38,6 +40,27 @@ type volume struct {
 // from /proc/self/mountinfo; macOS: /Volumes, untested), the home directory and the sources of
 // the last 5 imports. Storage roots and anything inside them are never listed.
 func (in *Ingester) Sources(ctx context.Context) ([]Source, error) {
+	out, err := SystemSources(in.cfg.Roots)
+	if err != nil {
+		return nil, err
+	}
+	recent, err := in.RecentSources(ctx, 5)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range recent {
+		if st, err := os.Stat(p); err != nil || !st.IsDir() || inRoots(in.cfg.Roots, p) {
+			continue
+		}
+		out = append(out, Source{Kind: SourceRecent, Label: filepath.Base(p), Path: p})
+	}
+	return out, nil
+}
+
+// SystemSources is Sources without the recent imports, which need a catalog: the mounted cards
+// and drives and the home directory, leaving out storage roots and anything inside them. The
+// daemon answers GET /api/import/sources with it before a library exists.
+func SystemSources(rs map[fsx.Role]fsx.RootPath) ([]Source, error) {
 	var out []Source
 	vols, err := mountedVolumes()
 	if err != nil {
@@ -45,7 +68,7 @@ func (in *Ingester) Sources(ctx context.Context) ([]Source, error) {
 	}
 	sort.Slice(vols, func(i, j int) bool { return vols[i].path < vols[j].path })
 	for _, v := range vols {
-		if in.inRoot(v.path) {
+		if inRoots(rs, v.path) {
 			continue
 		}
 		s := Source{Kind: SourceDrive, Path: v.path, ReadOnly: v.readOnly}
@@ -63,31 +86,24 @@ func (in *Ingester) Sources(ctx context.Context) ([]Source, error) {
 		}
 		out = append(out, s)
 	}
-	if home, err := os.UserHomeDir(); err == nil && !in.inRoot(home) {
+	if home, err := os.UserHomeDir(); err == nil && !inRoots(rs, home) {
 		out = append(out, Source{Kind: SourceHome, Label: "Home", Path: home})
-	}
-	recent, err := in.RecentSources(ctx, 5)
-	if err != nil {
-		return nil, err
-	}
-	for _, p := range recent {
-		if st, err := os.Stat(p); err != nil || !st.IsDir() || in.inRoot(p) {
-			continue
-		}
-		out = append(out, Source{Kind: SourceRecent, Label: filepath.Base(p), Path: p})
 	}
 	return out, nil
 }
 
-// inRoot reports whether p is a configured storage root or inside one.
-func (in *Ingester) inRoot(p string) bool {
-	for _, r := range in.cfg.Roots {
+// inRoots reports whether p is one of the roots or inside one.
+func inRoots(rs map[fsx.Role]fsx.RootPath, p string) bool {
+	for _, r := range rs {
 		if !r.IsZero() && r.Contains(p) {
 			return true
 		}
 	}
 	return false
 }
+
+// inRoot reports whether p is a configured storage root or inside one.
+func (in *Ingester) inRoot(p string) bool { return inRoots(in.cfg.Roots, p) }
 
 // humanGB formats a size in decimal gigabytes, as card makers label them.
 func humanGB(n int64) string {

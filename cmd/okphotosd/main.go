@@ -74,7 +74,7 @@ func run(args []string, stdout, stderr io.Writer, sigs <-chan os.Signal) int {
 	if *cache == "" {
 		*cache = config.DefaultCacheDir()
 	}
-	syscall.Umask(0o077)
+	startUmask()
 	stateDir, err := config.PrepareDir(*state)
 	if err != nil {
 		return fail(exitFail, "state directory: %v", err)

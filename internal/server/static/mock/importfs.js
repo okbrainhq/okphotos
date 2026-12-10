@@ -254,7 +254,7 @@ export class Importer {
     };
     const rec = {scan, items: [], finished: null};
     this.scans.set(scanId, rec);
-    const job = this.m.jobs.start("import_scan", {total: 0, unit: "files", run: async (ctx) => {
+    const job = this.m.jobs.start("import_scan", {total: 0, unit: "files", refs: {scan_id: scanId}, run: async (ctx) => {
       const files = fsx.walk(source);
       const visible = files.filter((f) => !f.hidden);
       scan.ignored = files.length - visible.length;
@@ -393,7 +393,8 @@ export class Importer {
     const todo = rec.items.filter((it) => it.import && !excluded(it.rel));
     const excludedCount = rec.items.filter((it) => it.import && excluded(it.rel)).length;
     const bytesTotal = todo.reduce((s, it) => s + it.size, 0);
-    const job = this.m.jobs.start("import", {total: todo.length, unit: "files", run: async (ctx) => {
+    const job = this.m.jobs.start("import", {total: todo.length, unit: "files", refs: {import_id: importId, scan_id: scan.scan_id},
+      run: async (ctx) => {
       const result = {import_id: importId, dest_folder_id: null, imported: 0, duplicates: scan.counts.duplicate,
         excluded: excludedCount, damaged: [], collisions: [], failed: []};
       for (const it of rec.items) if (it.damaged === "empty") result.damaged.push({rel: it.rel, damaged: "empty", asset_id: null});

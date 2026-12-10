@@ -130,6 +130,21 @@ type Job struct {
 	FinishedAt *time.Time      `json:"finished_at"`
 	Error      *ErrorInfo      `json:"error"`
 	Result     json.RawMessage `json:"result"` // nil encodes as null
+	Refs       Refs            `json:"refs"`   // nil encodes as {}
+}
+
+// Refs name what a job works on, so that a client can tie a job to the object it shows
+// (docs/API.md 2.3): {"scan_id": "sc_0009"} on an import scan, {"import_id": "i_00007"} on an
+// import (also on one resumed after a restart). Values are strings or integers. They are set
+// when the job is created (StartWith) and never change.
+type Refs map[string]any
+
+// MarshalJSON encodes nil as {}: the member is always an object.
+func (r Refs) MarshalJSON() ([]byte, error) {
+	if r == nil {
+		return []byte("{}"), nil
+	}
+	return json.Marshal(map[string]any(r))
 }
 
 // Error codes used by the manager itself.
@@ -321,7 +336,10 @@ func (m *Manager) ids() map[string]bool {
 // Start creates a job of the kind and runs fn in its own goroutine, at once or, for a kind with
 // a concurrency limit, when a slot is free. Errors: *RunningError for an exclusive kind with an
 // unfinished job, ErrClosed during shutdown, ErrUnknownKind.
-func (m *Manager) Start(kind Kind, fn Func) (Job, error) {
+func (m *Manager) Start(kind Kind, fn Func) (Job, error) { return m.StartWith(kind, nil, fn) }
+
+// StartWith is Start for a job whose object carries refs (see Refs) from its first event on.
+func (m *Manager) StartWith(kind Kind, refs Refs, fn Func) (Job, error) {
 	if !kind.Valid() {
 		return Job{}, ErrUnknownKind
 	}
@@ -347,6 +365,7 @@ func (m *Manager) Start(kind Kind, fn Func) (Job, error) {
 			State:     Queued,
 			Progress:  Progress{Unit: UnitSteps},
 			CreatedAt: now(),
+			Refs:      cloneRefs(refs),
 		},
 		seq: m.seq, fn: fn, ctx: ctx, cancel: cancel, done: make(chan struct{}),
 	}
@@ -363,6 +382,17 @@ func (m *Manager) Start(kind Kind, fn Func) (Job, error) {
 	m.removeFiles(removed)
 	m.save(e)
 	return snap, nil
+}
+
+func cloneRefs(r Refs) Refs {
+	if len(r) == 0 {
+		return nil
+	}
+	out := make(Refs, len(r))
+	for k, v := range r {
+		out[k] = v
+	}
+	return out
 }
 
 func (m *Manager) canRunLocked(kind Kind) bool {

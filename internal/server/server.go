@@ -92,6 +92,7 @@ type Server struct {
 	chart ChartRenderer // GET /api/dev/chart; nil renders on core directly
 
 	library  atomic.Pointer[libraryBox]
+	onInput  atomic.Pointer[func()]
 	serving  atomic.Bool
 	stopping atomic.Bool
 
@@ -250,6 +251,18 @@ func (s *Server) OnShutdown(fn func()) {
 	s.onStopped = append(s.onStopped, fn)
 }
 
+// OnInput installs fn, called before every request to an endpoint with a method other than GET
+// and HEAD (input from the owner, as opposed to the UI polling). The storage engine's idle apply
+// policy counts from it (docs/API.md 10, apply.policy idle). fn must be cheap and must not
+// block; nil removes it.
+func (s *Server) OnInput(fn func()) {
+	if fn == nil {
+		s.onInput.Store(nil)
+		return
+	}
+	s.onInput.Store(&fn)
+}
+
 // readTimeout bounds reading a request (headers and body); it must not end event streams.
 var readTimeout = 2 * time.Minute
 
@@ -307,6 +320,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rt, params, known := s.router.find(r.Method, path)
+	if rt != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if fn := s.onInput.Load(); fn != nil {
+			(*fn)()
+		}
+	}
 	switch {
 	case rt != nil:
 		if rt.needsLibrary && rt.implemented {

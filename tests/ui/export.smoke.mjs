@@ -5,7 +5,8 @@
 //
 // One daemon serves the UI for both passes. Before it starts, tests/ui/seedlib (a Go program) puts
 // a small synthetic library into its STATE, so the daemon pass exports real files through C3's
-// POST /api/export (assets develop as the synthetic chart until WP-A4). Without a Go toolchain the
+// POST /api/export (assets develop as the synthetic chart before WP-A4, and from the synthetic
+// DNG originals seedlib puts into the daemon's CACHE once the core builds real bases). Without a Go toolchain the
 // daemon pass only checks that the dialog shows the daemon's answer (no library), and says so.
 //
 // Mock pass (?mock=1): the key and the toolbar buttons in Library and Develop; the form (photos
@@ -79,7 +80,7 @@ if (go) {
   try {
     const bin = join(scratch, "seedlib");
     execFileSync(go, ["build", "-o", bin, "./tests/ui/seedlib"], {cwd: repo, env: {...process.env, CGO_ENABLED: "1"}, stdio: ["ignore", "pipe", "pipe"]});
-    seedNote = execFileSync(bin, ["-state", state, "-assets", "40", "-seed", "1"], {stdio: ["ignore", "pipe", "pipe"]}).toString().trim();
+    seedNote = execFileSync(bin, ["-state", state, "-cache", join(scratch, "cache"), "-assets", "40", "-seed", "1"], {stdio: ["ignore", "pipe", "pipe"]}).toString().trim();
     seeded = true;
   } catch (err) {
     seedNote = `seeding failed: ${err.stderr?.toString() || err.message}`;

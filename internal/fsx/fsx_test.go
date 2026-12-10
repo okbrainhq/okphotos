@@ -388,6 +388,14 @@ func TestMarkerMissingOrForeignBlocksEverything(t *testing.T) {
 			if st := d.State(); st.Status != c.status {
 				t.Fatalf("status %s, want %s (%s)", st.Status, c.status, st.Reason)
 			}
+			// Only a missing marker file is ErrMarkerMissing (the reason text stays as it was).
+			missing := c.name == "missing" || c.name == "empty mount point"
+			if err := d.Online(); errors.Is(err, ErrMarkerMissing) != missing {
+				t.Fatalf("errors.Is(%v, ErrMarkerMissing) = %v, want %v", err, !missing, missing)
+			}
+			if missing && d.State().Reason != "marker missing" {
+				t.Fatalf("reason %q", d.State().Reason)
+			}
 		})
 	}
 }

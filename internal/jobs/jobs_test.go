@@ -279,14 +279,27 @@ func TestPersistenceAcrossRestart(t *testing.T) {
 	})
 	wait(t, m1, ok.ID)
 	hang := make(chan struct{})
-	defer close(hang)
+	logged := make(chan struct{})
 	running, _ := m1.Start(KindImport, func(ctx context.Context, t *Task) (any, error) {
 		t.Progress(5, 10, "x")
 		t.Infof("importing")
+		close(logged)
 		<-hang // ignores cancellation: simulates a daemon killed mid-job
 		return nil, nil
 	})
-	time.Sleep(20 * time.Millisecond)
+	// The first manager plays a process that was killed, but its goroutine is real: it must be
+	// released and finish before the test ends and its directory is removed (it saves the job
+	// record and may log through t.Logf). Cleanups run in reverse order, so this one runs before
+	// the TempDir removal registered above.
+	t.Cleanup(func() {
+		close(hang)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := m1.Wait(ctx, running.ID); err != nil {
+			t.Errorf("the first manager's job did not finish: %v", err)
+		}
+	})
+	<-logged // the log line and the running record are on disk (Start saved the record)
 	// Simulate a crash: no Shutdown, a second manager reads the same directory.
 	m2, err := New(Options{Dir: dir, Logf: t.Logf})
 	if err != nil {
@@ -425,5 +438,38 @@ func TestValidID(t *testing.T) {
 		if ValidID(id) != want {
 			t.Errorf("ValidID(%q) = %v", id, !want)
 		}
+	}
+}
+
+// Refs are part of the job object from the first event on, survive a restart, and encode as {}
+// when a job has none.
+func TestRefs(t *testing.T) {
+	dir := t.TempDir()
+	m, err := New(Options{Dir: dir, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, _ := m.Start(KindBackup, func(context.Context, *Task) (any, error) { return nil, nil })
+	refs := Refs{"import_id": "i_00007"}
+	j, err := m.StartWith(KindImport, refs, func(context.Context, *Task) (any, error) { return nil, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs["import_id"] = "changed" // the job keeps its own copy
+	wait(t, m, plain.ID)
+	wait(t, m, j.ID)
+	for id, want := range map[string]string{plain.ID: `"refs":{}`, j.ID: `"refs":{"import_id":"i_00007"}`} {
+		got, _ := m.Get(id)
+		b, _ := json.Marshal(got)
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s: %s, want %s", id, b, want)
+		}
+	}
+	m2, err := New(Options{Dir: dir, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := m2.Get(j.ID); got.Refs["import_id"] != "i_00007" {
+		t.Fatalf("refs after restart: %+v", got.Refs)
 	}
 }
