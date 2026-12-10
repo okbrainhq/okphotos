@@ -90,7 +90,7 @@ try {
     await check("every module is reachable with Mod+Alt+1..6", async () => {
       for (let i = 0; i < MODULES.length; i++) {
         await page.press(String(i + 1), {mods: [MOD, "Alt"]});
-        await page.waitFor(`location.hash === '#${MODULES[i]}' && !!document.querySelector('section.module[data-module=${MODULES[i]}] :is(.page-head, .lib)')`, {what: `module ${MODULES[i]}`});
+        await page.waitFor(`location.hash === '#${MODULES[i]}' && !!document.querySelector('section.module[data-module=${MODULES[i]}] :is(.page-head, .lib, .imp)')`, {what: `module ${MODULES[i]}`});
         assert(await page.eval(`document.querySelector('.module-tab[aria-current]')?.dataset.module === '${MODULES[i]}'`), `tab for ${MODULES[i]} not current`);
         assert(!(await page.eval("document.querySelector('section.module')?.textContent.includes('failed to load')")), `${MODULES[i]} failed to load`);
       }
@@ -226,7 +226,7 @@ try {
     await check("every module mounts against the daemon", async () => {
       for (let i = 0; i < MODULES.length; i++) {
         await page.press(String(i + 1), {mods: [MOD, "Alt"]});
-        await page.waitFor(`location.hash === '#${MODULES[i]}' && !!document.querySelector('section.module[data-module=${MODULES[i]}] :is(.page-head, .lib)')`, {what: `module ${MODULES[i]}`});
+        await page.waitFor(`location.hash === '#${MODULES[i]}' && !!document.querySelector('section.module[data-module=${MODULES[i]}] :is(.page-head, .lib, .imp)')`, {what: `module ${MODULES[i]}`});
       }
     });
     await check("the synthetic chart arrives through cgo", async () => {

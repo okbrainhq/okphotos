@@ -203,6 +203,19 @@ export class Importer {
     this.scanSeq = 0;
     this.imported = new Map(); // source path -> asset id
     this.recent = [];
+    // Test hooks for the import job (WP-D4): hold the inbox (back-pressure: the copier waits and
+    // the `import` events say inbox_paused), fail single files with read_error, or fail the
+    // whole job after some files with a job error.
+    this.inboxHeld = false;
+    this.failFiles = 0;
+    this.failJobAfter = null; // {files: N, code, message}
+  }
+
+  // Back-pressure on or off (WP-D4 test hook): like an inbox at its high-water mark.
+  holdInbox(on) {
+    this.inboxHeld = !!on;
+    this.m.inboxPaused = this.inboxHeld && !!this.m.jobs.running("import");
+    this.m.cacheChanged();
   }
 
   sources() {
@@ -367,6 +380,10 @@ export class Importer {
       if (!ok) throw badRequest("exclude", `exclude entry ${e} names nothing in the scan`);
     }
     const excluded = (rel) => exclude.some((e) => (e.endsWith("/") ? rel.startsWith(e) : rel === e));
+    // WP-B5 Prepare: files at the top of the source need a destination folder.
+    if (rec.scan.dest_folder === "" && rec.items.some((it) => it.import && !it.rel.includes("/") && !excluded(it.rel))) {
+      throw badRequest("dest_folder", "the source has files at its top level; choose a destination folder");
+    }
     const busy = this.m.jobs.running("import");
     if (busy) throw fail(409, "job_running", "an import job is already running", {job_id: busy.job.id});
     const lib = this.m.lib;
@@ -392,19 +409,44 @@ export class Importer {
         this.m.bus.emit("assets", {reason: "import", ids: ids.length <= 500 ? ids : null, folder_ids: [...new Set(ids.map((x) => lib.folder[x - 1]))]});
         this.m.bus.emit("folders", {reason: "counts"});
       };
-      const progressEvent = (phase) => {
+      const progressEvent = (phase, paused = false) => {
         let stored = 0;
         for (const id of result._ids || []) if (lib.tier[id - 1] !== 2) stored++;
         this.m.bus.emit("import", {import_id: importId, job_id: job.id, phase, files_done: result.imported + result.failed.length,
-          files_total: todo.length, bytes_done: bytesDone, bytes_total: bytesTotal, stored, inbox_paused: false});
+          files_total: todo.length, bytes_done: bytesDone, bytes_total: bytesTotal, stored, inbox_paused: paused});
         lastEvent = Date.now();
       };
       result._ids = [];
       ctx.partial = result;
+      progressEvent("copy");
       try {
         for (let k = 0; k < todo.length; k++) {
           const it = todo[k];
+          // Back-pressure: wait while the inbox is held, telling the UI twice a second.
+          if (this.inboxHeld) {
+            this.m.inboxPaused = true;
+            this.m.cacheChanged();
+            while (this.inboxHeld) {
+              progressEvent("copy", true);
+              await ctx.sleep(500 * this.m.speed); // real time: the pause is not sped up
+            }
+            this.m.inboxPaused = false;
+            this.m.cacheChanged();
+          }
+          if (this.failJobAfter && k >= this.failJobAfter.files) {
+            const f = this.failJobAfter;
+            this.failJobAfter = null;
+            const {_ids, ...pub} = result;
+            throw ctx.fail(f.code || "io_error", f.message || "input/output error on the inbox disk", {...pub, damaged: [...pub.damaged], collisions: [...pub.collisions], failed: [...pub.failed]});
+          }
           await ctx.sleep(Math.min(60, 8 + it.size / 8e6));
+          if (this.failFiles > 0) {
+            this.failFiles--;
+            result.failed.push({rel: it.rel, error: "read_error", message: "input/output error"});
+            bytesDone += it.size;
+            ctx.progress(k + 1, undefined, it.name);
+            continue;
+          }
           const relDir = it.rel.includes("/") ? it.rel.slice(0, it.rel.lastIndexOf("/")) : "";
           const folder = lib.ensureFolderPath([scan.dest_folder, relDir].filter(Boolean).join("/"));
           const id = this.m.addImported({name: it.dest_name, folderId: folder?.id ?? 0, size: it.size, mtime: Date.parse(it.mtime),
@@ -421,6 +463,7 @@ export class Importer {
         }
       } finally {
         flushAssets();
+        if (this.m.inboxPaused) { this.m.inboxPaused = false; this.m.cacheChanged(); }
         this.scans.delete(scan.scan_id);
         if (!this.recent.includes(scan.source)) this.recent.unshift(scan.source);
         this.recent = this.recent.slice(0, 5);
