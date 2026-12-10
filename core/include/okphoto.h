@@ -497,7 +497,8 @@ typedef struct okp_wb_pick {
  * tint are float32 values within the docs/PARAMS.md ranges (a sample whose light lies outside
  * them comes back clamped, and is then only as neutral as the clamped light makes it).
  * Errors: OKP_E_INVALID (NULL, x or y not finite or outside 0..1, unknown view flag, geometry
- * out of range), OKP_E_NOT_IMPLEMENTED (a tile-based scale-1 base, until WP-A4 lands).
+ * out of range), and for a scale-1 base of a file OKP_E_FORMAT (the tiles under the sample
+ * are decoded by this call when they are not resident, see okp_base_build).
  * Counts as a render for the one-render-per-base rule.
  */
 int okp_base_wb_pick(okp_base *base, const okp_params *params, double x, double y,

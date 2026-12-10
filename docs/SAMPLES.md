@@ -180,6 +180,12 @@ A golden image is a reference render of one sample for one test case.
 - **Updating**: run the test with `OKPHOTOS_UPDATE_GOLDEN=1`; `internal/golden` then writes the
   golden file instead of comparing. Review the new image before trusting it. A missing golden file
   fails the test (it does not silently create one) unless that variable is set.
+- **Golden images in use.** `core/tests/basecheck` (WP-A4) keeps two per intact RAW sample:
+  `default-s8.png`, the whole picture developed with default params from the scale-8 base, and
+  `default-s1-centre.png`, a 512 × 512 window of the scale-1 base at the centre. Create or
+  refresh them with `OKPHOTOS_UPDATE_GOLDEN=1 make test-samples`, then look at them
+  (`$OKPHOTOS_SAMPLES/golden/*/default-s8.png` in an image viewer; `build/goldendiff --diff`
+  against a copy made before the change shows what moved) before trusting them.
 
 ## 6. Decisions
 

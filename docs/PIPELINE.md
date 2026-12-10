@@ -13,7 +13,7 @@ Contents: 1 camera support · 2 camera profiles · 3 stages · 4 colour and numb
 5 the base image · 6 geometry · 7 render, views and histogram · 8 metadata JSON · 9 synthetic
 chart · 10 `okphotoctl` · 11 source layout and build · 12 C rules · 13 performance targets ·
 14 what is a stub today · 15 decisions beyond PLAN.md · 16 stages 7–13 in detail
-(16.10 the white-balance picker)
+(16.10 the white-balance picker) · 17 stages 1–6 in detail
 
 ---
 
@@ -176,8 +176,12 @@ and A5):
   3 floats per pixel, rows `stride` floats apart (`stride ≥ 3 × width`, a multiple of 16 floats so
   every row starts 64-byte aligned);
 - scale 1 of a file-backed image is tile based with an LRU tile cache bounded by
-  `okp_ctx_opts.tile_cache_bytes`; `px` is NULL and A4 defines the tile accessors beside the
-  struct. A5 samples through those accessors.
+  `okp_ctx_opts.tile_cache_bytes`; `px` is NULL and `tiles` is the cache. Every reader goes
+  through `okp__base_read_rect` (`core/src/base/base.h`), which serves both kinds of base;
+  section 17.6 has the cache, its bound and how `okp_render` reads it.
+
+What the base of a RAW file covers, the scales, the highlight rule and the borders are defined
+in section 17.
 
 ## 6. Geometry: from the base to the developed image
 
@@ -457,9 +461,27 @@ preview from the 2092 × 1396 base of a 47 MP image: 27 ms with look `linear` an
 active (the Oklab stage is half of that). The histogram takes 12–32 ms. The benchmark also
 prints each kernel in ns per pixel.
 
+`core/tests/bench_base.c` (also `make bench`; give it RAW files as arguments to measure them
+too) prints the build time of the base, stages 1–6, decode included: the scalar reference
+kernels of WP-A4 on `okp__parallel_ranges`. On this machine, 1 thread / 24 threads:
+
+| Base | Leica Q2 DNG, 47 MP | A7C II ARW, 33 MP |
+|---|---|---|
+| scale 8 (1046 × 698 / 876 × 584) | 154 ms / 17 ms | 113 ms / 13 ms |
+| scale 4 (2092 × 1396 / 1752 × 1168) | 158 ms / 21 ms | 114 ms / 17 ms |
+| scale 2 (4184 × 2792 / 3504 × 2336) | 167 ms / 27 ms | 123 ms / 20 ms |
+| scale 1, the tiles under a 2048 × 1366 view, cold | 26 ms / 4 ms | 29 ms / 5 ms |
+| scale 1, every tile (cache bound 512 MiB) | 517 ms / 73 ms | 396 ms / 54 ms |
+
+The Develop view's 2048 px preview of a 47 MP photo renders from the scale-4 base, so the
+"preview base ≤ 300 ms" row is met by the scalar code on one thread (158 ms) and is about
+20 ms on this machine's threads. A preview scale costs nearly the same at 8, 4 and 2 because
+decoding and linearising every photosite dominates; WP-A6 can still gain there with SIMD.
+
 ## 14. What is a stub today
 
-`okp_capabilities()` after WP-00: `synthetic`, `params`. WP-A5 adds `render`, WP-A3 `profiles`.
+`okp_capabilities()` after WP-00: `synthetic`, `params`. WP-A5 adds `render`, WP-A3 `profiles`,
+WP-A4 `base`.
 
 | Function | State after WP-00 |
 |---|---|
@@ -467,10 +489,10 @@ prints each kernel in ns per pixel.
 | `okp_ctx_new/free`, `okp_buf_free`, `okp_cancel_*`, `okp_pixels_alloc/free` | real (no thread pool yet) |
 | `okp_open_synthetic`, `okp_close`, `okp_image_get_info`, `okp_meta_json` | real for synthetic images |
 | `okp_params_init/default/parse/json` | real (no image-specific defaults until A7) |
-| `okp_base_build`, `okp_base_free`, `okp_base_get_info` | real for synthetic images at all four scales; `not_implemented` for files (A4) |
+| `okp_base_build`, `okp_base_free`, `okp_base_get_info` | real for synthetic images at all four scales and, since WP-A4, for RAW files (section 17): scales 2, 4, 8 held whole, scale 1 tile based. Still open: stage 5 and the GainMap are identity slots (A7); the kernels are scalar (A6) |
 | `okp_render_size` | real |
-| `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8): stages 7–13, scalar and single-threaded (section 16). Still open: tile-based scale-1 bases give `not_implemented` (A4); `sharpen` is not applied (A8b, stage 14); `OKP_CTX_NO_SIMD` and `threads` have nothing to switch yet (A6) |
-| `okp_base_wb_pick` | real for bases held whole (section 16.10); tile-based scale-1 bases give `not_implemented` (A4) |
+| `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8) and since WP-A4 for tile-based scale-1 bases (section 17.6): stages 7–13, scalar and single-threaded (section 16). Still open: `sharpen` is not applied (A8b, stage 14); `OKP_CTX_NO_SIMD` and `threads` have nothing to switch yet (A6) |
+| `okp_base_wb_pick` | real (section 16.10), on tile-based scale-1 bases since WP-A4 |
 | `okp_open_path`, `okp_open_mem`, `okp_embedded_preview` | `not_implemented` (A1) |
 | `okp_jpeg_encode` | `not_implemented` (A8a) |
 | `okp_export` | `not_implemented` (A8b) |
@@ -527,6 +549,20 @@ prints each kernel in ns per pixel.
 24. **`okp_base_wb_pick`** (added after WP-A5, for `POST /api/develop/wb-pick`): the inverse of
     stage 7 on a 5 × 5 base-pixel sample, so the WB picker needs no render and its answer is
     exact for the profile maths (section 16.10).
+25. **Highlights are rebuilt from the unclipped colours, and white where nothing is left**
+    (WP-A4, section 17.3), not clipped to white: clip-to-white would discard the top 0.6 to
+    1.3 stops of red and blue that the Highlights and Whites sliders exist to bring back. The
+    base therefore holds values up to `white_out` (about 1.9 to 2.5 for daylight), above 1.0.
+26. **The base of a RAW file is the default crop inside the active area** (the rectangle A1
+    reports as `okp_image_info.width/height`), read from the file, never from a per-model table.
+    Camera crop modes are default crops of the params (A7), not crops of the base (section 17.1).
+27. **`okp_base_build` at scale 1 decodes nothing**; tiles of 256 × 256 base pixels are developed
+    when a render first needs them, so a decoder error of a scale-1 base surfaces from
+    `okp_render` (section 17.6).
+28. **Preview scales are binned, not demosaiced and reduced**: scale 2 is one pixel per Bayer
+    quad, and scales 4 and 8 are box reductions of it (section 17.4). Scale 2 is therefore
+    sited half a photosite off per colour plane compared with a box-reduced scale 1; the
+    difference is bounded and tested (section 17.7).
 
 ## 16. Stages 7–13 in detail (WP-A5)
 
@@ -726,5 +762,201 @@ The light (`temp`, `tint`) under which a patch of the base is neutral: sent back
   compared with 0.98. `+Inf` counts as clipped.
 - **`too_dark`**: a channel of the sample's mean camera RGB is below 1/1024 of the white level
   (ten stops down), or not a number, or the colour names no light (a channel without light).
-- Counts as a render for the one-call-per-base rule. Tile-based scale-1 bases give
-  `not_implemented` until WP-A4 (the API samples the preview base anyway).
+- Counts as a render for the one-call-per-base rule. On a tile-based scale-1 base the window is
+  read through the tile cache (since WP-A4; a tile that is not resident is developed first, so
+  the decoder's `format` error can surface here). The API samples the preview base anyway.
+
+## 17. Stages 1–6 in detail (WP-A4)
+
+The base of a RAW file. Code: `core/src/base/` (`base.h` is the internal API and states every
+rule below next to the declarations), `core/src/pipeline/base.c` (the public entry points).
+Tests: `core/tests/test_base.c`, `core/tests/golden/base_golden_test.go` with
+`testdata/golden/base/`, `core/tests/basecheck/` (sample tests), `core/tests/fuzz_base.c`,
+`core/tests/bench_base.c`.
+
+One driver, `okp__develop_rect(dv, scale, x, y, w, h, dst, …)`, runs stages 1–6 for any
+rectangle of the base at any scale. The preview builder calls it for bands of rows and the
+tile cache for tiles; an export can call it strip by strip. The stages are separate scalar
+kernels (one row in, one row out, `restrict`, no allocation), which WP-A6 replaces one by one:
+
+| Stage | Kernel | File |
+|---|---|---|
+| 2 | `okp__k_linearize` | `linearize.c` |
+| 3 | `okp__k_pregain` (white balance and the highlight rule) | `pregain.c` |
+| 4 | `okp__k_mhc` (scale 1), `okp__k_bin2` (scale 2), `okp__k_box2` (scales 4, 8) | `demosaic.c` |
+| 6 | `okp__k_cam_to_work` | `colour6.c` |
+
+Scratch is about 10 bytes per photosite read, from a small pool on the develop state: nothing
+is allocated per pixel, row or (after warm-up) tile.
+
+### 17.1 What the base covers
+
+The scale-1 base is the container's image rectangle (`okp__container.img_rect`, WP-A1): the
+DNG default crop (`DefaultCropOrigin`, `DefaultCropSize`, which the Sony raw IFD carries too)
+clipped to the active area. Its size is `okp_image_info.width × height`. Nothing is hard-coded
+per model: the Bayer phase, the active area and the crop come from each file.
+
+A crop the camera recorded inside that rectangle (Leica Q2 crop modes, the in-camera crop of
+the A7 IV) is a default *crop* of the develop params and belongs to WP-A7. The base always
+covers the whole rectangle, so the user can undo such a crop.
+
+Stages 3 and 4 read up to three photosites past the edge of the rectangle (one for the 3 × 3
+highlight stencil, two for the 5 × 5 demosaic filter). Inside the active area they read the
+real photosites; past it the CFA is mirrored about its last row or column, which keeps the
+Bayer phase. A pixel's value therefore never depends on the rectangle it was computed in:
+**tiles are bit-identical to a whole-image build**, for all four Bayer phases (tested).
+`core/src/base/fp_exact.h` turns floating-point contraction off for the kernels so that this
+also holds across compilers that would otherwise fuse a multiply and an add differently in
+different loops.
+
+### 17.2 Stage 2: linearize
+
+`L = (T[code] − black[c]) / (white − black[c])`, float32 from here on. `T` is the DNG
+`LinearizationTable` when the file has one (the last entry extends it, as the DNG specification
+says); the decoders do not apply it. `black` is per CFA position (plus the DNG row and column
+deltas), `white` the white level; both come from the profile layer (`okp__levels`), which has
+already merged file tags and profile fallbacks. 1.0 is the white level. Values below black stay
+negative: clipping them would raise the mean of the shadows. ARW2 values arrive after the Sony
+tone curve, on the 14-bit scale, and may exceed the white level; they stay above 1.0.
+
+Levels that make no picture (white ≤ black, a multiplier that is zero or not finite) give
+`format` from `okp_base_build`.
+
+### 17.3 Stage 3: white balance and the highlight rule
+
+Slot first: the DNG `GainMap` (opcode list 2) multiplies the linear CFA here. It is an identity
+today and is marked `STAGE 3 SLOT` in `develop.c` (WP-A7).
+
+Then every photosite is multiplied by the as-shot multiplier of its colour (`okp__img_color.wb_mul`,
+green = 1). A clipped photosite would then be worth (clip level × multiplier), so a blown area
+would take the colour of the multipliers: magenta in daylight. **The rule**, for a site of
+colour `c` with linear value `L` and `V = L · wb[c]`:
+
+```
+a    = smoothstep(L; knee[c], clip[c])              how clipped the site is, 0..1
+LA, LB  mean linear value of each of the two other colours in the 3 × 3 neighbourhood
+aA, aB  = smoothstep(LA or LB; knee, clip)          how clipped those are
+MA, MB  = LA · wb[A], LB · wb[B]
+m    = (MA + MB) / 2
+E    = max(m, lerp(m, MA, aB), lerp(m, MB, aA))     at least the mean of the other two; all of
+                                                    one of them once the other is clipped
+E    = lerp(E, white_out, aA · aB)                  nothing measures any more: white
+out  = min(lerp(V, max(V, E), a), white_out)
+```
+
+- `clip[c]` is the profile's `linear_max` on the linear scale: the level from which a site *may*
+  be clipped (15360 of 16383 on the Sony bodies, the white level on the Q2). `knee = 0.9 clip`.
+  `white_out = max over c of clip[c] · wb[c]` is the largest value a base holds.
+- A site below its knee is not touched. No measured colour is changed, however bright.
+- A clipped site is only ever raised: the sensor says "at least this much".
+- A neutral subject stays neutral at every exposure: while one colour still measures, the
+  clipped ones follow it (about one stop of real recovery above the green clip point in
+  daylight); when the last one clips, all three reach `white_out` together.
+- Green is never left below the mean of red and blue: never magenta.
+- `E` never falls when a neighbour gets brighter or more clipped, so a gradient running into
+  clipping shows no dark or tinted band where one more channel gives up.
+- The estimate reads measured neighbours only (not rebuilt ones): one pass, any order, any
+  tiling, branch-free arithmetic for WP-A6.
+
+**Why not clip-to-white.** Cutting every colour at the lowest clip point is simpler and can
+never tint, but it discards every red and blue value above the green clip point, which is the
+headroom stage 9 (Highlights, Whites) works with, and it dulls saturated reds and blues that
+never clipped. A coloured highlight with one clipped channel is a guess under either rule; this
+one is bounded and continuous. The reasoning in full is at the top of `pregain.c`.
+
+Values between 1.0 and `white_out` in the base are highlight headroom. With default params
+stage 10 maps everything from 1.0 up to white, so a blown area renders as pure white.
+
+### 17.4 Stage 4: demosaic and the scales
+
+- **Scale 1**: Malvar-He-Cutler (the 5 × 5 linear filters of the 2004 paper, gains 1/2, 5/8,
+  3/4), written as "bilinear estimate plus a correction that is a sum of differences", so a
+  field that is constant per colour comes out exactly constant. No clamp: negative values and
+  overshoot at edges are kept (stage 10 clamps).
+- **Scale 2**: 2 × 2 binning. Base pixel `(i, j)` is the Bayer quad whose top-left photosite is
+  `(2i, 2j)` of the scale-1 base: its red site, the mean of its two green sites, its blue site.
+- **Scales 4 and 8**: the 2 × 2 box reduction of scale 2, once or twice, in camera space
+  (before stage 6), summed pairwise so that a flat field stays exactly flat.
+- Size `(W / s, H / s)` rounded down: up to `s − 1` columns and rows at the right and bottom
+  edge are not shown at a preview scale.
+
+### 17.5 Stages 5 and 6
+
+Stage 5 is an identity slot, marked `STAGE 5 SLOT` in `develop.c`: WP-A7 puts the distortion and
+CA warp and the vignetting gain there. `okp__develop_camera_rect` returns the picture up to
+stage 4 (white-balanced camera RGB), which is what a warp reads its source pixels from. The
+lens flags are already carried through `okp_base_build` into the base and the develop state.
+
+Stage 6 applies `okp__img_color.cam_to_work` (WP-A3: white-balanced camera RGB → XYZ → linear
+Rec.2020, D65; dual-illuminant for the Q2). Its rows sum to 1, and the kernel uses that:
+`out_i = g + M[i][0] (r − g) + M[i][2] (b − g)`, so a neutral pixel passes bit for bit.
+`baseline_exposure` and the profile tone curve are not part of the base (stages 8 and 10).
+
+### 17.6 The builder, the tile cache and rendering from tiles
+
+- **Scales 2, 4, 8**: `okp_base_build` develops the whole picture in bands of 16 raw rows on
+  the context's threads (`okp__parallel_ranges`; WP-A6 swaps in the pool). Cancel is checked
+  per band and inside the decoder.
+- **Scale 1**: `okp_base_build` only resolves the image (levels, matrix, geometry; errors such
+  as `truncated`, `unsupported` and `format` are reported here) and creates an empty cache of
+  256 × 256 tiles. No pixel is decoded.
+- **The bound.** The cache holds at most `okp_ctx_opts.tile_cache_bytes` of pixels, or one tile
+  per thread that is reading at that moment if that is more. Room for a tile is made *before*
+  it is allocated, by dropping the least recently used unpinned tiles. A reader pins one tile
+  at a time while it copies from it. A tile being developed by one thread is waited for by the
+  others, not developed twice. A 47 MP float image (535 MiB) is never resident with the default
+  512 MiB bound; tests show the peak staying inside a bound of a few tiles while every tile of
+  an image is read from several threads.
+- **Readers.** `okp__base_read_rect(base, x, y, w, h, dst, stride, threads, cancel, err)` copies
+  any rectangle of any base; `okp__base_prefetch` develops the tiles under a set of rectangles
+  in parallel first. Region decode (`okp__decode_region`) reads only the bytes under a tile and
+  its margin.
+- **`okp_render` on a tile-based base** (`render_tiled.c`) goes strip by strip: it asks the
+  sampler which base pixels the strip reads, develops the missing tiles, copies that window
+  out of the cache and runs the unchanged stage 7–13 kernels on it. The result is bit-identical
+  to a render from the same pixels held whole (tested). With a crop angle a strip is also cut
+  into column segments, so a window stays small whatever the angle. `okp_histogram` and
+  `wb.mode = "auto"` use a scale-8 overview that the scale-1 base builds on first use.
+- **Full-resolution iteration for export and proxies** (WP-A8b, WP-E3): read the scale-1 base
+  in strips with `okp__base_read_rect` (memory: the strip plus the cache bound), or bypass the
+  interactive cache with `okp__develop_rect` on `okp__base_develop(base)`.
+- **Errors.** `truncated` and `unsupported` come from `okp_base_build` at every scale. A
+  decoder error inside the data (`format`) comes from `okp_base_build` at scales 2, 4, 8 and
+  from `okp_render` at scale 1. `cancelled` from either.
+
+### 17.7 What is tested
+
+- Kernels against closed forms: linearize (table, levels, deltas), white balance, the highlight
+  rule (neutral at every exposure for the multipliers of all four bodies, never magenta,
+  monotone ramps), MHC against the published 5 × 5 masks for all four Bayer phases, binning
+  and box reduction, stage 6.
+- The whole pipeline against an independent double-precision reference, per pixel, for every
+  phase and scale; flat fields stay flat to the border; the margin past the base rectangle is
+  really read; a neutral ramp stays neutral through stage 6 for every profile.
+- Tiles equal the whole image bit for bit; thread count does not change a bit; renders from
+  tiles equal renders from whole bases.
+- **Scale consistency**: scale 2 against the 2 × 2 box reduction of scale 1 on a smooth scene
+  (values 0.06 to 0.62, fastest period about 370 photosites): within 0.003 at worst and 0.0008
+  on average. The two are different estimates of the same block (binning takes each colour
+  from its own photosites of the quad; decision 28), so the bound is for smooth content and
+  fine detail differs by design. Scales 4 and 8 equal the box reduction of scale 2 (to 2 × 10⁻⁶
+  after stage 6).
+- The cache bound under concurrent readers, cancel during a preview build and during a tile
+  read, error statuses, a LinearizationTable in a file, ARW2 files.
+- Golden base images of a synthetic RAW chart (`testdata/golden/base/`): grey steps, colour
+  patches, a neutral ramp and a skin-coloured ramp running into clipping, at every scale.
+- Samples (`make test-samples`, `core/tests/basecheck/`): every intact RAW develops at every
+  scale and renders; the truncated files fail with `truncated`; clipped regions render neutral
+  and the same measurement finds magenta with the rule switched off; the default render is
+  compared with the camera's JPEG (exposure offset and ΔE per body, reported). Golden renders
+  of the samples live beside the set (`docs/SAMPLES.md` section 5).
+
+Measured on the sample set (49 intact RAW files, 4 bodies):
+
+- Highlights: of 1.18 million green-clipped pixels at scale 8, 25 (0.002 %) are more than 2 %
+  magenta with the rule (worst 3.5 %); with the rule switched off, 92 % are.
+- Default render against the embedded JPEG, mid-tones, mean per body: Q2 −1.04 EV, A7C II
+  −1.44 EV, RX100 VII −0.82 EV, A7 IV −1.38 EV; mean ΔE 9 to 12, and 2 to 7 once the exposure
+  offset is taken out. The render is darker because nothing applies a baseline exposure or
+  the camera's tone curve yet (`baseline_exposure` and `tone_curve` are resolved by WP-A3 and
+  not connected; the Sony bodies record no baseline exposure). This is reported, not tuned.
