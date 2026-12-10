@@ -247,7 +247,7 @@ static void test_white_balance(void)
     okp__wb_matrix(&base, &p, m);
     r = m[0][0] + m[0][1] + m[0][2], g = m[1][0] + m[1][1] + m[1][2], b = m[2][0] + m[2][1] + m[2][2];
     CHECK(g < r && g < b && g < 1.0);
-    /* The presets are temp/tint pairs: flash equals the provisional as-shot values. */
+    /* The presets are temp/tint pairs: flash equals the as-shot values of the chart. */
     p.wb_mode = OKP_WB_FLASH;
     CHECK_EQ_INT(okp__wb_matrix(&base, &p, m), 1);
     p.wb_mode = OKP_WB_TUNGSTEN; /* claims a much redder light: a much bluer picture */

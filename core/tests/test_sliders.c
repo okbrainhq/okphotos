@@ -463,7 +463,8 @@ static void test_white_balance(void)
     okp_params p = look_params(OKP_LOOK_LINEAR);
     double rgb[3], ref[3];
     p.wb_mode = OKP_WB_CUSTOM;
-    /* Custom at the as-shot values (5500 K, tint 0 until WP-A3) changes nothing. */
+    /* Custom at the as-shot values (5500 K, tint 0 for the chart, which has no camera) changes
+     * nothing. */
     okp_params neutral = look_params(OKP_LOOK_LINEAR);
     patch(&neutral, 0.4, V_RAMP, ref);
     patch(&p, 0.4, V_RAMP, rgb);
