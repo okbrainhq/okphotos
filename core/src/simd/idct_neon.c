@@ -13,7 +13,6 @@
 #include "simd/okp_simd.h"
 
 #include <arm_neon.h>
-#include <string.h>
 
 void okp__idct_neon(const int16_t coef[64], uint8_t *out, size_t stride, int nh, int nv)
 {
@@ -50,9 +49,15 @@ void okp__idct_neon(const int16_t coef[64], uint8_t *out, size_t stride, int nh,
         }
         lo = vaddq_s32(vrshrq_n_s32(lo, 17), c128);
         hi = vaddq_s32(vrshrq_n_s32(hi, 17), c128);
-        uint8_t row[8];
-        vst1_u8(row, vqmovun_s16(vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi))));
-        memcpy(out + (size_t)y * stride, row, (size_t)nh);
+        const uint8x8_t px = vqmovun_s16(vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi)));
+        uint8_t        *o = out + (size_t)y * stride;
+        if (nh == 8) {
+            vst1_u8(o, px);
+        } else { /* no <string.h> here: the file also builds freestanding (make core-neon-check) */
+            uint8_t row[8];
+            vst1_u8(row, px);
+            for (int x = 0; x < 4; x++) o[x] = row[x];
+        }
     }
 }
 
