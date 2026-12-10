@@ -86,6 +86,13 @@ type Config struct {
 	RootPoll time.Duration
 	// PolicyTick is how often the apply policy is evaluated (default 30 s).
 	PolicyTick time.Duration
+	// AfterBatch, when set, is called when a batch is closed: its last operation ended (done,
+	// failed or cancelled), whoever started it (an apply job, a policy, the recovery of a
+	// batch that finished while the daemon was down). That is once per batch, and once more
+	// each time RetryOps reopened it and it closed again. The daemon wires backup.AfterApply
+	// here. It is called on an engine goroutine and must not block. A process killed between
+	// the closing commit and the call does not repeat it.
+	AfterBatch func(batchID int64, sum BatchSummary)
 	// StepHook, when set, is called before and after every executor step (tests and the
 	// crash matrix use it for kill points).
 	StepHook func(StepEvent)

@@ -58,7 +58,7 @@ func (e *Engine) Recover(ctx context.Context) (Recovery, error) {
 			return err
 		}
 		for _, id := range need {
-			if _, created, err := insertStore(tx, id); err != nil {
+			if _, created, err := e.insertStore(tx, id, ""); err != nil {
 				return err
 			} else if created {
 				rec.Stores++

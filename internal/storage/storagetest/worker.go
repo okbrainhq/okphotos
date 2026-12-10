@@ -209,9 +209,11 @@ func runWorker(cfg WorkerConfig) error {
 	}
 	for _, a := range assets {
 		if a.Tier == "" {
-			// The startup recovery creates the same store operations; one may already be done.
-			if _, err := lib.Eng.Store(ctx, a.ID); err != nil && !errors.Is(err, storage.ErrConflict) {
-				return err
+			// The hand-off of the import, as internal/ingest makes it and as a resumed import
+			// repeats it after every kill. The startup recovery creates the same store
+			// operations and one may be live or already done: the hand-off is idempotent.
+			if err := lib.Eng.Storer().Store(ctx, a.ID, lib.inboxCopy(a)); err != nil {
+				return fmt.Errorf("hand-off of asset %d: %w", a.ID, err)
 			}
 		}
 	}

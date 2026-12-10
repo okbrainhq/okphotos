@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -44,11 +47,124 @@ func (e *Engine) Store(ctx context.Context, assetID int64) (Op, error) {
 // row and its store operation atomically. Call Kick after the transaction has committed: the
 // executor finds the new operation then (if the transaction rolled back there is none).
 func (e *Engine) StoreTx(tx *catalog.Tx, assetID int64) (Op, error) {
-	op, _, err := insertStore(tx, assetID)
+	op, _, err := e.insertStore(tx, assetID, "")
 	return op, err
 }
 
-func insertStore(tx *catalog.Tx, assetID int64) (Op, bool, error) {
+// StoreInbox is the hand-off of WP-B5's import (ingest.Storer; see Storer for the adapter with
+// exactly that method set): it queues the store operation of an asset whose verified copy is
+// the file inboxPath, STATE/inbox/<import_id>/<sha>.<ext>, and returns as soon as the operation
+// row is durable; it does not wait for the copy to the working root. From then on the inbox
+// file belongs to the engine: the operation's last step adopts it into the cache (or removes it
+// when the cache has no room), which is what drains the inbox.
+//
+// It is idempotent per asset, at every point of the operation's life: a second call while the
+// operation is live returns that operation, and a call after the asset was stored (the
+// operation finished, or recovery created and finished it while the import was down) returns
+// nil with the finished operation, or a zero Op when its row has been pruned. Unlike Store it
+// takes the file name from the caller instead of deriving it from the asset's name, so a name
+// the import cleaned (a trailing space after the extension) cannot point it at the wrong file.
+//
+// Errors: *NotFoundError (asset); *ConflictError when inboxPath is not `<import>/<sha>.<ext>`
+// below the inbox of this engine with the asset's SHA-256, or the file is not there (the
+// hand-off stays pending on the import's side and nothing is queued).
+func (e *Engine) StoreInbox(ctx context.Context, assetID int64, inboxPath string) (Op, error) {
+	rel, err := e.inboxRel(inboxPath)
+	if err != nil {
+		return Op{}, err
+	}
+	var op Op
+	created := false
+	err = e.cat.Update(ctx, func(tx *catalog.Tx) error {
+		conn := tx.Conn()
+		op, created = Op{}, false
+		a, err := loadAsset(conn, assetID)
+		if errors.Is(err, errNoAsset) {
+			return &NotFoundError{What: "asset", IDs: []int64{assetID}}
+		}
+		if err != nil {
+			return err
+		}
+		if base := path.Base(rel); !strings.HasPrefix(base, hex.EncodeToString(a.SHA[:])+".") {
+			return &ConflictError{Message: fmt.Sprintf("inbox file %s is not named by the SHA-256 of asset %d", rel, assetID), IDs: []int64{assetID}}
+		}
+		if a.Tier != "" {
+			// Stored already: the hand-off happened. Give the operation back when it is still
+			// on record.
+			id, err := conn.QueryInt64("SELECT id FROM ops WHERE asset_id = ? AND kind = 'store' ORDER BY id DESC LIMIT 1", assetID)
+			if err == sqlite.ErrNoRows {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			op, err = loadOp(conn, id)
+			return err
+		}
+		op, created, err = e.insertStore(tx, assetID, rel)
+		return err
+	})
+	if err != nil {
+		return Op{}, err
+	}
+	if created {
+		e.Kick()
+	}
+	return op, nil
+}
+
+// Storer is the engine as WP-B5 sees it: its method set is ingest.Storer
+// (Store(ctx, assetID, inboxPath) error), matched structurally so that neither package imports
+// the other. WP-C4 passes eng.Storer() as ingest.Config.Storer.
+type Storer struct{ e *Engine }
+
+// Storer returns the hand-off adapter for the import (ingest.Config.Storer).
+func (e *Engine) Storer() Storer { return Storer{e} }
+
+// Store is Engine.StoreInbox without the operation record.
+func (s Storer) Store(ctx context.Context, assetID int64, inboxPath string) error {
+	_, err := s.e.StoreInbox(ctx, assetID, inboxPath)
+	return err
+}
+
+// inboxRel turns the absolute path of an inbox file into its path below the inbox
+// (`<import-id>/<name>`, forward slashes).
+func (e *Engine) inboxRel(p string) (string, error) {
+	rel, err := filepath.Rel(e.inbox, filepath.Clean(p))
+	if err == nil {
+		rel = filepath.ToSlash(rel)
+		if parts := strings.Split(rel, "/"); len(parts) == 2 && parts[0] != ".." && parts[0] != "." && parts[0] != "tmp" && parts[1] != "" {
+			return rel, nil
+		}
+	}
+	return "", &ConflictError{Message: fmt.Sprintf("%s is not a file <import-id>/<sha>.<ext> below the inbox %s", p, e.inbox)}
+}
+
+// findInbox returns the path below the inbox of the asset's inbox copy when the caller did not
+// name it (Store, recovery): the name InboxRel gives, or, when no such file exists, the one
+// file `<sha>.<ext>` of the asset's import. The two differ only when the import cleaned the
+// asset's name in a way that changed its extension (the inbox file keeps the source's).
+func (e *Engine) findInbox(a *asset) string {
+	sha := hex.EncodeToString(a.SHA[:])
+	rel := InboxRel(a.ImportID, sha, a.Name)
+	if _, err := os.Lstat(filepath.Join(e.inbox, filepath.FromSlash(rel))); err == nil {
+		return rel
+	}
+	ents, err := os.ReadDir(filepath.Join(e.inbox, a.ImportID))
+	if err != nil {
+		return rel
+	}
+	for _, ent := range ents {
+		if ent.Type().IsRegular() && strings.HasPrefix(ent.Name(), sha+".") {
+			return a.ImportID + "/" + ent.Name()
+		}
+	}
+	return rel
+}
+
+// insertStore creates the store operation of an asset, or returns its live one. src is the
+// path of the inbox copy below the inbox; "" finds it from the asset row (findInbox).
+func (e *Engine) insertStore(tx *catalog.Tx, assetID int64, src string) (Op, bool, error) {
 	conn := tx.Conn()
 	a, err := loadAsset(conn, assetID)
 	if errors.Is(err, errNoAsset) {
@@ -66,13 +182,18 @@ func insertStore(tx *catalog.Tx, assetID int64) (Op, bool, error) {
 	} else if err != sqlite.ErrNoRows {
 		return Op{}, false, err
 	}
-	if a.ImportID == "" {
-		return Op{}, false, &ConflictError{Message: fmt.Sprintf("asset %d has no import_id, so its inbox file cannot be found", assetID), IDs: []int64{assetID}}
+	if src == "" {
+		if a.ImportID == "" {
+			return Op{}, false, &ConflictError{Message: fmt.Sprintf("asset %d has no import_id, so its inbox file cannot be found", assetID), IDs: []int64{assetID}}
+		}
+		src = e.findInbox(&a)
+	} else if _, err := os.Lstat(filepath.Join(e.inbox, filepath.FromSlash(src))); err != nil {
+		return Op{}, false, &ConflictError{Message: fmt.Sprintf("the inbox copy %s of asset %d is not there: %v", src, assetID, err), IDs: []int64{assetID}}
 	}
 	now := catalog.FormatTime(tx.Now())
 	if err := conn.Exec(`INSERT INTO ops(batch_id, kind, asset_id, src_root, src, dst_root, dst, step, state, bytes, created_at, updated_at)
 		VALUES(NULL, 'store', ?, 'inbox', ?, 'working', ?, ?, 'queued', ?, ?, ?)`,
-		assetID, InboxRel(a.ImportID, hex.EncodeToString(a.SHA[:]), a.Name), a.WantPath, StepMkdir, a.Size, now, now); err != nil {
+		assetID, src, a.WantPath, StepMkdir, a.Size, now, now); err != nil {
 		return Op{}, false, err
 	}
 	op, err := loadOp(conn, conn.LastInsertRowID())
@@ -502,19 +623,32 @@ func (e *Engine) batchSummary(ctx context.Context, batch int64) (BatchSummary, e
 	return sum, err
 }
 
-func (e *Engine) saveSummary(batch int64, sum BatchSummary) {
+// saveSummary records the counts of a batch and, when it has no live operation left, closes it.
+// It reports whether this call closed it; a batch is closed once, and Config.AfterBatch is
+// called then.
+func (e *Engine) saveSummary(batch int64, sum BatchSummary) (closed bool) {
 	live := sum.Queued + sum.Running + sum.Retrying + sum.Blocked
 	sj, _ := json.Marshal(sum)
 	err := e.cat.Update(bg, func(tx *catalog.Tx) error {
-		var fin any
+		conn := tx.Conn()
+		closed = false
 		if live == 0 {
-			fin = catalog.FormatTime(tx.Now())
+			n, err := conn.ExecChanges("UPDATE batches SET finished_at = ? WHERE id = ? AND finished_at IS NULL", catalog.FormatTime(tx.Now()), batch)
+			if err != nil {
+				return err
+			}
+			closed = n > 0
 		}
-		return tx.Conn().Exec("UPDATE batches SET summary = ?, finished_at = ifnull(finished_at, ?) WHERE id = ?", string(sj), fin, batch)
+		return conn.Exec("UPDATE batches SET summary = ? WHERE id = ?", string(sj), batch)
 	})
 	if err != nil {
 		e.logf("storage: batch %d summary: %v", batch, err)
+		return false
 	}
+	if closed && e.cfg.AfterBatch != nil {
+		e.cfg.AfterBatch(batch, sum)
+	}
+	return closed
 }
 
 // settleBatch closes a batch when its last operation has ended.

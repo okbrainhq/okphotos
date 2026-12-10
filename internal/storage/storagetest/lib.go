@@ -177,13 +177,14 @@ type Options struct {
 	// drive a fake clock and call Engine.PolicyTick themselves set it far beyond what they
 	// advance, so that the scheduler goroutine does not tick in between.
 	PolicyTick time.Duration
-	// Settings, StepHook, Clock, Events, Jobs, Logf go to storage.Config unchanged.
-	Settings func() storage.Settings
-	StepHook func(storage.StepEvent)
-	Clock    storage.Clock
-	Events   events.Publisher
-	Jobs     *jobs.Manager
-	Logf     func(format string, args ...any)
+	// Settings, AfterBatch, StepHook, Clock, Events, Jobs, Logf go to storage.Config unchanged.
+	Settings   func() storage.Settings
+	AfterBatch func(batchID int64, sum storage.BatchSummary)
+	StepHook   func(storage.StepEvent)
+	Clock      storage.Clock
+	Events     events.Publisher
+	Jobs       *jobs.Manager
+	Logf       func(format string, args ...any)
 	// OriginalsCap is the cache cap for originals (default: unlimited).
 	OriginalsCap int64
 	// NoEngine opens the catalog and the roots only.
@@ -263,7 +264,7 @@ func (l Layout) Open(o Options) (*Lib, error) {
 	lib.Eng, err = storage.New(storage.Config{
 		Catalog: lib.Cat, Cache: lib.Cache, Working: lib.Working, Picked: lib.Picked, StateDir: l.StateDir(),
 		Events: o.Events, Jobs: o.Jobs, Settings: o.Settings, Workers: o.Workers, Clock: o.Clock, Backoff: o.Backoff,
-		RootPoll: o.RootPoll, StepHook: o.StepHook, Logf: o.Logf, PolicyTick: o.PolicyTick,
+		RootPoll: o.RootPoll, StepHook: o.StepHook, AfterBatch: o.AfterBatch, Logf: o.Logf, PolicyTick: o.PolicyTick,
 	})
 	if err != nil {
 		lib.Cat.Close()

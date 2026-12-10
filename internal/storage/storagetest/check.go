@@ -177,7 +177,7 @@ func (l *Lib) verifiedCopy(a AssetRow, ops []OpRow) (where string, err error) {
 		return nil
 	}
 	if a.Tier == "" {
-		return "inbox", check(storage.InboxFile(l.StateDir(), a.ImportID, a.SHA, a.Name))
+		return "inbox", check(l.inboxCopy(a))
 	}
 	where = a.Tier + ":" + a.StoredPath
 	err = check(l.abs(a.Tier, a.StoredPath))
@@ -193,6 +193,19 @@ func (l *Lib) verifiedCopy(a AssetRow, ops []OpRow) (where string, err error) {
 		}
 	}
 	return where, err
+}
+
+// inboxCopy is the path of the inbox copy of an asset: `<sha>.<ext>` of its import, with the
+// extension of the asset's name or, when the import cleaned the name, whatever extension the
+// one file with that hash has (the real import names the inbox file after the source file).
+func (l *Lib) inboxCopy(a AssetRow) string {
+	p := storage.InboxFile(l.StateDir(), a.ImportID, a.SHA, a.Name)
+	if _, err := os.Lstat(p); err != nil {
+		if m, _ := filepath.Glob(filepath.Join(filepath.Dir(p), a.SHA+".*")); len(m) == 1 {
+			return m[0]
+		}
+	}
+	return p
 }
 
 // CheckI1: every asset has at least one hash-verified copy, on the tier root the catalog
@@ -495,7 +508,7 @@ func (l *Lib) CheckConvergedRules(ctx context.Context, rules FileRules) []string
 			bad = append(bad, fmt.Sprintf("I3: asset %d has live_ops = %d", a.ID, a.LiveOps))
 		}
 		if a.Tier != "" {
-			if _, err := os.Stat(storage.InboxFile(l.StateDir(), a.ImportID, a.SHA, a.Name)); err == nil {
+			if _, err := os.Stat(l.inboxCopy(a)); err == nil {
 				bad = append(bad, fmt.Sprintf("I3: asset %d is stored but its inbox copy is still there", a.ID))
 			}
 			path, _ := l.Cache.Path(cache.Originals, cache.Key{SHA: a.SHA, Ext: storage.OriginalExt(a.Name)})
