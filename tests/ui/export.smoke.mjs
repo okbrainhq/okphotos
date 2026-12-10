@@ -148,7 +148,9 @@ async function openDialog(page) {
   if (await page.q("!!window.__x.dlg()")) await closeDialog(page);
   await page.eval("document.activeElement?.blur?.(); true");
   await pressMod(page, "E", ["Shift"]);
-  await page.waitFor("!!window.__x.dlg() && window.__x.phase() !== 'loading'", {what: "export dialog"});
+  // Generous: after a reload the dialog asks the daemon about the remembered jobs while that
+  // daemon renders full-size exports on a shared machine.
+  await page.waitFor("!!window.__x.dlg() && window.__x.phase() !== 'loading'", {what: "export dialog", timeout: 30000});
   return page.q("window.__x.phase()");
 }
 async function closeDialog(page) {
