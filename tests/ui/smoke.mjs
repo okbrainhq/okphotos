@@ -114,6 +114,15 @@ try {
       if (!r) { console.log("       (no reserved single-letter key left: skipped)"); return; }
       await page.eval(`location.hash = '#${r.module}'`);
       await page.waitFor(`globalThis.okphotos?.keyboard.module === '${r.module}'`);
+      // A module that implements the key registers it on mount, which shadows the reservation
+      // (WP-D3 implements every Develop key): nothing reserved is left to press then.
+      const reg = await page.waitFor(`okphotos.keyboard.list().some((b) => b.scope === 'module:${r.module}' && !b.reserved) || document.querySelector('section.module[data-module=${r.module}] .page-head') ? okphotos.keyboard.list().filter((b) => b.scope === 'module:${r.module}' && b.combos.includes('${r.key}')).map((b) => b.reserved && !b.shadowed) : null`, {what: "module keys"});
+      if (!reg.some(Boolean)) {
+        console.log(`       (${r.module} implements ${r.key}: no reserved single-letter key left, skipped)`);
+        await page.press("g");
+        await page.waitFor("location.hash.startsWith('#library/grid')");
+        return;
+      }
       await page.press(r.key);
       await page.waitFor(`[...document.querySelectorAll('.toast')].some((t) => /reserved/i.test(t.textContent) && t.textContent.includes('${r.owner}'))`, {what: "reserved-key toast"});
       await page.press("g");
@@ -185,7 +194,7 @@ try {
       await page.press("j", {mods: [MOD, "Alt"]});
       await page.waitFor("location.hash === '#settings/activity' && document.querySelectorAll('.activity-job').length > 0", {what: "activity list"});
     });
-    await check("develop placeholder paints the synthetic chart", async () => {
+    await check("Develop's start page paints the synthetic chart", async () => {
       await page.press("d");
       await page.waitFor("/rendered through cgo|mock chart/.test(document.querySelector('[data-chart-badge]')?.textContent || '')", {timeout: 10000, what: "chart badge"});
     });

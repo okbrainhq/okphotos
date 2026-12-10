@@ -1,0 +1,79 @@
+// modules/develop/left.js - the left Develop panel: photo facts, presets (apply, save, update,
+// delete, apply to the selection), history (click a step to go back to it; earlier saved steps
+// below) and the settings actions (copy, paste, sync, reset).
+import {el, setText} from "../../lib/dom.js";
+import {panelSection, button, iconButton, setTip} from "../../lib/components.js";
+import {icon} from "../../lib/icons.js";
+
+export function buildLeft(h) {
+  const info = el("dl.kv.dev-info");
+  const presetList = el("ul.dev-list.preset-list", {role: "list"});
+  const historyList = el("ul.dev-list.history-list", {role: "list"});
+  const savedList = el("ul.dev-list.history-saved", {role: "list"});
+  const savedHead = el("p.dev-subtitle.history-saved-head", {hidden: true}, "Saved earlier");
+  const clip = el("p.dev-clipboard.muted", "Clipboard empty");
+
+  const undoBtn = iconButton("undo", "Undo", () => h.onUndo(), {keys: "Mod+Z", cls: "small"});
+  const redoBtn = iconButton("redo", "Redo", () => h.onRedo(), {keys: "Mod+Shift+Z", cls: "small"});
+  const addPreset = iconButton("plus", "Save the current settings as a preset", () => h.onSavePreset(), {keys: "Mod+Shift+N"});
+
+  const copyBtn = button("Copy…", () => h.onCopy(), {glyph: "copy", cls: "small", keys: "Mod+Shift+C", title: "Copy settings"});
+  const pasteBtn = button("Paste", () => h.onPaste(), {glyph: "paste", cls: "small", keys: "Mod+Shift+V", title: "Paste settings"});
+  const syncBtn = button("Sync…", () => h.onSync(), {glyph: "refresh", cls: "small", keys: "Mod+Shift+S", title: "Sync settings to the other selected photos"});
+  const resetBtn = button("Reset", () => h.onReset(), {cls: "small destructive", title: "Reset all settings to the image defaults"});
+  copyBtn.dataset.action = "copy";
+  pasteBtn.dataset.action = "paste";
+  syncBtn.dataset.action = "sync";
+  resetBtn.dataset.action = "reset";
+
+  const node = el("div.dev-left",
+    panelSection("Photo", info, {id: "dev-left-photo"}),
+    panelSection("Presets", presetList, {actions: [addPreset], id: "dev-left-presets"}),
+    panelSection("History", el("div", historyList, savedHead, savedList), {actions: [undoBtn, redoBtn], id: "dev-left-history"}),
+    panelSection("Settings", el("div.dev-actions", el("div.dev-row.wrap", copyBtn, pasteBtn, syncBtn, resetBtn), clip), {id: "dev-left-settings"}));
+
+  return {
+    node,
+    setInfo(pairs) {
+      info.replaceChildren(...pairs.filter(Boolean).map(([k, v]) => [el("dt", k), el("dd", v ?? "–")]).flat());
+    },
+    setPresets(list, {busy = false} = {}) {
+      presetList.replaceChildren();
+      if (busy) { presetList.append(el("li.muted", el("span.spinner"), " Loading…")); return; }
+      if (!list) { presetList.append(el("li.muted", "Presets are not available.")); return; }
+      if (!list.length) { presetList.append(el("li.muted", "No presets yet.")); return; }
+      for (const p of list) {
+        const b = el("button.dev-item", {type: "button", dataset: {preset: String(p.id)}}, icon("sparkle"), el("span.dev-item-label", p.name));
+        setTip(b, `Apply ${p.name} (${p.groups.join(", ")}). Right-click for more.`);
+        b.addEventListener("click", () => h.onPreset(p));
+        b.addEventListener("contextmenu", (e) => { e.preventDefault(); h.onPresetMenu(p, e); });
+        const more = iconButton("more", `More for ${p.name}`, (e) => h.onPresetMenu(p, e.currentTarget), {cls: "small dev-item-more"});
+        presetList.append(el("li", b, more));
+      }
+    },
+    // entries: history entries (oldest first), index: the current one; saved: server items.
+    setHistory(entries, index, saved = []) {
+      historyList.replaceChildren();
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i];
+        const b = el("button.dev-item", {type: "button", dataset: {step: String(i)}, class: i > index ? "undone" : null, "aria-current": i === index ? "step" : null}, el("span.dev-item-label", e.label));
+        b.addEventListener("click", () => h.onHistory(i));
+        historyList.append(el("li", b));
+      }
+      savedHead.hidden = !saved.length;
+      savedList.replaceChildren();
+      for (const s of saved) {
+        const when = String(s.at || "").replace("T", " ").replace(/:\d\dZ$/, "");
+        const b = el("button.dev-item", {type: "button", dataset: {rev: String(s.rev)}}, el("span.dev-item-label", s.label), el("span.dev-item-meta", when));
+        setTip(b, `Go back to this saved state (revision ${s.rev})`);
+        b.addEventListener("click", () => h.onSavedHistory(s));
+        savedList.append(el("li", b));
+      }
+      undoBtn.disabled = index <= 0;
+      redoBtn.disabled = index >= entries.length - 1;
+    },
+    setClipboard(text) { setText(clip, text || "Clipboard empty"); },
+    setSync(n) { syncBtn.disabled = n < 1; setTip(syncBtn, n ? `Sync settings to the ${n} other selected photo${n === 1 ? "" : "s"}` : "Select several photos in the Library to sync", "Mod+Shift+S"); },
+    setDisabled(on) { for (const b of node.querySelectorAll("button")) b.disabled = !!on; },
+  };
+}

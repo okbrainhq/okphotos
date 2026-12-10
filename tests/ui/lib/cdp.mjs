@@ -93,6 +93,7 @@ export async function launch(executable, {width = 1440, height = 900} = {}) {
 
     const page = {
       problems, network,
+      send: s, // raw CDP command on this page's session (Input.dispatchMouseEvent, …)
       async goto(url) {
         const loaded = new Promise((resolve) => {
           const fn = (msg) => { if (msg.sessionId === sessionId && msg.method === "Page.loadEventFired") { listeners.delete(fn); resolve(); } };
