@@ -92,7 +92,13 @@ build: core daemon tools
 daemon: $(BUILD)/okphotosd
 tools: $(BUILD)/goldendiff
 
-$(BUILD)/okphotosd: $(GO_SRC) $(CORE_LIB)
+# Rewritten only when VERSION changes, so a new commit relinks the daemon with its version.
+$(BUILD)/version.stamp: FORCE
+	@mkdir -p "$(@D)"
+	@if [ "$$(cat "$@" 2>/dev/null)" != "$(VERSION)" ]; then echo "$(VERSION)" > "$@"; fi
+FORCE:
+
+$(BUILD)/okphotosd: $(GO_SRC) $(CORE_LIB) $(BUILD)/version.stamp
 	$(GO_CHECK)
 	@mkdir -p "$(BUILD)"
 	$(GO_ENV) "$(GO)" build $(GO_BUILD_FLAGS) -ldflags "$(GO_LDFLAGS)" -o "$(abspath $(BUILD))/okphotosd" ./cmd/okphotosd
