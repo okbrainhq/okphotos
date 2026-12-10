@@ -1,0 +1,221 @@
+# OKPhotos develop parameters, version 1 (contract)
+
+Status: **contract**, frozen by WP-00 from `PLAN.md` section 7.4. Change it only in a commit whose
+subject starts with `contract:`, together with `core/src/pipeline/params.c` and its tests
+(`core/tests/test_params.c`), which implement every rule on this page.
+
+Readers: WP-A5 and A7 (what each parameter must do), WP-C3 (edit storage, render requests,
+paste/sync, presets), WP-D3 (the Develop panels), WP-B4 and B7 (sidecars).
+
+One JSON object describes how a photo is developed. The same object is stored in the catalog
+(`assets.edit_json`), written to sidecars (`edit`), sent to `POST /api/develop/render` and
+`PUT /api/assets/{id}/edit`, saved in presets, and passed to the C core
+(`okp_params_parse` → `okp_params`).
+
+## 1. The document
+
+Every key with its **generic default**:
+
+```json
+{
+  "v": 1,
+  "profile": "auto",
+  "look": "standard",
+  "wb": {"mode": "as_shot", "temp": 5500, "tint": 0},
+  "exposure": 0,
+  "contrast": 0, "highlights": 0, "shadows": 0, "whites": 0, "blacks": 0,
+  "curve": {"rgb": [[0,0],[1,1]], "r": null, "g": null, "b": null},
+  "vibrance": 0, "saturation": 0,
+  "hsl": {"h": [0,0,0,0,0,0,0,0], "s": [0,0,0,0,0,0,0,0], "l": [0,0,0,0,0,0,0,0]},
+  "crop": {"x": 0, "y": 0, "w": 1, "h": 1, "angle": 0},
+  "rotate": 0, "flip_h": false,
+  "lens": {"distortion": true, "vignette": true, "ca": true},
+  "sharpen": {"amount": 40, "radius": 1}
+}
+```
+
+This is exactly what `okp_params_default(NULL, …)` and `okphotoctl params default` print.
+
+## 2. Fields
+
+Numbers may be integers or decimals unless the table says "integer". Ranges are inclusive.
+
+| Key | Type and range | Default | Meaning |
+|---|---|---|---|
+| `v` | integer, must be `1` | 1 | Format version. May be omitted on input; always written. Any other value is rejected. |
+| `profile` | string, 1–31 characters of `a-z 0-9 _ - .` | `"auto"` | Camera profile id. `auto` selects the profile that matches the file's model (PLAN 7.2). A named id forces that profile. |
+| `look` | `"standard"`, `"neutral"`, `"linear"` | `"standard"` | Base rendering: the profile's tone curve, a flatter curve, or none (scene-linear straight into the output transform). |
+| `wb.mode` | `"as_shot"`, `"auto"`, `"custom"`, `"daylight"`, `"cloudy"`, `"shade"`, `"tungsten"`, `"fluorescent"`, `"flash"` | `"as_shot"` | White balance source. Section 3. |
+| `wb.temp` | 2000 to 50000 | 5500 | Colour temperature in Kelvin, used only with `mode: "custom"`. A higher value renders the picture warmer (it compensates for bluer light), as in Lightroom. |
+| `wb.tint` | −150 to 150 | 0 | Green (−) to magenta (+), used only with `mode: "custom"`. |
+| `exposure` | −5 to 5 | 0 | Exposure compensation in EV: a linear gain of 2^exposure on scene-referred data (stage 8). |
+| `contrast` | −100 to 100 | 0 | Global contrast around middle grey (stage 10). |
+| `highlights` | −100 to 100 | 0 | Negative values recover bright areas, positive values lift them (stage 9). |
+| `shadows` | −100 to 100 | 0 | Positive values open dark areas, negative values deepen them (stage 9). |
+| `whites` | −100 to 100 | 0 | Moves the white point (stage 9). |
+| `blacks` | −100 to 100 | 0 | Moves the black point (stage 9). |
+| `curve.rgb` | curve (below) | identity | Tone curve on all channels, after the base curve and contrast (stage 10). |
+| `curve.r`, `curve.g`, `curve.b` | curve or `null` | `null` | Per-channel curves, applied after `curve.rgb`. |
+| `vibrance` | −100 to 100 | 0 | Saturation change weighted towards less saturated colours (stage 11). |
+| `saturation` | −100 to 100 | 0 | Uniform saturation change; −100 is monochrome (stage 11). |
+| `hsl.h`, `hsl.s`, `hsl.l` | arrays of exactly 8 numbers, each −100 to 100 | all 0 | Hue shift, saturation and lightness per colour band (stage 11). Band order in section 4. |
+| `crop.x`, `crop.y` | 0 to 1 | 0 | Top-left corner of the crop rectangle, as a fraction of the **upright** image (section 6). |
+| `crop.w`, `crop.h` | 0.01 to 1 | 1 | Size of the crop rectangle. `x + w ≤ 1` and `y + h ≤ 1`. |
+| `crop.angle` | −45 to 45 | 0 | Straighten angle in degrees. Positive turns the picture clockwise inside the crop. |
+| `rotate` | 0, 90, 180 or 270 | 0 | Clockwise quarter turns of the cropped picture, **relative to the camera's orientation**: 0 means "as the camera recorded it". |
+| `flip_h` | boolean | false | Mirror left-right, applied after `rotate`. |
+| `lens.distortion` | boolean | true | Apply the file's distortion correction. |
+| `lens.vignette` | boolean | true | Apply the file's vignetting correction. |
+| `lens.ca` | boolean | true | Apply the file's chromatic-aberration correction. |
+| `sharpen.amount` | 0 to 150 | 40 | Sharpening strength; 0 turns it off. |
+| `sharpen.radius` | 0.5 to 3 | 1 | Sharpening radius in output pixels. |
+
+**Curves.** A curve is an array of 2 to 16 control points `[x, y]`, both in 0..1, with `x`
+strictly increasing. It maps display-referred input to output (0 = black, 1 = white) through a
+monotone interpolation of the points; outside the first and last point it continues flat. `null`
+means identity. `curve.rgb` also accepts `null`; the identity is written `[[0,0],[1,1]]` for
+`rgb` and `null` for the channels.
+
+**Lens switches.** A switch that is `true` for a file with no data for that correction is a no-op
+(PLAN 7.1: the sampled A7C II files carry no lens data). The switches stay `true` by default for
+every file; which corrections a file actually has is reported by `okp_image_info.flags`
+(`OKP_IMG_LENS_*`), the metadata JSON (`lens_data`) and `capabilities.lens` in the API.
+
+**Sharpening** is output sharpening (pipeline stage 14). It is applied on export, and on Develop
+views rendered from the full-resolution base (scale 1). Preview scales 2, 4 and 8 ignore it.
+`OKP_EXPORT_NO_SHARPEN` turns it off for one export.
+
+**Until WP-A5 lands** the renderer is a stub that honours `exposure`, `crop`, `rotate` and
+`flip_h` only. Every other key is validated, stored and ignored.
+
+## 3. White balance
+
+| `wb.mode` | White balance used |
+|---|---|
+| `as_shot` | The camera's recorded white balance (DNG `AsShotNeutral`, Sony maker data). |
+| `auto` | Estimated from the image by the core. |
+| `custom` | `wb.temp` and `wb.tint`. |
+| `daylight` | 5500 K, tint +10 |
+| `cloudy` | 6500 K, tint +10 |
+| `shade` | 7500 K, tint +10 |
+| `tungsten` | 2850 K, tint 0 |
+| `fluorescent` | 3800 K, tint +21 |
+| `flash` | 5500 K, tint 0 |
+
+- `wb.temp` and `wb.tint` are part of an edit **only in `custom` mode**. In every other mode they
+  are validated and then dropped: the parser resets them to 5500 and 0, so the canonical form of
+  `{"wb": {"mode": "daylight", "temp": 7000}}` is `{"v":1,"wb":{"mode":"daylight","temp":5500,"tint":0}}`
+  and `{"wb": {"temp": 7000}}` (mode `as_shot`) is `{"v":1}`.
+- The as-shot temperature and tint of a file are **not** in the params. They are reported with the
+  image (`wb_as_shot` in the metadata JSON and in `capabilities` of `POST /api/develop/open`). When
+  the user first moves a WB slider, the UI switches to `mode: "custom"` starting from those values.
+- The temperature and tint scales follow the profile's dual-illuminant maths (WP-A3): `temp` and
+  `tint` describe the light the picture was taken in, and a neutral patch shot under that light
+  renders neutral.
+- White balance is applied at its as-shot value before demosaicing; the user's choice is a
+  relative gain at stage 7 (PLAN 7.3), so changing it never re-runs stages 1–6.
+
+## 4. HSL bands
+
+Index 0 to 7: **red, orange, yellow, green, aqua, blue, purple, magenta**. The centre of each band
+is the Oklch hue of the sRGB colour below; a band's weight falls off smoothly to zero at the
+centres of its two neighbours, and the weights of all bands sum to 1 at every hue. WP-A5 records
+the resulting hue angles in `docs/PIPELINE.md`.
+
+| Index | Band | Centre (sRGB) |
+|---|---|---|
+| 0 | red | `#FF0000` |
+| 1 | orange | `#FF8000` |
+| 2 | yellow | `#FFFF00` |
+| 3 | green | `#00FF00` |
+| 4 | aqua | `#00FFFF` |
+| 5 | blue | `#0000FF` |
+| 6 | purple | `#8000FF` |
+| 7 | magenta | `#FF00FF` |
+
+`h` ±100 shifts the hue of a band by up to ±30° towards its neighbours; `s` and `l` scale chroma
+and lightness. Zero is always the identity.
+
+## 5. Validation and canonical form
+
+**Parsing is strict** (`okp_params_parse`). A document is rejected with status `params` (HTTP
+`400 bad_params`) and the dotted path of the offending key in `field` when:
+
+- it is not valid JSON, not an object, has trailing data or a duplicate key (`field` is `""`);
+- it has a key that is not on this page, at any level (`field`: `"nope"`, `"wb.kelvin"`);
+- a value has the wrong JSON type (numbers are never accepted as strings, booleans never as 0/1);
+- a number is outside its range (`"exposure"`, `"hsl.s[3]"`), an array has the wrong length, a
+  curve breaks the rules above, `crop` leaves the image (`"crop.w"` when `x + w > 1`, `"crop.h"`
+  when `y + h > 1`), `rotate` is not a quarter turn, or `v` is not 1.
+
+Nothing is clamped and nothing is ignored: a client that sends an out-of-range value has a bug.
+The first problem found is reported. A missing key takes its generic default; a nested object may
+be partial (`{"lens": {"ca": false}}`).
+
+**Normalisation.** Parsing maps equivalent documents to one value:
+
+- an identity curve `[[0,0],[1,1]]` becomes "no curve" (the same as `null`);
+- `wb.temp` and `wb.tint` are reset to 5500 and 0 unless `wb.mode` is `custom` (section 3);
+- numbers are held as 32-bit floats.
+
+**Canonical form** (`okp_params_json`, `imaging.CanonicalParams`, `okphotoctl params check`):
+
+- keys in the order of section 1, no whitespace;
+- `v` is always written;
+- a top-level scalar equal to its generic default is omitted;
+- a nested object (`wb`, `curve`, `hsl`, `crop`, `lens`, `sharpen`) is omitted when every member
+  equals its generic default, and otherwise written **whole**, with all its members;
+- numbers use the shortest decimal form that reads back as the same 32-bit float (`0.5`, `5500`,
+  `-3.25`).
+
+So the canonical form of an edit that changes nothing is `{"v":1}`, and
+`parse(canonical(p)) == p`. The **full form** (`OKP_PARAMS_JSON_FULL`) writes every key and is
+what `defaults` in the API carries. The server stores and returns the canonical form; two edits
+are equal exactly when their canonical forms are equal bytes, which is how the server decides
+whether a `PUT` changed anything.
+
+## 6. Geometry: what `crop`, `rotate` and `flip_h` refer to
+
+The order is fixed (PLAN 7.3 stage 12; the mapping is implemented once, in
+`core/src/geometry/developed.c`, and specified in `docs/PIPELINE.md`, "Geometry"):
+
+1. **Upright image**: the base image with the file's EXIF orientation applied. A portrait shot is
+   already portrait here. `rotate: 0` therefore never needs to know the orientation tag.
+2. **Crop**: `crop.x/y/w/h` select a rectangle of the upright image; `crop.angle` turns the
+   picture inside that rectangle about its centre. The rectangle is the crop frame the user sees;
+   `x, y, w, h` describe it before the turn. Keeping the turned frame inside the image is the
+   UI's job: the core renders anything outside the image black and never fails for it.
+3. **Rotate**: quarter turns of the cropped result, clockwise.
+4. **Flip**: mirror the rotated result left-right.
+
+The result is the **developed image**. Its size at base scale `s` is
+`round(crop.w × W) × round(crop.h × H)` (each at least 1), with `W × H` the upright size at that
+scale, and with width and height exchanged when `rotate` is 90 or 270 (`okp_render_size`). View
+rectangles in render requests are fractions of the developed image.
+
+## 7. Image defaults and stored edits
+
+- **Generic defaults** are the values of section 1. They are what an omitted key means, always.
+- **Image defaults** are what a photo with no edit is rendered with: `okp_params_default(img)`,
+  `defaults` in `POST /api/develop/open`. They equal the generic defaults except for one thing: a
+  **crop recorded by the camera** (Leica Q2 crop modes, Sony in-camera aspect crop) becomes the
+  initial `crop` (WP-A7). Until that lands, image defaults and generic defaults are the same.
+- **A photo has a stored edit or it has none.** No edit: `edit_json` is NULL in the catalog,
+  `edit` is `null` in the sidecar, `params` is `null` in the API, and the photo renders with its
+  image defaults. Reset removes the stored edit.
+- **A stored edit is absolute.** It is the complete canonical document relative to the *generic*
+  defaults; it does not refer to the image defaults. The UI starts editing from the image
+  defaults and sends complete documents, so for a Q2 crop-mode shot the first stored edit carries
+  the camera's crop explicitly. A later change to how image defaults are computed can therefore
+  never change the meaning of an existing edit or sidecar.
+- `{"v":1}` is a valid stored edit ("generic defaults, on purpose"). It differs from "no edit"
+  only for a photo with a camera-recorded crop, where it means "uncropped".
+
+## 8. Compatibility
+
+- `v` is 1. A reader refuses any other value; there is no silent upgrade. A future version 2
+  ships with a converter for stored version-1 edits.
+- Adding a key, widening a range or adding an enum value is a contract change to this file,
+  `okphoto.h` (`okp_params`, `OKP_ABI_VERSION`) and `params.c` in one `contract:` commit.
+- Paste, sync and presets work on groups of keys (API.md 6.5). Each top-level key belongs to
+  exactly one group.

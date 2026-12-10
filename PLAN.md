@@ -8,7 +8,13 @@ operation on them is kept WebDAV friendly (2.2).
 This document is the brief for the agents that will build it. Sections 3 to 9 are the design and the
 contracts; section 11 is the list of work packages; section 12 is the order to run them in.
 
-Status: plan only. Nothing is built yet. The repository holds this file and `LICENSE.md` (MIT).
+Status: wave 0. **WP-00 is done** (2026-12-10): repository skeleton and `Makefile`; the C API
+(`core/include/okphoto.h`) with every function stubbed and the synthetic chart; the daemon with
+its guards and the themed shell; the golden-diff tool; and the contract documents `docs/PARAMS.md`,
+`docs/API.md`, `docs/STORAGE.md`, `docs/PIPELINE.md` and `docs/SAMPLES.md`. Where a contract file
+and this plan differ, the contract file wins; each one ends with the decisions it made beyond this
+plan. `make build test` and `make run` are verified on Linux only; the macOS build is written but
+untested. WP-S0's corpus tools are in `tools/corpus/`. Nothing else is built yet.
 
 Revision 3 (2026-12-10): storage roots are **directory paths**; the WebDAV client, its fake server
 and everything about URLs, ETags and ACLs are gone (2.2, 6.4). Lightroom import removed; import is

@@ -1,0 +1,542 @@
+/*
+ * okphoto.h - public C API of libokphoto (OKPhotos imaging core).
+ *
+ * CONTRACT FILE (PLAN.md 7.5). This header is the cgo boundary between the Go daemon
+ * (internal/imaging) and the C core, and the only header okphotoctl needs. Change it only in a
+ * commit whose subject starts with "contract:", and bump OKP_ABI_VERSION when a struct layout,
+ * enum value or function signature changes.
+ *
+ * Companion documents: docs/PARAMS.md (develop parameters), docs/PIPELINE.md (stages, colour
+ * spaces, geometry, metadata JSON, okphotoctl).
+ *
+ * General rules
+ * -------------
+ *  - C11. The library depends on libc, libm and pthreads only.
+ *  - Every fallible function returns an okp_status value as int (OKP_OK == 0) and takes a
+ *    trailing `okp_err *err`. `err` may be NULL. When it is not NULL it is always written:
+ *    cleared on success, filled with the status and a message on failure.
+ *    (PLAN.md 7.5 sketched some functions without the err parameter; it is on all of them so that
+ *    no thread-local "last error" exists. A goroutine can move between OS threads between two cgo
+ *    calls, so thread-local error state would be unusable from Go.)
+ *  - Out parameters are written only on success, except okp_buf (see okp_buf).
+ *  - Ownership: C allocates and frees everything it returns. A caller-provided pointer is never
+ *    kept after the call returns, with one documented exception: okp_open_mem.
+ *  - Lifetime: free in reverse order of creation. Every okp_base must be freed before the
+ *    okp_image it was built from is closed; every okp_image must be closed before its okp_ctx is
+ *    freed. okp_cancel objects are independent of all of them.
+ *  - Threads: okp_ctx, okp_image and okp_base may be used from several threads at once for
+ *    reading (meta, preview, params, base info, base build of different scales). At most ONE
+ *    okp_render / okp_histogram call may run on a given okp_base at a time; the caller serialises
+ *    them (the Go bridge holds a mutex per base). Different bases render in parallel freely.
+ *  - Long calls take a `const okp_cancel *` (may be NULL). When cancellation is requested they
+ *    return OKP_E_CANCELLED promptly (target: within 10 ms) and leave outputs unspecified.
+ *  - Strings are NUL-terminated UTF-8. JSON written to an okp_buf is NUL-terminated as well (the
+ *    terminator is not counted in `len`).
+ *  - No function prints, exits, installs signal handlers or touches global state.
+ */
+#ifndef OKPHOTO_H
+#define OKPHOTO_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ------------------------------------------------------------------------------------------ */
+/* Version and capabilities                                                                   */
+/* ------------------------------------------------------------------------------------------ */
+
+#define OKP_VERSION_STRING "0.1.0-dev"
+#define OKP_ABI_VERSION    1
+
+/* Returns OKP_VERSION_STRING of the linked library. */
+const char *okp_version(void);
+/* Returns OKP_ABI_VERSION of the linked library. Callers compare it with the header's value. */
+int okp_abi_version(void);
+
+/*
+ * Capability bits: which parts of the core are real rather than WP-00 stubs. A work package sets
+ * its bit when it replaces the stub (each stub file defines one okp__cap_* function; see
+ * core/src/okp_internal.h). The daemon reports them in GET /api/status.
+ */
+#define OKP_CAP_SYNTHETIC 0x0001u /* okp_open_synthetic and the test chart (always set)        */
+#define OKP_CAP_PARAMS    0x0002u /* okp_params_* (always set; real since WP-00)               */
+#define OKP_CAP_CONTAINER 0x0004u /* okp_open_path/mem, okp_meta_json, embedded preview (A1)   */
+#define OKP_CAP_DECODE    0x0008u /* RAW decoders (A2)                                         */
+#define OKP_CAP_PROFILES  0x0010u /* camera profiles and white balance maths (A3)              */
+#define OKP_CAP_BASE      0x0020u /* real base builder: linearize, demosaic, colour (A4)       */
+#define OKP_CAP_RENDER    0x0040u /* real okp_render / okp_histogram, stages 7-13 (A5)         */
+#define OKP_CAP_SIMD      0x0080u /* thread pool and SIMD kernels (A6)                         */
+#define OKP_CAP_GEOMETRY  0x0100u /* lens corrections and high quality resampling (A7)         */
+#define OKP_CAP_JPEG      0x0200u /* okp_jpeg_encode (A8a)                                     */
+#define OKP_CAP_EXPORT    0x0400u /* okp_export, ICC, EXIF, TIFF (A8b)                         */
+uint32_t okp_capabilities(void);
+/* Lower-case name of a single capability bit ("synthetic", "params", ...), or NULL. */
+const char *okp_capability_name(uint32_t bit);
+
+/* ------------------------------------------------------------------------------------------ */
+/* Status codes and errors                                                                    */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef enum okp_status {
+    OKP_OK                = 0,
+    OKP_E_INVALID         = 1,  /* invalid argument: NULL, out of range, unknown enum value      */
+    OKP_E_NOMEM           = 2,  /* allocation failed                                             */
+    OKP_E_IO              = 3,  /* open/read/mmap failed, or an okp_write_fn returned nonzero    */
+    OKP_E_FORMAT          = 4,  /* not a recognised file, or structurally malformed              */
+    OKP_E_UNSUPPORTED     = 5,  /* recognised, but this camera/compression/variant has no decoder */
+    OKP_E_TRUNCATED       = 6,  /* header parses, but data runs past the end of the file         */
+    OKP_E_LIMIT           = 7,  /* exceeds a limit of the context (file size, pixels, memory)    */
+    OKP_E_PARAMS          = 8,  /* develop params JSON rejected; okp_err.field names the key     */
+    OKP_E_NOT_FOUND       = 9,  /* the requested item does not exist (embedded preview, profile) */
+    OKP_E_CANCELLED       = 10, /* the okp_cancel flag was raised                                */
+    OKP_E_NOT_IMPLEMENTED = 11, /* a WP-00 stub: the owning work package has not landed          */
+    OKP_E_INTERNAL        = 12  /* a bug in the library                                          */
+} okp_status;
+
+/*
+ * Stable lower-case name of a status: "ok", "invalid", "nomem", "io", "format", "unsupported",
+ * "truncated", "limit", "params", "not_found", "cancelled", "not_implemented", "internal".
+ * Unknown values give "unknown". okphotoctl prints these names; the daemon maps them to API
+ * error codes.
+ */
+const char *okp_status_name(int status);
+
+#define OKP_ERR_FIELD_MAX 64
+#define OKP_ERR_MSG_MAX   256
+
+typedef struct okp_err {
+    int  status;                   /* the okp_status the function returned                      */
+    char field[OKP_ERR_FIELD_MAX]; /* OKP_E_PARAMS: dotted JSON path of the offending key, e.g.
+                                      "wb.temp" or "hsl.s[3]"; empty string otherwise            */
+    char msg[OKP_ERR_MSG_MAX];     /* human readable, English, no trailing newline              */
+} okp_err;
+
+/* ------------------------------------------------------------------------------------------ */
+/* Byte buffers returned by the library                                                       */
+/* ------------------------------------------------------------------------------------------ */
+
+/*
+ * A growable byte buffer owned by the library. Initialise with OKP_BUF_INIT (or zero it), pass it
+ * to a function that fills it, read data[0..len), then call okp_buf_free. A function that takes
+ * an okp_buf first resets its length to 0, so one buffer can be reused across calls; on failure
+ * the contents are unspecified but the buffer is still valid and must still be freed.
+ */
+typedef struct okp_buf {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+} okp_buf;
+
+#define OKP_BUF_INIT {NULL, 0, 0}
+
+/* Releases the storage and resets the buffer to empty. Safe on a zeroed buffer and on NULL. */
+void okp_buf_free(okp_buf *buf);
+
+/* ------------------------------------------------------------------------------------------ */
+/* Cancellation                                                                               */
+/* ------------------------------------------------------------------------------------------ */
+
+/*
+ * A cancel flag shared between the thread that runs a long call and the thread that wants to
+ * stop it. Allocate with okp_cancel_new (C memory, so Go can share it with a running call), raise
+ * with okp_cancel_request from any thread, free after every call that was given the pointer has
+ * returned. The field is accessed with atomic operations by the functions below; do not read or
+ * write it directly.
+ */
+typedef struct okp_cancel {
+    int32_t flag;
+} okp_cancel;
+
+okp_cancel *okp_cancel_new(void);              /* NULL on allocation failure                    */
+void        okp_cancel_free(okp_cancel *c);    /* NULL is allowed                               */
+void        okp_cancel_request(okp_cancel *c); /* thread safe; idempotent                       */
+void        okp_cancel_reset(okp_cancel *c);   /* lower the flag for reuse                      */
+int         okp_cancel_requested(const okp_cancel *c); /* 1 if raised; NULL gives 0             */
+
+/* ------------------------------------------------------------------------------------------ */
+/* Context                                                                                    */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef struct okp_ctx   okp_ctx;   /* thread pool, profile table, limits            */
+typedef struct okp_image okp_image; /* one opened file: metadata, lazily decoded CFA */
+typedef struct okp_base  okp_base;  /* slider-independent linear image at one scale  */
+
+#define OKP_CTX_NO_SIMD 0x0001u /* force the scalar reference kernels (tests, A6)              */
+
+/* Zero in any field selects the default. A NULL opts pointer selects all defaults. */
+typedef struct okp_ctx_opts {
+    uint32_t threads;          /* worker threads; 0 = online CPUs, capped at 64                 */
+    uint32_t flags;            /* OKP_CTX_*                                                     */
+    uint64_t max_file_bytes;   /* inputs larger than this give OKP_E_LIMIT; 0 = 1 GiB           */
+    uint64_t max_pixels;       /* raw pixel count limit; 0 = 200,000,000                        */
+    uint64_t tile_cache_bytes; /* full-resolution tile cache per base; 0 = 512 MiB              */
+} okp_ctx_opts;
+
+/* Returns NULL only when memory is exhausted or opts holds an invalid value. */
+okp_ctx *okp_ctx_new(const okp_ctx_opts *opts);
+/* Frees the context. Every image opened from it must already be closed. NULL is allowed. */
+void     okp_ctx_free(okp_ctx *ctx);
+
+/* ------------------------------------------------------------------------------------------ */
+/* Opening files                                                                              */
+/* ------------------------------------------------------------------------------------------ */
+
+/*
+ * Opens a file by path. The file is mapped read-only (mmap) and must not change while it is open;
+ * it is always an SSD copy (inbox or cache), never a file on a storage root (PLAN.md 2.2).
+ * Opening parses the container and metadata only; pixel data is decoded lazily by okp_base_build.
+ *
+ * A truncated file (pixel data runs past the end) still opens with OKP_OK: its metadata and
+ * embedded preview are usable, OKP_IMG_TRUNCATED is set and OKP_IMG_DEVELOPABLE is clear.
+ * Errors: OKP_E_IO, OKP_E_FORMAT (not a TIFF-based RAW/TIFF, or broken structure),
+ * OKP_E_LIMIT, OKP_E_NOMEM. Until WP-A1 lands: OKP_E_NOT_IMPLEMENTED.
+ */
+int okp_open_path(okp_ctx *ctx, const char *path, okp_image **out, okp_err *err);
+
+/*
+ * Same, over caller-owned memory. This is the one call where C keeps a caller pointer: `p` must
+ * stay valid and unchanged until okp_close. Go code must therefore pass C-allocated memory, never
+ * a Go slice. Used by tests and fuzz targets.
+ */
+int okp_open_mem(okp_ctx *ctx, const uint8_t *p, size_t n, okp_image **out, okp_err *err);
+
+/*
+ * Opens the built-in synthetic test chart as if it were a decoded photo of `width` x `height`
+ * pixels (16..16384 each). The chart is a pure function of normalised position, so every scale
+ * and size shows the same picture (docs/PIPELINE.md, "Synthetic chart"). It has no embedded
+ * preview and no lens data. This call is permanent API: tests, benches and the UI use it.
+ */
+int okp_open_synthetic(okp_ctx *ctx, uint32_t width, uint32_t height, okp_image **out,
+                       okp_err *err);
+
+/* Closes an image. Every base built from it must already be freed. NULL is allowed. */
+void okp_close(okp_image *img);
+
+#define OKP_IMG_DEVELOPABLE     0x0001u /* okp_base_build can produce pixels                    */
+#define OKP_IMG_TRUNCATED       0x0002u /* pixel data runs past the end of the file             */
+#define OKP_IMG_HAS_PREVIEW     0x0004u /* okp_embedded_preview will succeed                    */
+#define OKP_IMG_SYNTHETIC       0x0008u /* opened with okp_open_synthetic                       */
+#define OKP_IMG_LENS_DISTORTION 0x0010u /* the file carries distortion correction data          */
+#define OKP_IMG_LENS_VIGNETTE   0x0020u /* the file carries vignetting correction data          */
+#define OKP_IMG_LENS_CA         0x0040u /* the file carries chromatic aberration data           */
+
+typedef struct okp_image_info {
+    uint32_t width;       /* full-resolution base size (scale 1): the active area after demosaic, */
+    uint32_t height;      /*   in sensor orientation, before orientation, crop and rotation       */
+    uint32_t orientation; /* EXIF orientation 1..8 as recorded (1 = upright)                     */
+    uint32_t flags;       /* OKP_IMG_*                                                           */
+} okp_image_info;
+
+/* Cheap numeric summary of an open image. Errors: OKP_E_INVALID. */
+int okp_image_get_info(const okp_image *img, okp_image_info *out, okp_err *err);
+
+/*
+ * Writes the metadata of the image as one JSON object: EXIF summary, geometry, profile id,
+ * preview description, damage and capability flags. The shape is specified in docs/PIPELINE.md
+ * ("Metadata JSON").
+ */
+int okp_meta_json(okp_image *img, okp_buf *out, okp_err *err);
+
+/*
+ * Returns the largest camera-embedded JPEG preview, zero copy: `*jpeg` points into the mapped
+ * file and stays valid until okp_close. Errors: OKP_E_NOT_FOUND when the file has none,
+ * OKP_E_TRUNCATED when the preview itself is cut off.
+ */
+int okp_embedded_preview(okp_image *img, const uint8_t **jpeg, size_t *len, okp_err *err);
+
+/* ------------------------------------------------------------------------------------------ */
+/* Develop parameters (docs/PARAMS.md)                                                        */
+/* ------------------------------------------------------------------------------------------ */
+
+#define OKP_PARAMS_VERSION   1
+#define OKP_HSL_BANDS        8  /* red, orange, yellow, green, aqua, blue, purple, magenta       */
+#define OKP_CURVE_MAX_POINTS 16
+#define OKP_PROFILE_ID_MAX   32 /* including the terminating NUL                                 */
+
+typedef enum okp_look {
+    OKP_LOOK_STANDARD = 0, /* profile base curve                              */
+    OKP_LOOK_NEUTRAL  = 1, /* flatter base curve                              */
+    OKP_LOOK_LINEAR   = 2  /* no base curve: scene-linear to the output transform */
+} okp_look;
+
+typedef enum okp_wb_mode {
+    OKP_WB_AS_SHOT     = 0, /* the camera's recorded white balance             */
+    OKP_WB_AUTO        = 1, /* estimated from the image                        */
+    OKP_WB_CUSTOM      = 2, /* wb_temp and wb_tint                             */
+    OKP_WB_DAYLIGHT    = 3, /* presets: fixed temp/tint pairs, docs/PARAMS.md  */
+    OKP_WB_CLOUDY      = 4,
+    OKP_WB_SHADE       = 5,
+    OKP_WB_TUNGSTEN    = 6,
+    OKP_WB_FLUORESCENT = 7,
+    OKP_WB_FLASH       = 8
+} okp_wb_mode;
+
+/* A tone curve as control points, x strictly increasing. n == 0 means identity. */
+typedef struct okp_curve {
+    uint32_t n;                           /* 0, or 2..OKP_CURVE_MAX_POINTS */
+    float    pt[OKP_CURVE_MAX_POINTS][2]; /* [i][0] = x, [i][1] = y, both in 0..1 */
+} okp_curve;
+
+/*
+ * Parsed develop parameters, version 1. Plain data: copy it freely, no pointers inside. Produce
+ * it with okp_params_init or okp_params_parse; ranges and semantics are in docs/PARAMS.md.
+ */
+typedef struct okp_params {
+    uint32_t version;                     /* OKP_PARAMS_VERSION                                  */
+    char     profile[OKP_PROFILE_ID_MAX]; /* "auto" or a profile id                              */
+    uint32_t look;                        /* okp_look                                            */
+    uint32_t wb_mode;                     /* okp_wb_mode                                         */
+    float    wb_temp;                     /* Kelvin; meaningful only with OKP_WB_CUSTOM, the     */
+    float    wb_tint;                     /*   parser resets both to 5500 / 0 in every other mode */
+    float    exposure;                    /* EV                                                  */
+    float    contrast, highlights, shadows, whites, blacks; /* -100..100                         */
+    okp_curve curve_rgb, curve_r, curve_g, curve_b;
+    float    vibrance, saturation;        /* -100..100                                           */
+    float    hsl_h[OKP_HSL_BANDS];        /* -100..100 per band                                  */
+    float    hsl_s[OKP_HSL_BANDS];
+    float    hsl_l[OKP_HSL_BANDS];
+    float    crop_x, crop_y, crop_w, crop_h; /* normalised rectangle in the upright image        */
+    float    crop_angle;                  /* degrees, -45..45                                    */
+    int32_t  rotate;                      /* 0, 90, 180 or 270, clockwise                        */
+    uint8_t  flip_h;                      /* 0 or 1                                              */
+    uint8_t  lens_distortion, lens_vignette, lens_ca; /* 0 or 1                                  */
+    float    sharpen_amount;              /* 0..150                                              */
+    float    sharpen_radius;              /* 0.5..3.0 pixels                                     */
+} okp_params;
+
+/* Fills *p with the generic defaults of docs/PARAMS.md. */
+void okp_params_init(okp_params *p);
+
+/*
+ * Writes the default parameters for an image as a full JSON object (every key present). `img`
+ * may be NULL for the generic defaults. With an image the result can differ from the generic
+ * defaults in one place: an initial crop recorded by the camera (Leica Q2 crop modes, Sony
+ * in-camera aspect crop). Lens switches stay on; a switch whose data the file does not carry is
+ * a no-op (see OKP_IMG_LENS_*).
+ */
+int okp_params_default(okp_image *img, okp_buf *json_out, okp_err *err);
+
+/*
+ * Parses and validates a params JSON document of `n` bytes (need not be NUL-terminated). Missing
+ * keys take the generic defaults. Unknown keys, wrong types and out-of-range values are rejected
+ * with OKP_E_PARAMS and err->field set. The result is normalised (docs/PARAMS.md section 5): an
+ * identity curve becomes "no curve", wb temp/tint are dropped unless the mode is custom.
+ * On failure *out is not touched. Never reads past json[n-1]; fuzzed.
+ */
+int okp_params_parse(const char *json, size_t n, okp_params *out, okp_err *err);
+
+#define OKP_PARAMS_JSON_FULL 0x0001u /* write every key instead of omitting generic defaults    */
+
+/*
+ * Serialises parameters to canonical JSON: fixed key order, no whitespace, and (without
+ * OKP_PARAMS_JSON_FULL) keys whose value equals the generic default are omitted; "v" is always
+ * written. parse(json(p)) == p for every p that came from okp_params_init or okp_params_parse.
+ * The catalog and sidecars store this form.
+ */
+int okp_params_json(const okp_params *p, uint32_t flags, okp_buf *out, okp_err *err);
+
+/* ------------------------------------------------------------------------------------------ */
+/* Base image                                                                                 */
+/* ------------------------------------------------------------------------------------------ */
+
+/* Lens corrections applied while building a base (pipeline stage 5). */
+#define OKP_LENS_DISTORTION 0x0001u
+#define OKP_LENS_VIGNETTE   0x0002u
+#define OKP_LENS_CA         0x0004u
+#define OKP_LENS_ALL        0x0007u
+
+/*
+ * The OKP_LENS_* flags that correspond to the lens switches of a params struct. Lens corrections
+ * are the one part of the params that belongs to the base, not to the render: build the base
+ * with okp_params_lens_flags(params), and rebuild it when the value changes.
+ */
+uint32_t okp_params_lens_flags(const okp_params *params);
+
+/*
+ * Builds the slider-independent base image (pipeline stages 1-6) at `scale` 1, 2, 4 or 8: the
+ * linear, scene-referred image in the working space, in sensor orientation, with the lens
+ * corrections named by `lens` (OKP_LENS_* flags) applied. A flag for a correction the file has
+ * no data for is a no-op (see OKP_IMG_LENS_*). The size is (info.width / scale,
+ * info.height / scale), rounded down, at least 1 x 1.
+ * Scale 1 is tile based and decoded on demand; the other scales are held whole.
+ * Errors: OKP_E_INVALID (bad scale or unknown lens flag), OKP_E_UNSUPPORTED or OKP_E_TRUNCATED
+ * (image is not developable), OKP_E_CANCELLED, OKP_E_NOMEM, OKP_E_LIMIT.
+ * WP-00 stub: works for synthetic images only; other images give OKP_E_NOT_IMPLEMENTED.
+ */
+int okp_base_build(okp_image *img, int scale /* 1,2,4,8 */, uint32_t lens,
+                   const okp_cancel *cancel, okp_base **out, okp_err *err);
+
+/* Frees a base. No render may be running on it. NULL is allowed. */
+void okp_base_free(okp_base *base);
+
+typedef struct okp_base_info {
+    uint32_t width, height;           /* pixels of this base, sensor orientation                 */
+    uint32_t full_width, full_height; /* the image's scale-1 size (okp_image_info)                */
+    uint32_t scale;                   /* 1, 2, 4 or 8                                            */
+    uint32_t orientation;             /* EXIF orientation 1..8                                   */
+    uint32_t lens;                    /* OKP_LENS_* flags the base was built with                */
+} okp_base_info;
+
+int okp_base_get_info(const okp_base *base, okp_base_info *out, okp_err *err);
+
+/* ------------------------------------------------------------------------------------------ */
+/* Rendering                                                                                  */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef enum okp_pixfmt {
+    OKP_PIX_RGBA8  = 1, /* 4 bytes per pixel, R G B A, A = 255                                   */
+    OKP_PIX_RGB8   = 2, /* 3 bytes per pixel                                                     */
+    OKP_PIX_RGBA16 = 3, /* 8 bytes per pixel, native-endian uint16 samples, A = 65535            */
+    OKP_PIX_RGB16  = 4  /* 6 bytes per pixel, native-endian uint16 samples                       */
+} okp_pixfmt;
+
+/* Bytes per pixel of a format, or 0 for an unknown value. */
+size_t okp_pixfmt_bytes(okp_pixfmt fmt);
+
+typedef enum okp_colorspace {
+    OKP_CS_SRGB       = 0, /* sRGB primaries, D65, sRGB transfer curve (v1)                      */
+    OKP_CS_DISPLAY_P3 = 1  /* reserved; gives OKP_E_UNSUPPORTED until it is implemented          */
+} okp_colorspace;
+
+#define OKP_VIEW_NO_CROP 0x0001u /* ignore params crop rectangle and crop angle (crop tool)      */
+#define OKP_MAX_OUT_DIM  16384u
+
+/*
+ * What to render: a rectangle of the DEVELOPED image and the pixel size to resample it to.
+ *
+ * The developed image is what the user sees: the base with EXIF orientation applied, then the
+ * params crop (rectangle and angle), then params rotate, then params flip_h (docs/PIPELINE.md,
+ * "Geometry"). x, y, w, h are in normalised coordinates of that image: origin top-left, the
+ * whole image is {0, 0, 1, 1}. Requirements: w > 0, h > 0, 0 <= x, 0 <= y, x + w <= 1,
+ * y + h <= 1 (a tolerance of 1e-6 is clamped), 1 <= out_w, out_h <= OKP_MAX_OUT_DIM.
+ * The rectangle is resampled to exactly out_w x out_h; keeping the aspect ratio is the caller's
+ * job (use okp_render_size).
+ */
+typedef struct okp_view {
+    double   x, y, w, h;
+    uint32_t out_w, out_h;
+    uint32_t flags;      /* OKP_VIEW_*      */
+    uint32_t colorspace; /* okp_colorspace */
+} okp_view;
+
+/*
+ * Size in pixels of the developed image at this base's scale for the given params: the crop
+ * rectangle applied to the upright base, rounded to nearest, at least 1 x 1, with width and
+ * height swapped when rotate is 90 or 270. `view_flags` takes OKP_VIEW_NO_CROP. The full view
+ * at 1:1 for this base is {0,0,1,1} with out_w = *w, out_h = *h.
+ */
+int okp_render_size(const okp_base *base, const okp_params *params, uint32_t view_flags,
+                    uint32_t *w, uint32_t *h, okp_err *err);
+
+/*
+ * Renders pipeline stages 7-13 for one view into `dst`, which the caller provides:
+ * The lens switches of `params` are not consulted here; they were fixed when the base was built.
+ * at least stride * view->out_h bytes, stride >= out_w * okp_pixfmt_bytes(fmt). Rows are written
+ * top-down; bytes of a row beyond out_w pixels are not touched. Any alignment is accepted; a
+ * 64-byte aligned buffer from okp_pixels_alloc is fastest. `dst` is not kept.
+ * Errors: OKP_E_INVALID, OKP_E_UNSUPPORTED (colour space), OKP_E_CANCELLED, OKP_E_NOMEM.
+ * WP-00 stub: applies geometry, exposure and the output transform only (docs/PIPELINE.md).
+ */
+int okp_render(okp_base *base, const okp_params *params, const okp_view *view, okp_pixfmt fmt,
+               uint8_t *dst, size_t stride, const okp_cancel *cancel, okp_err *err);
+
+/*
+ * Histogram of the developed image (whole image, crop applied) after the output transform, as
+ * 8-bit sRGB values: hist[0] = R, hist[1] = G, hist[2] = B, hist[3] = luma
+ * (round(0.2126 R + 0.7152 G + 0.0722 B) of the encoded values). It is computed on a reduced
+ * copy (long edge at most 1024 pixels), so the four rows each sum to the number of sampled
+ * pixels, not to the image's pixel count. Bins 0 and 255 show clipping.
+ */
+int okp_histogram(okp_base *base, const okp_params *params, uint32_t hist[4][256], okp_err *err);
+
+/* 64-byte aligned pixel storage for render targets. NULL on failure. Free with okp_pixels_free. */
+uint8_t *okp_pixels_alloc(size_t bytes);
+void     okp_pixels_free(uint8_t *p); /* NULL is allowed */
+
+/* ------------------------------------------------------------------------------------------ */
+/* Encoding and export                                                                        */
+/* ------------------------------------------------------------------------------------------ */
+
+/*
+ * Output sink. Called from the calling thread, in order, with consecutive chunks of the output
+ * file. Return 0 to continue; any other value stops the encoder, which then returns OKP_E_IO.
+ * `data` is valid only during the call.
+ */
+typedef int (*okp_write_fn)(void *user, const uint8_t *data, size_t len);
+
+/* A read-only view of pixels owned by the caller. */
+typedef struct okp_pixels {
+    const uint8_t *data;
+    uint32_t       width, height;
+    size_t         stride;     /* bytes per row, >= width * okp_pixfmt_bytes(fmt) */
+    uint32_t       fmt;        /* okp_pixfmt                                      */
+    uint32_t       colorspace; /* okp_colorspace of the samples                   */
+} okp_pixels;
+
+typedef enum okp_subsampling {
+    OKP_SS_AUTO = 0, /* 4:4:4 at quality >= 90, else 4:2:0 */
+    OKP_SS_444  = 1,
+    OKP_SS_420  = 2
+} okp_subsampling;
+
+#define OKP_JPEG_FAST_HUFFMAN 0x0001u /* standard tables instead of optimised ones (faster)    */
+
+/* NULL selects all defaults. */
+typedef struct okp_jpeg_opts {
+    int32_t        quality;     /* 1..100; 0 = 90                                              */
+    uint32_t       subsampling; /* okp_subsampling                                             */
+    uint32_t       flags;       /* OKP_JPEG_*                                                  */
+    const uint8_t *icc;         /* optional ICC profile, written as APP2; NULL = none          */
+    size_t         icc_len;
+    const uint8_t *exif;        /* optional EXIF payload: the TIFF structure without the
+                                   "Exif\0\0" prefix, written as APP1; NULL = none             */
+    size_t         exif_len;
+    const okp_cancel *cancel;   /* may be NULL                                                 */
+} okp_jpeg_opts;
+
+/*
+ * Encodes baseline JPEG from OKP_PIX_RGB8 or OKP_PIX_RGBA8 pixels (alpha ignored). Other formats
+ * give OKP_E_INVALID. The output decodes in Go image/jpeg and in browsers.
+ * WP-00 stub: OKP_E_NOT_IMPLEMENTED (WP-A8a).
+ */
+int okp_jpeg_encode(const okp_pixels *px, const okp_jpeg_opts *opts, okp_write_fn write,
+                    void *user, okp_err *err);
+
+typedef enum okp_export_format {
+    OKP_EXPORT_JPEG   = 1,
+    OKP_EXPORT_TIFF8  = 2, /* 8-bit RGB, uncompressed  */
+    OKP_EXPORT_TIFF16 = 3  /* 16-bit RGB, uncompressed */
+} okp_export_format;
+
+#define OKP_EXPORT_NO_EXIF    0x0001u /* write no EXIF block                                   */
+#define OKP_EXPORT_NO_GPS     0x0002u /* keep EXIF but drop the GPS IFD                        */
+#define OKP_EXPORT_NO_ICC     0x0004u /* do not embed the ICC profile                          */
+#define OKP_EXPORT_NO_SHARPEN 0x0008u /* skip output sharpening (params sharpen)               */
+
+typedef struct okp_export_opts {
+    uint32_t format;           /* okp_export_format (required)                                */
+    uint32_t max_width;        /* fit inside max_width x max_height, never upscaling;         */
+    uint32_t max_height;       /*   0 = no limit on that axis                                 */
+    int32_t  jpeg_quality;     /* 1..100; 0 = 90                                              */
+    uint32_t jpeg_subsampling; /* okp_subsampling                                             */
+    uint32_t colorspace;       /* okp_colorspace                                              */
+    uint32_t flags;            /* OKP_EXPORT_*                                                */
+    const okp_cancel *cancel;  /* may be NULL                                                 */
+} okp_export_opts;
+
+/*
+ * Full-resolution develop and encode (stages 1-14) of an image with the given params, streamed
+ * to `write`. Uses tiles internally; never holds the whole float image.
+ * WP-00 stub: OKP_E_NOT_IMPLEMENTED (WP-A8b).
+ */
+int okp_export(okp_image *img, const okp_params *params, const okp_export_opts *opts,
+               okp_write_fn write, void *user, okp_err *err);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OKPHOTO_H */

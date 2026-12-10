@@ -1,0 +1,10 @@
+# Build outputs and local dev state (make run)
+/build/
+/var/
+.build
+# Real RAW samples and anything derived from them never enter git (PLAN.md 10.1)
+/samples/
+*.DNG
+*.dng
+*.ARW
+*.arw
