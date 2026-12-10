@@ -3,6 +3,7 @@
  * dump of the parsed container for tests and debugging (WP-A1).
  */
 #include "container/container.h"
+#include "profile/profile.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -153,8 +154,23 @@ int okp__container_meta_json(const okp__container *ct, okp_buf *out)
     num(&w, fabs(y1 - y0));
     put(&w, "}");
 
-    /* profile and wb_as_shot belong to WP-A3 (profile table, temp/tint maths). */
-    put(&w, ",\"profile\":null,\"wb_as_shot\":null,\"preview\":");
+    /* profile: the camera profile that `auto` selects (WP-A3). wb_as_shot: the recorded white
+       balance on the temp / tint scales of docs/PARAMS.md, null when the file records none. */
+    const okp__profile *prof = okp__profile_for_container(ct);
+    okp__img_color ic;
+    put(&w, ",\"profile\":");
+    str_or_null(&w, prof ? prof->id : NULL);
+    put(&w, ",\"wb_as_shot\":");
+    if (prof && okp__ct_color_init(&ic, ct, NULL, NULL) == OKP_OK && ic.wb_from_file) {
+        put(&w, "{\"temp\":");
+        num(&w, ic.temp);
+        put(&w, ",\"tint\":");
+        num(&w, ic.tint);
+        put(&w, "}");
+    } else {
+        put(&w, "null");
+    }
+    put(&w, ",\"preview\":");
     if (ct->best_preview < 0) {
         put(&w, "null");
     } else {

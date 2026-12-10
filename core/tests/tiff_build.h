@@ -266,7 +266,7 @@ static uint8_t *tb_make_dng(tb_fixture *x, int be, size_t *len)
     tb_u16(f, ifd0, 0x0103, 1, (uint16_t[]){7});
     tb_u16(f, ifd0, 0x0106, 1, (uint16_t[]){6});
     tb_ascii(f, ifd0, 0x010F, "OKTEST CAMERA AG");
-    tb_ascii(f, ifd0, 0x0110, "OKTEST Q");
+    tb_ascii(f, ifd0, 0x0110, "LEICA Q2"); /* a model with a camera profile (WP-A3) */
     tb_ref(f, ifd0, 0x0111, TB_BLOB, b_js);
     tb_u16(f, ifd0, 0x0112, 1, (uint16_t[]){6});
     tb_u32(f, ifd0, 0x0117, 1, (uint32_t[]){(uint32_t)js});
@@ -362,7 +362,7 @@ static uint8_t *tb_make_arw(tb_fixture *x, int with_lens, size_t *len)
     int b_raw = tb_blob(f, x->raw, 32 * 16), b_js = tb_blob(f, x->jpeg_small, js), b_jb = tb_blob(f, x->jpeg_big, jb);
 
     tb_ascii(f, ifd0, 0x010F, "SONY");
-    tb_ascii(f, ifd0, 0x0110, "OKTEST-7");
+    tb_ascii(f, ifd0, 0x0110, "DSC-RX100M7"); /* a model with a camera profile (WP-A3) */
     tb_u16(f, ifd0, 0x0112, 1, (uint16_t[]){1});
     tb_refs(f, ifd0, 0x014A, 4, TB_IFD, 1, (int[]){raw});
     tb_ref(f, ifd0, 0x0201, TB_BLOB, b_js);
