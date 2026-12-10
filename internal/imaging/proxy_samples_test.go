@@ -1,6 +1,6 @@
 package imaging
 
-// Proxies of real files (WP-E3; docs/PIPELINE.md 19): build -> WriteProxy -> OpenProxy ->
+// Proxies of real files (WP-E3; docs/PIPELINE.md 20): build -> WriteProxy -> OpenProxy ->
 // Build -> render gives the same bytes as the live base, for two files of every body at each
 // proxy scale with the lens corrections on, and for the Q2 with them off. Reports the proxy
 // size per body and the time to open a proxy and get its base (the page cache is warm: the

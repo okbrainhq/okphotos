@@ -1,5 +1,5 @@
 /*
- * fuzz_proxy.c - libFuzzer target for the proxy loader (WP-E3, docs/PIPELINE.md 19). Run with
+ * fuzz_proxy.c - libFuzzer target for the proxy loader (WP-E3, docs/PIPELINE.md 20). Run with
  * `make fuzz`. Seeds in core/tests/corpus/fuzz_proxy/ are written by
  * `build/core-tests/test_proxy --write-seeds DIR`.
  *

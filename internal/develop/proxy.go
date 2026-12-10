@@ -1,6 +1,6 @@
 package develop
 
-// Proxies (WP-E3, docs/PIPELINE.md 19, STORAGE.md 4): the preview base of a photo kept on the
+// Proxies (WP-E3, docs/PIPELINE.md 20, STORAGE.md 4): the preview base of a photo kept on the
 // SSD as CACHE/proxies/ab/cd/<sha>.okpx, so that Develop opens it again without the original:
 // instantly, and when the original is not on the SSD and its root is offline.
 //

@@ -1,5 +1,5 @@
 /*
- * test_proxy.c - proxies (.okpx, WP-E3; docs/PIPELINE.md section 19).
+ * test_proxy.c - proxies (.okpx, WP-E3; docs/PIPELINE.md section 20).
  *
  *  - round trip: build -> okp_proxy_write -> okp_open_proxy(_mem) -> okp_base_build -> render
  *    gives the same bytes as the live base (pixels, RGBA8 / RGBA16 renders under params that

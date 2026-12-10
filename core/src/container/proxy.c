@@ -1,6 +1,6 @@
 /*
  * proxy.c - proxies (.okpx, WP-E3): one preview base of a RAW file saved with what a render
- * needs without the RAW, and an image kind that opens such a file. docs/PIPELINE.md section 19
+ * needs without the RAW, and an image kind that opens such a file. docs/PIPELINE.md section 20
  * is the format; okphoto.h has the API.
  *
  * Why the renders are the same bytes: an image opened from a proxy answers every question the
