@@ -73,8 +73,6 @@
 
 #include "okp_internal.h"
 
-#include <math.h>
-
 #define OKP__TONE_LUT_N  2048
 #define OKP__TONE_Y_MAX  16.0f
 #define OKP__CURVE_LUT_N 4096
@@ -229,7 +227,9 @@ int okp__tone_guided(const float *lum, uint32_t gw, uint32_t gh, uint32_t radius
 static inline float okp__tone_local_gain(const okp__tone_local *t, float lum, float gx, float gy)
 {
     lum = lum > 0.0f ? (lum < OKP__TONE_Y_MAX ? lum : OKP__TONE_Y_MAX) : 0.0f;
-    const float u = sqrtf(sqrtf(lum * (1.0f / OKP__TONE_Y_MAX))) * (float)OKP__TONE_LUT_N;
+    /* The builtin, not <math.h>: this header is also compiled freestanding (core-neon-check).
+     * It is the correctly rounded square root, as sqrtf and the vector instructions are. */
+    const float u = __builtin_sqrtf(__builtin_sqrtf(lum * (1.0f / OKP__TONE_Y_MAX))) * (float)OKP__TONE_LUT_N;
     const int k = (int)u;
     const float f = u - (float)k;
     const float l = t->log2y[k] + f * (t->log2y[k + 1] - t->log2y[k]);

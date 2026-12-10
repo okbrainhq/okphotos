@@ -877,6 +877,7 @@ static okp_base *ramp_base(okp_image *img, uint32_t w, uint32_t h, uint32_t orie
 
 static void free_base(okp_base *base)
 {
+    okp__tone_grid_free(base->tone_grid); /* stage 9's grid, when a render built one */
     okp__aligned_free(base->px);
     free(base);
 }

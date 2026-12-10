@@ -1393,7 +1393,7 @@ static void test_render_tiled_equals_whole(void)
                 if (d > worst) worst = d;
             }
             printf("     tiles (grid from the overview) against the whole base, highlights -80: %u of 65535\n", worst);
-            CHECK(worst <= 1311); /* 2 % of the range, at the edges of the blown area */
+            CHECK(worst <= 400); /* 0.6 % of the range; measured 118 */
         } else {
             CHECK_EQ_INT(okp_render(&whole, &params, view, cases[k].fmt, b, stride, NULL, &err), OKP_OK);
             CHECK(memcmp(a, b, bytes) == 0);
@@ -1410,6 +1410,7 @@ static void test_render_tiled_equals_whole(void)
     CHECK_EQ_INT(okp_histogram(&whole, &params, hb, &err), OKP_OK);
     CHECK(memcmp(ha, hb, sizeof ha) == 0);
 
+    okp__tone_grid_free(whole.tone_grid); /* stage 9's grid of the hand-made base */
     okp__aligned_free(whole.px);
     okp_base_free(tiled);
     close_file(&f);

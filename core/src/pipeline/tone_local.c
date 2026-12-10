@@ -30,6 +30,7 @@
 #include "base/base.h"
 #include "util/pool.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
