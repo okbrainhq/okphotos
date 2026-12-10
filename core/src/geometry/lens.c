@@ -772,6 +772,8 @@ static inline void map_axis(double rel, double origin, double spacing, uint32_t 
     *w = (float)(t - (double)i);
 }
 
+#define CFA_GAIN_LIMIT 1.0e6f
+
 void okp__lens_cfa_gain(const okp__lens *L, int64_t x0, int64_t y0, size_t w, size_t h, float *lin, size_t stride)
 {
     if (!okp__lens_has_cfa_gain(L)) return;
@@ -808,6 +810,12 @@ void okp__lens_cfa_gain(const okp__lens *L, int64_t x0, int64_t y0, size_t w, si
                 const int64_t xr = okp__mirror_index(x0 + (int64_t)i, ax0, ax1);
                 row[i] *= (float)radial_gain(&L->radial2[k], (double)xr + 0.5, yc);
             }
+        }
+        /* Sixteen maps of the largest gain each would leave the range of a float: keep what
+         * stage 3 receives a number (a linear value is of the order of 1). */
+        for (size_t i = 0; i < w; i++) {
+            const float v = row[i];
+            row[i] = v > -CFA_GAIN_LIMIT ? (v < CFA_GAIN_LIMIT ? v : CFA_GAIN_LIMIT) : -CFA_GAIN_LIMIT;
         }
     }
 }

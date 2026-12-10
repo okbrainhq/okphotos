@@ -1591,8 +1591,100 @@ static void test_window_is_exact(void)
     close_file(&f);
 }
 
-int main(void)
+/*
+ * test_lens --write-seeds DIR: the seed corpus of core/tests/fuzz_lens.c, in that target's
+ * input format (a byte of switches, then the opcode lists or the Sony tables). Synthetic, so
+ * the seeds can be committed.
+ */
+static int write_seed(const char *dir, const char *name, const uint8_t *p, size_t n)
 {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return 1;
+    const int bad = fwrite(p, 1, n, fp) != n;
+    return (fclose(fp) != 0) | bad;
+}
+
+static int dng_seed(const char *dir, const char *name, const lb_ops *ops)
+{
+    uint8_t b[3 + 3 * LB_LIST_MAX];
+    size_t n = 3;
+    if (ops->list[0].len % 4 || ops->list[1].len % 4) return 1; /* lengths travel in units of 4 */
+    b[0] = OKP_LENS_ALL;
+    b[1] = (uint8_t)(ops->list[0].len / 4);
+    b[2] = (uint8_t)(ops->list[1].len / 4);
+    for (int l = 0; l < 3; l++) {
+        memcpy(b + n, ops->list[l].b, ops->list[l].len);
+        n += ops->list[l].len;
+    }
+    return write_seed(dir, name, b, n);
+}
+
+static int write_seeds(const char *dir)
+{
+    int rc = 0;
+    lb_ops o;
+    /* the lists of a Leica Q2 */
+    memset(&o, 0, sizeof o);
+    lb_bad_constant(&o.list[0], 0, 0, 2);
+    lb_warp(&o.list[2], 0, 3, WARP_KR, NULL, 0.5, 0.5);
+    rc |= dng_seed(dir, "dng-bad-warp3.bin", &o);
+    /* one plane, tangential terms, a vignette before and after the warp */
+    static const double kt[3][2] = {{0.004, -0.003}, {0.004, -0.003}, {0.004, -0.003}};
+    memset(&o, 0, sizeof o);
+    lb_vignette(&o.list[2], 0, VIG_K, 0.5, 0.5);
+    lb_warp(&o.list[2], 0, 1, WARP_KR + 1, kt, 0.47, 0.54);
+    lb_vignette(&o.list[2], 1, VIG_K, 0.4, 0.6);
+    rc |= dng_seed(dir, "dng-vignette-warp1.bin", &o);
+    /* gain maps and a radial gain on the CFA */
+    memset(&o, 0, sizeof o);
+    for (uint32_t site = 0; site < 2; site++) {
+        const uint32_t area[4] = {site, site, 60, 90};
+        lb_gainmap(&o.list[1], 0, area, 2, 2, 2, 2, 1.0, 1.0, 0.0, 0.0, GM[site]);
+    }
+    lb_vignette(&o.list[1], 0, VIG_K, 0.5, 0.5);
+    rc |= dng_seed(dir, "dng-gainmaps.bin", &o);
+    /* opcodes that are skipped, and one that is not */
+    memset(&o, 0, sizeof o);
+    lb_op(&o.list[0], 5, 1, 12);
+    lb_op(&o.list[1], 8, 1, 20);
+    lb_op(&o.list[2], 14, 1, 40);
+    rc |= dng_seed(dir, "dng-optional-unknown.bin", &o);
+    memset(&o, 0, sizeof o);
+    lb_op(&o.list[2], 2, 0, 20);
+    rc |= dng_seed(dir, "dng-mandatory-fisheye.bin", &o);
+    /* Sony: the tables of the model test, with the switches of byte 0 and bit 3 set */
+    uint8_t s[7 + 2 * (11 + 22 + 16)];
+    s[0] = OKP_LENS_ALL | 8;
+    s[1] = 1;  /* 257 */
+    s[2] = 1;
+    s[3] = 17;
+    s[4] = 16;
+    s[5] = 22;
+    s[6] = 11;
+    size_t n = 7;
+    for (int i = 0; i < 11; i++, n += 2) {
+        s[n] = (uint8_t)SONY_DIST[i];
+        s[n + 1] = (uint8_t)((uint16_t)SONY_DIST[i] >> 8);
+    }
+    for (int i = 0; i < 22; i++, n += 2) {
+        s[n] = (uint8_t)SONY_CA[i];
+        s[n + 1] = (uint8_t)((uint16_t)SONY_CA[i] >> 8);
+    }
+    for (int i = 0; i < 16; i++, n += 2) {
+        s[n] = (uint8_t)(i * 144);
+        s[n + 1] = (uint8_t)((i * 400) >> 8);
+    }
+    rc |= write_seed(dir, "sony-tables.bin", s, n);
+    s[3] = 0; /* distortion off in the camera: CA alone */
+    rc |= write_seed(dir, "sony-ca-only.bin", s, n);
+    return rc;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3 && strcmp(argv[1], "--write-seeds") == 0) return write_seeds(argv[2]);
     RUN(test_kernels);
     RUN(test_opcode_parsers);
     RUN(test_opcode_policy);
