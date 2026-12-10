@@ -9,7 +9,7 @@ uses `okphotoctl` as a worker), WP-E3 (proxies).
 Related contracts: `core/include/okphoto.h` (the C API; the header is authoritative for
 signatures and ownership rules), `docs/PARAMS.md` (develop parameters).
 
-Contents: 1 camera support · 2 camera profiles · 3 stages · 4 colour and number conventions ·
+Contents: 1 camera support (1.1 the formats of WP-A2b) · 2 camera profiles · 3 stages · 4 colour and number conventions ·
 5 the base image · 6 geometry · 7 render, views and histogram · 8 metadata JSON · 9 synthetic
 chart · 10 `okphotoctl` · 11 source layout and build · 12 C rules · 13 performance targets ·
 14 what is a stub today · 15 decisions beyond PLAN.md · 16 stages 7–13 in detail
@@ -33,9 +33,10 @@ twelve files were run through LibRaw. WP-S0's findings are in `tools/corpus/REPO
 Rules that follow from it:
 
 - **Two decoders in v1**: packed 14-bit DNG and Sony ARW2 (12- and 14-bit). Lossless-JPEG DNG,
-  uncompressed ARW and Sony lossless tiles are WP-A2b, after v1. A file in such a format opens,
-  reports its metadata and embedded preview, and has `developable: false` with
-  `reason: "unsupported_compression"`.
+  uncompressed ARW and Sony lossless tiles were added by WP-A2b after v1 (section 1.1). A RAW
+  file in a format or variant no decoder reads opens, reports its metadata and embedded
+  preview, and has `developable: false` with `reason: "unsupported_compression"` (or
+  `"not_raw"` when it holds no CFA image at all).
 - **The A7 IV is a fourth body**: same container and compression as the A7C II, its own profile.
 - **CFA layout and active area are read from each file.** Nothing about geometry is hard-coded per
   model (LibRaw reports a different Bayer phase for the Q2 than for the Sony bodies; the A7 IV
@@ -53,6 +54,35 @@ Rules that follow from it:
   16-bit RGB or grey; uncompressed, LZW, Deflate or PackBits; strips or tiles; the horizontal
   predictor) is read by the core for thumbnails and previews, through `okp_export` (section
   19.6); Develop is disabled for it in v1. HEIC, video and everything else have no preview.
+
+### 1.1 The formats of WP-A2b
+
+No file on the owner's drive is in one of these formats (PLAN 7.1). They are read from their
+specifications and checked on synthetic files: against an independent encoder in the unit
+tests, and against LibRaw 0.22 (the oracle of the sample set) where LibRaw reads them.
+`core/src/decode/decode.h` and the head of each file give the details and their sources.
+
+| Codec (`raw.compression`) | Read | Refused (`unsupported_compression`) |
+|---|---|---|
+| `dng_ljpeg`: DNG Compression 7 (`lj92.c`) | CFA, one sample per pixel, strips or tiles; each chunk one ITU-T T.81 lossless (SOF3) stream with 1-4 interleaved components sampled 1 x 1, precision 2-16, predictors 1-7, restart intervals of whole lines; the samples fill the chunk row after row | other JPEG processes, subsampled components, several scans, a point transform, restarts inside a line, LinearRaw, more than one sample per pixel |
+| `arw_lossless`: Sony lossless, full size (`arw_lossless.c`) | Compression 7, CFA, tiles; each tile a stream of tile width / 2 x tile height / 2 samples of 4 components, one per photosite of a 2 x 2 quad | the reduced-size M and S modes; any other tile layout |
+| `arw_uncompressed` (`arw_raw.c`) | strips of 16-bit words (12- or 14-bit data); strips of packed 12-bit samples under Compression 1 | other packed sizes |
+
+- **Agreement with LibRaw** (`core/tests/cfacheck/oracle_test.go`, needs `make corpus-tools`):
+  bit for bit on tiled lossless JPEG DNGs (1-4 components, every predictor, 12-16 bits, edge
+  padding, restart intervals with predictor 1, DNG 1.0 category-16 coding), a single-strip one,
+  Sony lossless tiles and both uncompressed layouts. Two documented differences, where the
+  core follows the specification: LibRaw reads only the first strip of a lossless JPEG DNG in
+  several strips, and it codes the line after a restart marker with the scan's predictor where
+  T.81 H.1.2.1 uses predictor 1 (the two agree for predictor 1).
+- **Decoded chunks are cached.** A lossless JPEG chunk can only be decoded from its start, so
+  each strip or tile is decoded once, on first use, into a cache that the image keeps until it
+  is closed (up to 2 bytes per photosite of the stored raw image, on top of the mapped file).
+  Tiles decode in parallel. The container validates every chunk header at open, so a variant
+  that is not read is reported then rather than in Develop.
+- **Checking real files later**: put them into `$OKPHOTOS_SAMPLES/extra/` (or name them in
+  `OKPHOTOS_CFA_FILES`) and run `make corpus-tools test-samples`; `TestSamplesCFAFiles`
+  compares the core's CFA with LibRaw's for each (docs/SAMPLES.md section 4).
 
 ## 2. Camera profiles (PLAN 7.2)
 

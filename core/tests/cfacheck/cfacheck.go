@@ -25,6 +25,19 @@ static const okp__raw *cfacheck_raw(okp_image *img)
 	return ct ? &ct->raw : NULL;
 }
 
+static const char *cfacheck_codec(okp_image *img)
+{
+	const okp__container *ct = okp__image_container(img);
+	const char *n = ct ? okp__codec_name(ct->raw.codec) : NULL;
+	return n ? n : "none";
+}
+
+static const char *cfacheck_reason(okp_image *img)
+{
+	const okp__container *ct = okp__image_container(img);
+	return ct && ct->reason ? ct->reason : "";
+}
+
 static int cfacheck_check(okp_image *img, okp_err *err)
 {
 	return okp__decode_check(okp__image_container(img), err);
@@ -117,6 +130,12 @@ func (im *Image) Raw() Raw {
 		TileW: int(r.tile_w), TileH: int(r.tile_h), RowsPerStrip: int(r.rows_per_strip), ChunkCount: int(r.nchunks),
 	}
 }
+
+// CodecName is the metadata JSON name of the raw codec ("dng_ljpeg", "arw2", ...; "none").
+func (im *Image) CodecName() string { return C.GoString(C.cfacheck_codec(im.img)) }
+
+// Reason is the container's "reason" (empty when developable).
+func (im *Image) Reason() string { return C.GoString(C.cfacheck_reason(im.img)) }
 
 // Check runs okp__decode_check.
 func (im *Image) Check() error {

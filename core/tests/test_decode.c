@@ -378,9 +378,9 @@ static void test_errors(void)
 
     /* Formats this package does not decode. */
     o = (db_dng_opts)DB_DNG_DEFAULTS;
-    o.compression = 7; /* lossless JPEG DNG: A2b */
+    o.compression = 7; /* lossless JPEG DNG (read since WP-A2b): packed bytes are no JPEG stream */
     p = db_dng(cfa, 64, 8, &o, &n);
-    CHECK_EQ_INT(decode_status(p, n, &orc), OKP_E_UNSUPPORTED);
+    CHECK_EQ_INT(decode_status(p, n, &orc), OKP_E_FORMAT);
     free(p);
     o = (db_dng_opts)DB_DNG_DEFAULTS;
     o.photometric = 34892; /* LinearRaw */
@@ -407,10 +407,10 @@ static void test_errors(void)
     p = db_arw_ex(strip, 64, 8, db_sony_knots, 3, -1, 2, &n);
     CHECK_EQ_INT(decode_status(p, n, &orc), OKP_E_FORMAT);
     free(p);
-    p = db_arw_ex(strip, 32, 8, db_sony_knots, 0, 0, 0, &n); /* uncompressed: A2b */
-    CHECK_EQ_INT(decode_status(p, n, &orc), OKP_E_UNSUPPORTED);
+    p = db_arw_ex(strip, 32, 8, db_sony_knots, 0, 0, 0, &n); /* uncompressed (WP-A2b): 1 byte per pixel is too short */
+    CHECK_EQ_INT(decode_status(p, n, &orc), OKP_E_FORMAT);
     free(p);
-    p = db_arw_ex(strip, 32, 8, db_sony_knots, 0, 0, 4, &n); /* lossless: A2b */
+    p = db_arw_ex(strip, 32, 8, db_sony_knots, 0, 0, 4, &n); /* lossless type with Compression 32767: not read */
     CHECK_EQ_INT(decode_status(p, n, &orc), OKP_E_UNSUPPORTED);
     free(p);
 }

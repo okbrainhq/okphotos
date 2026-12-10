@@ -70,8 +70,11 @@ static int run(const uint8_t *file, size_t n, okp__cfa *c, rd *r)
         return -1;
     }
     int rc2 = okp__decode_cfa(img, NULL, c, &err);
-    if (rc2 != rc) abort();
-    if (rc == OKP_OK) {
+    /* Lossless JPEG data (WP-A2b) is checked header by header: a corrupt entropy-coded stream
+       shows only when it is decoded. */
+    const int lj = ct->raw.codec == OKP__CODEC_DNG_LJPEG || ct->raw.codec == OKP__CODEC_ARW_LOSSLESS;
+    if (rc2 != rc && !(lj && rc == OKP_OK && rc2 == OKP_E_FORMAT)) abort();
+    if (rc2 == OKP_OK) {
         if (!c->px || c->width != ct->raw.width || c->height != ct->raw.height) abort();
         check_regions(ct, c, r);
     } else if (c->px) {

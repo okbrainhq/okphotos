@@ -16,6 +16,7 @@ what the manifest looks like, how a test uses it, where golden files go and how 
 ```
 $OKPHOTOS_SAMPLES/
   manifest.json                     the sample list (section 2)
+  extra/                            optional: RAW files checked against LibRaw only (section 4)
   set/<group>/<id>.<EXT>            samples picked by tools/corpus
   probe/<body>/<name>               twelve files from the first inventory
   <sample>.libraw.json              LibRaw oracle output beside every non-empty RAW
@@ -141,6 +142,12 @@ exception is `make test-import-drive`.
 ## 4. Expected values that are not images
 
 - **CFA bit-exactness (A2)**: compare with `cfa_sha256` from the manifest (or the oracle file).
+- **Files outside the manifest (A2b)**: RAW files put into `$OKPHOTOS_SAMPLES/extra/`, or named
+  in `OKPHOTOS_CFA_FILES` (a path list), are decoded by the core and by LibRaw at test time
+  (`core/tests/cfacheck`, `TestSamplesCFAFiles`; the oracle binary comes from
+  `make corpus-tools` or `OKPHOTOS_ORACLE`) and the two CFAs must be identical. This is how a
+  file in a format the drive does not have (lossless JPEG DNG, Sony lossless or uncompressed
+  ARW) is checked when the owner has one. The test names files by position only.
 - **Metadata (A1)**: compare `okphotoctl meta` with the oracle JSON field by field (sizes, CFA
   pattern, levels, ISO, shutter, aperture, focal length, model). Where the two disagree on
   purpose, the test says why. There are no separate "expected metadata" files to maintain.
