@@ -56,6 +56,9 @@ typedef struct profile {
 
 static const char *cur_file = "";
 
+static void die(const char *fmt, ...) OKP__PRINTF(1, 2);
+static void emit(const char *fmt, ...) OKP__PRINTF(1, 2);
+
 static void die(const char *fmt, ...)
 {
     va_list ap;

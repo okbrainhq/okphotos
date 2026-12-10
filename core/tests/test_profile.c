@@ -308,7 +308,8 @@ static void test_neutral_and_round_trip(void)
         const okp__profile *p = &okp__profile_table[i];
         okp__cam_color cam;
         CHECK_EQ_INT(okp__profile_cam_color(p, &cam, NULL), OKP_OK);
-        double worst_d = 0, worst_f = 0, worst_f_ordinary = 0, worst_t = 0, worst_tint = 0, worst_mul = 0, max_mul = 0;
+        double worst_d = 0, worst_f = 0, worst_f_ordinary = 0, worst_t = 0, worst_tint = 0, worst_tint_squeezed = 0,
+               worst_mul = 0, max_mul = 0;
         int n = 0, pulled = 0;
         /* the whole range of docs/PARAMS.md: 2000 .. 50000 K, tint -150 .. 150 */
         for (int a = 0; a <= 120; a++) {
@@ -320,14 +321,11 @@ static void test_neutral_and_round_trip(void)
                 CHECK(rc == 0 || rc == 1);
                 if (rc < 0) continue;
                 n++;
-                if (rc == 1) {
-                    /* Not a light a camera can meet (see okp__cam_white): only low temperatures
-                       with a strongly green tint, and the tint moves towards 0, never past it. */
-                    pulled++;
-                    CHECK(temp < 4000.0 && tint > 25.0 && used >= 25.0 && used < tint);
-                } else {
-                    CHECK_NEAR(used, tint, 0);
-                }
+                /* The safety net of okp__cam_white (a camera channel at or below zero) is
+                   never needed with these profiles: the roll-off of the scale keeps every pair
+                   of the range a light the camera sees with three positive channels. */
+                if (rc == 1) pulled++;
+                CHECK_NEAR(used, tint, 0);
                 double rowabs = 0;
                 for (int c = 0; c < 3; c++) {
                     wb[c] = 1.0 / neutral[c];
@@ -351,8 +349,7 @@ static void test_neutral_and_round_trip(void)
                     CHECK_NEAR(out[1], levels[l], levels[l] * NEUTRAL_D); /* and the level is kept */
                     double ef = neutral_error_f(m, wb, grey);
                     /* float32: rounding grows with the size of the matrix entries that cancel,
-                       and those grow towards the edge of the usable whites (a blue row of
-                       18, -66, 48 at 2546 K with tint +60) */
+                       and those grow towards the green edge of the scale at low temperatures */
                     CHECK(ef <= NEUTRAL_F * fmax(1.0, rowabs / 4.0));
                     if (ef > worst_f) worst_f = ef;
                     if (temp >= 2800.0 && temp <= 12000.0 && fabs(tint) <= 30.0 && ef > worst_f_ordinary) worst_f_ordinary = ef;
@@ -364,23 +361,29 @@ static void test_neutral_and_round_trip(void)
                 okp__cct_from_xy(back, &t2, &tint2);
                 CHECK(okp__cam_white(&cam, t2, tint2, xy2, neutral2, NULL) >= 0);
                 worst_t = fmax(worst_t, fabs(t2 - temp) / temp);
-                worst_tint = fmax(worst_tint, fabs(tint2 - used));
+                if (temp < 4500.0 && tint > 60.0) worst_tint_squeezed = fmax(worst_tint_squeezed, fabs(tint2 - used));
+                else worst_tint = fmax(worst_tint, fabs(tint2 - used));
                 for (int c = 0; c < 3; c++) worst_mul = fmax(worst_mul, fabs(neutral[c] / neutral2[c] - 1.0));
             }
         }
-        printf("     %-17s %d whites (%d with the tint pulled back), multipliers up to %.0f:\n"
+        printf("     %-17s %d whites, multipliers up to %.1f:\n"
                "       neutral %.1e (double), %.1e (float32; %.1e for ordinary light)\n"
-               "       round trip: temp %.1e relative, tint %.1e, multipliers %.1e relative\n",
-               p->id, n, pulled, max_mul, worst_d, worst_f, worst_f_ordinary, worst_t, worst_tint, worst_mul);
-        CHECK_EQ_INT(n, 121 * 21); /* every point of the range gives usable multipliers */
+               "       round trip: temp %.1e relative, tint %.1e (%.1e squeezed), multipliers %.1e relative\n",
+               p->id, n, max_mul, worst_d, worst_f, worst_f_ordinary, worst_t, worst_tint, worst_tint_squeezed, worst_mul);
+        CHECK_EQ_INT(n, 121 * 21); /* every point of the range gives usable multipliers ... */
+        CHECK_EQ_INT(pulled, 0);   /* ... for the light exactly as asked                    */
         CHECK(worst_d <= NEUTRAL_D);
         /* ordinary light (2800 .. 12000 K, |tint| <= 30, which holds every preset of
            docs/PARAMS.md): the float32 pipeline tolerance */
         CHECK(worst_f_ordinary <= NEUTRAL_F);
-        /* Round trip over the whole range: 1e-8 relative in temperature (5e-4 K at 50000 K),
-           1e-5 tint units, 1e-8 relative in the multipliers. */
+        /* Round trip over the whole range: 1e-8 relative in temperature (5e-4 K at 50000 K)
+           and in the multipliers. The tint comes back within 1e-5 units, except where the green
+           roll-off of the scale has squeezed it (low temperature, tint far beyond the knee):
+           there many tints are nearly the same light, the multipliers still agree to 1e-8, and
+           the tint is recovered to 0.01 units. */
         CHECK(worst_t <= 1e-8);
         CHECK(worst_tint <= 1e-5);
+        CHECK(worst_tint_squeezed <= 1e-2);
         CHECK(worst_mul <= 1e-8);
     }
 }
@@ -1134,6 +1137,55 @@ static void test_stage7(void)
         CHECK_EQ_INT(okp__img_color_init(&ic, img, "leica_q2", &err), OKP_OK);
         CHECK_EQ_INT(ic.generic, 1);
         okp_close(img);
+    }
+    /* The `profile` parameter: a named profile on a base that was built with the automatic
+       one is applied by the stage 7 matrix. */
+    img = open_fixture(0, &buf, &len);
+    if (img) {
+        okp__img_color base, named;
+        double m[9], want[9], w2c[9], one[3] = {1, 1, 1}, out[3];
+        CHECK_EQ_INT(okp__img_color_init(&base, img, NULL, &err), OKP_OK);
+        CHECK_EQ_INT(okp__img_color_init(&named, img, "sony_ilce-7m4", &err), OKP_OK);
+        /* as shot: identity with the automatic profile, however it is spelled ... */
+        CHECK_EQ_INT(okp__image_stage7(img, NULL, 1, 0, 0, m), 1);
+        check_identity(m, 0);
+        CHECK_EQ_INT(okp__image_stage7(img, "auto", 1, 0, 0, m), 1);
+        CHECK_EQ_INT(okp__image_stage7(img, "leica_q2", 1, 0, 0, m), 1);
+        /* ... and with an id that names no profile (it counts as auto) */
+        CHECK_EQ_INT(okp__image_stage7(img, "no_such_profile", 1, 0, 0, m), 1);
+        check_identity(m, 0);
+        /* as shot with another profile: its stage 6 matrix in place of the automatic one */
+        CHECK_EQ_INT(okp__image_stage7(img, "sony_ilce-7m4", 1, 0, 0, m), 0);
+        CHECK_EQ_INT(okp__m3_inv(base.cam_to_work, w2c), 0);
+        okp__m3_mul(named.cam_to_work, w2c, want);
+        for (int i = 0; i < 9; i++) CHECK_NEAR(m[i], want[i], 1e-12);
+        okp__m3_vec(m, one, out); /* the as-shot neutral stays neutral */
+        for (int i = 0; i < 3; i++) CHECK_NEAR(out[i], 1.0, 1e-12);
+        CHECK(fabs(m[1] - 0.0) > 1e-3); /* and it is a real change of colour */
+        /* a light with another profile: a grey shot under that light, as that profile's
+           camera sees it, is in the base as base.cam_to_work * (n * as-shot multipliers), and
+           comes out neutral */
+        for (double temp = 2500.0; temp <= 12000.0; temp *= 1.3) {
+            for (double tint = -40.0; tint <= 40.0; tint += 40.0) {
+                double xy[2], n[3], bal[3], b[3];
+                CHECK_EQ_INT(okp__image_stage7(img, "sony_ilce-7m4", 0, temp, tint, m), 0);
+                CHECK_EQ_INT(okp__cam_white(&named.cam, temp, tint, xy, n, NULL), 0);
+                for (int c = 0; c < 3; c++) bal[c] = n[c] * base.wb_mul[c];
+                okp__m3_vec(base.cam_to_work, bal, b);
+                okp__m3_vec(m, b, out);
+                CHECK_NEAR(out[0], out[1], 1e-11);
+                CHECK_NEAR(out[2], out[1], 1e-11);
+                CHECK_NEAR(out[1], 1.0, 1e-11);
+            }
+        }
+        /* the short form is the same thing */
+        double m2[9];
+        okp__image_stage7(img, "sony_ilce-7m4", 0, 4000.0, 20.0, m);
+        okp__image_wb_matrix(img, "sony_ilce-7m4", 4000.0, 20.0, m2);
+        for (int i = 0; i < 9; i++) CHECK_NEAR(m[i], m2[i], 0);
+        CHECK_EQ_INT(okp__image_stage7(img, "sony_ilce-7m4", 0, NAN, 0, m), 1);
+        okp_close(img);
+        free(buf);
     }
     /* an as-shot white outside the range of the parameters is reported clamped, and the
        clamped numbers are still the identity */

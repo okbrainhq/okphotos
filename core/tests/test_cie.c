@@ -1,5 +1,5 @@
 /*
- * test_colour.c - the colour science under the camera profiles (WP-A3): 3 x 3 helpers, the
+ * test_cie.c - the colour science under the camera profiles (WP-A3): 3 x 3 helpers, the
  * temperature / tint scale, standard illuminants, Bradford adaptation, working-space matrices.
  * Camera models and profiles are in test_profile.c.
  */
@@ -85,7 +85,7 @@ static void test_locus_against_krystek(void)
         if (on_row && d > worst_row) worst_row = d;
         /* direction of the isotherm (tint) against the tangent of Krystek's locus */
         double xy2[2], u2, v2, ka, kb, kc, kd;
-        okp__cct_to_xy(T, 30.0, xy2);
+        okp__cct_to_xy(T, -30.0, xy2); /* the magenta side: never rolled off */
         xy_to_uv(xy2, &u2, &v2);
         krystek(T * 1.001, &ka, &kb);
         krystek(T / 1.001, &kc, &kd);
@@ -152,25 +152,43 @@ static void test_locus_smooth(void)
 
 static void test_cct_round_trip(void)
 {
-    double worst_t = 0, worst_tint = 0;
+    double worst_t = 0, worst_tint = 0, worst_tint_edge = 0, worst_xy = 0;
     int n = 0;
     /* the whole range of docs/PARAMS.md, and a little beyond it */
     for (double temp = 1800.0; temp <= 60000.0; temp *= 1.0127) {
         for (double tint = -160.0; tint <= 160.0; tint += 6.4) {
-            double xy[2], t2, tint2;
+            double xy[2], t2, tint2, xy2[2];
             okp__cct_to_xy(temp, tint, xy);
             CHECK(xy[0] > 0.0 && xy[0] < 1.0 && xy[1] > 0.0 && xy[1] < 1.0);
+            CHECK(1.0 - xy[0] - xy[1] > OKP__CCT_MIN_Z); /* always a light with blue in it */
+            CHECK(okp__white_adaptable(xy));
             okp__cct_from_xy(xy, &t2, &tint2);
+            okp__cct_to_xy(t2, tint2, xy2);
             double et = fabs(t2 - temp) / temp, ei = fabs(tint2 - tint);
             if (et > worst_t) worst_t = et;
-            if (ei > worst_tint) worst_tint = ei;
+            /* Where the green roll-off has squeezed the tint by more than a factor 100 (the
+               white is within 1 % of the edge it approaches), the tint is recovered with that
+               factor less precision; the white itself is not affected. */
+            double xy3[2];
+            okp__cct_to_xy(temp, tint + 1e-3, xy3);
+            double moved = hypot(xy3[0] - xy[0], xy3[1] - xy[1]);
+            if (moved > 1e-9) {
+                if (ei > worst_tint) worst_tint = ei;
+            } else if (ei > worst_tint_edge) {
+                worst_tint_edge = ei;
+            }
+            worst_xy = fmax(worst_xy, hypot(xy2[0] - xy[0], xy2[1] - xy[1]));
             n++;
         }
     }
-    /* Tolerance: 1e-9 relative in temperature (5e-5 K at 50000 K), 1e-6 tint units. */
+    /* Tolerance: 1e-9 relative in temperature (5e-5 K at 50000 K); 1e-6 tint units, 1e-2 in
+       the squeezed corner (low temperature, tint far beyond the roll-off); 1e-13 in xy. */
     CHECK(worst_t < 1e-9);
     CHECK(worst_tint < 1e-6);
-    printf("     %d points: worst round trip %.2e relative in temp, %.2e in tint\n", n, worst_t, worst_tint);
+    CHECK(worst_tint_edge < 1e-2);
+    CHECK(worst_xy < 1e-13);
+    printf("     %d points: worst round trip %.2e relative in temp, %.2e in tint (%.2e in the squeezed corner), %.1e in xy\n",
+           n, worst_t, worst_tint, worst_tint_edge, worst_xy);
 
     /* exactly on tabulated isotherms, and at the ends of the range */
     static const double temps[] = {2000, 2500, 4000, 5000, 5500, 6500, 10000, 20000, 25000, 50000};
@@ -181,9 +199,49 @@ static void test_cct_round_trip(void)
             okp__cct_to_xy(temps[i], tints[k], xy);
             okp__cct_from_xy(xy, &t2, &tint2);
             CHECK_NEAR(t2, temps[i], temps[i] * 1e-9);
-            CHECK_NEAR(tint2, tints[k], 1e-6);
+            CHECK_NEAR(tint2, tints[k], temps[i] < 4500 && tints[k] > 100 ? 1e-2 : 1e-6);
         }
     }
+}
+
+/* The roll-off of the tint towards green (docs/PIPELINE.md 16.1): plain below the knee,
+ * strictly increasing and smooth beyond it, never past z = OKP__CCT_MIN_Z. */
+static void test_green_roll_off(void)
+{
+    for (double temp = 2000.0; temp <= 50000.0; temp *= 1.07) {
+        double base[2], u0, v0, prev = 0.0, prev_step = 0.0, knee = -1.0;
+        okp__cct_to_xy(temp, 0.0, base);
+        xy_to_uv(base, &u0, &v0);
+        for (double tint = 0.25; tint <= 150.0; tint += 0.25) {
+            double xy[2], u, v;
+            okp__cct_to_xy(temp, tint, xy);
+            xy_to_uv(xy, &u, &v);
+            double dist = hypot(u - u0, v - v0), step = dist - prev;
+            CHECK(dist > prev); /* strictly increasing: the slider never goes dead */
+            CHECK(1.0 - xy[0] - xy[1] > OKP__CCT_MIN_Z);
+            if (knee < 0.0 && fabs(dist - tint / 3000.0) > 1e-12) knee = tint;
+            if (knee < 0.0) CHECK_NEAR(dist, tint / 3000.0, 1e-12); /* the plain scale */
+            /* no jump in slope: from one quarter unit to the next the step never grows and
+               shrinks by less than 6 % (the exponential decays over at least 5 tint units in
+               range). Steps below 1e-8 are rounding noise of the distance and are left out. */
+            if (prev_step > 1e-8) CHECK(step <= prev_step * (1.0 + 1e-6) && step >= prev_step * 0.94);
+            prev = dist;
+            prev_step = step;
+        }
+        /* where it starts: about +10.5 at 2000 K, later for hotter lights, never above 5800 K */
+        if (temp == 2000.0) CHECK(knee > 9.0 && knee < 12.0);
+        if (temp > 5800.0) CHECK(knee < 0.0);
+        /* the magenta side is never touched */
+        double m[2], um, vm;
+        okp__cct_to_xy(temp, -150.0, m);
+        xy_to_uv(m, &um, &vm);
+        CHECK_NEAR(hypot(um - u0, vm - v0), 0.05, 1e-12);
+    }
+    /* a chromaticity beyond the limit has no tint on the scale: it comes back as "beyond" */
+    const double edge[2] = {0.57, 0.425}; /* z = 0.005 */
+    double t, tint;
+    okp__cct_from_xy(edge, &t, &tint);
+    CHECK(tint >= 1e6 && isfinite(tint) && t > 1700.0 && t < 2500.0);
 }
 
 static void test_cct_direction(void)
@@ -368,6 +426,7 @@ int main(void)
     RUN(test_table_high_rows);
     RUN(test_locus_smooth);
     RUN(test_cct_round_trip);
+    RUN(test_green_roll_off);
     RUN(test_cct_direction);
     RUN(test_cct_clamps);
     RUN(test_illuminants);

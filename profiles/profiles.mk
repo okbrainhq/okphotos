@@ -5,8 +5,8 @@
 #   core/src/profile/profile_table.c      the generated table, checked in, compiled into libokphoto
 #
 # Every build of the core:
-#   1. regenerates the table when a profile JSON or the generator is newer than it
-#      (edit a profile, run make, commit both files);
+#   1. regenerates the table when a profile JSON is newer than it (edit or add a profile, run
+#      make, commit both files);
 #   2. checks, by content and not by timestamp, that the table is exactly what the generator
 #      writes for the JSON files, and FAILS THE BUILD when it is not. Timestamps cannot be
 #      trusted after a checkout, so this is what guarantees that the library never carries a
@@ -32,7 +32,10 @@ $(PROFILEGEN): $(PROFILEGEN_SRC) core/src/okp_internal.h core/include/okphoto.h
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS_CORE) $(CSTD) $(WARN) -O1 -g $(PROFILEGEN_SRC) -lm -o $@
 
-$(PROFILE_TABLE): $(PROFILE_JSON) $(PROFILEGEN)
+# Regenerated when a profile is newer. The generator is an order-only prerequisite: a freshly
+# built generator (a new build directory) must not rewrite a checked-in file, and a generator
+# whose output really changed is caught by the check below.
+$(PROFILE_TABLE): $(PROFILE_JSON) | $(PROFILEGEN)
 	$(PROFILEGEN) -o $@ $(PROFILE_JSON)
 
 $(PROFILE_STAMP): $(PROFILE_TABLE) $(PROFILE_JSON) $(PROFILEGEN)

@@ -19,11 +19,22 @@
  * distance-ratio approximation, so temp / tint -> xy -> temp / tint returns its input to
  * rounding.
  *
+ * One departure, at the green edge. Below about 4000 K the locus runs close to the boundary of
+ * the chromaticity diagram (z = 1 - x - y is 0.06 at 2000 K), and a large tint towards green
+ * would step over it: a "light" with no blue at all, or a negative amount, for which neither a
+ * camera matrix nor a chromatic adaptation has an answer. So the offset towards green is
+ * rolled off: plain up to half the distance at which z would reach OKP__CCT_MIN_Z, and
+ * approaching that distance exponentially beyond (continuous with its first derivative,
+ * strictly increasing). Every (temp, tint) is therefore a light with some blue in it, the
+ * slider stays monotone, and the inverse still exists. This is the rule WP-A5 introduced for
+ * stage 7 (docs/PIPELINE.md 16.1); it only acts on tints above +10 at 2000 K, +30 at 2750 K,
+ * +65 at 3800 K, and not at all within the range above about 5800 K.
+ *
  * Table: Wyszecki and Stiles, "Color Science: Concepts and Methods, Quantitative Data and
  * Formulae", 2nd edition (2000), Table 1(3.11) "Isotemperature lines", p. 228, after A. R.
  * Robertson, J. Opt. Soc. Am. 58 (1968) 1528. Copied on 2026-12-10 from the transcription in
  * colour-science (colour/temperature/robertson1968.py), which carries the erratum of the 325
- * mired row (u = 0.24792, printed as 0.24702 in some editions). core/tests/test_colour.c checks
+ * mired row (u = 0.24792, printed as 0.24702 in some editions). core/tests/test_cie.c checks
  * every row against an independent formula for the locus, so a mistyped digit cannot hide.
  */
 #include "profile/profile.h"
@@ -63,6 +74,44 @@ static double cross(const double a[2], const double b[2])
     return a[0] * b[1] - a[1] * b[0];
 }
 
+/*
+ * The distance from the locus point c, along the unit direction g (towards green), at which
+ * the white reaches z = OKP__CCT_MIN_Z. In uv, z = (2 - u/2 - 5v) / (u - 4v + 2): a ratio of
+ * two linear functions, so the distance has a closed form. INFINITY when z does not fall in
+ * that direction.
+ */
+static double green_limit(const double c[2], const double g[2])
+{
+    double num = (2.0 - 0.5 * c[0] - 5.0 * c[1]) - OKP__CCT_MIN_Z * (c[0] - 4.0 * c[1] + 2.0);
+    double slope = (-0.5 * g[0] - 5.0 * g[1]) - OKP__CCT_MIN_Z * (g[0] - 4.0 * g[1]);
+    if (!(slope < 0.0)) return INFINITY;
+    return num > 0.0 ? -num / slope : 0.0;
+}
+
+/* Asked offset towards green -> offset used: the identity up to lim / 2, then an exponential
+   approach to lim. */
+static double roll_off(double s, double lim)
+{
+    if (!(s > 0.0) || !(lim < INFINITY)) return s;
+    if (lim <= 0.0) return 0.0;
+    double knee = 0.5 * lim;
+    if (s <= knee) return s;
+    return knee + (lim - knee) * -expm1(-(s - knee) / (lim - knee));
+}
+
+/* Its inverse. A white at or beyond the limit has no tint: the largest value stands for it. */
+#define TINT_BEYOND 1.0e6
+static double roll_on(double s, double lim)
+{
+    if (!(s > 0.0) || !(lim < INFINITY)) return s;
+    if (lim <= 0.0) return TINT_BEYOND / TINT_SCALE;
+    double knee = 0.5 * lim;
+    if (s <= knee) return s;
+    if (s >= lim) return TINT_BEYOND / TINT_SCALE;
+    double r = knee - (lim - knee) * log1p(-(s - knee) / (lim - knee));
+    return r < TINT_BEYOND / TINT_SCALE ? r : TINT_BEYOND / TINT_SCALE;
+}
+
 void okp__cct_to_xy(double temp, double tint, double xy[2])
 {
     if (!(temp >= OKP__CCT_MIN)) temp = OKP__CCT_MIN; /* also catches NaN */
@@ -80,9 +129,11 @@ void okp__cct_to_xy(double temp, double tint, double xy[2])
     iso_dir(j + 1, d1);
     double du = d0[0] * f + d1[0] * (1.0 - f), dv = d0[1] * f + d1[1] * (1.0 - f);
     double len = sqrt(du * du + dv * dv);
-    double off = -tint / TINT_SCALE; /* positive tint: against the direction, towards green */
-    double u = ISO[j][1] * f + ISO[j + 1][1] * (1.0 - f) + du / len * off;
-    double v = ISO[j][2] * f + ISO[j + 1][2] * (1.0 - f) + dv / len * off;
+    /* The isotherm direction points to magenta; a positive tint goes the other way. */
+    double c[2] = {ISO[j][1] * f + ISO[j + 1][1] * (1.0 - f), ISO[j][2] * f + ISO[j + 1][2] * (1.0 - f)};
+    double g[2] = {-du / len, -dv / len};
+    double off = roll_off(tint / TINT_SCALE, green_limit(c, g));
+    double u = c[0] + g[0] * off, v = c[1] + g[1] * off;
     /* CIE 1960 uv -> CIE 1931 xy. */
     double den = u - 4.0 * v + 2.0;
     xy[0] = 1.5 * u / den;
@@ -173,5 +224,6 @@ void okp__cct_from_xy(const double xy[2], double *temp, double *tint)
         d[0] /= len;
         d[1] /= len;
     }
-    *tint = -TINT_SCALE * ((p[0] - c[0]) * d[0] + (p[1] - c[1]) * d[1]);
+    double g[2] = {-d[0], -d[1]};
+    *tint = TINT_SCALE * roll_on((p[0] - c[0]) * g[0] + (p[1] - c[1]) * g[1], green_limit(c, g));
 }

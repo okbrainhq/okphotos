@@ -1,5 +1,5 @@
 /*
- * colour.c - colour science with no camera in it (WP-A3): 3 x 3 helpers, chromaticities,
+ * cie.c - colour science with no camera in it (WP-A3): 3 x 3 helpers, chromaticities,
  * standard illuminants, the linear Bradford adaptation and the working-space matrices.
  * Declarations and sources: profile/profile.h.
  */

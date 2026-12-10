@@ -3,7 +3,7 @@
  *
  * Internal to libokphoto. Three layers, each usable on its own:
  *
- *   1. Colour science with no camera in it (colour.c, temp.c): 3 x 3 helpers, standard
+ *   1. Colour science with no camera in it (cie.c, temp.c): 3 x 3 helpers, standard
  *      illuminants, linear Bradford adaptation, XYZ <-> the working space, and the
  *      temperature / tint scale of docs/PARAMS.md.
  *   2. The camera colour model (camera.c): the DNG model of a camera (ColorMatrix,
@@ -23,10 +23,10 @@
  *                           ic.levels           black / white / linear_max with the profile's
  *                                               fallbacks applied
  *   A5 / C3 (stage 7)     okp__image_wb_as_shot(img, id, &temp, &tint)   the reported as-shot
- *                         okp__image_wb_matrix(img, id, temp, tint, m)   the stage 7 matrix
+ *                         okp__image_stage7(img, id, as_shot, temp, tint, m)  the matrix
  *                         okp__cct_to_xy(temp, tint, xy)                 the scale itself
- *                         (drop-in bodies for okp__wb_as_shot / okp__wb_matrix /
- *                         okp__wb_illuminant_xy of pipeline/stages.h; see profiles/README.md)
+ *                         (these are what okp__wb_as_shot / okp__wb_matrix /
+ *                         okp__wb_illuminant_xy of pipeline/wb.c call)
  *   A5 (stage 8, 10)      ic.baseline_exposure (EV, added to the exposure of stage 8),
  *                         ic.tone_curve (OKP_LOOK_*: which built-in base curve "standard" means
  *                         for this profile)
@@ -100,14 +100,21 @@ void okp__xyz_d50_to_work(double m[9]);
  * tint describes a greener light, so correcting for it renders the picture more magenta. This
  * is the scale DNG-based raw converters use, so the numbers read like theirs.
  *
+ * Towards green the offset is rolled off so that no (temp, tint) leaves the chromaticity
+ * diagram: it is the plain tint / 3000 up to half the distance at which z = 1 - x - y would
+ * reach OKP__CCT_MIN_Z, and approaches that distance exponentially beyond (temp.c; the rule of
+ * docs/PIPELINE.md 16.1). It acts below about 5800 K only, on tints above +10 at 2000 K, +30
+ * at 2750 K, +65 at 3800 K.
+ *
  * okp__cct_to_xy accepts any finite input: temp is clamped to OKP__CCT_MIN .. OKP__CCT_MAX (the
  * extent of Robertson's table; docs/PARAMS.md allows 2000 .. 50000). okp__cct_from_xy is its
  * exact inverse (closed form, no iteration) wherever the isotherms do not cross, which covers
  * the whole parameter range with |tint| <= 150; a chromaticity beyond the ends of the table
- * comes back with the end temperature.
+ * comes back with the end temperature, one with z below OKP__CCT_MIN_Z with a tint of 1e6.
  */
 #define OKP__CCT_MIN (1.0e6 / 600.0) /* 1666.67 K */
 #define OKP__CCT_MAX 1.0e6
+#define OKP__CCT_MIN_Z 0.02
 void okp__cct_to_xy(double temp, double tint, double xy[2]);
 void okp__cct_from_xy(const double xy[2], double *temp, double *tint);
 
@@ -182,20 +189,17 @@ int okp__cam_neutral_to_xy(const okp__cam_color *c, const double neutral[3], dou
 
 /*
  * The white and camera neutral for a light given as (temp, tint): what "user temp / tint ->
- * camera multipliers" means. For every light a camera can meet this is okp__cct_to_xy followed
- * by okp__cam_xy_to_neutral. The corners of the parameter range are not lights, though: at
- * 2000 K a tint of +150 lies outside the spectral locus, where a camera matrix answers with a
- * negative blue and a chromatic adaptation has nothing to adapt from. A white is USABLE when
+ * camera multipliers" means: okp__cct_to_xy followed by okp__cam_xy_to_neutral, plus a safety
+ * net. A white is USABLE when
  *   - no channel of its camera neutral is below OKP__WHITE_FLOOR times the largest one, and
  *   - its Bradford cone responses are within a factor 1 / OKP__WHITE_FLOOR of those of D50
  *     (okp__white_adaptable).
- * For an unusable (temp, tint) the tint is pulled back along the isotherm, towards 0, to the
- * last usable value. So the result is always a usable, continuous function of temp and tint,
- * and multipliers never exceed 1 / OKP__WHITE_FLOOR relative to each other. In practice the
- * second condition is the one that bites, the same for every camera: lights below about
- * 3900 K with a strongly green tint (usable up to tint +25 at 2000 K, +67 at 2760 K, +98 at
- * 3240 K, +140 at 3800 K). Close to that edge the adaptation gains, and with them the entries
- * of the stage 6 and stage 7 matrices, grow towards 1 / OKP__WHITE_FLOOR.
+ * The roll-off of the scale keeps every (temp, tint) of the parameter range adaptable, and
+ * with the four v1 profiles every one of them has a usable neutral (tested). Should a camera
+ * matrix still answer some corner with a channel at or below zero, the tint is pulled back
+ * along the isotherm, towards 0, to the last usable value, so the result is always a usable,
+ * continuous function of temp and tint and multipliers never exceed 1 / OKP__WHITE_FLOOR
+ * relative to each other.
  * c == NULL is the camera-less (generic) model: only the second condition, neutral = ones.
  * Returns 0 (the light as asked), 1 (tint pulled back; *tint_used, if not NULL, receives the
  * value used in both cases), or -1 when even the black body at `temp` is not usable (a broken
@@ -343,19 +347,36 @@ int okp__img_color_init(okp__img_color *ic, const okp_image *img, const char *pr
  * multiplier stays 1, so exposure does not move. cam_gain (may be NULL) receives that relative
  * gain of the camera multipliers, R, G, B with G = 1.
  * Returns 1 when m is exactly the identity (temp and tint equal the reported as-shot values as
- * float32), else 0. Never fails: inputs outside the ranges are clamped, and a corner of the
- * range that is no real light is pulled back as okp__cam_white describes.
+ * float32), else 0. Never fails: inputs outside the ranges are clamped, and okp__cam_white
+ * keeps the light usable.
  */
 int okp__img_color_wb(const okp__img_color *ic, double temp, double tint, double m[9],
                       double cam_gain[3]);
 
 /*
  * One-call forms for the renderer (stage 7 runs on every slider change; each call costs a few
- * microseconds). On an image whose camera has no profile they fall back to the generic model,
- * so they always produce a usable answer; the return value of okp__image_wb_as_shot says
- * whether the as-shot white balance is real (1) or the generic default (0).
+ * microseconds). They never fail: an image without a camera, or whose camera has no profile,
+ * gets the generic model.
+ *
+ * okp__image_wb_as_shot: the reported as-shot white balance of the image (the profile `auto`
+ * selects). Returns 1 when it is the file's, 0 when it is the generic default.
+ *
+ * okp__image_stage7: THE STAGE 7 MATRIX for a base that was built by okp_base_build, i.e.
+ * with the profile `auto` selects and the as-shot white balance.
+ *   as_shot != 0   the as-shot white balance (temp and tint are ignored)
+ *   as_shot == 0   the light (temp, tint)
+ *   profile_id     "auto" / NULL, or a profile id from the `profile` parameter. A named
+ *                  profile that differs from the automatic one is honoured here, without
+ *                  rebuilding the base: the automatic stage 6 matrix is undone and the named
+ *                  profile's applied (for its own reading of the as-shot neutral, or for the
+ *                  light asked for). An id that names no profile counts as "auto"; callers
+ *                  that want an error check okp__profile_find_id first.
+ * Returns 1 when m is exactly the identity, else 0.
  */
 int okp__image_wb_as_shot(const okp_image *img, const char *profile_id, double *temp, double *tint);
+int okp__image_stage7(const okp_image *img, const char *profile_id, int as_shot, double temp, double tint,
+                      double m[9]);
+/* okp__image_stage7 with as_shot == 0. */
 int okp__image_wb_matrix(const okp_image *img, const char *profile_id, double temp, double tint,
                          double m[9]);
 

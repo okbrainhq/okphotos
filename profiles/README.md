@@ -109,8 +109,8 @@ Every key is required (use `null` where the table says so); unknown keys are err
 
 `core/core.mk` includes `profiles/profiles.mk`. Every build of the core
 
-1. regenerates `core/src/profile/profile_table.c` when a profile JSON or the generator is newer
-   than it (so: edit or add a profile, run `make`, commit the JSON and the table together);
+1. regenerates `core/src/profile/profile_table.c` when a profile JSON is newer than it (so:
+   edit or add a profile, run `make`, commit the JSON and the table together);
 2. checks **by content** that the table is exactly what the generator writes for the JSON
    files, and fails the build with `profile_table.c is STALE` when it is not. Timestamps mean
    nothing after a checkout; this check is what guarantees that the library never carries a
@@ -157,39 +157,24 @@ change, change the tool or the sample and dump again.
   with mode `custom` is exactly the identity.
 - **Stage 7** (A5, C3): for a user `(temp, tint)` the camera multipliers of that light relative
   to the as-shot ones, as a 3 × 3 matrix in the working space
-  (`okp__image_wb_matrix`): the as-shot conversion undone, the multipliers changed, the
+  (`okp__image_stage7`): the as-shot conversion undone, the multipliers changed, the
   conversion redone with the matrix interpolated for the new light. A grey shot under the
   chosen light renders neutral; green is not scaled, so exposure does not move.
-- **Corners of the range**: a few `(temp, tint)` pairs are no light at all (2000 K with tint
-  +150 lies outside the spectral locus). There the tint is pulled back along the isotherm to
-  the last usable value (`okp__cam_white`), so sliders saturate instead of breaking. This
-  affects lights below about 3900 K with a strongly green tint (usable up to +25 at 2000 K,
-  +67 at 2760 K, +98 at 3240 K, +140 at 3800 K).
+- **The green edge of the scale**: at low temperatures the locus runs close to the edge of the
+  chromaticity diagram (2000 K with a plain tint of +150 would lie outside the spectral locus,
+  where no camera matrix and no adaptation has an answer). The scale therefore rolls the tint
+  off towards green (`docs/PIPELINE.md` 16.1), so every pair of the range is a light the four
+  cameras see with three positive channels (tested), and sliders stay monotone.
+  `okp__cam_white` keeps a safety net behind that for a future camera matrix that still answers
+  some corner with a non-positive channel: the tint is then pulled back along the isotherm.
+- **`profile` parameter**: a named profile on a base built with the automatic one is applied by
+  the stage 7 matrix (`okp__image_stage7`), without rebuilding the base.
 
-### Connecting stage 7 (for WP-A5)
+### Where the pipeline calls in
 
-`core/src/pipeline/wb.c` of WP-A5 routes everything through three functions that it asked WP-A3
-to supply. With both packages merged their bodies become:
-
-```c
-#include "profile/profile.h"
-
-void okp__wb_as_shot(const okp_image *img, double *temp, double *tint)
-{
-    okp__image_wb_as_shot(img, NULL, temp, tint);   /* generic 5500 / 0 without a camera */
-}
-
-void okp__wb_illuminant_xy(double temp, double tint, double xy[2])
-{
-    okp__cct_to_xy(temp, tint, xy);
-}
-
-/* in okp__wb_matrix, for every mode that names a (temp, tint): */
-    return okp__image_wb_matrix(base->img, params->profile, temp, tint, &m[0][0]);
-```
-
-`okp__image_wb_matrix` returns 1 with the unit matrix when `(temp, tint)` equals the reported
-as-shot pair, handles images without a camera (the synthetic chart: Bradford in the working
-space, as-shot 5500 K / 0, as `wb.c` does today), and never fails. `auto` (grey world) stays in
-`wb.c`. The chart goldens of the white-balance cases move slightly, because the temperature
-scale changes from the analytic black-body fit to Robertson's table.
+| Stage | Caller | Call |
+|---|---|---|
+| 2, 3, 6 | `okp_base_build` for files (WP-A4) | `okp__img_color_init(&ic, img, NULL, err)`, then `ic.levels`, `ic.wb_mul` (stage 3) and `ic.cam_to_work` (stage 6) |
+| 7 | `core/src/pipeline/wb.c` (WP-A5's renderer) | `okp__image_stage7(img, params->profile, as_shot, temp, tint, m)`; `okp__image_wb_as_shot`; `okp__cct_to_xy` |
+| 8, 10 | not connected yet | `ic.baseline_exposure` (0 EV for every file of the four cameras) and `ic.tone_curve` (`standard` for all four) are resolved and exposed, and have nothing to change today |
+| metadata | `core/src/container/meta.c` | `okp__profile_for_container`, `okp__ct_color_init` |

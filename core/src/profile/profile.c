@@ -282,9 +282,47 @@ int okp__image_wb_as_shot(const okp_image *img, const char *profile_id, double *
     return !ic.generic && ic.wb_from_file;
 }
 
+int okp__image_stage7(const okp_image *img, const char *profile_id, int as_shot, double temp, double tint, double m[9])
+{
+    okp__img_color base; /* what the base image was built with */
+    okp__m3_identity(m);
+    if (okp__img_color_init(&base, img, NULL, NULL) != OKP_OK) init_generic(&base);
+
+    const okp__profile *named = NULL;
+    if (profile_id && *profile_id && strcmp(profile_id, "auto") != 0) named = okp__profile_find_id(profile_id);
+    if (base.generic || !named || named == base.profile) {
+        if (as_shot) return 1;
+        return okp__img_color_wb(&base, temp, tint, m, NULL);
+    }
+
+    /*
+     * A named profile on a base built with another one. The camera RGB behind a base pixel b is
+     * neutral_base * (work_to_cam_base b), channel by channel; the named profile then sees it
+     * balanced for its own neutral n and converted with its own matrix:
+     *     m = cam_to_work_named(n) * diag(neutral_base / n) * inverse(cam_to_work_base)
+     */
+    okp__img_color other;
+    double w2c[9], n[3], xy[2], c2w[9], gain[3];
+    if (okp__img_color_init(&other, img, profile_id, NULL) != OKP_OK || other.generic
+        || okp__m3_inv(base.cam_to_work, w2c) != 0)
+        return as_shot ? 1 : okp__img_color_wb(&base, temp, tint, m, NULL);
+    if (as_shot) {
+        memcpy(n, other.neutral, sizeof n);
+        memcpy(c2w, other.cam_to_work, sizeof c2w);
+    } else {
+        if (!isfinite(temp) || !isfinite(tint)) return 1;
+        temp = clampd(temp, OKP__WB_TEMP_MIN, OKP__WB_TEMP_MAX);
+        tint = clampd(tint, OKP__WB_TINT_MIN, OKP__WB_TINT_MAX);
+        if (okp__cam_white(&other.cam, temp, tint, xy, n, NULL) < 0 || okp__cam_to_work(&other.cam, n, xy, c2w) != 0)
+            return 1;
+    }
+    for (int i = 0; i < 3; i++) gain[i] = base.neutral[i] / n[i];
+    okp__m3_scale_cols(c2w, gain, m);
+    okp__m3_mul(m, w2c, m);
+    return 0;
+}
+
 int okp__image_wb_matrix(const okp_image *img, const char *profile_id, double temp, double tint, double m[9])
 {
-    okp__img_color ic;
-    if (okp__img_color_init(&ic, img, profile_id, NULL) != OKP_OK) init_generic(&ic);
-    return okp__img_color_wb(&ic, temp, tint, m, NULL);
+    return okp__image_stage7(img, profile_id, 0, temp, tint, m);
 }
