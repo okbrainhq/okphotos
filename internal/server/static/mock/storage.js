@@ -32,6 +32,13 @@ export class Storage {
     this.markers = new Map();
     this.opTimes = [];
     this.failNext = 0;
+    // Test hooks (WP-D5), set through mock.control.state.storage:
+    //   retryNext = n           the next n operations fail with a retryable error: state
+    //                           `retrying` with next_try_at, then they run again and succeed
+    //   probeFail.set(role, {step, error})   the next probe of that root fails at `step`
+    this.retryNext = 0;
+    this.probeFail = new Map();
+    this.deepPos = new Map(); // roles -> rows checked by a deep verify that was cancelled
     this.lastPlanId = null;
     this.lastPlanSent = 0;
     this.planTimer = null;
@@ -166,17 +173,24 @@ export class Storage {
     const names = ["mkdir", "put_small", "put_large", "fetch_small", "fetch_large", "mtime", "rename", "remove", "free_space"];
     const job = this.m.jobs.start("storage_probe", {total: names.length, unit: "steps", run: async (ctx) => {
       const steps = [];
+      const fault = this.probeFail.get(role) || null;
+      this.probeFail.delete(role);
+      const required = new Set(["mkdir", "put_small", "put_large", "fetch_small", "fetch_large", "rename", "remove"]);
+      let ok = true;
       for (const name of names) {
         ctx.progress(steps.length, undefined, name);
         const ms = name.endsWith("_large") ? (name.startsWith("put") ? 9100 : 4200) : 20 + steps.length * 7;
         await ctx.sleep(Math.min(ms, 300));
-        const step = {name, ok: name !== "mtime", ms, error: name === "mtime" ? "mtime not preserved" : null};
+        const failed = fault?.step === name;
+        const step = {name, ok: !failed && name !== "mtime", ms, error: failed ? fault.error || `${name} failed` : name === "mtime" ? "mtime not preserved" : null};
         if (name.endsWith("_large")) step.bytes = 67108864;
         steps.push(step);
         ctx.progress(steps.length);
+        // API.md 8.1: a step after a failed required step is omitted.
+        if (failed && required.has(name)) { ok = false; break; }
       }
-      const result = {path: this.roots[role].path, role, at: ts(this.m.now()), ok: true, steps,
-        write_mbps: 7.0, read_mbps: 15.2, free_bytes_hint: role === "backup" ? 1.6e12 : 8e11};
+      const result = {path: this.roots[role].path, role, at: ts(this.m.now()), ok, steps,
+        write_mbps: ok ? 7.0 : null, read_mbps: ok ? 15.2 : null, free_bytes_hint: role === "backup" ? 1.6e12 : 8e11};
       this.roots[role].probe = result;
       return result;
     }});
@@ -416,6 +430,24 @@ export class Storage {
     } finally {
       for (const r of roots) this.roots[r].transfers = Math.max(0, this.roots[r].transfers - 1);
     }
+    if (this.retryNext > 0) {
+      this.retryNext--;
+      op.state = "retrying";
+      op.last_error = {error: "timeout", message: "no progress for 30 s (injected by the mock)"};
+      const delay = 15000 / this.m.speed;
+      op.next_try_at = ts(this.m.now() + delay);
+      this.emitOp(op);
+      const t = setTimeout(() => {
+        this.m.timers.delete(t);
+        if (op.state !== "retrying") return;
+        op.state = "queued";
+        op.next_try_at = null;
+        this.emitOp(op);
+        this.resumeBlocked();
+      }, delay);
+      this.m.timers.add(t);
+      return op.state;
+    }
     if (this.failNext > 0) {
       this.failNext--;
       op.state = "failed";
@@ -653,13 +685,20 @@ export class Storage {
           ctx.partial = tally();
           if (Date.now() - lastBatch >= 1000) batchEvent("copy");
         }
+        // Operations put back in the queue while the batch ran (a retry came due) run now: the job
+        // ends only when no operation of the batch can make progress (API.md 8.3).
+        for (let again = ops.filter((o) => o.state === "queued" && o.attempts > 0); again.length && !ctx.cancelled; again = ops.filter((o) => o.state === "queued" && o.attempts > 0)) {
+          for (const op of again) await this.runOp(op, (ms) => ctx.sleep(ms).catch(() => {}));
+        }
         for (const op of ops) {
-          if (op.state === "queued") {
+          if (op.state === "queued" && op.attempts === 0) {
             op.state = "cancelled";
             this.finishOp(op);
           }
         }
         batchEvent("release");
+        // Phase 2 (PLAN 6.7): re-check each copy, then release the source; short in the mock.
+        if (!ctx.cancelled && ops.some((o) => (o.kind === "promote" || o.kind === "demote") && o.state === "done")) await ctx.sleep(600).catch(() => {});
         batchEvent("done");
         ctx.partial = tally();
         ctx.check();
@@ -668,7 +707,7 @@ export class Storage {
         this.inJob = null;
         this.runningBatch = null;
         this.planChanged();
-        if (ops.some((o) => o.state === "blocked")) this.resumeBlocked();
+        if (ops.some((o) => o.state === "blocked" || o.state === "queued")) this.resumeBlocked();
         if (this.m.settings.backup.schedule.after_apply) this.m.backup.run({}, {auto: true});
       }
     }});
@@ -750,18 +789,33 @@ export class Storage {
     const lib = this.lib;
     const rows = [];
     for (const i of lib.live()) if (!lib.trashed[i] && roles.includes(TIERS[lib.tier[i]])) rows.push(i);
-    const job = this.m.jobs.start("storage_verify", {total: rows.length, unit: deep ? "bytes" : "assets", run: async (ctx) => {
+    // Deep verify is resumable (API.md 8.6): a cancelled one continues from where it stopped the
+    // next time a deep verify of the same roots starts. Its progress is in bytes.
+    const key = roles.join();
+    const from = deep ? Math.min(this.deepPos.get(key) || 0, rows.length) : 0;
+    let totalBytes = 0;
+    if (deep) for (const i of rows) totalBytes += lib.size[i];
+    let doneBytes = 0;
+    if (deep) for (let k = 0; k < from; k++) doneBytes += lib.size[rows[k]];
+    const job = this.m.jobs.start("storage_verify", {total: deep ? totalBytes : rows.length, unit: deep ? "bytes" : "assets", run: async (ctx) => {
       const steps = 20;
       let hashed = 0;
+      let checked = from;
       const findings = {missing: 0, unknown: 0, size_mismatch: 0, hash_mismatch: 0, leftover_part: 0, both_tiers: 0, sidecar_stale: 0};
-      const result = (complete, checked) => ({depth: body.depth, checked, bytes_hashed: hashed, findings: {...findings}, plan_id: null, complete});
+      const result = (complete, n) => ({depth: body.depth, checked: n, bytes_hashed: hashed, findings: {...findings}, plan_id: null, complete});
+      if (deep && from) ctx.log("info", `resuming a deep verify at ${from} of ${rows.length}`);
+      ctx.progress(deep ? doneBytes : from);
       for (let s = 1; s <= steps; s++) {
-        ctx.partial = result(false, Math.floor((rows.length * (s - 1)) / steps));
-        await ctx.sleep(deep ? 150 : 50);
         const upto = Math.floor((rows.length * s) / steps);
-        if (deep) for (let k = Math.floor((rows.length * (s - 1)) / steps); k < upto; k++) hashed += lib.size[rows[k]];
-        ctx.progress(upto, undefined, rows[upto - 1] !== undefined ? lib.names[rows[upto - 1]] : "");
+        if (upto <= checked) continue;
+        ctx.partial = result(false, checked);
+        await ctx.sleep(deep ? 150 : 50);
+        if (deep) for (let k = checked; k < upto; k++) { hashed += lib.size[rows[k]]; doneBytes += lib.size[rows[k]]; }
+        checked = upto;
+        if (deep) this.deepPos.set(key, checked);
+        ctx.progress(deep ? doneBytes : upto, undefined, rows[upto - 1] !== undefined ? lib.names[rows[upto - 1]] : "");
       }
+      if (deep) this.deepPos.delete(key);
       for (const i of rows) if (lib.sidecarStale(i)) findings.sidecar_stale++;
       const items = [];
       const pick = rows.filter((i) => !lib.liveOps.has(i + 1)).slice(0, 2);
