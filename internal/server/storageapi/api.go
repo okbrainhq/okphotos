@@ -349,7 +349,7 @@ func (s *Service) needEngine() (*session, *server.HTTPError) {
 			role = fsx.RolePicked
 		}
 		return nil, server.NewError(http.StatusServiceUnavailable, "root_offline",
-			"the working and picked roots are not both configured; set them in Storage").With("root", string(role))
+			"the working and picked roots are not both configured; set them in Settings").With("root", string(role))
 	}
 	return sess, nil
 }
