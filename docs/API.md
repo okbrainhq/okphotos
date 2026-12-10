@@ -1715,7 +1715,9 @@ it as the catalog (the previous catalog file is kept beside it as `okphotos.db.r
 takes the root paths and settings recorded in it (STORAGE.md 7.1, `settings` table) into
 `config.json`, and starts a quick verify. Job result:
 `{"snapshot": Snapshot, "library_id": ID, "assets": 33634, "verify_job_id": "…"}`;
-`verify_job_id` is `null` when a tier root is not online (verify it later from Storage). The backup
+`verify_job_id` is `null` when a tier root is not online: the restored library keeps needing that
+verify, and the daemon starts it at its next start when both tier roots are online (or verify both
+roots from Storage; the first complete verify of both does the reconcile, STORAGE.md 11). The backup
 root the restore came from (`root`, when given) replaces the backup path recorded in the snapshot.
 
 While the snapshot is fetched and checked the library works as before. From the moment the checked
