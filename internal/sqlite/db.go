@@ -44,9 +44,11 @@ type DB struct {
 	closed  bool
 	all     []*Conn
 	active  sync.WaitGroup // running Read and Write calls
-	// seq is a sequence lock around every COMMIT: odd while a COMMIT runs, even otherwise.
-	// Two read snapshots taken while seq stays at one even value are the same snapshot.
+	// seq counts COMMITs: odd while a COMMIT runs, even otherwise (Generation).
 	seq atomic.Uint64
+	// commit is held for writing around every COMMIT and for reading by ReadConcurrent while
+	// it opens its read transactions, so no COMMIT can become visible between them.
+	commit sync.RWMutex
 }
 
 // Generation counts the Write transactions committed through this DB (one process owns the
@@ -250,9 +252,11 @@ func (db *DB) Write(ctx context.Context, fn func(c *Conn) error) (err error) {
 		if err := fn(c); err != nil {
 			return err
 		}
+		db.commit.Lock()
 		db.seq.Add(1)
 		err = c.Exec("COMMIT")
 		db.seq.Add(1)
+		db.commit.Unlock()
 		if err != nil {
 			return err
 		}
@@ -298,13 +302,16 @@ func (db *DB) tryReaders(n int) []*Conn {
 
 // ReadConcurrent runs setup and then every fn, each fn on its own read connection and all of
 // them at the same time, inside read transactions that see one and the same snapshot. When the
-// pool cannot lend enough connections at once, or writers keep committing while the snapshots
-// are being opened, it falls back to running setup and the fns one after the other on a single
-// connection, which is the same result. setup may be nil. The first error is returned.
+// pool cannot lend enough connections at once, or a read transaction cannot be opened, it falls
+// back to running setup and the fns one after the other on a single connection, which is the
+// same result. setup may be nil. The first error is returned.
 //
-// The snapshots are made equal with the sequence lock around COMMIT: every connection opens
-// its read transaction between two reads of the sequence that return the same even value, so
-// no COMMIT can have become visible between them.
+// The snapshots are made equal with the commit lock: every connection opens its read
+// transaction while ReadConcurrent holds db.commit for reading, which waits out a COMMIT in
+// progress and holds off the next one for those few statements, so no COMMIT can become
+// visible between them. (An optimistic retry on the commit sequence instead almost never
+// succeeded against a busy writer on a real disk, where the fsync makes COMMIT most of a
+// write's time.)
 func (db *DB) ReadConcurrent(ctx context.Context, setup func(c *Conn) error, fns ...func(c *Conn) error) error {
 	sequential := func() error {
 		return db.Read(ctx, func(c *Conn) error {
@@ -341,30 +348,20 @@ func (db *DB) ReadConcurrent(ctx context.Context, setup func(c *Conn) error, fns
 		}
 		db.active.Done()
 	}
-	opened := false
-	for attempt := 0; attempt < 4 && !opened; attempt++ {
-		s1 := db.seq.Load()
-		if s1%2 == 1 {
-			runtime.Gosched()
-			continue
+	opened := true
+	db.commit.RLock()
+	for _, c := range conns {
+		if err := c.Exec("BEGIN"); err != nil {
+			opened = false
+			break
 		}
-		ok := true
-		for _, c := range conns {
-			if c.InTx() {
-				_ = c.Exec("ROLLBACK")
-			}
-			if err := c.Exec("BEGIN"); err != nil {
-				ok = false
-				break
-			}
-			// The first read of the file opens the read transaction (pins the snapshot).
-			if _, err := c.QueryInt64("SELECT count(*) FROM sqlite_schema"); err != nil {
-				ok = false
-				break
-			}
+		// The first read of the file opens the read transaction (pins the snapshot).
+		if _, err := c.QueryInt64("SELECT count(*) FROM sqlite_schema"); err != nil {
+			opened = false
+			break
 		}
-		opened = ok && db.seq.Load() == s1
 	}
+	db.commit.RUnlock()
 	if !opened {
 		release()
 		return sequential()
