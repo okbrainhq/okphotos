@@ -225,6 +225,7 @@ void okp_close(okp_image *img);
 #define OKP_IMG_LENS_DISTORTION 0x0010u /* the file carries distortion correction data          */
 #define OKP_IMG_LENS_VIGNETTE   0x0020u /* the file carries vignetting correction data          */
 #define OKP_IMG_LENS_CA         0x0040u /* the file carries chromatic aberration data           */
+#define OKP_IMG_PROXY           0x0080u /* opened with okp_open_proxy: one stored base, no RAW   */
 
 typedef struct okp_image_info {
     uint32_t width;       /* full-resolution base size (scale 1): the active area after demosaic, */
@@ -513,6 +514,63 @@ int okp_base_wb_pick(okp_base *base, const okp_params *params, double x, double 
 /* 64-byte aligned pixel storage for render targets. NULL on failure. Free with okp_pixels_free. */
 uint8_t *okp_pixels_alloc(size_t bytes);
 void     okp_pixels_free(uint8_t *p); /* NULL is allowed */
+
+/* ------------------------------------------------------------------------------------------ */
+/* Proxies (WP-E3; the .okpx format is docs/PIPELINE.md section 19)                           */
+/* ------------------------------------------------------------------------------------------ */
+
+/*
+ * A proxy is one preview base (scale 2, 4 or 8) of a RAW file, saved with everything a render
+ * needs except the RAW: the camera profile identity and colour data, the as-shot white
+ * balance, orientation, the camera crop, the lens data flags, the full-resolution size and the
+ * metadata JSON. An image opened from a proxy renders, makes histograms and picks white
+ * balance exactly as the file it came from at that scale and with those lens corrections:
+ * the bytes are the same (tested).
+ *
+ * The key of a proxy (docs/PIPELINE.md 18.5) is the original's content hash, the scale and the
+ * lens flags masked with the file's lens data; the core's version is checked on open.
+ */
+typedef struct okp_proxy_key {
+    uint8_t  sha256[32]; /* SHA-256 of the original file, as the caller computed it           */
+    uint32_t scale;      /* 2, 4 or 8                                                         */
+    uint32_t lens;       /* OKP_LENS_* the base was built with, masked with the file's data    */
+} okp_proxy_key;
+
+/*
+ * Writes the .okpx file of a preview base of a file-backed image to `write` (in order, in
+ * chunks of up to 1 MiB). `sha256` is the original's content hash, stored as the key. The
+ * base is only read: unlike a render this may run while another thread renders from the same
+ * base (preview bases do not change after okp_base_build).
+ * Errors: OKP_E_INVALID (NULL, a scale-1 or synthetic base, an image opened from a proxy),
+ * OKP_E_IO (write returned nonzero), OKP_E_CANCELLED, OKP_E_NOMEM.
+ */
+typedef int (*okp_write_fn)(void *user, const uint8_t *data, size_t len); /* as below (C11 allows
+                                                                            the repetition) */
+int okp_proxy_write(okp_base *base, const uint8_t sha256[32], okp_write_fn write, void *user,
+                    const okp_cancel *cancel, okp_err *err);
+
+/*
+ * Opens a .okpx file as an image (mapped read-only, as okp_open_path; okp_open_proxy_mem is
+ * the same over caller memory, which must stay valid until okp_close). The whole file is
+ * checked before this returns: a file that is cut off, altered (checksum) or malformed is
+ * rejected, so an image that opens always renders what was saved. When `want` is not NULL the
+ * key must equal it. The image has OKP_IMG_PROXY and OKP_IMG_DEVELOPABLE set, the original's
+ * size, orientation and OKP_IMG_LENS_* flags, no embedded preview; okp_meta_json and
+ * okp_params_default answer as for the original. okp_base_build on it succeeds only for the
+ * stored scale with lens flags that mask to the stored ones (OKP_E_NOT_FOUND otherwise), and
+ * copies the stored pixels.
+ * Errors: OKP_E_IO, OKP_E_FORMAT (not a proxy, damaged, checksum mismatch), OKP_E_TRUNCATED,
+ * OKP_E_UNSUPPORTED (another format version, or written by another core version or base
+ * revision: the pixels may differ), OKP_E_NOT_FOUND (the key differs from `want`),
+ * OKP_E_LIMIT, OKP_E_NOMEM.
+ */
+int okp_open_proxy(okp_ctx *ctx, const char *path, const okp_proxy_key *want, okp_image **out,
+                   okp_err *err);
+int okp_open_proxy_mem(okp_ctx *ctx, const uint8_t *p, size_t n, const okp_proxy_key *want,
+                       okp_image **out, okp_err *err);
+
+/* The key of an image opened from a proxy. Errors: OKP_E_INVALID (NULL, not a proxy). */
+int okp_proxy_get_key(const okp_image *img, okp_proxy_key *out, okp_err *err);
 
 /* ------------------------------------------------------------------------------------------ */
 /* Encoding and export                                                                        */
