@@ -16,6 +16,7 @@ import (
 // pin it here.
 var pinnedMigrations = map[int]string{
 	1: "473a57f498e1e901c01c6f37903c84c3b705690c6288442005edec117c7448c2",
+	2: "9af01b5438423d1adc7b96e62291607f86821493e166cabe535e74fd4a28f94f",
 }
 
 func TestMigrationsArePinned(t *testing.T) {

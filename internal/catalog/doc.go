@@ -32,7 +32,8 @@
 // the canonical PARAMS.md JSON; the catalog stores and compares it.
 //
 // B5 (import): Tx.EnsureFolderPath, Tx.InsertAsset (identity and metadata; tier ” = inbox),
-// Tx.SetStack (RAW+JPEG), AssetBySHA (duplicates), Tx.SetDamaged.
+// Tx.SetStack (RAW+JPEG), AssetBySHA (duplicates), Tx.SetDamaged. Migration 0002_ingest adds
+// the tables imports and import_files, which only internal/ingest reads and writes.
 //
 // B4 (planner, executor): Asset.PlanKind is the row-by-row diff of STORAGE.md 7.3 for one
 // asset; the ops, batches columns and the storage columns of assets are written with SQL
