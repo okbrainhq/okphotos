@@ -573,6 +573,49 @@ int okp_open_proxy_mem(okp_ctx *ctx, const uint8_t *p, size_t n, const okp_proxy
 int okp_proxy_get_key(const okp_image *img, okp_proxy_key *out, okp_err *err);
 
 /* ------------------------------------------------------------------------------------------ */
+/* JPEG decoding (import renditions)                                                          */
+/* ------------------------------------------------------------------------------------------ */
+
+typedef struct okp_jpeg_info {
+    uint32_t width, height; /* the frame, in pixels, as stored (no EXIF orientation applied)   */
+    uint32_t components;    /* 1 = greyscale, 3 = Y'CbCr                                       */
+    uint32_t h_samp;        /* luma sampling factors relative to chroma: 1 x 1 is 4:4:4,       */
+    uint32_t v_samp;        /*   2 x 1 is 4:2:2, 2 x 2 is 4:2:0 (1 x 1 for greyscale)          */
+    uint32_t restart;       /* restart interval in MCUs, 0 = none                              */
+} okp_jpeg_info;
+
+/*
+ * Reads the headers of a JPEG stream (a camera-embedded preview or a JPEG file) up to its
+ * first scan and says whether okp_jpeg_decode can decode it. Nothing is kept.
+ * Decodable: baseline and extended sequential DCT (SOF0, SOF1), 8 bits per sample, Huffman
+ * coded, greyscale or Y'CbCr in one interleaved scan, any restart interval.
+ * Errors: OKP_E_INVALID (NULL), OKP_E_FORMAT (not a JPEG, or malformed headers),
+ * OKP_E_TRUNCATED (the input ends inside the headers), OKP_E_UNSUPPORTED (a JPEG this decoder
+ * does not decode: progressive, lossless, arithmetic coded, 12-bit, CMYK or RGB components,
+ * several scans; the message names the reason), OKP_E_LIMIT (more than 200,000,000 pixels).
+ */
+int okp_jpeg_read_info(const uint8_t *jpeg, size_t len, okp_jpeg_info *out, okp_err *err);
+
+/*
+ * Decodes a JPEG stream at 1/scale of its size (scale 1, 2, 4 or 8), scaling in the DCT
+ * domain: a reduced decode never builds the full-size picture and costs little more than
+ * reading the entropy-coded data. The picture is
+ *     (info.width + scale - 1) / scale  by  (info.height + scale - 1) / scale
+ * pixels, written to `dst` as OKP_PIX_RGBA8 (alpha 255) or OKP_PIX_RGB8, sRGB-encoded values
+ * as stored (JFIF Y'CbCr to R'G'B'; no colour management, no EXIF orientation). The caller
+ * provides `dst`: at least stride * (rows - 1) + pixels-per-row * okp_pixfmt_bytes(fmt)
+ * bytes, stride >= that row size; bytes of a row beyond the picture are not touched; `dst` is
+ * not kept. Runs on the calling thread; several calls may run at the same time. `cancel` may
+ * be NULL (checked between rows of blocks).
+ * Errors: those of okp_jpeg_read_info, and OKP_E_INVALID (scale, format, stride),
+ * OKP_E_TRUNCATED (the entropy-coded data ends before the last block), OKP_E_FORMAT (damaged
+ * data), OKP_E_NOMEM, OKP_E_CANCELLED. On an error the contents of `dst` are unspecified: no
+ * partial picture is returned.
+ */
+int okp_jpeg_decode(const uint8_t *jpeg, size_t len, int scale /* 1,2,4,8 */, okp_pixfmt fmt,
+                    uint8_t *dst, size_t stride, const okp_cancel *cancel, okp_err *err);
+
+/* ------------------------------------------------------------------------------------------ */
 /* Encoding and export                                                                        */
 /* ------------------------------------------------------------------------------------------ */
 
