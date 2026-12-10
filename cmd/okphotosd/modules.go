@@ -2,6 +2,7 @@ package main
 
 import (
 	"okphotos/internal/cache"
+	"okphotos/internal/develop"
 	"okphotos/internal/server"
 	"okphotos/internal/server/libraryapi"
 )
@@ -10,7 +11,7 @@ import (
 // 501 placeholders of docs/API.md section 12. Each package adds one call here, for example
 //
 //	library.Register(srv, cat)   // C2
-//	develop.Register(srv, core)  // C3
+//	develop.Register(srv, opts)  // C3
 //	storageapi.Register(srv, …)  // C4
 //
 // and inside it calls srv.Handle for each endpoint it implements. srv.Events() is the event
@@ -34,6 +35,18 @@ func registerModules(srv *server.Server) error {
 	if err != nil {
 		return err
 	}
-	libraryapi.Register(srv, lib, libraryapi.Options{Cache: ssd})
+	library := libraryapi.Register(srv, lib, libraryapi.Options{Cache: ssd})
+
+	// C3: Develop. The catalog through lib.Use (never held across a restore); edit writes ask
+	// for a plan event. Originals come from the synthetic chart until WP-A4 builds real bases;
+	// then switch Source to develop.CacheSource{Cache: ssd, Fetch: …} (Fetch from C4). Develop
+	// does not install renditions (library.SetRenditions): thumbnails and previews are B5's.
+	// Registered after the library so its shutdown hook (sessions, bases) runs before the
+	// catalog closes.
+	develop.Register(srv, develop.Options{
+		Catalog:      lib.Use,
+		EditsChanged: library.PlanChanged,
+		Source:       develop.SyntheticSource{},
+	})
 	return nil
 }
