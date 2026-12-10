@@ -40,6 +40,7 @@ var codeStatus = map[string]int{
 	"op_not_found":       http.StatusNotFound,
 	"snapshot_not_found": http.StatusNotFound,
 	"snapshot_invalid":   http.StatusUnprocessableEntity,
+	"rebuild_not_found":  http.StatusNotFound,
 	"no_preview":         http.StatusNotFound,
 	"asset_not_found":    http.StatusNotFound,
 	"folder_not_found":   http.StatusNotFound,

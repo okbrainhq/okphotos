@@ -53,11 +53,13 @@ const (
 	KindBackup        Kind = "backup"
 	KindRestore       Kind = "restore"
 	KindExport        Kind = "export"
+	// KindCatalogRebuild builds a candidate catalog from the roots, or installs it (PLAN 6.10).
+	KindCatalogRebuild Kind = "catalog_rebuild"
 )
 
 // Kinds lists every kind in contract order.
 var Kinds = []Kind{KindImportScan, KindImport, KindImportInPlace, KindStorageApply, KindStorageVerify,
-	KindStorageProbe, KindTrashEmpty, KindBackup, KindRestore, KindExport}
+	KindStorageProbe, KindTrashEmpty, KindBackup, KindRestore, KindExport, KindCatalogRebuild}
 
 // Valid reports whether k is a kind of the contract.
 func (k Kind) Valid() bool {
@@ -73,7 +75,8 @@ func (k Kind) Valid() bool {
 // A second Start returns *RunningError.
 func (k Kind) Exclusive() bool {
 	switch k {
-	case KindStorageApply, KindStorageVerify, KindBackup, KindRestore, KindImport, KindImportInPlace, KindTrashEmpty:
+	case KindStorageApply, KindStorageVerify, KindBackup, KindRestore, KindImport, KindImportInPlace, KindTrashEmpty,
+		KindCatalogRebuild:
 		return true
 	}
 	return false

@@ -265,6 +265,8 @@ func (s *Service) routes() []routeDef {
 		{"POST", "/api/storage/cache/evict", s.postCacheEvict},
 		{"POST", "/api/storage/verify", s.postVerify},
 		{"POST", "/api/storage/trash/empty", s.postTrashEmpty},
+		{"POST", "/api/storage/rebuild", s.postRebuild},
+		{"POST", "/api/storage/rebuild/install", s.postRebuildInstall},
 		{"GET", "/api/backup", s.getBackup},
 		{"POST", "/api/backup/run", s.postBackupRun},
 		{"POST", "/api/backup/restore", s.postRestore},

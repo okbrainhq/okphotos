@@ -33,6 +33,9 @@ type Reconcile struct {
 	// closes. B7 creates its reconciler there (the adopter of the engine's adopt repairs) and
 	// runs its nightly deep verify between the two.
 	Attach func(env Env) (detach func())
+	// Rebuild builds and installs a catalog from the roots (POST /api/storage/rebuild and
+	// …/rebuild/install, rebuild.go).
+	Rebuild Rebuilder
 }
 
 // Env is the open library a reconcile job works on, as it is when the job starts. Roots holds

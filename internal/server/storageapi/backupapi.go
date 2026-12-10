@@ -141,7 +141,7 @@ func (s *Service) getSnapshots(w http.ResponseWriter, r *http.Request, _ server.
 // catalogJobs are the job kinds that use the catalog for long: a restore waits for none of them
 // and is refused while one runs.
 var catalogJobs = []jobs.Kind{jobs.KindImport, jobs.KindImportInPlace, jobs.KindStorageApply, jobs.KindStorageVerify,
-	jobs.KindTrashEmpty, jobs.KindBackup, jobs.KindRestore}
+	jobs.KindTrashEmpty, jobs.KindBackup, jobs.KindRestore, jobs.KindCatalogRebuild}
 
 // POST /api/backup/restore {root, snapshot, replace} → 202 {job_id} (job kind restore).
 func (s *Service) postRestore(w http.ResponseWriter, r *http.Request, _ server.Params) {
