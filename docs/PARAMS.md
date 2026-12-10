@@ -86,9 +86,13 @@ views rendered from the full-resolution base (scale 1). Preview scales 2, 4 and 
 `OKP_EXPORT_NO_SHARPEN` turns it off for one export.
 
 **What the renderer does with each key** is specified in `docs/PIPELINE.md` section 16 (stages
-7–13, WP-A5). Every key above is honoured by `okp_render` except: `profile` (WP-A3), the `lens`
-switches (they belong to the base, WP-A7) and `sharpen` (stage 14, WP-A8b). Things worth knowing
-when building a UI on top:
+7–13, WP-A5). Every key above is honoured by `okp_render` except the `lens` switches (they
+belong to the base, WP-A7) and `sharpen` (stage 14, WP-A8b). Things worth knowing when building
+a UI on top:
+
+- `profile` takes effect in the render (stage 7), not in the base: switching it does not
+  rebuild the base. An id that names no profile renders as `auto`; the ids that exist are
+  listed in `docs/PIPELINE.md` section 2.
 
 - `look` changes contrast, not exposure: black, middle grey (18 %) and white are the same in all
   three looks. `linear` with every other key at its default is the identity up to the output
@@ -122,11 +126,11 @@ when building a UI on top:
 - The as-shot temperature and tint of a file are **not** in the params. They are reported with the
   image (`wb_as_shot` in the metadata JSON and in `capabilities` of `POST /api/develop/open`). When
   the user first moves a WB slider, the UI switches to `mode: "custom"` starting from those values.
-- The temperature and tint scales follow the profile's dual-illuminant maths (WP-A3): `temp` and
-  `tint` describe the light the picture was taken in, and a neutral patch shot under that light
-  renders neutral. Until WP-A3 lands the renderer uses a profile-free model (black body + tint,
-  `docs/PIPELINE.md` section 16.1) and treats every image as shot at 5500 K, tint 0: `custom`
-  with those values, and the `flash` preset, change nothing.
+- The temperature and tint scales follow the profile's dual-illuminant maths (WP-A3,
+  `docs/PIPELINE.md` section 16.1): `temp` and `tint` describe the light the picture was taken
+  in, and a neutral patch shot under that light renders neutral. `custom` with exactly the
+  image's `wb_as_shot` values changes nothing. An image without a camera profile behind it (the
+  synthetic chart) counts as shot at 5500 K, tint 0.
 - White balance is applied at its as-shot value before demosaicing; the user's choice is a
   relative gain at stage 7 (PLAN 7.3), so changing it never re-runs stages 1–6.
 
