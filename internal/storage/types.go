@@ -11,8 +11,8 @@ import (
 	"okphotos/internal/sqlite"
 )
 
-// Operation kinds of the normal plan (STORAGE.md 8). The repair kinds of a verify plan belong
-// to WP-B7.
+// Operation kinds of the normal plan (STORAGE.md 8). The repair kinds of a verify plan are in
+// repair.go.
 const (
 	KindStore      = "store"
 	KindPromote    = "promote"

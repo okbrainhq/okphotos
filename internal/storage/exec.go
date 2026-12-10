@@ -77,6 +77,9 @@ func (x *liveIndex) each(fn func(l *liveOp)) {
 // needRoot is the root a step works on, or "" for a step that touches only the catalog and the
 // local disk. An operation is blocked while that root is not online.
 func needRoot(kind, step, src, dst string) string {
+	if IsRepairKind(kind) {
+		return repairNeedRoot(kind, step, src, dst)
+	}
 	switch kind {
 	case KindStore:
 		if step == StepCommit {
@@ -114,7 +117,7 @@ func beforeAnyWrite(kind, step string) bool {
 	case KindPromote, KindDemote:
 		return step == StepLocal || step == StepMkdir || step == StepPut
 	}
-	return step == Steps[kind][0]
+	return step == kindSteps(kind)[0]
 }
 
 // cancellable reports whether a waiting operation may still be cancelled with its batch: it has
@@ -123,6 +126,9 @@ func beforeAnyWrite(kind, step string) bool {
 // commit leaves the plan asking for it again; a move or trash is cancellable only before its
 // rename.
 func cancellable(kind, step string) bool {
+	if IsRepairKind(kind) {
+		return repairCancellable(kind, step)
+	}
 	switch kind {
 	case KindPromote, KindDemote:
 		return !isPhase2(kind, step) && step != StepSidecar
@@ -644,6 +650,9 @@ func (e *Engine) releasePin(id int64) {
 // wanted reports whether the desired state still asks for the operation, exactly as it was
 // planned. It is asked only before the first step, when nothing has been done yet.
 func (e *Engine) wanted(op *Op) (bool, string, error) {
+	if IsRepairKind(op.Kind) {
+		return e.repairWanted(op)
+	}
 	var a asset
 	err := e.cat.View(bg, func(conn *sqlite.Conn) error {
 		var err error

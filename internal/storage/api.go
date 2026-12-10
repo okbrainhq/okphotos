@@ -422,6 +422,12 @@ func (e *Engine) ApplyJob(ctx context.Context, planID string, kinds []string) (A
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	return e.followBatch(b)
+}
+
+// followBatch makes b the batch being applied and starts the storage_apply job that follows
+// it (RunBatch). The caller holds applyMu.
+func (e *Engine) followBatch(b Batch) (ApplyResult, error) {
 	res := ApplyResult{BatchID: b.ID}
 	// The batch is "the batch being applied" from this moment, not from the moment its job
 	// goroutine gets to run: a plan read right after this call reports it in in_flight.
@@ -714,7 +720,7 @@ func (e *Engine) CancelBatch(ctx context.Context, batchID int64) (int, error) {
 // nothing the catalog would have to follow (every step is idempotent, and the first step asks
 // again whether the operation is still wanted), otherwise the step that failed.
 func retryStep(op *Op, a *asset) string {
-	first := Steps[op.Kind][0]
+	first := kindSteps(op.Kind)[0]
 	switch op.Kind {
 	case KindStore:
 		if a == nil || a.Tier == "" {
@@ -732,6 +738,10 @@ func retryStep(op *Op, a *asset) string {
 		if op.Step != StepCommit {
 			return first
 		}
+	default:
+		// The repair kinds: every step checks first whether its effect exists, and the first
+		// step asks again whether the repair is still wanted.
+		return first
 	}
 	return op.Step
 }
@@ -746,7 +756,7 @@ func (e *Engine) RetryOps(ctx context.Context, ids []int64, allFailed bool) (int
 		ops = ops[:0]
 		conn := tx.Conn()
 		if allFailed {
-			rows := conn.Query(`SELECT o.id FROM ops o WHERE o.state = 'failed' AND o.kind IN ('store','promote','demote','move','sidecar_put','trash')
+			rows := conn.Query(`SELECT o.id FROM ops o WHERE o.state = 'failed' AND o.kind IN ('store','promote','demote','move','sidecar_put','trash','restore','adopt','forget','remove_part','release_duplicate')
 				AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.id = o.asset_id AND a.live_ops > 0) ORDER BY o.id`)
 			ids = ids[:0]
 			for rows.Next() {
@@ -772,7 +782,7 @@ func (e *Engine) RetryOps(ctx context.Context, ids []int64, allFailed bool) (int
 			if err != nil {
 				return err
 			}
-			if op.State != StateFailed || Steps[op.Kind] == nil {
+			if op.State != StateFailed || kindSteps(op.Kind) == nil {
 				conflict = append(conflict, id)
 				continue
 			}
@@ -799,7 +809,7 @@ func (e *Engine) RetryOps(ctx context.Context, ids []int64, allFailed bool) (int
 		for _, it := range list {
 			step := retryStep(&it.op, it.a)
 			d := it.op.detail
-			if step == Steps[it.op.Kind][0] {
+			if step == kindSteps(it.op.Kind)[0] {
 				d = opDetail{}
 			}
 			if err := conn.Exec(`UPDATE ops SET state = 'queued', step = ?, attempts = 0, last_error = NULL, next_try_at = NULL,

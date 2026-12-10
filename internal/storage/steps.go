@@ -25,6 +25,9 @@ import (
 // step, which finds its effect and moves on.
 
 func (e *Engine) step(op *Op) error {
+	if IsRepairKind(op.Kind) {
+		return e.stepRepair(op)
+	}
 	var a asset
 	err := e.cat.View(bg, func(conn *sqlite.Conn) error {
 		var err error
