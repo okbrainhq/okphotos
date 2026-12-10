@@ -69,6 +69,18 @@ static int check_keys(const okp__json *obj, const char *prefix, const char *cons
     return OKP_OK;
 }
 
+/*
+ * Numbers are held as 32-bit floats (PARAMS.md section 5), and everything that is compared after
+ * parsing is the held value. Zero is stored as +0 whatever the text said: "-0", and a negative
+ * number too small for a float (-2e-70), which rounds to -0 and would otherwise read back from
+ * the canonical "0" as a different value.
+ */
+static float to_f32(double v)
+{
+    float f = (float)v;
+    return f == 0.0f ? 0.0f : f;
+}
+
 static int get_num(const okp__json *node, const char *field, double lo, double hi, float *out,
                    okp_err *err)
 {
@@ -78,7 +90,7 @@ static int get_num(const okp__json *node, const char *field, double lo, double h
         return okp__fail_field(err, OKP_E_PARAMS, field, "params: %s: %g is outside %g..%g", field,
                                node->number, lo, hi);
     }
-    *out = node->number == 0.0 ? 0.0f : (float)node->number; /* "-0" is stored as 0 */
+    *out = to_f32(node->number);
     return OKP_OK;
 }
 
@@ -131,10 +143,11 @@ static int get_curve(const okp__json *node, const char *field, okp_curve *out, o
                 return bad(err, field, "every point must be [x, y]");
             if (x->number < 0.0 || x->number > 1.0 || y->number < 0.0 || y->number > 1.0)
                 return bad(err, field, "points must lie in 0..1");
-            if (x->number <= prev_x) return bad(err, field, "x must be strictly increasing");
-            prev_x = x->number;
-            c.pt[i][0] = x->number == 0.0 ? 0.0f : (float)x->number;
-            c.pt[i][1] = y->number == 0.0 ? 0.0f : (float)y->number;
+            /* Strictly increasing as held: two x that are the same float are one point twice. */
+            c.pt[i][0] = to_f32(x->number);
+            c.pt[i][1] = to_f32(y->number);
+            if ((double)c.pt[i][0] <= prev_x) return bad(err, field, "x must be strictly increasing");
+            prev_x = (double)c.pt[i][0];
         }
         c.n = i;
         /* The exact identity is stored as "no curve" so that it serialises as the default. */
