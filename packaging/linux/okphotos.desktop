@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=OKPhotos
+GenericName=Photo Library
+Comment=Cull, develop and store your photos (opens the web UI in your browser)
+Exec=@BINDIR@/okphotos-open
+TryExec=@BINDIR@/okphotos-open
+Icon=okphotos
+Terminal=false
+Categories=Graphics;Photography;
+Keywords=photos;raw;library;develop;
+StartupNotify=false
