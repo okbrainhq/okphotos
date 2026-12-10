@@ -83,7 +83,10 @@ func loadPlanRun(conn *sqlite.Conn, planID string, now time.Time) (planRun, erro
 	if pr.state != "done" || now.Sub(pr.finished) > RepairPlanTTL {
 		return pr, errUnknownPlan
 	}
-	newer, err := conn.QueryInt64("SELECT count(*) FROM verify_runs WHERE roles = ? AND state = 'done' AND id > ?", pr.roles, pr.id)
+	// A deep verify may finish long after a quick one that started later: "newer" is by the
+	// time a verify finished.
+	newer, err := conn.QueryInt64(`SELECT count(*) FROM verify_runs WHERE roles = ?1 AND state = 'done' AND id <> ?2
+		AND (finished_at > ?3 OR (finished_at = ?3 AND id > ?2))`, pr.roles, pr.id, fin)
 	if err != nil {
 		return pr, err
 	}
