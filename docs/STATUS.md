@@ -32,7 +32,7 @@ run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: 
 |---|---|---|---|
 | WP-00 | build/test/run on Linux and macOS; shell; chart through cgo | Linux met; macOS not verified | `internal/server` TestStaticShell, TestChartEndpoint; `tests/ui/smoke.mjs` |
 | WP-S0 | `make test-samples` finds the set; 7.1/7.2 answered; drive stays `ro` | met | `internal/samples` TestSamplesManifest; `tools/corpus/REPORT.md`; drive mounted `ro` on 2026-12-11 |
-| A1 | metadata of all samples; 7 truncated files reported; fuzz 10 min clean | met, except the 10-minute fuzz run (gates run 10 s per target; no 10-minute run is recorded) | `core/tests/ctinspect` TestSamplesContainerMeta; `make fuzz` |
+| A1 | metadata of all samples; 7 truncated files reported; fuzz 10 min clean | met; fuzz 10 min clean on all 9 targets (2026-12-11, gate table) | `core/tests/ctinspect` TestSamplesContainerMeta; `make fuzz FUZZ_SECONDS=600` |
 | A2 | CFA bit-identical to LibRaw, all four bodies | met | `core/tests/cfacheck` TestSamplesDecodeCFA, TestSamplesDecodeDamaged |
 | A2b | lossless JPEG DNG, uncompressed ARW, Sony lossless bit-exact | met on synthetic data only | `core/tests/test_lj92.c`, `cfacheck` TestOracleA2bSynthetic; `TestSamplesCFAFiles` has no input (no `$OKPHOTOS_SAMPLES/extra/`) |
 | A3 | neutral patch neutral; matrix provenance | met | `test_profile.c`; `profinspect` TestSamplesProfileColour, TestSamplesProfileProvenance |
@@ -48,7 +48,7 @@ run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: 
 | B2 | rules of 2.2; invisible until complete; marker; hang → offline | met on local directories; real mounts not verified | `fsx` TestPutNeverVisibleBeforeComplete, TestMarkerMissingOrForeignBlocksEverything, TestWatchdogStall |
 | B3 | caps and pins under concurrent load; I5 | met | `cache` TestConcurrentLoadCapsAndPins, TestPinsBlockEviction |
 | B4 | storage gate; I1–I4, I8; plan rules; lost write caught | met (scratch directories) | `make storage-gate`; `storage` TestStarPromotesUnstarKeepsUnpickDemotesHeld, TestLostWriteIsCaughtBeforeTheSourceIsRemoved |
-| B5 | 1,000-file SIGKILL resume; re-import adds nothing; drive: 121 flagged / 119 twins; 65 GB with 30 GB free; source unchanged | resume, re-import, source met on synthetic files; 65 GB only scaled down (MB units); the drive case (121 flagged, 119 twins) has no completed run: see the gate table | `ingest` TestResumeAfterSIGKILL, TestImportEndToEnd, TestBackPressureHoldsInboxUnderMark, TestImportDriveSlice |
+| B5 | 1,000-file SIGKILL resume; re-import adds nothing; drive: 121 flagged / 119 twins; 65 GB with 30 GB free; source unchanged | resume, re-import, source met on synthetic files; drive case met on the real drive (121 flagged, 119 intact twins, source listing unchanged, 2026-12-11); 65 GB only scaled down (MB units) | `ingest` TestResumeAfterSIGKILL, TestImportEndToEnd, TestBackPressureHoldsInboxUnderMark, TestImportDriveSlice |
 | B6 | identical round trip; I6 | met | `backup` TestRoundTripRestoresIdenticalCatalogUnderWrites, TestGateI6Kill |
 | B7 | rebuild with marks and edits; add in place | met | `reconcile` TestRebuildCatalog, TestAddInPlace |
 | C1 | foreign Host/Origin/missing header refused | met | `server` TestGuards |
@@ -79,13 +79,14 @@ branch's code (the final commit adds only this file).
 | `make core-asan-go` | pass | 71 s | after the fix; the first run failed in `TestProxyDamagedOrStaleIsReplaced` (test race, fixed on this branch; see below) |
 | `make core-tsan` | pass | 187 s | on `main`'s C core |
 | `make core-neon-check`, `make core-neon-emul` | pass | 1 s, 3 s | aarch64 compile and the C model of the intrinsics; no arm64 CPU |
-| `make fuzz FUZZ_SECONDS=10` | pass | 179 s | 9 targets, 10 s each (A1 asks for 10 minutes; not run) |
+| `make fuzz FUZZ_SECONDS=10` | pass | 179 s | 9 targets, 10 s each |
+| fuzz 10 min per target (A1, PLAN 7.6) | pass | 30 min | 2026-12-11 on `main` 7e6bb1a: the 9 `make fuzz` binaries (ASan + UBSan) run directly, 600 s each, three at a time under `nice`, seeds from `core/tests/corpus/`; no crash, leak, timeout or sanitizer report. Executions / final coverage / corpus: base 469,954 / 2077 / 1083; container 5,977,579 / 1850 / 1137; decode 2,372,959 / 1790 / 1516; lens 37,330 / 2055 / 682; lj92 301,475 / 1500 / 1203; params 69,344,350 / 486 / 516; proxy 347,452 / 1285 / 427; render 3,254,972 / 1316 / 1204; tiffrgb 91,058 / 1503 / 865 |
 | `make test-ui` | pass | 278 s | 322 checks, including the new `proxy.smoke.mjs` |
 | `make test-samples STRICT=1` | pass | 233 s | against the shared goldens, none rewritten |
 | `make storage-gate` | pass | 115 s | 2338 cases in 24 tests, every invariant covered (seed 5227332837227842656), scratch peak 3.6 GiB |
 | `make bench-gate` | pass | 360 s | every enforced budget met; `import.renditions_q2` 660 ms (expected-fail) |
 | `make test-dist` | pass | 32 s | |
-| `make test-import-drive OKPHOTOS_DRIVE=/mnt/Arunoda002` | not completed | stopped after 6 min | the slice is 732 files, 90 GB; 311 of 732 files were through when it was stopped to stay within the session's time (about 15 minutes for the whole slice at that rate); the drive stayed mounted `ro` |
+| `make test-import-drive OKPHOTOS_DRIVE=/mnt/Arunoda002` | pass | 8 min 25 s (test 486 s) | 2026-12-11 on `main` 7e6bb1a, run alone: 5 folders, 1,568 files imported, 90.0 GB in 7 min 56 s (189 MB/s). Damaged folder: 848 files, 62.1 GB (the earlier "732 files" was its import count), 732 imported, 121 flagged (116 empty, 5 truncated), 119 intact twins imported, 0 failed, a second scan adds nothing; Q2 74, A7C II 263, RX100 VII 49, A7 IV film scans 450 (+1 damaged) files, 0 failed. Drive `ro` before and after (`findmnt`), its listing unchanged; scratch library under `~/data` removed |
 | `make test-roots` | not run | – | needs the owner's three directories (below) |
 | `make test-macos`, `make macos-app` | not run | – | need a Mac |
 
@@ -121,8 +122,12 @@ branch's code (the final commit adds only this file).
   reports only).
 - **Stage 9** sample-set measurements are not in the repository; its in-tree tests are synthetic.
 - **Import 65 GB with 30 GB free** is tested scaled down to megabytes, not with real sizes.
-- **Fuzzing**: no 10-minute run per target is recorded (A1); `make ci` has no fuzz, sanitizer or
-  NEON step.
+- **Fuzzing**: each of the 9 targets ran 10 minutes clean on 2026-12-11 (A1; gate table); `make
+  fuzz` runs them one after another (90 min at `FUZZ_SECONDS=600`). `make ci` has no fuzz,
+  sanitizer or NEON step.
+- **Drive import** (B5): the slice import passed on 2026-12-11 (121 flagged, 119 twins). It
+  covers one folder per body, not the whole drive, and imports into a stand-in store, not the
+  daemon's storage roots.
 - **Import phase `store`**: the daemon now sends it once every file is copied and handed off
   (`TestImportEventPhases`). The import job does not wait for the store operations, so on the
   daemon the phase lasts only until the import is marked done.
