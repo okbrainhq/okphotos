@@ -1,0 +1,94 @@
+/* modules/export/export.css - the Export dialog and its folder chooser (WP-D6). Built on the D1
+   tokens of theme.css and components.css; nothing here changes them. */
+
+dialog.exp-dialog { width: min(620px, calc(100% - 28px)); max-height: calc(100vh - 40px); }
+.exp { display: grid; gap: 12px; min-width: 0; }
+.exp-loading { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+
+/* running exports not shown */
+.exp-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid var(--border); background: var(--panel); font-size: 12.5px; }
+.exp-strip-label { display: inline-flex; align-items: center; gap: 6px; color: var(--amber); margin-right: 4px; }
+.exp-strip-label svg { width: 14px; height: 14px; }
+
+/* form */
+.exp-form { display: grid; gap: 12px; }
+.exp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.exp-grid[hidden] { display: none; }
+.exp-field { display: grid; gap: 5px; align-content: start; min-width: 0; font-size: 13px; }
+.exp-field .field-hint { font-size: 12px; }
+.exp-field.disabled .field-label { color: var(--dim); }
+.exp-field.invalid input, .exp-field.invalid select { border-color: var(--red); }
+.exp-field-error { font-size: 12.5px; }
+.exp-field-error[hidden] { display: none; }
+.exp-scope { display: grid; gap: 2px; }
+.exp-radio { min-height: 30px; font-weight: 400; }
+.exp-radio.disabled { color: var(--dim); }
+.exp-radio input { accent-color: var(--text); margin: 0; width: 15px; height: 15px; }
+.exp-scope-one { font-size: 13.5px; overflow-wrap: anywhere; }
+.exp-dest-row { display: flex; gap: 8px; }
+.exp-dest-row input { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12.5px; }
+.exp-dest-row button { flex: none; }
+.exp-caps { display: flex; gap: 9px; align-items: flex-start; border-color: color-mix(in srgb, var(--amber) 55%, var(--border)); background: var(--amber-wash); }
+.exp-caps svg { width: 16px; height: 16px; flex: none; margin-top: 1px; color: var(--amber); }
+.exp-quality-slider { display: flex; align-items: center; padding-top: 22px; }
+.exp-quality-slider input { width: 100%; accent-color: var(--text); }
+.exp-jpeg { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr); }
+.exp-footer button.primary svg { width: 15px; height: 15px; }
+
+/* progress */
+.exp-progress { display: grid; gap: 10px; }
+.exp-progress-top { display: flex; align-items: center; gap: 8px; }
+.exp-spacer { flex: 1; }
+.exp-jobid { font-family: var(--mono); font-size: 12px; }
+.exp-progress-head { font-size: 13.5px; overflow-wrap: anywhere; }
+.exp-progress-text { font-size: 13px; color: var(--muted); min-height: 1.4em; overflow-wrap: anywhere; }
+.exp-path { font-family: var(--mono); font-size: 12.5px; color: var(--bright); overflow-wrap: anywhere; }
+
+/* result */
+.exp-result { display: grid; gap: 10px; }
+.exp-result-head { display: flex; align-items: center; gap: 10px; }
+.exp-result-title { font-size: 15px; color: var(--bright); }
+.exp-dest-out { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); background: var(--field); }
+.exp-dest-out .exp-path { flex: 1; min-width: 0; }
+.exp-dest-out .exp-path:focus-visible { outline: 2px solid var(--bright); outline-offset: 2px; }
+.exp-counts { display: flex; flex-wrap: wrap; gap: 6px 18px; list-style: none; margin: 0; padding: 0; font-size: 13px; color: var(--muted); }
+.exp-counts strong { color: var(--bright); font-size: 15px; margin-right: 2px; }
+.exp-issue { border: 1px solid var(--border); font-size: 13px; }
+.exp-issue.failed { border-color: color-mix(in srgb, var(--red) 55%, var(--border)); }
+.exp-issue.skipped { border-color: color-mix(in srgb, var(--amber) 45%, var(--border)); }
+.exp-issue summary { padding: 7px 10px; cursor: pointer; }
+.exp-issue summary code { font-family: var(--mono); font-size: 11.5px; color: var(--dim); }
+.exp-issue.failed summary strong { color: var(--red); }
+.exp-issue.skipped summary strong { color: var(--amber); }
+.exp-issue-items, .exp-filelist { list-style: none; margin: 0; padding: 4px 10px 8px; max-height: 180px; overflow: auto; display: grid; gap: 2px; font-size: 12.5px; }
+.exp-issue-items li, .exp-filelist li { overflow-wrap: anywhere; }
+.exp-files { font-size: 13px; border: 1px solid var(--border); }
+.exp-files summary { padding: 7px 10px; cursor: pointer; }
+.exp-filelist { font-family: var(--mono); }
+.exp-job-error { font-size: 13px; }
+
+/* folder chooser */
+dialog.exp-folder-dialog .dialog-body { grid-template-rows: auto auto minmax(0, 1fr); }
+.exp-browser { display: grid; gap: 8px; min-height: 0; }
+.exp-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; font-size: 12.5px; }
+.exp-crumb { font-family: var(--mono); padding: 2px 6px !important; min-height: 26px !important; }
+.exp-crumb[aria-current] { color: var(--bright); }
+.exp-crumb-sep { color: var(--dim); }
+.exp-browse-note { font-size: 12.5px; }
+.exp-browse-error[hidden], .exp-browse-note[hidden] { display: none; }
+.exp-dirlist { height: min(340px, 50vh); overflow-y: auto; background: var(--field); border: 1px solid var(--border); outline: none; }
+.exp-dirlist:focus-visible { border-color: var(--bright); box-shadow: inset 0 0 0 1px var(--bright); }
+.exp-dirlist[aria-busy=true] { opacity: .6; }
+.exp-dir { display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 10px; font-size: 13px; cursor: default; border-bottom: 1px solid var(--soft-line); }
+.exp-dir svg { width: 15px; height: 15px; flex: none; color: var(--amber); }
+.exp-dir:hover { background: var(--hover); }
+.exp-dir[aria-selected=true] { background: var(--panel); box-shadow: inset 3px 0 0 var(--border-hi); }
+.exp-dirlist:focus .exp-dir[aria-selected=true] { background: var(--text); color: var(--field); box-shadow: none; }
+.exp-dirlist:focus .exp-dir[aria-selected=true] svg { color: var(--field); }
+.exp-dir.unreadable { color: var(--dim); }
+.exp-empty { padding: 10px; font-size: 12.5px; }
+
+@media (max-width: 560px) {
+  .exp-grid, .exp-jpeg { grid-template-columns: minmax(0, 1fr); }
+  .exp-quality-slider { padding-top: 0; }
+}
