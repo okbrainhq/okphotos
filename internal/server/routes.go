@@ -44,6 +44,7 @@ var planned = []struct{ method, pattern, owner string }{
 	{"POST", "/api/develop/close", "C3"},
 	{"POST", "/api/develop/render", "C3"},
 	{"POST", "/api/develop/histogram", "C3"},
+	{"POST", "/api/develop/wb-pick", "C3"},
 	{"POST", "/api/edits/paste", "C3"},
 	{"GET", "/api/presets", "C3"},
 	{"POST", "/api/presets", "C3"},
