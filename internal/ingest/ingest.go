@@ -95,7 +95,7 @@ type Config struct {
 	ScanWorkers int
 	// Encoder encodes thumbnails and previews (default EncodeC, the core's encoder).
 	Encoder Encoder
-	// Render: WP-A4 HOOK. Nil until WP-A4 (RAW decode) lands. When set, a RAW whose embedded JPEG
+	// Render: WP-A4 HOOK; the daemon sets CtlRender (render.go) since WP-A4. When set, a RAW whose embedded JPEG
 	// is missing or smaller than PreviewSize on its long edge (the RX100 VII embeds only
 	// 1616 x 1080) gets its preview and thumbnail rendered by this function instead. It should
 	// itself run the decode out of process (okphotoctl render) until the decoder has been fuzzed

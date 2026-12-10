@@ -68,6 +68,7 @@ func (s *Service) newIngester(ss *session) (*ingest.Ingester, error) {
 		CacheDir:     s.srv.CacheDir(),
 		Roots:        ss.rootPaths(),
 		Ctl:          s.opt.Ctl,
+		Render:       s.opt.Render,
 		Storer:       storer{s},
 		Events:       importEvents{s},
 		InboxMinFree: s.cfg.Get().Settings.Cache.InboxMinFreeBytes,

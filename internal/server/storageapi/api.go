@@ -61,6 +61,7 @@ import (
 	"okphotos/internal/cache"
 	"okphotos/internal/catalog"
 	"okphotos/internal/fsx"
+	"okphotos/internal/ingest"
 	"okphotos/internal/jobs"
 	"okphotos/internal/server"
 	"okphotos/internal/server/config"
@@ -79,6 +80,11 @@ type Options struct {
 	// Ctl is the path of okphotoctl for the first decode of imported RAW and TIFF files. Empty:
 	// those files import without metadata and preview.
 	Ctl string
+	// Render renders the preview and thumbnail of a RAW whose embedded JPEG is missing or
+	// smaller than the preview size (ingest.Config.Render; the daemon passes ingest.CtlRender
+	// once the core builds real bases). It serves imports and every file found on a root (add in
+	// place, the adopt repair). Nil: embedded previews only.
+	Render ingest.RenderFunc
 	// Reconcile is WP-B7's verify, add in place and repair plans; any part may be nil.
 	Reconcile Reconcile
 
