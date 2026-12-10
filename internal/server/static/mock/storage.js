@@ -171,7 +171,7 @@ export class Storage {
     const role = body.role;
     if (!this.online(role)) throw fail(503, "root_offline", `the ${role} root is not online`, {root: role});
     const names = ["mkdir", "put_small", "put_large", "fetch_small", "fetch_large", "mtime", "rename", "remove", "free_space"];
-    const job = this.m.jobs.start("storage_probe", {total: names.length, unit: "steps", run: async (ctx) => {
+    const job = this.m.jobs.start("storage_probe", {total: names.length, unit: "steps", refs: {role}, run: async (ctx) => {
       const steps = [];
       const fault = this.probeFail.get(role) || null;
       this.probeFail.delete(role);
@@ -669,8 +669,10 @@ export class Storage {
       const batchEvent = (phase) => {
         const r = tally();
         const running = ops.filter((o) => o.state === "running").length;
+        const retrying = ops.filter((o) => o.state === "retrying").length;
+        const blocked = ops.filter((o) => o.state === "blocked").length;
         this.m.bus.emit("batch", {batch_id: batchId, job_id: job.id, total: ops.length, done: r.done, failed: r.failed,
-          running, bytes_done: r.bytes, bytes_total: bytesTotal, phase});
+          running, retrying, blocked, bytes_done: r.bytes, bytes_total: bytesTotal, phase});
         lastBatch = Date.now();
       };
       try {

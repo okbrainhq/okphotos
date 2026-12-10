@@ -139,7 +139,9 @@ backup, restore, export; the kinds are listed in 2.3). The starting endpoint ret
 `GET /api/jobs/{id}`. At most one job of each of these kinds runs at a time:
 `storage_apply`, `storage_verify`, `backup`, `restore`, `import`, `import_in_place`,
 `trash_empty`; a second request returns `409 job_running` with `job_id` of the running one.
-Other kinds (`import_scan`, `storage_probe`, `export`) may run several at once.
+Other kinds (`import_scan`, `storage_probe`, `export`) may run several at once. Jobs have no
+pause: a deep verify is paused by cancelling it (the next one continues where it stopped, 8.6),
+an apply can only be cancelled (8.3).
 
 ---
 
@@ -224,7 +226,7 @@ Events are notifications, not a log: bursts are coalesced and throttled as state
 | `hello` | `{"api":1,"server_time":TS,"status":STATUS,"jobs":[Job…]}` where `STATUS` is the body of `GET /api/status` and `jobs` are the queued and running jobs | first event of every connection |
 | `job` | `{"job": Job}` (2.3) | a job is created, changes state, or makes progress (at most 4 per second per job; the terminal state is always sent) |
 | `op` | `{"op": Op}` (8.4) | a storage operation changes `state` or `step` (at most 10 per second in total; dropped ones are covered by `batch`) |
-| `batch` | `{"batch_id":N,"job_id":ID\|null,"total":N,"done":N,"failed":N,"running":N,"bytes_done":N,"bytes_total":N,"phase":"copy"\|"release"\|"done"}` | once per second while a batch runs, and when it ends |
+| `batch` | `{"batch_id":N,"job_id":ID\|null,"total":N,"done":N,"failed":N,"running":N,"retrying":N,"blocked":N,"bytes_done":N,"bytes_total":N,"phase":"copy"\|"release"\|"done"}` | once per second while a batch runs, and when it ends. `retrying` and `blocked` count the operations of the batch in those states (8.4) |
 | `plan` | `{"plan_id":ID,"counts":{"promote":N,"demote":N,"move":N,"sidecar_put":N,"trash":N},"held_demotions":N,"bytes":N}` | the diff of desired and actual state changed (at most once per second) |
 | `root` | `{"role":ROLE,"path":PATH,"state":STATE,"since":TS,"error":TEXT\|null}` | a root changes state (8.1) |
 | `cache` | the body of `GET /api/storage/cache` (8.5), same shape | cache or inbox usage changed (at most once per 2 seconds) |
@@ -247,7 +249,8 @@ Events are notifications, not a log: bursts are coalesced and throttled as state
   "started_at": "2026-12-10T07:41:00Z",
   "finished_at": null,
   "error": null,
-  "result": null
+  "result": null,
+  "refs": {"import_id": "i_00007", "scan_id": "sc_0009"}
 }
 ```
 
@@ -258,10 +261,12 @@ Events are notifications, not a log: bursts are coalesced and throttled as state
 | `progress` | `total` is `0` while unknown. `unit` is `files`, `bytes`, `assets` or `steps`. `message` is a short current item, may be empty |
 | `error` | `null`, or `{"error": CODE, "message": TEXT}` when `failed` |
 | `result` | `null` until `done`; then an object whose shape is given with the endpoint that starts the job. A `cancelled` or `failed` job may carry a partial result of the same shape |
+| `refs` | what the job works on, set when it is created and never changed; `{}` when nothing applies. `import_scan`: `scan_id`. `import`: `import_id`, and `scan_id` when it was started by `POST /api/import` (a job that resumes an import after a restart has only `import_id`). `storage_probe`: `role`. `storage_apply`: `batch_id` on a job the daemon started to follow a batch after a restart (the apply request answers `batch_id` itself) |
 
 Jobs and their logs are persisted under STATE. A job that was `running` when the daemon died is
 reported as `failed` with error code `interrupted` after restart; resumable work (import, apply)
-continues from the catalog, as a new job.
+continues from the catalog, as a new job: an `import` job with the same `refs.import_id`, a
+`storage_apply` job with `refs.batch_id` for each batch that had not finished.
 
 **GET /api/jobs** `?state=&kind=&limit=` → `{"jobs": [Job…]}`. Newest first. `state` and `kind`
 are comma lists. `limit` 1 to 500, default 100. No cursor; old jobs are pruned (the last 500 are
@@ -1176,7 +1181,8 @@ A scan is kept for 1 hour after it finishes, or until it is imported. Unknown or
 `404 scan_not_found`.
 
 **GET /api/import/scan/{scan_id}/items** `?status=&folder=&after=&limit=` → the files, ordered by
-`rel`.
+`rel`. While the scan runs the list only grows at its end, still in `rel` order: `index` values
+are stable and a cursor stays valid, so a client can page on from where it stopped.
 
 ```json
 {
@@ -1222,7 +1228,9 @@ source file's embedded preview (or the file itself for a JPEG). `Cache-Control: 
 
 `exclude` (default `[]`) lists `rel` paths to leave out; an entry ending in `/` excludes that
 source directory and everything below it. Unknown entries are `400 bad_request`
-(`param: "exclude"`).
+(`param: "exclude"`). The catalog has no files outside folders: when `dest_folder` is `""` and the
+source has files at its top level that would be imported, the answer is `400 bad_request` with
+`param: "dest_folder"` (choose a destination folder, or exclude those files).
 
 → `202 {"job_id": "j_00042", "import_id": "i_00007"}` (job kind `import`). The scan must be
 `done` (`409 scan_not_ready`). Errors: `404 scan_not_found`, `409 job_running`. An offline
@@ -1245,7 +1253,13 @@ Progress: `job` and `import` events; new assets appear through `assets` events w
 }
 ```
 
-An import interrupted by a daemon restart resumes as a new job with the same `import_id`.
+An import interrupted by a daemon restart resumes as a new job with the same `import_id`
+(`refs.import_id`, 2.3). Cancelling an import job (`POST /api/jobs/{id}/cancel`) ends the import
+**for good**: the files not copied yet are left out (counted in `excluded`), the files already
+copied to the inbox are catalogued and stored (one of them may be the only copy), and the job ends
+`cancelled` with that partial result. Only a daemon stop leaves an import to be resumed.
+While the import waits at the inbox high-water mark, its `import` events say `inbox_paused` and a
+`cache` event follows every change of `inbox.paused` (8.5).
 
 ### POST /api/import/in-place
 
@@ -1335,11 +1349,19 @@ Markers:
   library, changing a role's path is allowed when the new path already carries the matching marker
   (the mount point moved), or, for a path without a marker, only if no asset is stored on that
   tier; otherwise `409 root_in_use`.
+- A path that is the same as the configured one is not checked again (its root may be offline
+  right now); only new or changed paths must exist, be writable and carry or get the marker.
+- Errors are reported in this order: `400` (`bad_request`, `root_invalid`), then
+  `409 root_foreign`, `409 root_in_use`, `409 marker_missing`; nothing is written on any error.
 
 Response: as `GET`, plus `"probe_jobs": [{"role": "working", "job_id": "j_00045"}]`. A `root`
 event follows for each changed root. For every root whose path was set or changed and that is
 `online` afterwards, the server starts a probe (PLAN 6.4: "when a root is added"), listed in
-`probe_jobs` (`[]` when nothing changed).
+`probe_jobs` (`[]` when nothing changed). The probe results are not in the response or in `root`
+events: each is the result of its job and, once the job is done, the root's `probe` in `GET`.
+
+The daemon checks every root's marker every few seconds, so `state` (and a `root` event) follows a
+root that is unmounted or comes back while nothing uses it.
 
 **POST /api/storage/roots/probe** `{"role": "working"}` → `202 {"job_id": "…"}` (job kind
 `storage_probe`). Only a configured root is probed: the probe writes files, and `fsx` writes
@@ -1373,8 +1395,9 @@ and `free_space` are informational. A step after a failed required step is omitt
 
 **GET /api/storage/plan** → the diff of desired and actual state (PLAN 6.6), computed now.
 `?plan_id=<plan_id>` returns a stored **repair** plan made by verify (8.6) instead; an unknown or
-expired one is `409 plan_stale` with `current_plan_id: null`. The query parameter has the same
-name as in `…/plan/items` and in the apply body.
+expired one is `409 plan_stale` with `current_plan_id: null`; the id of the current sync plan
+returns the sync plan. The query parameter has the same name as in `…/plan/items` and in the
+apply body.
 
 ```json
 {
@@ -1530,7 +1553,8 @@ Puts `failed` operations back to `queued`. `404 op_not_found`; an id whose opera
 
 Always these five kinds in this order. Thumbnails are never evicted. The inbox is not a cache: it
 is listed for the usage display and cannot be evicted (invariant I5). `inbox.paused` is true while
-an import waits at the high-water mark.
+an import waits at the high-water mark; a `cache` event is sent whenever it changes, and whenever
+usage changes (at most once per 2 seconds), so a paused import's explanation stays current.
 
 **POST /api/storage/cache/evict** `{"kinds": ["originals", "previews"], "target_bytes": 0}` →
 `{"freed_bytes": 60149875200, "by_kind": {"originals": 60149875200, "previews": 0}}`.
@@ -1544,7 +1568,9 @@ Evicts least recently used, unpinned entries of each listed kind until the kind'
 (also re-hashes originals; long, throttled, resumable: a cancelled deep verify continues from
 where it stopped the next time). `roles` defaults to both tiers. `503 root_offline` when a listed
 root is not online; `409 job_running`. Nothing on a root is changed by verify. Assets in the trash
-(their file is under `.okphotos/trash/`, which verify does not walk) are not checked.
+(their file is under `.okphotos/trash/`, which verify does not walk) are not checked. Progress
+`unit`: `assets` for a quick verify, `bytes` (hashed) for a deep one. A cancelled verify carries
+its partial result with `complete: false`.
 
 Job result:
 
@@ -1683,13 +1709,21 @@ it as the catalog (the previous catalog file is kept beside it as `okphotos.db.r
 takes the root paths and settings recorded in it (STORAGE.md 7.1, `settings` table) into
 `config.json`, and starts a quick verify. Job result:
 `{"snapshot": Snapshot, "library_id": ID, "assets": 33634, "verify_job_id": "…"}`;
-`verify_job_id` is `null` when a tier root is not online (verify it later from Storage). While the job
-runs, catalog endpoints return `503 unavailable`. After it, clients get a new `hello`-equivalent
+`verify_job_id` is `null` when a tier root is not online (verify it later from Storage). The backup
+root the restore came from (`root`, when given) replaces the backup path recorded in the snapshot.
+
+While the snapshot is fetched and checked the library works as before. From the moment the checked
+snapshot is swapped in until the restored catalog is open, catalog endpoints return
+`503 unavailable` (and `GET /api/status` reports `"library": null`). The event stream,
+`GET /api/status`, `GET /api/jobs` and `GET /api/jobs/{id}` keep answering throughout, so a client
+follows the restore job by polling it. After it, clients get a new `hello`-equivalent
 state by refetching; the daemon sends `assets` with `reason: "restore"`, `ids: null,
 folder_ids: []`, a `folders` event with `reason: "restore"`, a `settings` event and a `root`
 event per root. Errors: `404 snapshot_not_found`, `422 snapshot_invalid` (also for a snapshot
 whose `library_id` differs from the backup root's marker), `409 library_exists`,
-`409 job_running`, and the errors of `GET /api/backup/snapshots` for `root`.
+`409 job_running` (also while an `import`, `import_in_place`, `storage_apply`, `storage_verify`,
+`trash_empty` or `backup` job runs: a restore waits for none of them), and the errors of
+`GET /api/backup/snapshots` for `root`.
 
 ---
 
@@ -1746,6 +1780,11 @@ Root paths are not settings; they are set through `PUT /api/storage/roots`. Sett
 a library does (they live in `config.json`). Once a library exists, every change is also copied
 into the catalog (STORAGE.md 7.1), so a backup snapshot carries the settings and root paths and
 restore brings them back.
+
+Changes take effect at once. `transfers_per_root` and `watchdog_seconds` reopen the roots (the
+storage engine stops between steps and resumes; an apply job running then ends, and its batch
+continues under a new `storage_apply` job, 2.3). `cache.inbox_min_free_bytes` applies to imports
+started after the change. The PUT is always followed by a `settings` event.
 
 ---
 
@@ -1952,3 +1991,12 @@ Shapes the plan left open and what was chosen. Each can be revisited in a `contr
     changes a value reports `sidecar_put` where the marks table says "nothing" (4.5); renditions
     carry strong `ETag`s and answer `If-None-Match` with `304` (5); the nullable members of the
     asset detail (4.1).
+30. **Clarifications made by WP-C4** (questions raised by WP-B5, B6, D4 and D5): the job object
+    carries `refs` (the scan, import, batch or role it works on), so a resumed import is known
+    from its first `job` event (2.3); cancelling an import ends it for good, only a daemon stop
+    leaves it resumable (7); `POST /api/import` refuses top-level files with dest `""` as
+    `param: "dest_folder"` (7); scan items only grow at the end (7); a `cache` event follows
+    every change of `inbox.paused` (8.5); the `batch` event counts `retrying` and `blocked` (2);
+    PUT of roots leaves unchanged paths unchecked and reports errors in a fixed order (8.1);
+    the restore's 503 window is the swap, and status, jobs and events answer throughout (9);
+    jobs have no pause (1.8); verify progress units (8.6); settings take effect at once (10).
