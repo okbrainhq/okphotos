@@ -184,7 +184,7 @@ A golden image is a reference render of one sample for one test case.
   `default-s8.png`, the whole picture developed with default params from the scale-8 base, and
   `default-s1-centre.png`, a 512 × 512 window of the scale-1 base at the centre. Create or
   refresh them with `OKPHOTOS_UPDATE_GOLDEN=1 make test-samples`, then look at them
-  (`$OKPHOTOS_SAMPLES/golden/*/default-s8.png` in an image viewer; `build/goldendiff --diff`
+  (`$OKPHOTOS_SAMPLES/golden/*/default-s8.png` in an image viewer; `build/goldendiff --diff-out FILE.png`
   against a copy made before the change shows what moved) before trusting them.
 
 ## 6. Decisions

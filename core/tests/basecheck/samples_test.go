@@ -26,7 +26,7 @@ package basecheck
 //	OKPHOTOS_UPDATE_GOLDEN=1 make test-samples
 //
 // then review them before trusting them: `ls $OKPHOTOS_SAMPLES/golden/*/default-s8.png` in an
-// image viewer, or compare an old copy with build/goldendiff --diff (tools/goldendiff). A
+// image viewer, or compare an old copy with build/goldendiff --diff-out (tools/goldendiff). A
 // missing golden fails the test and names the variable. Nothing derived from the samples is
 // printed except sample ids and aggregate numbers (PLAN 10.1).
 
