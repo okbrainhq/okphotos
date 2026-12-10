@@ -106,14 +106,19 @@ run: build
 # ---- sanitizers, fuzzing, benchmarks -----------------------------------------------------
 
 # core-asan (core/core.mk) covers the C core. core-asan-go runs the Go tests against the
-# sanitizer build of the core, for cgo leak and overflow checks (WP-C3).
+# sanitizer build of the core, for cgo leak and overflow checks (WP-C3). Go exits without
+# running C exit handlers, so LeakSanitizer's own exit check never runs: the TestMain of
+# internal/imaging and internal/develop calls imaging.LeakCheck after their tests instead.
 core-asan-go: core-asan
 	$(GO_CHECK)
 	CGO_ENABLED=1 \
-	CGO_CFLAGS="-g -O1 -fsanitize=address,undefined -I$(abspath core/include) -DOKP_LIB_STAMP=asan_$$(cksum < $(BUILD)/asan/libokphoto.a | tr -c '0-9\n' '_')" \
+	CGO_CFLAGS="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -I$(abspath core/include) -DOKP_LIB_STAMP=asan_$$(cksum < $(BUILD)/asan/libokphoto.a | tr -c '0-9\n' '_')" \
 	CGO_LDFLAGS="-fsanitize=address,undefined -L$(abspath $(BUILD))/asan" \
 	ASAN_OPTIONS="detect_leaks=1" \
-	"$(GO)" test -count=1 ./internal/imaging/... ./internal/server/...
+	"$(GO)" test -count=1 -v ./internal/imaging/... ./internal/develop/... ./internal/server/... \
+	  > "$(BUILD)/asan/go-test.log" 2>&1; st=$$?; \
+	  grep -E '^(ok|FAIL|--- FAIL|panic)|LeakSanitizer|AddressSanitizer|runtime error' "$(BUILD)/asan/go-test.log"; \
+	  echo "core-asan-go: full log in $(BUILD)/asan/go-test.log"; exit $$st
 
 fuzz: core-fuzz
 

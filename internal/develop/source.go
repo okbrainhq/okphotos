@@ -1,0 +1,134 @@
+package develop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"strings"
+
+	"okphotos/internal/cache"
+	"okphotos/internal/catalog"
+)
+
+// Original is an asset's original made available to the core: a file on the SSD to map, or the
+// synthetic chart at a given size. Release is called once the image opened from it is closed;
+// for a cached original it drops the pin that keeps the file from eviction (I5).
+type Original struct {
+	Path                            string // file for okp_open_path; "" means the synthetic chart
+	SyntheticWidth, SyntheticHeight int
+	Release                         func()
+}
+
+func (o Original) release() {
+	if o.Release != nil {
+		o.Release()
+	}
+}
+
+// Source resolves the originals of assets. Implementations must be safe for concurrent use.
+type Source interface {
+	// Key is the identity of the asset's pixels: two assets with the same key share one opened
+	// image and its bases.
+	Key(a *catalog.Asset) string
+	// Acquire makes the original available, fetching it into the SSD cache if the source can,
+	// and pins it until Original.Release. It may take long (a fetch from a root); ctx bounds
+	// it. A missing original whose root is offline is a *RootOfflineError.
+	Acquire(ctx context.Context, a *catalog.Asset) (Original, error)
+}
+
+// RootOfflineError reports that an original is not on the SSD and its root is offline
+// (API.md: 503 root_offline with the root's role).
+type RootOfflineError struct{ Root string }
+
+func (e *RootOfflineError) Error() string {
+	return "the original is not cached and root " + e.Root + " is offline"
+}
+
+// SyntheticSource develops every asset as the synthetic test chart (okp_open_synthetic) at the
+// asset's recorded size, or Width x Height (default 6000 x 4000) when it has none. It is the
+// source that works before real RAW bases exist (WP-A4).
+type SyntheticSource struct {
+	Width, Height int
+}
+
+func (s SyntheticSource) size(a *catalog.Asset) (int, int) {
+	w, h := a.Width, a.Height
+	if w <= 0 || h <= 0 {
+		w, h = s.Width, s.Height
+		if w <= 0 || h <= 0 {
+			w, h = 6000, 4000
+		}
+	}
+	clamp := func(v int) int { return min(max(v, 16), 16384) }
+	return clamp(w), clamp(h)
+}
+
+// Key implements Source.
+func (s SyntheticSource) Key(a *catalog.Asset) string {
+	w, h := s.size(a)
+	return syntheticKey(w, h)
+}
+
+func syntheticKey(w, h int) string { return fmt.Sprintf("synthetic:%dx%d", w, h) }
+
+// Acquire implements Source.
+func (s SyntheticSource) Acquire(_ context.Context, a *catalog.Asset) (Original, error) {
+	w, h := s.size(a)
+	return Original{SyntheticWidth: w, SyntheticHeight: h}, nil
+}
+
+// CacheSource reads originals from the SSD cache (internal/cache, kind originals) and pins each
+// one while it is open. A miss is fetched with Fetch when it is set (C4 wires the fetch from the
+// asset's root); without Fetch, or when Fetch reports the root offline, Acquire fails with a
+// *RootOfflineError. Inbox returns the path of an asset that is still in STATE/inbox (not
+// stored on a root yet), or "".
+type CacheSource struct {
+	Cache *cache.Cache
+	Fetch func(ctx context.Context, a *catalog.Asset, w io.Writer) error
+	Inbox func(a *catalog.Asset) string
+}
+
+// Key implements Source.
+func (s CacheSource) Key(a *catalog.Asset) string { return "sha:" + a.SHA() }
+
+func originalKey(a *catalog.Asset) cache.Key {
+	// The cache names an original <sha>.<ext> with the import's extension, lower case
+	// (STORAGE.md 4); an extension it would refuse is stored as "bin".
+	ext := cache.NormExt(path.Ext(a.Name))
+	if len(ext) > 16 || strings.Trim(ext, "abcdefghijklmnopqrstuvwxyz0123456789") != "" {
+		ext = ""
+	}
+	return cache.Key{SHA: a.SHA(), Ext: ext}
+}
+
+// Acquire implements Source.
+func (s CacheSource) Acquire(ctx context.Context, a *catalog.Asset) (Original, error) {
+	if s.Inbox != nil && a.Tier == "" {
+		if p := s.Inbox(a); p != "" {
+			return Original{Path: p}, nil
+		}
+	}
+	key := originalKey(a)
+	h, err := s.Cache.Get(cache.Originals, key)
+	if errors.Is(err, cache.ErrNotFound) {
+		if s.Fetch == nil {
+			return Original{}, &RootOfflineError{Root: rootOf(a)}
+		}
+		h, err = s.Cache.GetOrFetch(ctx, cache.Originals, key, func(ctx context.Context, w io.Writer) error {
+			return s.Fetch(ctx, a, w)
+		})
+	}
+	if err != nil {
+		return Original{}, err
+	}
+	return Original{Path: h.Path(), Release: h.Release}, nil
+}
+
+func rootOf(a *catalog.Asset) string {
+	if a.Tier == "" {
+		return "working"
+	}
+	return a.Tier
+}

@@ -2,6 +2,8 @@ package main
 
 import (
 	"okphotos/internal/cache"
+	"okphotos/internal/catalog"
+	"okphotos/internal/develop"
 	"okphotos/internal/server"
 	"okphotos/internal/server/libraryapi"
 )
@@ -10,7 +12,7 @@ import (
 // 501 placeholders of docs/API.md section 12. Each package adds one call here, for example
 //
 //	library.Register(srv, cat)   // C2
-//	develop.Register(srv, core)  // C3
+//	develop.Register(srv, opts)  // C3
 //	storageapi.Register(srv, …)  // C4
 //
 // and inside it calls srv.Handle for each endpoint it implements. srv.Events() is the event
@@ -35,5 +37,16 @@ func registerModules(srv *server.Server) error {
 		return err
 	}
 	libraryapi.Register(srv, lib, libraryapi.Options{Cache: ssd})
+
+	// C3. The catalog provider reports "no library" until C2's catalog holder is wired in
+	// here; the server's no_library gate answers first anyway while srv.Library() is nil.
+	// Originals come from the synthetic chart until WP-A4 builds real bases; then switch to
+	// develop.CacheSource over the daemon's SSD cache (C4 opens it and provides Fetch).
+	develop.Register(srv, develop.Options{
+		Catalog: noCatalog,
+		Source:  develop.SyntheticSource{},
+	})
 	return nil
 }
+
+func noCatalog() (*catalog.Catalog, error) { return nil, server.ErrNoLibrary }
