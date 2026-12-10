@@ -134,9 +134,11 @@
 // core had a decoder; sizes and orientation are the same on both paths
 // (TestRenditionsScaledDecodeMatchesGoPath, TestRenditionsFallBackToGo). None of the 59 JPEG
 // streams of the sample set needs it: every embedded preview and JPEG original there is 4:2:2
-// baseline without restart intervals (TestSamplesJPEGDecoder, which also holds the preview of
-// the scaled path to be at least as close to a Lanczos reference as the image/jpeg path's:
-// +0.1 dB on the Q2, +2.3 and +3.6 dB on the Sony bodies).
+// baseline without restart intervals (TestSamplesJPEGDecoder, which also compares the previews
+// of both paths with a Lanczos reference: the scaled path is +0.1 dB on the Q2, +3.3 dB on the
+// A7 IV, -1.3 dB on the A7C II (53.7 against 55.0 dB: rounding, see PIPELINE.md 13.1), and
+// within IDCT rounding of image/jpeg (61 dB) where nothing is reduced, the RX100 VII; the test
+// bounds a loss at 1.5 dB).
 //
 // Measured on the sample set (TestSamplesRenditionTiming: medians of 5, one thread, the machine
 // quiet at a load average of 1.2 to 1.6), the import's path and the image/jpeg path it replaced:

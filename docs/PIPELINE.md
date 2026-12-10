@@ -618,7 +618,9 @@ partial picture is returned.
   saturating narrowing (`okp_simd.h`), so the scalar reference, AVX2 (`vpmaddwd`) and NEON
   give the same bytes; AVX2 and NEON take the 4- and 8-point sizes, the 2- and 1-point ones
   are scalar. Blocks with only a DC coefficient are filled directly. Y'CbCr → R'G'B' is the
-  16-bit fixed-point arithmetic of Go's `color.YCbCrToRGB`, also in AVX2 and NEON.
+  JFIF equations in 16.16 fixed point, rounded to nearest, also in AVX2 and NEON (Go's
+  `color.YCbCrToRGB` has the same coefficients but is up to a level below the exact value in
+  the shadows and above it in the highlights).
 - **Entropy decoding** is most of the time of a reduced decode (the IDCT of a 2 × 2 block is a
   few multiplications): a 64-bit bit buffer refilled eight bytes at a time when none of them is
   0xFF; 10-bit lookahead tables whose entries give run, size and, for short codes, the value
@@ -652,10 +654,28 @@ decode is about 80 ms; the same picture through the `image/jpeg` path
 (BenchmarkRenditionsQ2ImageJPEG) takes 672 ms. With the machine busy (load 5–6) the same
 measurements were 225 ms for the benchmark and 93, 104, 136 and 45 ms for the four cameras.
 
-Quality (`TestSamplesJPEGDecoder`, PSNR of the 2048 px preview against a Lanczos-3 reduction of
-the full-size decode): the scaled decode is at least as close to the reference as the
-`image/jpeg` path on every body, by 0.1 dB (Q2) to 3.6 dB (A7 IV); the test holds it to "not
-below the old path, and at least 40 dB". All 59 JPEG streams of the sample set (56 embedded
+Quality (`TestSamplesJPEGDecoder`): PSNR of the 2048 px preview of both paths against a
+reference, which is the full-size `image/jpeg` decode converted with the JFIF equations in
+float and reduced with a Lanczos-3 filter.
+
+| Stream | scaled decode | `image/jpeg` + area resize | difference |
+|---|---|---|---|
+| Q2 preview, 8368 × 5584 | 56.16 dB | 56.04 dB | +0.13 |
+| Q2 JPEG original, 8368 × 5584 | 45.53 dB | 45.38 dB | +0.15 |
+| A7 IV preview, 6224 × 4672 | 47.77 dB | 44.49 dB | +3.28 |
+| A7C II preview, 7008 × 4672 | 53.68 dB | 55.00 dB | −1.32 |
+| RX100 VII preview, 1616 × 1080 (not reduced) | 61.03 dB | is the reference | n/a |
+
+The new path is as good or better where the filter matters, and 1.3 dB lower on the A7C II.
+That difference is rounding and not filtering: both pictures are within a third of an 8-bit
+level RMS of the reference; the reference is made from `image/jpeg`'s decode, so it shares the
+old path's IDCT rounding, and the new path rounds to 8 bits once more (after the decode, before
+the last resize). Where nothing is reduced the two decoders differ by the rounding of their
+IDCTs only (61 dB). The test bounds a loss at 1.5 dB, with at least 45 dB for a reduced picture
+and 58 dB for one that is not. (The comparison depends on the reference's colour arithmetic.
+While the decoder and the reference both converted with `color.YCbCrToRGB`, the new path came
+out ahead on every stream, by up to 6 dB: that measured the shared rounding, so the reference
+now uses the exact equations and the decoder rounds to nearest.) All 59 JPEG streams of the sample set (56 embedded
 previews, 3 originals; every one 4:2:2 baseline without restart intervals) are decoded by the
 core; none needs the fallback.
 

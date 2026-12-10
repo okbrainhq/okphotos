@@ -79,7 +79,7 @@ void okp__ycc_rgb_neon(const uint8_t *y, const uint8_t *cb, const uint8_t *cr, u
             int32x4_t yy = vreinterpretq_s32_u32(vmovl_u16(h ? vget_high_u16(y16) : vget_low_u16(y16)));
             int32x4_t u = vreinterpretq_s32_u32(vmovl_u16(h ? vget_high_u16(u16) : vget_low_u16(u16)));
             int32x4_t v = vreinterpretq_s32_u32(vmovl_u16(h ? vget_high_u16(v16) : vget_low_u16(v16)));
-            yy = vmulq_n_s32(yy, 0x10101);
+            yy = vaddq_s32(vshlq_n_s32(yy, 16), vdupq_n_s32(32768));
             u = vsubq_s32(u, c128);
             v = vsubq_s32(v, c128);
             r[h] = chan(yy, u, 0, v, 91881);

@@ -59,9 +59,9 @@ static uint8_t *reference_rgb(const jb_opts *o, const jb_jpeg *j)
             }
             const int cx = x * o->hs[1] / j->hmax, cy = y * o->vs[1] / j->vmax;
             const int32_t u = j->recon[1][(size_t)cy * j->rw[1] + cx] - 128, v = j->recon[2][(size_t)cy * j->rw[2] + cx] - 128;
-            p[0] = clamp8i((yy * 0x10101 + 91881 * v) >> 16);
-            p[1] = clamp8i((yy * 0x10101 - 22554 * u - 46802 * v) >> 16);
-            p[2] = clamp8i((yy * 0x10101 + 116130 * u) >> 16);
+            p[0] = clamp8i(((yy << 16) + 32768 + 91881 * v) >> 16);
+            p[1] = clamp8i(((yy << 16) + 32768 - 22554 * u - 46802 * v) >> 16);
+            p[2] = clamp8i(((yy << 16) + 32768 + 116130 * u) >> 16);
         }
     return px;
 }

@@ -92,7 +92,7 @@ void okp__ycc_rgb_avx2(const uint8_t *y, const uint8_t *cb, const uint8_t *cr, u
         __m256i yy = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(y + i)));
         __m256i u = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(cb + i))), c128);
         __m256i v = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(cr + i))), c128);
-        yy = _mm256_mullo_epi32(yy, _mm256_set1_epi32(0x10101));
+        yy = _mm256_add_epi32(_mm256_slli_epi32(yy, 16), _mm256_set1_epi32(32768));
         __m256i r = _mm256_srai_epi32(_mm256_add_epi32(yy, _mm256_mullo_epi32(v, _mm256_set1_epi32(91881))), 16);
         __m256i g = _mm256_srai_epi32(
             _mm256_sub_epi32(_mm256_sub_epi32(yy, _mm256_mullo_epi32(u, _mm256_set1_epi32(22554))),

@@ -23,7 +23,8 @@
  * subsampling (4:2:2 at 1/4: luma 2x2, chroma 4x2); where chroma still has fewer samples than
  * luma they are replicated (the co-sited box Go's image/jpeg and the import's area resize
  * use). The output is (width + scale - 1) / scale by (height + scale - 1) / scale pixels.
- * Colour: JFIF full-range Y'CbCr to R'G'B' in 16-bit fixed point; no colour management.
+ * Colour: JFIF full-range Y'CbCr to R'G'B' in 16.16 fixed point, rounded to nearest; no colour
+ * management.
  *
  * Errors: every read is checked against the input length. A stream that ends before the
  * last block gives OKP_E_TRUNCATED; a broken one (bad marker lengths, undefined tables,

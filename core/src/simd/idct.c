@@ -100,12 +100,14 @@ uint8_t okp__idct_dc(int16_t dc)
     return (uint8_t)(p < 0 ? 0 : p > 255 ? 255 : p);
 }
 
-/* Y'CbCr (JFIF, full range) to R'G'B', 16-bit fixed point: the arithmetic of Go's
- * color.YCbCrToRGB, so both decoders convert the same samples to the same bytes. */
+/* Y'CbCr (JFIF, full range) to R'G'B' in 16.16 fixed point, rounded to nearest: the JFIF
+ * equations to within the rounding of their coefficients. (Go's color.YCbCrToRGB has the same
+ * coefficients but y * 0x10101 in place of the half: it is below the exact value by up to one
+ * level in the shadows and above it in the highlights.) */
 void okp__ycc_rgb_scalar(const uint8_t *y, const uint8_t *cb, const uint8_t *cr, uint8_t *dst, size_t n, int bpp)
 {
     for (size_t i = 0; i < n; i++) {
-        int32_t yy = (int32_t)y[i] * 0x10101;
+        int32_t yy = ((int32_t)y[i] << 16) + 32768;
         int32_t u = (int32_t)cb[i] - 128, v = (int32_t)cr[i] - 128;
         int32_t r = (yy + 91881 * v) >> 16;
         int32_t g = (yy - 22554 * u - 46802 * v) >> 16;

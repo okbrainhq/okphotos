@@ -12,10 +12,11 @@ import (
 )
 
 // decodeTolerance is the stated bound of the 1/1 comparison with Go's image/jpeg: both decoders
-// read the same coefficients, replicate subsampled chroma and use the same fixed-point colour
-// conversion, so they differ only by the rounding of two different integer IDCTs (a level per
-// sample, rarely two, which the conversion to R'G'B' multiplies by up to 1.8 and adds over two
-// or three components). Measured on these files: at most 3.
+// read the same coefficients and replicate subsampled chroma, so they differ by the rounding of
+// two different integer IDCTs (a level per sample, rarely two, which the conversion to R'G'B'
+// multiplies by up to 1.8 and adds over two or three components) and by the colour conversion
+// (the core rounds to nearest, color.YCbCrToRGB is up to a level off that). Measured on these
+// files: at most 3.
 const decodeTolerance = 4
 
 func goRGBA(t *testing.T, b []byte) *image.RGBA {
