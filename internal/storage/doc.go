@@ -97,6 +97,12 @@
 //	trash         mkdir → rename → rename_sidecar → COMMIT (into the root's trash directory)
 //	empty trash   a separate, confirmed job: catalog rows first, then the files
 //
+//	restore       local → check → put → verify → COMMIT          the repair kinds of a verify
+//	adopt         check → adopt (the Adopter's transaction)        plan (STORAGE.md 8.7; WP-B7,
+//	forget        check → COMMIT (the asset row goes)              internal/reconcile, stores the
+//	remove_part   remove                                           plan and calls ApplyRepair /
+//	release_dup.  verify → check → release                         ApplyRepairJob; SetAdopter)
+//
 // Failures are classified by fsx (Classify): retryable ones back off (fsx.Jitter) and try the
 // same step again, permanent ones end the operation as failed with the code of STORAGE.md 12,
 // and a root that is offline, stalled or foreign parks its operations as blocked with nothing

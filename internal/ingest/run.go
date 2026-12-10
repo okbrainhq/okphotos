@@ -710,17 +710,26 @@ func (r *runner) process(ctx context.Context, f *fileRow) error {
 // catalogue runs the first decode, makes the renditions and inserts the asset. inserted is false
 // when the file turned out to be a duplicate.
 func (r *runner) catalogue(ctx context.Context, f *fileRow) (inserted bool, err error) {
-	cfg := &r.in.cfg
 	inboxPath := filepath.Join(r.dir, shaHex(f.sha)+"."+inboxExt(f.rel))
-	var meta *Meta
-	var problem, problemMsg string
+	meta, hasEmbedded, problem, problemMsg, err := r.describe(ctx, f, inboxPath)
+	if err != nil {
+		return false, err
+	}
+	return r.insert(ctx, f, meta, hasEmbedded, problem, problemMsg)
+}
+
+// describe runs the first decode of the local copy of f at localPath and makes its renditions
+// in the cache (thumbnail and preview at rev 0, the embedded JPEG). It writes nothing to the
+// catalog. problem is a decode problem code ("" when none).
+func (r *runner) describe(ctx context.Context, f *fileRow, inboxPath string) (meta *Meta, hasEmbedded bool, problem, problemMsg string, err error) {
+	cfg := &r.in.cfg
 	embedded := ""
 	switch {
 	case f.format.containerParsed():
 		out := filepath.Join(r.tmp, fmt.Sprintf("%d.embedded.jpg", f.idx))
 		fd, err := r.in.ctl.decodeFirst(ctx, inboxPath, out)
 		if err != nil {
-			return false, err
+			return nil, false, "", "", err
 		}
 		meta = fd.meta
 		if fd.problem != nil {
@@ -760,7 +769,7 @@ func (r *runner) catalogue(ctx context.Context, f *fileRow) (inserted bool, err 
 					rend = &rr
 				}
 			} else if ctx.Err() != nil {
-				return false, ctx.Err()
+				return nil, false, "", "", ctx.Err()
 			} else {
 				r.p.Warnf("%s: rendered preview failed, using the embedded JPEG: %v", f.rel, err)
 			}
@@ -803,7 +812,7 @@ func (r *runner) catalogue(ctx context.Context, f *fileRow) (inserted bool, err 
 	if problem != "" && problem != "no_preview" {
 		r.p.Warnf("%s: imported without metadata or preview: %s", f.rel, problemMsg)
 	}
-	return r.insert(ctx, f, meta, embedded != "", problem, problemMsg)
+	return meta, embedded != "", problem, problemMsg, nil
 }
 
 // newAsset builds the catalog row of a file.

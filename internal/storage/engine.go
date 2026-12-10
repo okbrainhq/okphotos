@@ -148,6 +148,7 @@ type Engine struct {
 	lastFire  time.Time
 	planDirty bool
 	lastPlan  string
+	adopter   Adopter // the adopt repair (SetAdopter)
 }
 
 // New creates an engine. Nothing runs until Start.
