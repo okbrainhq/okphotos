@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"okphotos/internal/catalog"
 	"okphotos/internal/imaging"
 )
 
@@ -131,6 +132,65 @@ func (c *sourceCache) open(e *sourceEntry, acquire func(ctx context.Context) (Or
 		img.Close()
 		orig.release()
 	}
+}
+
+// peek returns a referenced entry for key when one exists, nil otherwise.
+func (c *sourceCache) peek(key string) *sourceEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[key]
+	if e != nil {
+		e.refs++
+	}
+	return e
+}
+
+// imageDefaults returns the full image-default params of an asset that is not open in a
+// session: Options.ImageDefaults when set, otherwise fileDefaults. It may open a file, so it
+// is not to be called inside a catalog transaction.
+func (m *Module) imageDefaults(ctx context.Context, a *catalog.Asset) ([]byte, error) {
+	if m.opts.ImageDefaults != nil {
+		return m.opts.ImageDefaults(ctx, a.ID)
+	}
+	return m.fileDefaults(ctx, a), nil
+}
+
+// fileDefaults asks the core for the image defaults of an asset's original
+// (okp_params_default: the generic defaults with the crop the camera recorded, WP-A7). An
+// original a session already has open is shared; otherwise it is opened for the question when
+// it is at hand without a fetch (LocalSource: the inbox copy or the SSD cache), under a key of
+// its own, so that an original that is not at hand never becomes a session's failed open. An
+// original that would have to be fetched from a root, or that cannot be opened, gets the
+// generic defaults: a paste is not worth reading hundreds of originals off a disk for, and a
+// file the core cannot open has no camera crop to lose.
+func (m *Module) fileDefaults(ctx context.Context, a *catalog.Asset) []byte {
+	if a.DevelopReason != "" {
+		return imaging.DefaultParams()
+	}
+	key := m.opts.Source.Key(a)
+	src := m.sources.peek(key)
+	if src != nil && !src.isDone() {
+		// A session is fetching it right now: do not wait for a root.
+		m.sources.release(src)
+		src = nil
+	} else if src == nil {
+		ls, ok := m.opts.Source.(LocalSource)
+		if !ok {
+			return imaging.DefaultParams()
+		}
+		asset := *a
+		src = m.sources.get("defaults:"+key, func(ctx context.Context) (Original, error) {
+			return ls.AcquireLocal(ctx, &asset)
+		})
+	}
+	if src == nil {
+		return imaging.DefaultParams()
+	}
+	defer m.sources.release(src)
+	if err := src.wait(ctx); err != nil || src.defaults == nil {
+		return imaging.DefaultParams()
+	}
+	return src.defaults
 }
 
 func readWBAsShot(img *imaging.Image) *wbPair {

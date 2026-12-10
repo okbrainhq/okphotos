@@ -238,9 +238,12 @@ func (m *Module) handlePaste(w http.ResponseWriter, r *http.Request, _ server.Pa
 		source, _ = pp.JSON(true)
 	} else {
 		var e catalog.Edit
+		var from catalog.Asset
 		err := m.useCatalog(func(cat *catalog.Catalog) error {
 			var err error
-			e, err = cat.GetEdit(ctx, *req.From)
+			if e, err = cat.GetEdit(ctx, *req.From); err == nil && e.Params == nil {
+				from, err = cat.Asset(ctx, *req.From)
+			}
 			return err
 		})
 		if err != nil {
@@ -249,7 +252,7 @@ func (m *Module) handlePaste(w http.ResponseWriter, r *http.Request, _ server.Pa
 		}
 		doc := []byte(e.Params)
 		if doc == nil {
-			if doc, err = m.opts.ImageDefaults(ctx, *req.From); err != nil {
+			if doc, err = m.imageDefaults(ctx, &from); err != nil {
 				server.WriteError(w, errInternal())
 				return
 			}
@@ -298,6 +301,28 @@ func (m *Module) paste(ctx context.Context, cat *catalog.Catalog, to []int64, so
 			ids = append(ids, id)
 		}
 	}
+	// The image defaults of the targets without a stored edit, resolved before the
+	// transaction: the lookup may open originals (WP-A7: the camera's crop is an image
+	// default), which has no place under the catalog's write lock. A target whose edit is
+	// removed between here and the transaction starts from the generic defaults.
+	defaults := map[int64][]byte{}
+	for i := 0; i < len(ids); i += 500 {
+		assets, err := cat.AssetsByIDs(ctx, ids[i:min(i+500, len(ids))])
+		if err != nil {
+			return pasteResult{}, err
+		}
+		for k := range assets {
+			a := &assets[k]
+			if a.Edited || a.DevelopReason != "" {
+				continue
+			}
+			doc, err := m.imageDefaults(ctx, a)
+			if err != nil {
+				return pasteResult{}, err
+			}
+			defaults[a.ID] = doc
+		}
+	}
 	folders := map[int64]bool{}
 	var updatedIDs []int64
 	err := cat.Update(ctx, func(tx *catalog.Tx) error {
@@ -339,9 +364,8 @@ func (m *Module) paste(ctx context.Context, cat *catalog.Catalog, to []int64, so
 			}
 			doc := t.edit
 			if doc == nil {
-				var err error
-				if doc, err = m.opts.ImageDefaults(ctx, id); err != nil {
-					return err
+				if doc = defaults[id]; doc == nil {
+					doc = imaging.DefaultParams()
 				}
 			}
 			full, err := imaging.CanonicalParams(doc, true)

@@ -49,8 +49,12 @@
 //   - Originals come from Options.Source. SyntheticSource (every asset is the test chart at the
 //     asset's size) is what renders today; CacheSource reads originals from internal/cache and
 //     pins them while a session lives, and renders once WP-A4 delivers real bases.
-//   - Image defaults for assets that are not open (paste onto assets without a stored edit)
-//     come from Options.ImageDefaults; they equal the generic defaults until WP-A7.
+//   - Image defaults are the core's (okp_params_default: the generic defaults with the crop the
+//     camera recorded, WP-A7). An open session has them from its opened original. For an asset
+//     that is not open (paste from or onto an asset without a stored edit) the module opens
+//     the original when it is at hand without a fetch (inbox or SSD cache) and asks the core;
+//     an original that would have to be fetched from a root gets the generic defaults.
+//     Options.ImageDefaults replaces that lookup.
 //   - Export calls okp_export (WP-A8b). While the core answers not_implemented, JPEG export
 //     renders with okp_render + okp_jpeg_encode instead (no ICC, EXIF or output sharpening).
 package develop
@@ -85,11 +89,11 @@ type Options struct {
 	EditsChanged func()
 	// Source resolves originals. Default SyntheticSource{}.
 	Source Source
-	// ImageDefaults returns the full image-default params of an asset that is not open in a
-	// session (paste onto assets without a stored edit, open while the original is still being
-	// fetched). Default: the generic defaults, which is what okp_params_default gives for every
-	// file until WP-A7 reads camera crops; then the import should record the default crop in
-	// the catalog and this hook should read it.
+	// ImageDefaults, when set, returns the full image-default params of an asset that is not
+	// open in a session (paste from or onto an asset without a stored edit). It is called
+	// outside catalog transactions. Default: Module.fileDefaults, which reads them from the
+	// original when that is at hand (WP-A7); the import does not record the camera crop in
+	// the catalog, which would make this a catalog read.
 	ImageDefaults func(ctx context.Context, assetID int64) ([]byte, error)
 	// OnRender, when set, is called with the timing of every render answered with a frame.
 	OnRender func(RenderTiming)
@@ -128,9 +132,6 @@ type Options struct {
 func (o *Options) defaults() {
 	if o.Source == nil {
 		o.Source = SyntheticSource{}
-	}
-	if o.ImageDefaults == nil {
-		o.ImageDefaults = func(context.Context, int64) ([]byte, error) { return imaging.DefaultParams(), nil }
 	}
 	if o.Workers <= 0 {
 		o.Workers = min(runtime.NumCPU(), 8)
