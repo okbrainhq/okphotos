@@ -90,6 +90,8 @@ var planned = []struct {
 	{"POST", "/api/storage/cache/evict", "C4", true},
 	{"POST", "/api/storage/verify", "C4", true},
 	{"POST", "/api/storage/trash/empty", "C4", true},
+	{"POST", "/api/storage/rebuild", "C4", false},
+	{"POST", "/api/storage/rebuild/install", "C4", false},
 	// Backup and settings (C4)
 	{"GET", "/api/backup", "C4", true},
 	{"POST", "/api/backup/run", "C4", true},

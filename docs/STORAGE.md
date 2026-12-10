@@ -112,6 +112,7 @@ after resolving symbolic links. `PUT /api/storage/roots` refuses a configuration
 ```
 STATE  (--state; default Linux ~/.local/share/okphotos, macOS ~/Library/Application Support/OKPhotos)
   catalog/okphotos.db         SQLite, WAL, synchronous=FULL, foreign keys on
+  catalog/rebuild/            a rebuilt candidate catalog awaiting review (section 11)
   inbox/<import-id>/<sha>.<ext>   imported originals not yet verified on a root. Never evicted.
   inbox/<import-id>/tmp/      copies still being hashed
   snapshots/                  local staging for catalog backups
@@ -720,7 +721,14 @@ directory.
   found. A sidecar beside the file is read as in a rebuild; sidecars (`*.okp`) and names starting
   with `.` (`._*` AppleDouble files, `.part-` leftovers) are never catalogued (section 13).
 - **Rebuild catalog**: build a candidate catalog from the roots and the sidecars, show it for
-  review, then promote it to be the catalog. Marks are taken from the sidecars as stored (R5).
+  review, then promote it to be the catalog. Marks are taken from the sidecars as stored (R5). The
+  candidate is built in `STATE/catalog/rebuild/candidate.db`; `rebuild.json` beside it, written
+  (and fsynced) only after the candidate is complete and closed, makes it installable. Installing
+  renames it over `STATE/catalog/okphotos.db` with the catalog closed (a catalog that is there is
+  kept as `okphotos.db.replaced-<time>`). A kill during the build leaves the roots untouched and
+  only an unrecorded candidate, which the next rebuild removes. Surfaces: `POST
+  /api/storage/rebuild` and `…/rebuild/install` (API.md 8.8), and `okphotosd rebuild-catalog` with
+  the daemon stopped.
 
 Decisions of WP-B7:
 

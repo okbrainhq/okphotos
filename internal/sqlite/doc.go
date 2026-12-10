@@ -16,7 +16,7 @@
 //   - Read(ctx, fn) runs fn on a pooled reader inside one read transaction (one snapshot).
 //     Readers are opened with PRAGMA query_only, so a write there fails.
 //   - ReadConcurrent(ctx, setup, fns...) runs several functions at once on separate readers that
-//     see one and the same snapshot (a sequence lock around COMMIT proves it), falling back to
+//     see one and the same snapshot (they open while a lock holds off COMMIT), falling back to
 //     running them one after another on one reader.
 //   - A cancelled ctx interrupts the running statement (sqlite3_interrupt).
 //   - Backup(ctx, path) writes a consistent single-file copy with the online backup API while

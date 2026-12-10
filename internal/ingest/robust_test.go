@@ -88,8 +88,20 @@ func TestBackPressureHoldsInboxUnderMark(t *testing.T) {
 	var mu sync.Mutex
 	var maxInbox int64
 	var paused bool
+	pausedCh := make(chan struct{})
+	var pauseOnce sync.Once
+	// measure walks the inbox, which unlike statfs is not atomic: a walk that counts a file in
+	// inbox/<id>/ which the drain removes before the walk reaches tmp/, and there a file the
+	// copier wrote after that removal, adds up bytes that were never in the inbox together
+	// (seen under load as a peak of 10.5 or 11 units). The drain removes under walkMu, so a walk
+	// sees only additions while it runs; reading inbox/<id>/ before tmp/ it can only miss a file
+	// renamed out of tmp/ meanwhile, never count one twice. So it never reports more than the
+	// inbox held at its end.
+	var walkMu sync.RWMutex
 	measure := func() int64 {
+		walkMu.RLock()
 		n, err := dirBytes(filepath.Join(e.state, "inbox"))
+		walkMu.RUnlock()
 		if err != nil {
 			t.Error(err)
 		}
@@ -126,6 +138,30 @@ func TestBackPressureHoldsInboxUnderMark(t *testing.T) {
 		measure()
 		return n
 	}
+	// The store operation: serial and slow (15 ms a file), and it starts only once copying has
+	// paused, so the inbox reaches the mark in every run however the machine's load paces the
+	// copier against the drain (it used to keep up now and then: no pause, nothing exercised).
+	drainQ := make(chan string, 128)
+	drainDone, drained := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(drained)
+		select {
+		case <-pausedCh:
+		case <-drainDone: // the run ended without pausing: reported below
+		case <-time.After(30 * time.Second): // paused without the event: reported below
+		}
+		for p := range drainQ {
+			time.Sleep(15 * time.Millisecond)
+			walkMu.Lock()
+			os.Remove(p)
+			walkMu.Unlock()
+		}
+	}()
+	defer func() {
+		close(drainDone)
+		close(drainQ)
+		<-drained
+	}()
 	e = newEnv(t, func(c *Config) {
 		c.InboxMinFree = mark
 		c.PollInterval = 5 * time.Millisecond
@@ -135,12 +171,18 @@ func TestBackPressureHoldsInboxUnderMark(t *testing.T) {
 				mu.Lock()
 				paused = true
 				mu.Unlock()
+				pauseOnce.Do(func() { close(pausedCh) })
 			}
 		})
+		c.Storer = StorerFunc(func(ctx context.Context, id int64, p string) error {
+			if err := e.storer.Store(ctx, id, p); err != nil { // records the hand-off
+				return err
+			}
+			drainQ <- p
+			measure()
+			return nil
+		})
 	})
-	e.storer.drain, e.storer.delay = true, 15*time.Millisecond
-	e.storer.onAdd = func() { measure() }
-	defer e.storer.stop()
 	for i := 0; i < 65; i++ {
 		b := make([]byte, unit)
 		for j := range b {

@@ -124,6 +124,8 @@ const SHAPES = {
   "POST /api/storage/cache/evict": K("freed_bytes,by_kind"),
   "POST /api/storage/verify": {status: 202, keys: K("job_id")},
   "POST /api/storage/trash/empty": {status: 202, keys: K("job_id")},
+  "POST /api/storage/rebuild": {status: 202, keys: K("job_id")},
+  "POST /api/storage/rebuild/install": {status: 404, keys: K("error,message")},
   "GET /api/backup": K("state,error,root,schedule,retention,last,last_attempt_at,next_at,snapshots"),
   "POST /api/backup/run": {status: 202, keys: K("job_id")},
   "POST /api/backup/restore": {status: 202, keys: K("job_id")},
@@ -228,6 +230,8 @@ describe("endpoint index (API.md section 12)", () => {
       case "POST /api/storage/cache/evict": return ["POST", "/api/storage/cache/evict", {kinds: ["previews"], target_bytes: 1000000000}];
       case "POST /api/storage/verify": return ["POST", "/api/storage/verify", {depth: "quick"}];
       case "POST /api/storage/trash/empty": return ["POST", "/api/storage/trash/empty", {confirm: true}];
+      case "POST /api/storage/rebuild": return ["POST", "/api/storage/rebuild", {}];
+      case "POST /api/storage/rebuild/install": return ["POST", "/api/storage/rebuild/install", {rebuild_id: "rb_none"}];
       case "POST /api/backup/run": return ["POST", "/api/backup/run", {}];
       case "POST /api/backup/restore": return ["POST", "/api/backup/restore", {snapshot: null, replace: true}];
       case "PUT /api/settings": return ["PUT", "/api/settings", {apply: {policy: "idle"}, backup: {retention: {daily: 9}}}];

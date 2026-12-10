@@ -221,7 +221,7 @@ func TestExclusiveKinds(t *testing.T) {
 		}
 	}
 	want := map[Kind]bool{KindStorageApply: true, KindStorageVerify: true, KindBackup: true, KindRestore: true,
-		KindImport: true, KindImportInPlace: true, KindTrashEmpty: true}
+		KindImport: true, KindImportInPlace: true, KindTrashEmpty: true, KindCatalogRebuild: true}
 	for _, k := range Kinds {
 		if k.Exclusive() != want[k] {
 			t.Errorf("%s exclusive = %v", k, k.Exclusive())

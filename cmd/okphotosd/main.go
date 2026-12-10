@@ -2,6 +2,8 @@
 // 127.0.0.1 (PLAN.md section 8).
 //
 //	okphotosd --state DIR [--cache DIR] [--port 8780] [--log-requests]
+//	okphotosd rebuild-catalog [--state DIR] [--cache DIR] [--working DIR] [--picked DIR]
+//	                          [--dry-run] [--replace] [--json]       (rebuild.go)
 //
 // Start-up: STATE and CACHE are created (mode 0700) and checked (local disk, distinct, not
 // nested), STATE/lock is taken with flock (one daemon per state directory; a second one exits
@@ -43,6 +45,9 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, nil)) }
 
 // run is the whole daemon. sigs delivers shutdown requests; nil means SIGINT and SIGTERM.
 func run(args []string, stdout, stderr io.Writer, sigs <-chan os.Signal) int {
+	if len(args) > 0 && args[0] == "rebuild-catalog" {
+		return runRebuildCatalog(args[1:], stdout, stderr, sigs)
+	}
 	fs := flag.NewFlagSet("okphotosd", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	state := fs.String("state", "", "state directory: catalog, inbox, config (default "+config.DefaultStateDir()+")")

@@ -61,6 +61,7 @@ import (
 	"okphotos/internal/cache"
 	"okphotos/internal/catalog"
 	"okphotos/internal/fsx"
+	"okphotos/internal/ingest"
 	"okphotos/internal/jobs"
 	"okphotos/internal/server"
 	"okphotos/internal/server/config"
@@ -79,6 +80,11 @@ type Options struct {
 	// Ctl is the path of okphotoctl for the first decode of imported RAW and TIFF files. Empty:
 	// those files import without metadata and preview.
 	Ctl string
+	// Render renders the preview and thumbnail of a RAW whose embedded JPEG is missing or
+	// smaller than the preview size (ingest.Config.Render; the daemon passes ingest.CtlRender
+	// once the core builds real bases). It serves imports and every file found on a root (add in
+	// place, the adopt repair). Nil: embedded previews only.
+	Render ingest.RenderFunc
 	// Reconcile is WP-B7's verify, add in place and repair plans; any part may be nil.
 	Reconcile Reconcile
 
@@ -259,6 +265,8 @@ func (s *Service) routes() []routeDef {
 		{"POST", "/api/storage/cache/evict", s.postCacheEvict},
 		{"POST", "/api/storage/verify", s.postVerify},
 		{"POST", "/api/storage/trash/empty", s.postTrashEmpty},
+		{"POST", "/api/storage/rebuild", s.postRebuild},
+		{"POST", "/api/storage/rebuild/install", s.postRebuildInstall},
 		{"GET", "/api/backup", s.getBackup},
 		{"POST", "/api/backup/run", s.postBackupRun},
 		{"POST", "/api/backup/restore", s.postRestore},

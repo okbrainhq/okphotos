@@ -986,15 +986,42 @@ func TestAdoptNoRoom(t *testing.T) {
 
 // ---- free space ---------------------------------------------------------------------------
 
+// The temporary directory's file system is shared with other processes, whose writes and
+// deletes change its free space between any two reads. So each value is bracketed by statfs
+// reads just before and after it and must lie between them (free space moving one way across
+// the call); a round in which it moved both ways is retried.
 func TestFreeSpace(t *testing.T) {
 	dir := t.TempDir()
-	free, err := FreeBytes(dir)
-	if err != nil || free <= 0 {
-		t.Fatalf("FreeBytes: %d, %v", free, err)
+	statfsFree := func() int64 {
+		var st syscall.Statfs_t
+		if err := syscall.Statfs(dir, &st); err != nil {
+			t.Fatal(err)
+		}
+		return int64(st.Bavail) * int64(st.Bsize)
 	}
-	capb, err := DefaultOriginalsCap(dir)
-	if err != nil || capb > MaxOriginalsCap || capb > free/4 || capb != min(MaxOriginalsCap, capb) {
-		t.Fatalf("DefaultOriginalsCap: %d, %v (free %d)", capb, err, free)
+	between := func(v, a, b int64) bool { return min(a, b) <= v && v <= max(a, b) }
+	capOf := func(free int64) int64 { return min(MaxOriginalsCap, free/4) }
+	var free, capb, s0, s1, s2 int64
+	ok := false
+	for try := 0; try < 100 && !ok; try++ {
+		var err error
+		s0 = statfsFree()
+		if free, err = FreeBytes(dir); err != nil {
+			t.Fatalf("FreeBytes: %v", err)
+		}
+		s1 = statfsFree()
+		if capb, err = DefaultOriginalsCap(dir); err != nil {
+			t.Fatalf("DefaultOriginalsCap: %v", err)
+		}
+		s2 = statfsFree()
+		ok = between(free, s0, s1) && between(capb, capOf(s1), capOf(s2))
+	}
+	if !ok {
+		t.Fatalf("FreeBytes %d not within statfs %d..%d, or DefaultOriginalsCap %d not within %d..%d",
+			free, s0, s1, capb, capOf(s1), capOf(s2))
+	}
+	if free <= 0 || capb <= 0 || capb > MaxOriginalsCap {
+		t.Fatalf("FreeBytes %d, DefaultOriginalsCap %d", free, capb)
 	}
 	c, err := Open(Config{Dir: dir})
 	if err != nil {

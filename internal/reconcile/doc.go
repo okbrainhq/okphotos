@@ -30,7 +30,8 @@
 //	after a restore, and at start     r.AfterRestore(ctx) → verify job id, or "" (no reconcile
 //	                                  needed, or a tier root is offline: the flag stays)
 //	nightly deep verify slices        r.Start() / r.Close() (settings deep_verify)
-//	catalog rebuild (no route yet)    reconcile.Rebuild(ctx, RebuildConfig, task) → *RebuildReport;
+//	POST /api/storage/rebuild[/install], okphotosd rebuild-catalog (cmd/okphotosd)
+//	                                  reconcile.Rebuild(ctx, RebuildConfig, task) → *RebuildReport;
 //	                                  then reconcile.InstallCandidate(catalogPath, candidate, now)
 //	                                  with the catalog closed
 //

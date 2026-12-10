@@ -13,6 +13,7 @@ import (
 	"okphotos/internal/develop"
 	"okphotos/internal/fsx"
 	"okphotos/internal/imaging"
+	"okphotos/internal/ingest"
 	"okphotos/internal/server"
 	"okphotos/internal/server/libraryapi"
 	"okphotos/internal/server/storageapi"
@@ -35,7 +36,7 @@ var (
 //  3. C2: the catalog (STATE/catalog/okphotos.db, opened and migrated when it exists) and the
 //     library endpoints;
 //  4. C4: the storage side (roots, engine with its recovery, import with the resume of
-//     interrupted imports, backup with its scheduler, B7's reconciler per library session with
+//     interrupted imports and rendered previews (renderer), backup with its scheduler, B7's reconciler per library session with
 //     its nightly deep verify, the quick verify of a restore whose reconcile did not complete)
 //     and the storage, import, backup and settings endpoints; the plan source and the status
 //     hook of C2;
@@ -70,7 +71,7 @@ func registerModules(srv *server.Server) error {
 		srv.Logger().Printf("okphotoctl not found (set OKPHOTOS_CTL): imported RAW and TIFF files get no metadata or preview")
 	}
 	opt := storageapi.Options{Library: lib, API: library, Cache: ssd, Ctl: ctl, OpenVolume: openVolume,
-		Reconcile: newReconcileSeam(srv)}
+		Render: renderer(ctl), Reconcile: newReconcileSeam(srv)}
 	if storageOpts != nil {
 		storageOpts(&opt)
 	}
@@ -105,6 +106,17 @@ func developSource(ssd *cache.Cache, st *storageapi.Service) develop.Source {
 		return develop.CacheSource{Cache: ssd, Fetch: st.FetchOriginal, Inbox: st.InboxOriginal}
 	}
 	return develop.SyntheticSource{}
+}
+
+// renderer is the rendered-preview hook of import, add in place and the catalog rebuild
+// (ingest.Config.Render, PLAN row B5): okphotoctl render in a child process, once the core
+// decodes RAW files and builds bases (WP-A4). A RAW whose embedded JPEG is smaller than the
+// preview (the RX100 VII embeds 1616 x 1080) then gets a 2048 px preview made from the raw data.
+func renderer(ctl string) ingest.RenderFunc {
+	if ctl == "" || !realBases() {
+		return nil
+	}
+	return ingest.CtlRender(ctl, 0, "")
 }
 
 // realBases reports whether the core decodes RAW files and builds bases from them.

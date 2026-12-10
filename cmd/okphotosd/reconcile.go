@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"time"
 
 	"okphotos/internal/fsx"
 	"okphotos/internal/jobs"
@@ -32,7 +33,7 @@ func newReconcileSeam(srv *server.Server) storageapi.Reconcile {
 		},
 		Logf: rs.logf,
 	})
-	return storageapi.Reconcile{Verify: rs, InPlace: rs, Repairs: rs, Attach: rs.attach}
+	return storageapi.Reconcile{Verify: rs, InPlace: rs, Repairs: rs, Attach: rs.attach, Rebuild: rs}
 }
 
 // session is the Reconciler of the session env describes (the same one for every call of a
@@ -148,4 +149,23 @@ func repairError(err error) error {
 		e.With(k, v)
 	}
 	return e
+}
+
+// Rebuild is the body of a catalog_rebuild job that builds a candidate (storageapi.Rebuilder).
+func (rs *reconcileSeam) Rebuild(ctx context.Context, env storageapi.RebuildEnv, t *jobs.Task) (any, error) {
+	rep, err := reconcile.Rebuild(ctx, rebuildConfig(env, rs.logf), t)
+	if err != nil {
+		return nil, err
+	}
+	return rep, nil
+}
+
+// Install makes a rebuilt candidate the catalog (the daemon has closed it).
+func (rs *reconcileSeam) Install(catalogPath, candidate string) (string, error) {
+	return reconcile.InstallCandidate(catalogPath, candidate, time.Now())
+}
+
+func rebuildConfig(env storageapi.RebuildEnv, logf func(string, ...any)) reconcile.RebuildConfig {
+	return reconcile.RebuildConfig{Candidate: env.Candidate, Working: env.Working, Picked: env.Picked, Cache: env.Cache,
+		Describe: env.Describe, Settings: env.Settings, Logf: logf}
 }
