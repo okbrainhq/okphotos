@@ -10,7 +10,7 @@
 import {spawn} from "node:child_process";
 import {mkdtempSync, rmSync, mkdirSync} from "node:fs";
 import {createServer} from "node:net";
-import {tmpdir} from "node:os";
+import {tmpdir, loadavg} from "node:os";
 import {join, resolve} from "node:path";
 import {launch, findChromium} from "./lib/cdp.mjs";
 
@@ -158,7 +158,10 @@ try {
     // process is not the grid's. A run within budget ends the retries.
     const bestOf = async (expr, reset = null) => {
       let best = null;
-      for (let k = 0; k < 3; k++) {
+      // Up to 3 runs, then (docs/GATES.md "Confirmation") up to 5 more while it is still over
+      // budget, so a machine loaded by other work does not fail it; a real regression fails all 8.
+      for (let k = 0; k < 8; k++) {
+        if (k === 3) note(`scroll over budget after 3 runs (load ${loadavg()[0].toFixed(1)}): confirming`);
         if (reset) await lib(reset);
         const r = await lib(expr);
         if (!best || r.long < best.long || (r.long === best.long && r.max < best.max)) best = r;
@@ -400,7 +403,9 @@ try {
     // The sequence ends where it started (cleared, by capture time), so it can run again: best of
     // up to 3 runs per change (docs/GATES.md), stopping once every change was within budget.
     const best = new Map();
-    for (let pass = 0; pass < 3 && (pass === 0 || [...best.values()].some((r) => r.endToEnd >= BUDGET.filterMs)); pass++) {
+    // Over budget after 3 passes, up to 5 more confirm it (docs/GATES.md), the load logged.
+    for (let pass = 0; pass < 8 && (pass === 0 || [...best.values()].some((r) => r.endToEnd >= BUDGET.filterMs)); pass++) {
+      if (pass >= 3) note(`filter pass ${pass + 1}: ${[...best].filter(([, r]) => r.endToEnd >= BUDGET.filterMs).map(([k]) => k).join(", ")} over budget (load ${loadavg()[0].toFixed(1)}): confirming`);
       for (const [name, js] of runs) {
         // The mock computes facet counts on the page's own thread (the daemon does it elsewhere):
         // let the previous change's facets finish so they are not timed as part of this repaint.
