@@ -198,7 +198,7 @@ func TestImportEndToEnd(t *testing.T) {
 	if p1.Kind != "raw" || j1.Kind != "jpeg" || p1.StackID == 0 || p1.StackID != j1.StackID || !p1.StackTop || j1.StackTop {
 		t.Errorf("stack: raw %+v jpeg %+v", p1, j1)
 	}
-	if p1.Model != "OKTEST Q" || p1.CapturedAt != "2026-01-02T03:04:05" || p1.CapturedOffset != "+09:00" || p1.ISO != 400 ||
+	if p1.Model != "LEICA Q2" || p1.CapturedAt != "2026-01-02T03:04:05" || p1.CapturedOffset != "+09:00" || p1.ISO != 400 ||
 		p1.Width != 64 || p1.Height != 48 || p1.EmbeddedWidth != 96 || p1.DevelopReason != "" || p1.Damaged {
 		t.Errorf("raw metadata %+v", p1)
 	}

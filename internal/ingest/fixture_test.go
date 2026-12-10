@@ -187,7 +187,7 @@ type dngOpts struct {
 // thing in the file. It also returns the offset where the raw data starts.
 func makeDNG(t testing.TB, o dngOpts) (file []byte, rawStart int) {
 	if o.model == "" {
-		o.model = "OKTEST Q"
+		o.model = "LEICA Q2" // a model with a camera profile, so the file is developable
 	}
 	if o.orientation == 0 {
 		o.orientation = 1
