@@ -1,7 +1,14 @@
 // okphotosd is the OKPhotos daemon: the catalog, the storage engine and the web UI on
 // 127.0.0.1 (PLAN.md section 8).
 //
-//	okphotosd --state DIR [--cache DIR] [--port 8780]
+//	okphotosd --state DIR [--cache DIR] [--port 8780] [--log-requests]
+//
+// Start-up: STATE and CACHE are created (mode 0700) and checked (local disk, distinct, not
+// nested), STATE/lock is taken with flock (one daemon per state directory; a second one exits
+// with status 3), STATE/config.json is read or created, the API packages are registered
+// (modules.go), and the server listens on 127.0.0.1 only. SIGINT or SIGTERM shuts down
+// gracefully: event streams end, running jobs are cancelled and recorded as interrupted, requests
+// in flight finish (30 s at most). A second signal exits at once.
 package main
 
 import (
@@ -9,144 +16,137 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"runtime"
 	"syscall"
 	"time"
 
 	"okphotos/internal/imaging"
 	"okphotos/internal/server"
+	"okphotos/internal/server/config"
 )
 
-// Default directories (PLAN.md 6.2).
-func defaultStateDir() string {
-	home, _ := os.UserHomeDir()
-	if runtime.GOOS == "darwin" {
-		return filepath.Join(home, "Library", "Application Support", "OKPhotos")
-	}
-	if x := os.Getenv("XDG_DATA_HOME"); filepath.IsAbs(x) {
-		return filepath.Join(x, "okphotos")
-	}
-	return filepath.Join(home, ".local", "share", "okphotos")
-}
+// Exit statuses.
+const (
+	exitOK     = 0
+	exitFail   = 1
+	exitUsage  = 2
+	exitLocked = 3
+)
 
-func defaultCacheDir() string {
-	home, _ := os.UserHomeDir()
-	if runtime.GOOS == "darwin" {
-		return filepath.Join(home, "Library", "Caches", "OKPhotos")
-	}
-	if x := os.Getenv("XDG_CACHE_HOME"); filepath.IsAbs(x) {
-		return filepath.Join(x, "okphotos")
-	}
-	return filepath.Join(home, ".cache", "okphotos")
-}
+// shutdownTimeout bounds a graceful shutdown.
+const shutdownTimeout = 30 * time.Second
 
-// prepareDir creates a private directory and returns its absolute, symlink-free path.
-func prepareDir(p string) (string, error) {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(abs, 0o700); err != nil {
-		return "", err
-	}
-	return filepath.EvalSymlinks(abs)
-}
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, nil)) }
 
-// lockState takes the exclusive lock that allows one daemon per state directory (PLAN.md 3,
-// 6.11). The returned file must stay open for the life of the process.
-func lockState(stateDir string) (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(stateDir, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("another okphotosd is already running on %s", stateDir)
-		}
-		return nil, err
-	}
-	return f, nil
-}
-
-func run() int {
+// run is the whole daemon. sigs delivers shutdown requests; nil means SIGINT and SIGTERM.
+func run(args []string, stdout, stderr io.Writer, sigs <-chan os.Signal) int {
 	fs := flag.NewFlagSet("okphotosd", flag.ContinueOnError)
-	state := fs.String("state", "", "state directory: catalog, inbox, config (default "+defaultStateDir()+")")
-	cache := fs.String("cache", "", "cache directory: thumbnails, previews, originals (default "+defaultCacheDir()+")")
+	fs.SetOutput(stderr)
+	state := fs.String("state", "", "state directory: catalog, inbox, config (default "+config.DefaultStateDir()+")")
+	cache := fs.String("cache", "", "cache directory: thumbnails, previews, originals (default "+config.DefaultCacheDir()+")")
 	port := fs.Int("port", 8780, "port on 127.0.0.1 for the web UI and API (0 picks a free port)")
+	logRequests := fs.Bool("log-requests", false, "log every request (default: only changes, errors and slow requests)")
 	version := fs.Bool("version", false, "print versions and exit")
-	if err := fs.Parse(os.Args[1:]); err != nil {
-		return 2
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
+	fail := func(code int, format string, a ...any) int {
+		fmt.Fprintf(stderr, "okphotosd: "+format+"\n", a...)
+		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(os.Stderr, "okphotosd: unexpected argument %q\n", fs.Arg(0))
-		return 2
+		return fail(exitUsage, "unexpected argument %q", fs.Arg(0))
 	}
 	if *version {
-		fmt.Printf("okphotosd %s (api %d, core %s, abi %d)\n", server.Version, server.APIVersion,
+		fmt.Fprintf(stdout, "okphotosd %s (api %d, core %s, abi %d)\n", server.Version, server.APIVersion,
 			imaging.Version(), imaging.ABI())
-		return 0
+		return exitOK
 	}
 	if *port < 0 || *port > 65535 {
-		fmt.Fprintln(os.Stderr, "okphotosd: --port must be 0-65535")
-		return 2
+		return fail(exitUsage, "--port must be 0-65535")
 	}
 	if *state == "" {
-		*state = defaultStateDir()
+		*state = config.DefaultStateDir()
 	}
 	if *cache == "" {
-		*cache = defaultCacheDir()
+		*cache = config.DefaultCacheDir()
 	}
 	syscall.Umask(0o077)
-	stateDir, err := prepareDir(*state)
+	stateDir, err := config.PrepareDir(*state)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "okphotosd: state directory: %v\n", err)
-		return 1
+		return fail(exitFail, "state directory: %v", err)
 	}
-	cacheDir, err := prepareDir(*cache)
+	cacheDir, err := config.PrepareDir(*cache)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "okphotosd: cache directory: %v\n", err)
-		return 1
+		return fail(exitFail, "cache directory: %v", err)
 	}
-	lock, err := lockState(stateDir)
+	if err := config.ValidateDirs(stateDir, cacheDir); err != nil {
+		return fail(exitFail, "%v", err)
+	}
+	lock, err := config.Lock(stateDir)
+	if errors.Is(err, config.ErrLocked) {
+		return fail(exitLocked, "%v", err)
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "okphotosd: %v\n", err)
-		return 3
+		return fail(exitFail, "%v", err)
 	}
-	defer lock.Close()
+	defer lock.Release()
 
-	srv, err := server.New(server.Config{StateDir: stateDir, CacheDir: cacheDir, Port: *port})
+	settings, err := config.Open(stateDir, cacheDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "okphotosd: %v\n", err)
-		return 1
+		return fail(exitFail, "%v", err)
+	}
+	logger := log.New(stderr, "okphotosd: ", log.LstdFlags)
+	srv, err := server.New(server.Config{
+		StateDir: stateDir, CacheDir: cacheDir, Port: *port,
+		Settings: settings, Logger: logger, LogRequests: *logRequests,
+	})
+	if err != nil {
+		return fail(exitFail, "%v", err)
+	}
+	if err := registerModules(srv); err != nil {
+		return fail(exitFail, "%v", err)
 	}
 	if err := srv.Listen(); err != nil {
-		fmt.Fprintf(os.Stderr, "okphotosd: %v\n", err)
-		return 1
+		return fail(exitFail, "%v", err)
 	}
 	// One parseable line on stdout; launchers and tests read the address from it.
-	fmt.Printf("okphotosd listening on %s (state %s, cache %s)\n", srv.URL(), stateDir, cacheDir)
+	fmt.Fprintf(stdout, "okphotosd listening on %s (state %s, cache %s)\n", srv.URL(), stateDir, cacheDir)
 
-	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	if sigs == nil {
+		ch := make(chan os.Signal, 2)
+		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(ch)
+		sigs = ch
+	}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve() }()
 	select {
 	case err := <-done:
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "okphotosd: %v\n", err)
-			return 1
+			return fail(exitFail, "%v", err)
 		}
+		return exitOK
 	case sig := <-sigs:
-		fmt.Fprintf(os.Stderr, "okphotosd: %v, shutting down\n", sig)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
+		logger.Printf("%v: shutting down", sig)
 	}
-	return 0
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- srv.Shutdown(ctx) }()
+	select {
+	case err := <-stopped:
+		<-done
+		if err != nil {
+			logger.Printf("shutdown: %v", err)
+		}
+		logger.Printf("stopped")
+		return exitOK
+	case sig := <-sigs:
+		logger.Printf("%v: exiting without waiting", sig)
+		return exitFail
+	}
 }
-
-func main() { os.Exit(run()) }

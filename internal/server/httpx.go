@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"strconv"
@@ -28,6 +29,11 @@ type HTTPError struct {
 }
 
 func (e *HTTPError) Error() string { return e.Code + ": " + e.Message }
+
+// ErrorCode and ErrorMessage let a job function return an *HTTPError: the job's `error` object
+// then carries the same code and message (internal/jobs).
+func (e *HTTPError) ErrorCode() string    { return e.Code }
+func (e *HTTPError) ErrorMessage() string { return e.Message }
 
 // NewError builds an HTTPError.
 func NewError(status int, code, message string) *HTTPError {
@@ -96,7 +102,14 @@ func DecodeJSONBody(r *http.Request, v any, allowEmpty bool) *HTTPError {
 	if r.ContentLength > MaxJSONBody {
 		return NewError(http.StatusRequestEntityTooLarge, "too_large", "request body is larger than 1 MiB")
 	}
+	if r.Body == nil {
+		r.Body = http.NoBody
+	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, MaxJSONBody+1))
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) {
+		return NewError(http.StatusRequestEntityTooLarge, "too_large", "request body is larger than 1 MiB")
+	}
 	if err != nil {
 		return NewError(http.StatusBadRequest, "invalid_json", "cannot read the request body")
 	}
@@ -134,8 +147,15 @@ func DecodeJSONBody(r *http.Request, v any, allowEmpty bool) *HTTPError {
 	return nil
 }
 
-// checkQuery rejects query parameters an endpoint does not define (docs/API.md 1.4).
-func checkQuery(r *http.Request, allowed ...string) *HTTPError {
+// DecodeEmptyBody accepts a request that has no body or the body {} (docs/API.md: "no body, or
+// {}"), under the same rules as DecodeJSONBody.
+func DecodeEmptyBody(r *http.Request) *HTTPError {
+	var none struct{}
+	return DecodeJSONBody(r, &none, true)
+}
+
+// CheckQuery rejects query parameters an endpoint does not define (docs/API.md 1.4).
+func CheckQuery(r *http.Request, allowed ...string) *HTTPError {
 	for name := range r.URL.Query() {
 		ok := false
 		for _, a := range allowed {
@@ -149,4 +169,54 @@ func checkQuery(r *http.Request, allowed ...string) *HTTPError {
 		}
 	}
 	return nil
+}
+
+// QueryInt reads an optional integer query parameter in [lo, hi]. A repeated, empty or
+// non-numeric value is 400 bad_request naming the parameter.
+func QueryInt(r *http.Request, name string, def, lo, hi int) (int, *HTTPError) {
+	raw := r.URL.Query()[name]
+	if len(raw) == 0 {
+		return def, nil
+	}
+	v, err := strconv.Atoi(raw[0])
+	if len(raw) > 1 || err != nil || v < lo || v > hi {
+		return 0, BadRequest(name, name+" must be an integer from "+strconv.Itoa(lo)+" to "+strconv.Itoa(hi))
+	}
+	return v, nil
+}
+
+// QueryFloat reads an optional number query parameter in [lo, hi].
+func QueryFloat(r *http.Request, name string, def, lo, hi float64) (float64, *HTTPError) {
+	raw := r.URL.Query()[name]
+	if len(raw) == 0 {
+		return def, nil
+	}
+	v, err := strconv.ParseFloat(raw[0], 64)
+	if len(raw) > 1 || err != nil || math.IsNaN(v) || v < lo || v > hi {
+		return 0, BadRequest(name, name+" must be a number from "+strconv.FormatFloat(lo, 'g', -1, 64)+
+			" to "+strconv.FormatFloat(hi, 'g', -1, 64))
+	}
+	return v, nil
+}
+
+// QueryList reads a comma list that may also be repeated (?state=running,queued or
+// ?state=running&state=queued). Every value must be in allowed; empty items are an error.
+func QueryList(r *http.Request, name string, allowed []string) ([]string, *HTTPError) {
+	var out []string
+	for _, raw := range r.URL.Query()[name] {
+		for _, v := range strings.Split(raw, ",") {
+			ok := false
+			for _, a := range allowed {
+				if v == a {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return nil, BadRequest(name, fmt.Sprintf("%s must be a comma list of %s", name, strings.Join(allowed, ", ")))
+			}
+			out = append(out, v)
+		}
+	}
+	return out, nil
 }

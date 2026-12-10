@@ -53,8 +53,10 @@ func (s *Server) checkGuards(r *http.Request) *HTTPError {
 			}
 		}
 	}
-	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
-		return NewError(http.StatusForbidden, "cross_site_request", "cross-site requests are refused")
+	for _, site := range r.Header.Values("Sec-Fetch-Site") {
+		if site != "same-origin" && site != "none" {
+			return NewError(http.StatusForbidden, "cross_site_request", "cross-site requests are refused")
+		}
 	}
 	if r.Method == http.MethodOptions {
 		return NewError(http.StatusMethodNotAllowed, "method_not_allowed", "OPTIONS is not allowed")

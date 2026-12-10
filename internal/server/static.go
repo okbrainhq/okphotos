@@ -10,7 +10,13 @@ import (
 )
 
 // The web UI: plain HTML, CSS and ES modules, no build step (PLAN.md 2.1, 4). Every file under
-// static/ is embedded and served at /static/<name>; adding a file needs no Go change.
+// static/ (subdirectories included) is embedded and served at /static/<name>; adding a file
+// needs no Go change as long as its extension is in staticTypes. Files with another extension,
+// and names starting with "." or "_" (which go:embed leaves out), are not served.
+//
+// Static responses carry the headers of docs/API.md 1.3 like every other response, including
+// Cache-Control: no-store (the UI is a few hundred kilobytes over loopback), and the strict CSP
+// means the files may not rely on inline script, inline style or event-handler attributes.
 //
 //go:embed static
 var staticFS embed.FS
@@ -23,9 +29,16 @@ var staticTypes = map[string]string{
 	".json":  "application/json",
 	".svg":   "image/svg+xml",
 	".png":   "image/png",
+	".jpg":   "image/jpeg",
+	".jpeg":  "image/jpeg",
+	".webp":  "image/webp",
+	".gif":   "image/gif",
 	".ico":   "image/x-icon",
 	".woff2": "font/woff2",
+	".woff":  "font/woff",
+	".ttf":   "font/ttf",
 	".txt":   "text/plain; charset=utf-8",
+	".map":   "application/json",
 }
 
 // staticName maps a URL path to the embedded file it names, or "" when it names none.
