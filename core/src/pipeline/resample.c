@@ -7,31 +7,41 @@
  * step vectors; the row kernel never calls the geometry code again.
  *
  * Filter. Let f be the number of base pixels one output pixel covers along an output axis.
- *   f <= 1 (enlarging, or 1:1): one bilinear tap.
- *   f > 1  (reducing): n = ceil(f) bilinear taps per axis, spaced evenly across (f - 1) base
+ *   f <= 1 (enlarging, or 1:1): one tap.
+ *   f > 1  (reducing): n = ceil(f) taps per axis, spaced evenly across (f - 1) base
  *          pixels around the pixel centre, averaged. For whole-number reductions of an aligned
  *          view the taps sit exactly on base pixel centres, so this is the exact box (area)
- *          average; in between it is a tent convolved with a comb, which stays within a few
- *          percent of the box filter's response and, unlike switching filters, is continuous in f
- *          (at f = 1 the taps coincide and it is plain bilinear interpolation).
+ *          average; in between it stays within a few percent of the box filter's response and,
+ *          unlike switching filters, is continuous in f.
  * n is capped at OKP__MAX_TAPS per axis; a caller that reduces by more than that should pick a
  * smaller base scale (docs/PIPELINE.md section 7 makes that the caller's job anyway).
  * Averaging happens in scene-linear light, before any tone curve, which is the physically
  * correct place for it.
  *
- * Two kernels, the same filter:
- *   axis-aligned (no crop angle; any rotation, flip and EXIF orientation). A sum of bilinear taps
- *     on an axis-aligned grid is separable, so the taps along each axis are folded into a few
- *     weights over consecutive base pixels: per output column once per render, per output row on
- *     the fly. A row is then (1) a weighted sum of a few base lines into scratch and (2) a short
- *     weighted sum per output pixel. Coordinates are clamped to the image; nothing is ever
- *     outside it.
- *   affine (crop angle != 0, and reductions beyond the tap limit): base coordinates per pixel
- *     and tap; a tap outside the image is black (docs/PIPELINE.md section 6), which also
- *     anti-aliases the slanted image edge.
+ * Two kernels:
+ *   axis-aligned: views that REDUCE the picture, or show it pixel for pixel (no crop angle;
+ *     any rotation, flip and EXIF orientation). A tap is bilinear. A sum of bilinear taps on
+ *     an axis-aligned grid is separable, so the taps along each axis are folded into a few
+ *     weights over consecutive base pixels: per output column once per render, per output row
+ *     on the fly. A row is then (1) a weighted sum of a few base lines into scratch and (2) a
+ *     short weighted sum per output pixel. Coordinates are clamped to the image; nothing is
+ *     ever outside it. Averaging two or more taps is an area filter whatever the tap, and a
+ *     tap on a pixel centre is that pixel, so nothing is lost by the bilinear tap here.
+ *   affine: everything else, which is where the tap decides the quality: a crop angle, a view
+ *     that ENLARGES the picture or shows it shifted by a fraction of a pixel (and reductions
+ *     beyond the tap limit). Base coordinates per pixel and tap. A tap is cubic (WP-A7):
+ *     Catmull-Rom (Keys' cubic convolution, a = -1/2) over 4 x 4 base pixels, limited to the
+ *     range of the four pixels around the tap widened by an eighth (OVERSHOOT). The cubic
+ *     keeps the detail a bilinear tap blurs away when a picture is turned or enlarged; the
+ *     limit bounds its overshoot to 0.2 stops, which in scene-linear light would otherwise
+ *     draw a dark line beside every blown highlight. A tap on a pixel centre is that pixel,
+ *     bit for bit. A tap outside the image is black (docs/PIPELINE.md section 6), which also
+ *     anti-aliases the slanted image edge; a tap inside it whose 4 x 4 pixels reach past the
+ *     edge continues the picture there in a straight line, so a ramp stays a ramp up to the
+ *     last pixel centre, beyond which coordinates clamp.
  *
- * WP-A7 owns the high-quality resampler that replaces this file's filter; the sampler struct and
- * the kernel signature are the interface it keeps.
+ * The sampler struct and the kernel signature are WP-A5's; WP-A7 made the affine tap cubic and
+ * sends enlarging views to it.
  */
 #include "pipeline/stages.h"
 
@@ -40,6 +50,11 @@
 #include <string.h>
 
 #define MAX_SPAN (OKP__MAX_TAPS + 1u)
+/* How far a cubic tap may leave the range of the four pixels around it, as a fraction of the
+ * range's ends: an eighth is 0.2 stops. Enough for the cubic to rebuild a peak that lies
+ * between two pixels; without a limit its lobes draw a dark line beside every blown highlight
+ * in scene-linear light (a step from 2.0 to 0.1 undershoots to -0.04). */
+#define OVERSHOOT 0.125f
 
 /* One bilinear tap along one axis: the two pixel indices and the weight of the second. `c` is a
  * continuous coordinate; it is clamped to the pixel centres at the edges. A weight that differs
@@ -114,6 +129,56 @@ static uint32_t fold_taps(double centre, double origin, double step, uint32_t n,
     return span;
 }
 
+/* Whether every one of `count` single taps along an axis sits on a pixel centre. */
+static int axis_exact(double origin, double step, uint32_t count, uint32_t size)
+{
+    for (uint32_t o = 0; o < count; o++) {
+        uint32_t i0, i1;
+        float w;
+        tap(origin + (double)o * step, size, &i0, &i1, &w);
+        if (w != 0.0f) return 0;
+    }
+    return 1;
+}
+
+/* Catmull-Rom weights of the four pixels around a tap, for the fraction t in [0, 1) between
+ * the second and the third of them. They sum to 1; t = 0 gives (0, 1, 0, 0). */
+static inline void cubic4(double t, float w[4])
+{
+    const double t2 = t * t, t3 = t2 * t;
+    w[0] = (float)(0.5 * (2.0 * t2 - t3 - t));
+    w[1] = (float)(0.5 * (3.0 * t3 - 5.0 * t2 + 2.0));
+    w[2] = (float)(0.5 * (4.0 * t2 - 3.0 * t3 + t));
+    w[3] = (float)(0.5 * (t3 - t2));
+}
+
+/*
+ * One cubic tap along one axis of the affine kernel: the four pixel indices (inside the image)
+ * and their weights for a tap between pixel i and pixel i + 1 at fraction t. Past the edge the
+ * picture continues in a straight line (the pixel before the first is 2 p[0] - p[1]), which
+ * is folded into the weights of the two edge pixels.
+ */
+static inline void cubic_tap(uint32_t i, double t, uint32_t size, uint32_t idx[4], float w[4])
+{
+    cubic4(t, w);
+    const uint32_t last = size - 1;
+    idx[1] = i;
+    idx[2] = i + 1 <= last ? i + 1 : last;
+    idx[0] = i > 0 ? i - 1 : 0;
+    idx[3] = i + 2 <= last ? i + 2 : last;
+    if (size < 2) return;
+    if (i == 0) { /* pixel -1 = 2 p[0] - p[1] */
+        w[1] += 2.0f * w[0];
+        w[2] -= w[0];
+        w[0] = 0.0f;
+    }
+    if (i + 2 > last && i + 1 <= last) { /* pixel last + 1 = 2 p[last] - p[last - 1] */
+        w[2] += 2.0f * w[3];
+        w[1] -= w[3];
+        w[3] = 0.0f;
+    }
+}
+
 int okp__sampler_init(okp__sampler *s, const okp_base *base, const okp__geom *g, const okp_view *view,
                       okp_err *err)
 {
@@ -162,10 +227,20 @@ int okp__sampler_init(okp__sampler *s, const okp_base *base, const okp__geom *g,
     }
     if (s->mode == OKP__SAMPLE_AFFINE) return OKP_OK;
 
-    /* Column weights: the taps along the output x axis, folded. */
     const int transposed = s->mode == OKP__SAMPLE_AXIS_T;
     const double origin = transposed ? s->oy0 : s->ox0, step = transposed ? s->dxy : s->dxx;
     const uint32_t size = transposed ? base->height : base->width;
+    /* A single tap that does not sit on a pixel centre (an enlarging view, or a 1:1 view
+     * shifted by a fraction of a pixel) is interpolation proper: the cubic tap of the affine
+     * kernel does that. */
+    if ((s->nx == 1 && !axis_exact(origin, step, s->out_w, size)) ||
+        (s->ny == 1 && !axis_exact(transposed ? s->ox0 : s->oy0, transposed ? s->dyx : s->dyy, s->out_h,
+                                   transposed ? base->width : base->height))) {
+        s->mode = OKP__SAMPLE_AFFINE;
+        return OKP_OK;
+    }
+
+    /* Column weights: the taps along the output x axis, folded. */
     uint32_t span = 1, lo = 0xffffffffu, hi = 0;
     for (uint32_t ox = 0; ox < s->out_w; ox++) {
         uint32_t first;
@@ -340,17 +415,37 @@ static void resample_affine(const okp__sampler *s, uint32_t oy, float *restrict 
                 if (sy < 0.0) sy = 0.0;
                 if (sx > max_x) sx = max_x;
                 if (sy > max_y) sy = max_y;
-                uint32_t ix = (uint32_t)sx, iy = (uint32_t)sy;
-                uint32_t ix1 = ix + 1 < bw ? ix + 1 : ix, iy1 = iy + 1 < bh ? iy + 1 : iy;
-                float wx = (float)(sx - (double)ix), wy = (float)(sy - (double)iy);
-                const float *row0 = px + (size_t)(iy - win_y) * stride, *row1 = px + (size_t)(iy1 - win_y) * stride;
-                const float *a = row0 + (size_t)(ix - win_x) * 3, *c = row0 + (size_t)(ix1 - win_x) * 3;
-                const float *d = row1 + (size_t)(ix - win_x) * 3, *e = row1 + (size_t)(ix1 - win_x) * 3;
-                float t0 = a[0] + wx * (c[0] - a[0]), t1 = a[1] + wx * (c[1] - a[1]), t2 = a[2] + wx * (c[2] - a[2]);
-                float u0 = d[0] + wx * (e[0] - d[0]), u1 = d[1] + wx * (e[1] - d[1]), u2 = d[2] + wx * (e[2] - d[2]);
-                r[x] += t0 + wy * (u0 - t0);
-                g[x] += t1 + wy * (u1 - t1);
-                b[x] += t2 + wy * (u2 - t2);
+                const uint32_t ix = (uint32_t)sx, iy = (uint32_t)sy;
+                uint32_t xi[4], yi[4];
+                float wx[4], wy[4];
+                cubic_tap(ix, sx - (double)ix, bw, xi, wx);
+                cubic_tap(iy, sy - (double)iy, bh, yi, wy);
+                const float *rows[4];
+                size_t xo[4];
+                for (int k = 0; k < 4; k++) {
+                    rows[k] = px + (size_t)(yi[k] - win_y) * stride;
+                    xo[k] = (size_t)(xi[k] - win_x) * 3;
+                }
+                float v[3] = {0.0f, 0.0f, 0.0f};
+                for (int k = 0; k < 4; k++) {
+                    const float *p0 = rows[k] + xo[0], *p1 = rows[k] + xo[1], *p2 = rows[k] + xo[2], *p3 = rows[k] + xo[3];
+                    for (int c = 0; c < 3; c++) v[c] += wy[k] * (wx[0] * p0[c] + wx[1] * p1[c] + wx[2] * p2[c] + wx[3] * p3[c]);
+                }
+                /* Limit the overshoot: the tap stays inside the range of the four pixels
+                 * around it, widened by an eighth of its ends (0.2 stops). */
+                const float *a = rows[1] + xo[1], *c = rows[1] + xo[2], *d = rows[2] + xo[1], *e = rows[2] + xo[2];
+                for (int ch = 0; ch < 3; ch++) {
+                    float lo4 = a[ch] < c[ch] ? a[ch] : c[ch], hi4 = a[ch] > c[ch] ? a[ch] : c[ch];
+                    const float lo5 = d[ch] < e[ch] ? d[ch] : e[ch], hi5 = d[ch] > e[ch] ? d[ch] : e[ch];
+                    lo4 = lo4 < lo5 ? lo4 : lo5;
+                    hi4 = hi4 > hi5 ? hi4 : hi5;
+                    lo4 -= OVERSHOOT * fabsf(lo4);
+                    hi4 += OVERSHOOT * fabsf(hi4);
+                    v[ch] = v[ch] < lo4 ? lo4 : (v[ch] > hi4 ? hi4 : v[ch]);
+                }
+                r[x] += v[0];
+                g[x] += v[1];
+                b[x] += v[2];
             }
         }
     }
@@ -408,11 +503,11 @@ void okp__sampler_footprint(const okp__sampler *s, uint32_t x0, uint32_t x1, uin
         if (by < min_y) min_y = by;
         if (by > max_y) max_y = by;
     }
-    /* A tap at b reads pixels floor(b - 0.5) and the next one; one more on each side covers
-     * rounding. Clip to the image: taps outside it read nothing. */
+    /* A tap at b reads the pixels floor(b - 0.5) - 1 .. floor(b - 0.5) + 2; one more on each
+     * side covers rounding. Clip to the image: taps outside it read nothing. */
     const double bw = (double)base->width, bh = (double)base->height;
-    double fx0 = floor(min_x - 0.5) - 1.0, fx1 = floor(max_x - 0.5) + 3.0;
-    double fy0 = floor(min_y - 0.5) - 1.0, fy1 = floor(max_y - 0.5) + 3.0;
+    double fx0 = floor(min_x - 0.5) - 2.0, fx1 = floor(max_x - 0.5) + 4.0;
+    double fy0 = floor(min_y - 0.5) - 2.0, fy1 = floor(max_y - 0.5) + 4.0;
     if (!(fx0 > 0.0)) fx0 = 0.0;
     if (!(fy0 > 0.0)) fy0 = 0.0;
     if (!(fx1 < bw)) fx1 = bw;

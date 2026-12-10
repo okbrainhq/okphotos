@@ -87,7 +87,8 @@ views rendered from the full-resolution base (scale 1). Preview scales 2, 4 and 
 
 **What the renderer does with each key** is specified in `docs/PIPELINE.md` section 16 (stages
 7–13, WP-A5). Every key above is honoured by `okp_render` except the `lens` switches (they
-belong to the base, WP-A7) and `sharpen` (stage 14, WP-A8b). Things worth knowing when building
+belong to the base: `okp_base_build` applies them, `docs/PIPELINE.md` section 18) and `sharpen`
+(stage 14, WP-A8b). Things worth knowing when building
 a UI on top:
 
 - `profile` takes effect in the render (stage 7), not in the base: switching it does not
@@ -218,8 +219,10 @@ rectangles in render requests are fractions of the developed image.
 - **Generic defaults** are the values of section 1. They are what an omitted key means, always.
 - **Image defaults** are what a photo with no edit is rendered with: `okp_params_default(img)`,
   `defaults` in `POST /api/develop/open`. They equal the generic defaults except for one thing: a
-  **crop recorded by the camera** (Leica Q2 crop modes, Sony in-camera aspect crop) becomes the
-  initial `crop` (WP-A7). Until that lands, image defaults and generic defaults are the same.
+  **crop recorded by the camera** (Leica Q2 crop modes, Sony in-camera aspect or APS-C crop)
+  is the initial `crop`, with `angle` 0. It is `default_crop` of the metadata JSON. The base
+  covers the whole picture, so setting `crop` back to `{0, 0, 1, 1}` shows all of it; that is
+  an ordinary stored edit.
 - **A photo has a stored edit or it has none.** No edit: `edit_json` is NULL in the catalog,
   `edit` is `null` in the sidecar, `params` is `null` in the API, and the photo renders with its
   image defaults. Reset removes the stored edit.

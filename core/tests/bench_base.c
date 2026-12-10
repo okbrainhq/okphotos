@@ -11,7 +11,10 @@
  *   bench_base            synthetic files of the v1 sizes: a 47 MP packed 14-bit DNG
  *                         (8424 x 5632, Leica Q2 layout: GBRG, masked columns, default crop)
  *                         and a 33 MP ARW2 (7040 x 4688, A7C II)
- *   bench_base FILE...    real files as well (named by index only: sample names stay private)
+ *                         and the Q2 file again with a WarpRectilinear of three planes, all
+ *                         lens corrections on (WP-A7; lines "scale N (lens)")
+ *   bench_base FILE...    real files as well (named by index only: sample names stay private),
+ *                         built without lens corrections
  *
  * Per file, with 1 thread and with one thread per CPU, best of a few runs:
  *   scale 8 / 4 / 2       okp_base_build (decode included), in ms and megapixels of base rect
@@ -23,6 +26,7 @@
  *                         float image of a 47 MP file does not fit, and is never resident)
  */
 #include "base_build.h"
+#include "lens_build.h"
 
 #include "base/base.h"
 #include "simd/okp_simd.h"
@@ -54,6 +58,11 @@ static void line(const char *label, const char *what, uint32_t w, uint32_t h, ui
            threads == 1 ? " " : "s", g_kernels, sec * 1e3, mp / sec);
 }
 
+/* The lens flags the bases are built with: 0, or OKP_LENS_ALL for the file that carries a
+ * WarpRectilinear (WP-A7). Its lines say "lens" where the others say "whole" / "viewport", so
+ * they are not taken for the lines of the budgets. */
+static uint32_t g_lens;
+
 static int bench_image(const char *label, okp_image *img, uint32_t threads, uint32_t flags)
 {
     okp_ctx_opts o = {0};
@@ -75,7 +84,7 @@ static int bench_image(const char *label, okp_image *img, uint32_t threads, uint
         for (int r = 0; r < (nt == 1 ? 2 : 5) && rc == OKP_OK; r++) {
             okp_base *base = NULL;
             double t0 = now();
-            rc = okp_base_build(img, scale, 0, NULL, &base, &err);
+            rc = okp_base_build(img, scale, g_lens, NULL, &base, &err);
             double t = now() - t0;
             if (rc != OKP_OK) break;
             w = base->width;
@@ -85,7 +94,7 @@ static int bench_image(const char *label, okp_image *img, uint32_t threads, uint
         }
         if (rc == OKP_OK) {
             char what[32];
-            snprintf(what, sizeof what, "scale %d (whole)", scale);
+            snprintf(what, sizeof what, g_lens ? "scale %d (lens)" : "scale %d (whole)", scale);
             line(label, what, w, h, nt, best, full_mp);
         }
     }
@@ -104,7 +113,7 @@ static int bench_image(const char *label, okp_image *img, uint32_t threads, uint
         okp__tile_stats st = {0};
         for (int r = 0; r < (whole ? 1 : 3) && rc == OKP_OK && buf; r++) {
             okp_base *base = NULL;
-            rc = okp_base_build(img, 1, 0, NULL, &base, &err);
+            rc = okp_base_build(img, 1, g_lens, NULL, &base, &err);
             if (rc != OKP_OK) break;
             double t0 = now();
             for (uint32_t y = 0; y < vh && rc == OKP_OK; y += strip)
@@ -116,7 +125,10 @@ static int bench_image(const char *label, okp_image *img, uint32_t threads, uint
         }
         okp__aligned_free(buf);
         if (rc == OKP_OK) {
-            line(label, whole ? "scale 1 (all tiles)" : "scale 1 (1:1 viewport)", vw, vh, nt, best, (double)vw * vh / 1e6);
+            line(label,
+                 g_lens ? (whole ? "scale 1 (lens, all)" : "scale 1 (lens, 1:1)")
+                        : (whole ? "scale 1 (all tiles)" : "scale 1 (1:1 viewport)"),
+                 vw, vh, nt, best, (double)vw * vh / 1e6);
             if (whole) {
                 const double image = (double)img->width * img->height * 12.0;
                 printf("        tile cache: bound %.0f MiB, peak %.0f MiB, the whole float image would be %.0f MiB; %llu tiles built, %llu evicted%s\n",
@@ -189,8 +201,26 @@ int main(int argc, char **argv)
         o.neutral[2] = 5640;
         size_t n;
         uint8_t *p = bb_dng(cfa, W, H, &o, &n);
-        free(cfa);
         rc |= p ? bench_mem("synthetic Q2 DNG 47 MP", ctx, p, n) : 1;
+        free(p);
+
+        /* The same file with the lens data a real Q2 file carries (WP-A7): a WarpRectilinear
+         * of three planes in OpcodeList3, the coefficients of a sample file rounded (barrel
+         * distortion of 9 % at the corners, lateral CA of a pixel), all corrections on. The
+         * difference to the lines above is the cost of stage 5. */
+        static const double kr[3][4] = {{0.99968, -0.04821, -0.09764, 0.05515},
+                                        {0.99925, -0.04721, -0.09856, 0.05532},
+                                        {0.99913, -0.04582, -0.09974, 0.05549}};
+        static const double kt[3][2] = {{0, 0}, {0, 0}, {0, 0}};
+        static lb_ops ops;
+        lb_warp(&ops.list[2], 0, 3, kr, kt, 0.5, 0.5);
+        o.extra = lb_extra;
+        o.extra_arg = &ops;
+        p = bb_dng(cfa, W, H, &o, &n);
+        free(cfa);
+        g_lens = OKP_LENS_ALL;
+        rc |= p ? bench_mem("synthetic Q2 47 MP + warp", ctx, p, n) : 1;
+        g_lens = 0;
         free(p);
     }
     /* 33 MP ARW2: random bytes are valid blocks (and a noisy picture: about a quarter of the

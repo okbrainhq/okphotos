@@ -191,8 +191,13 @@ func (m *Module) handleOpen(w http.ResponseWriter, r *http.Request, _ server.Par
 	} else {
 		// Still fetching (or the original failed to open): what the catalog knows.
 		info = imaging.ImageInfo{Width: a.Width, Height: a.Height, Orientation: max(a.Orientation, 1)}
-		if defaults, err = m.opts.ImageDefaults(ctx, a.ID); err != nil {
-			defaults = imaging.DefaultParams()
+		// No file is opened for this answer (the session is doing that): the hook when
+		// there is one, else the generic defaults until the original is open.
+		defaults = imaging.DefaultParams()
+		if m.opts.ImageDefaults != nil {
+			if d, err := m.opts.ImageDefaults(ctx, a.ID); err == nil {
+				defaults = d
+			}
 		}
 		out.Capabilities.Lens = &lensJSON{}
 	}

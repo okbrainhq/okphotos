@@ -373,7 +373,9 @@ uint32_t okp_params_lens_flags(const okp_params *params);
  * develop the whole picture in this call, on the context's threads. Scale 1 of a file returns
  * at once: tiles are developed when okp_render first needs them and kept in a cache bounded by
  * okp_ctx_opts.tile_cache_bytes, so a decoder error of a scale-1 base surfaces from okp_render.
- * The lens flags are recorded in the base; applying them (stage 5) is WP-A7.
+ * The lens flags are recorded in the base and applied by it (docs/PIPELINE.md section 18):
+ * distortion and lateral chromatic aberration as one resampling in stage 5, vignetting gains
+ * in stages 3 and 5. A flag for a correction the file carries no data for changes nothing.
  */
 int okp_base_build(okp_image *img, int scale /* 1,2,4,8 */, uint32_t lens,
                    const okp_cancel *cancel, okp_base **out, okp_err *err);

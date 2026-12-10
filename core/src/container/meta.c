@@ -71,6 +71,20 @@ static void to_upright(uint32_t o, double bx, double by, double *ux, double *uy)
     }
 }
 
+void okp__container_default_crop(const okp__container *ct, double out[4])
+{
+    /* The camera crop inside the base (sensor orientation), turned into the upright image. */
+    double x0, y0, x1, y1;
+    const double *c = ct->user_crop;
+    const uint32_t o = ct->exif.orientation ? ct->exif.orientation : 1;
+    to_upright(o, c[0], c[1], &x0, &y0);
+    to_upright(o, c[0] + c[2], c[1] + c[3], &x1, &y1);
+    out[0] = fmin(x0, x1);
+    out[1] = fmin(y0, y1);
+    out[2] = fabs(x1 - x0);
+    out[3] = fabs(y1 - y0);
+}
+
 int okp__container_meta_json(const okp__container *ct, okp_buf *out)
 {
     jw w = {out, OKP_OK};
@@ -140,18 +154,16 @@ int okp__container_meta_json(const okp__container *ct, okp_buf *out)
     }
 
     /* default_crop: the camera crop inside the base, turned into the upright image. */
-    double x0, y0, x1, y1;
-    const double *c = ct->user_crop;
-    to_upright(x->orientation, c[0], c[1], &x0, &y0);
-    to_upright(x->orientation, c[0] + c[2], c[1] + c[3], &x1, &y1);
+    double dc[4];
+    okp__container_default_crop(ct, dc);
     put(&w, ",\"default_crop\":{\"x\":");
-    num(&w, fmin(x0, x1));
+    num(&w, dc[0]);
     put(&w, ",\"y\":");
-    num(&w, fmin(y0, y1));
+    num(&w, dc[1]);
     put(&w, ",\"w\":");
-    num(&w, fabs(x1 - x0));
+    num(&w, dc[2]);
     put(&w, ",\"h\":");
-    num(&w, fabs(y1 - y0));
+    num(&w, dc[3]);
     put(&w, "}");
 
     /* profile: the camera profile that `auto` selects (WP-A3). wb_as_shot: the recorded white

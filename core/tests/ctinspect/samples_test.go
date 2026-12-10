@@ -650,10 +650,16 @@ func checkSony(t *testing.T, m *metaJSON, d *dumpJSON, h *census.Record) {
 		}
 		return false
 	}
+	// lens_data names the corrections the core applies (WP-A7, core/src/geometry/lens.h): a
+	// table that is not all zero whose status is neither 255 (no table) nor 0 (the camera
+	// left the picture uncorrected, and so do we); Sony's vignetting table never, because
+	// the raw data already contains that compensation.
 	st := d.SonyLens.Status
-	hv := params("vignetting", d.SonyLens.Vignette, sy.Vignette) && (sy.VignetteStatus == nil || *sy.VignetteStatus != 511)
-	hc := params("CA", d.SonyLens.CA, sy.CA) && (sy.CAStatus == nil || *sy.CAStatus != 255)
-	hd := params("distortion", d.SonyLens.Distortion, sy.Distortion) && (sy.DistStatus == nil || *sy.DistStatus != 255)
+	used := func(status *int) bool { return status != nil && *status != 255 && *status != 0 }
+	params("vignetting", d.SonyLens.Vignette, sy.Vignette)
+	hv := false
+	hc := params("CA", d.SonyLens.CA, sy.CA) && used(sy.CAStatus)
+	hd := params("distortion", d.SonyLens.Distortion, sy.Distortion) && used(sy.DistStatus)
 	if len(st) != 3 || (sy.VignetteStatus != nil && st[0] != *sy.VignetteStatus) || (sy.CAStatus != nil && st[1] != *sy.CAStatus) ||
 		(sy.DistStatus != nil && st[2] != *sy.DistStatus) {
 		t.Errorf("Sony lens status %v", st)

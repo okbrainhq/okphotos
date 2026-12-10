@@ -38,6 +38,14 @@ type Source interface {
 	Acquire(ctx context.Context, a *catalog.Asset) (Original, error)
 }
 
+// LocalSource is a Source that can tell an original that is at hand from one it would have to
+// fetch. AcquireLocal is Acquire without the fetch: an original that is not on this machine's
+// SSD is a *RootOfflineError, whatever the state of its root.
+type LocalSource interface {
+	Source
+	AcquireLocal(ctx context.Context, a *catalog.Asset) (Original, error)
+}
+
 // RootOfflineError reports that an original is not on the SSD and its root is offline
 // (API.md: 503 root_offline with the root's role).
 type RootOfflineError struct{ Root string }
@@ -79,6 +87,11 @@ func (s SyntheticSource) Acquire(_ context.Context, a *catalog.Asset) (Original,
 	return Original{SyntheticWidth: w, SyntheticHeight: h}, nil
 }
 
+// AcquireLocal implements LocalSource: the chart is always at hand.
+func (s SyntheticSource) AcquireLocal(ctx context.Context, a *catalog.Asset) (Original, error) {
+	return s.Acquire(ctx, a)
+}
+
 // CacheSource reads originals from the SSD cache (internal/cache, kind originals) and pins each
 // one while it is open. A miss is fetched with Fetch when it is set (C4 wires the fetch from the
 // asset's root); without Fetch, or when Fetch reports the root offline, Acquire fails with a
@@ -105,6 +118,15 @@ func originalKey(a *catalog.Asset) cache.Key {
 
 // Acquire implements Source.
 func (s CacheSource) Acquire(ctx context.Context, a *catalog.Asset) (Original, error) {
+	return s.acquire(ctx, a, s.Fetch)
+}
+
+// AcquireLocal implements LocalSource: the inbox copy or the cached original, never a fetch.
+func (s CacheSource) AcquireLocal(ctx context.Context, a *catalog.Asset) (Original, error) {
+	return s.acquire(ctx, a, nil)
+}
+
+func (s CacheSource) acquire(ctx context.Context, a *catalog.Asset, fetch func(context.Context, *catalog.Asset, io.Writer) error) (Original, error) {
 	if s.Inbox != nil && a.Tier == "" {
 		if p := s.Inbox(a); p != "" {
 			return Original{Path: p}, nil
@@ -113,11 +135,11 @@ func (s CacheSource) Acquire(ctx context.Context, a *catalog.Asset) (Original, e
 	key := originalKey(a)
 	h, err := s.Cache.Get(cache.Originals, key)
 	if errors.Is(err, cache.ErrNotFound) {
-		if s.Fetch == nil {
+		if fetch == nil {
 			return Original{}, &RootOfflineError{Root: rootOf(a)}
 		}
 		h, err = s.Cache.GetOrFetch(ctx, cache.Originals, key, func(ctx context.Context, w io.Writer) error {
-			return s.Fetch(ctx, a, w)
+			return fetch(ctx, a, w)
 		})
 	}
 	if err != nil {

@@ -73,6 +73,8 @@
 
 #include <pthread.h>
 
+struct okp__lens;
+
 /* ---------------------------------------------------------------------------------------- */
 /* Stage kernels (scalar reference)                                                          */
 /* ---------------------------------------------------------------------------------------- */
@@ -169,7 +171,9 @@ typedef struct okp__develop {
     float     scale[4];      /* same index: 1 / (white - black)                                 */
     okp__pregain pregain;    /* stage 3                                                         */
     float     cam[3][2];     /* stage 6, the form okp__k_cam_to_work takes                      */
-    uint32_t  lens;          /* OKP_LENS_* asked for; stage 5 is WP-A7's                        */
+    uint32_t  lens;          /* OKP_LENS_* asked for                                            */
+    struct okp__lens *lc;    /* what they amount to for this file: bad pixels, gain maps,
+                                stage 5 (geometry/lens.h, WP-A7)                                */
     uint32_t  threads;       /* the context's thread count                                      */
     pthread_mutex_t scratch_mu;
     void     *scratch[OKP__DEV_SCRATCH];

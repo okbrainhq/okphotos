@@ -967,9 +967,10 @@ static void test_resample(void)
     CHECK_NEAR(g[2 * 7], 3.5, 1e-5);
     for (int x = 1; x < 6; x++) CHECK_NEAR(r[x] - r[x - 1], 12.0 / 7.0, 0.15);
 
-    /* Enlarging is bilinear: a linear ramp stays linear, edges clamp. */
+    /* Enlarging interpolates (the cubic tap of the affine kernel since WP-A7): a linear ramp
+     * stays linear up to the last pixel centre, beyond which coordinates clamp. */
     okp_view up = {0, 0, 1, 1, 24, 16, 0, OKP_CS_SRGB};
-    CHECK_EQ_INT(resample(base, &p, &up, r, g, b, &s), OKP__SAMPLE_AXIS);
+    CHECK_EQ_INT(resample(base, &p, &up, r, g, b, &s), OKP__SAMPLE_AFFINE);
     CHECK_EQ_INT(s.nx, 1);
     CHECK_NEAR(r[0], 0.0, 0);            /* left of the first pixel centre: clamped */
     CHECK_NEAR(r[1], 0.25, 1e-6);        /* output centre 0.75 in base coordinates */

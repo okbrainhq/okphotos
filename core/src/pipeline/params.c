@@ -3,6 +3,7 @@
  * The contract is docs/PARAMS.md; keep the two in step (contract commits only).
  */
 #include "okp_internal.h"
+#include "container/container.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -483,8 +484,28 @@ int okp_params_default(okp_image *img, okp_buf *json_out, okp_err *err)
     if (!json_out) return okp__fail(err, OKP_E_INVALID, "okp_params_default: NULL argument");
     okp_params p;
     okp_params_init(&p);
-    /* WP-A7: when `img` records an in-camera crop (Q2 crop modes, Sony aspect crop), set
-     * p.crop_* here. Until then every image gets the generic defaults. */
-    (void)img;
+    /* Image defaults differ from the generic ones in one place: a crop the camera recorded
+     * (Leica Q2 crop modes as DNG DefaultUserCrop, the Sony in-camera crop) is the initial
+     * crop (docs/PARAMS.md section 7; WP-A7). The base still covers the whole picture, so the
+     * user can widen the crop again. */
+    const okp__container *ct = okp__image_container(img);
+    if (ct && ct->has_user_crop) {
+        double c[4];
+        okp__container_default_crop(ct, c);
+        float x = (float)c[0], y = (float)c[1], w = (float)c[2], h = (float)c[3];
+        /* Keep the float values inside what okp_params_parse accepts. */
+        if (!(x >= 0.0f)) x = 0.0f;
+        if (!(y >= 0.0f)) y = 0.0f;
+        if (!(w >= 0.01f)) w = 0.01f;
+        if (!(h >= 0.01f)) h = 0.01f;
+        if (x > 0.99f) x = 0.99f;
+        if (y > 0.99f) y = 0.99f;
+        while (x + w > 1.0f) w = nextafterf(w, 0.0f);
+        while (y + h > 1.0f) h = nextafterf(h, 0.0f);
+        p.crop_x = x;
+        p.crop_y = y;
+        p.crop_w = w;
+        p.crop_h = h;
+    }
     return okp_params_json(&p, OKP_PARAMS_JSON_FULL, json_out, err);
 }
