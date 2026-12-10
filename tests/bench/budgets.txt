@@ -74,6 +74,12 @@ base.q2_preview_1t_scalar    -       ms    report               the same Q2 base
 base.a7c2_preview_1t_scalar  -       ms    report               the same A7C II base, scalar reference kernels, one thread
 base.q2_viewport_mt          -       ms    report               scale-1 tiles under a 2048 x 1366 view, cold cache (first 1:1 view)
 base.a7c2_viewport_mt        -       ms    report               the same, A7C II
+# The same Q2 file with the lens data every real Q2 file carries (a WarpRectilinear of three
+# planes: distortion and lateral CA), all corrections on (WP-A7). Stage 5 is a scalar
+# reference kernel, so the one-thread figure is above the target; the pool is what Develop uses.
+base.q2_lens_preview_mt      300     ms    enforced             scale-4 base of the 47 MP Q2 DNG with its lens warp, all threads
+base.q2_lens_preview_1t      -       ms    report               the same, one thread
+base.q2_lens_viewport_mt     -       ms    report               scale-1 tiles under a 2048 x 1366 view with the lens warp, cold cache
 
 # PLAN 7.7 "full-resolution 47 MP export to JPEG <= 1.5 s". The whole export has no bench
 # until WP-A8b; its encode share is measured (core/tests/bench_jpeg.c), and so is the
@@ -81,6 +87,7 @@ base.a7c2_viewport_mt        -       ms    report               the same, A7C II
 export.full_47mp             1500    ms    expected-fail:WP-A8b no export benchmark yet (okp_export)
 base.q2_tiles_all_mt         -       ms    report               every scale-1 tile of a 47 MP Q2 DNG (stages 1-6 at full resolution), all threads
 base.a7c2_tiles_all_mt       -       ms    report               the same, 33 MP A7C II ARW2
+base.q2_lens_tiles_all_mt    -       ms    report               every scale-1 tile of the 47 MP Q2 DNG with its lens warp (what an export of a Q2 file reads)
 jpeg.encode_47mp_444         1500    ms    enforced             JPEG encode share of the export: 47 MP q90 4:4:4, all threads
 jpeg.encode_47mp_420         1500    ms    enforced             the same, 4:2:0
 jpeg.resize_47mp_preview     -       ms    report               resize 47 MP to the 2048 px preview

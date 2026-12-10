@@ -200,6 +200,19 @@ func probes() []probe {
 							body = "a7c2"
 						}
 						mt := r[3] != "1"
+						// The Q2 file with its lens data, all corrections on (WP-A7).
+						if strings.Contains(r[1], "+ warp") {
+							switch {
+							case r[2] == "scale 4 (lens)" && mt:
+								m["base.q2_lens_preview_mt"] = v
+							case r[2] == "scale 4 (lens)" && r[4] != "scalar":
+								m["base.q2_lens_preview_1t"] = v
+							case r[2] == "scale 1 (lens, all)" && mt:
+								m["base.q2_lens_tiles_all_mt"] = v
+							case r[2] == "scale 1 (lens, 1:1)" && mt:
+								m["base.q2_lens_viewport_mt"] = v
+							}
+						}
 						if body != "" {
 							switch {
 							case r[2] == "scale 4 (whole)" && mt:
