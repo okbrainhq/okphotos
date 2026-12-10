@@ -54,7 +54,10 @@ static const struct {
      "\"r\":[[0,0],[1,0.95]],\"g\":null,\"b\":null},\"vibrance\":30,\"saturation\":15,"
      "\"hsl\":{\"h\":[10,0,0,-20,0,0,0,0],\"s\":[0,20,0,0,0,30,0,0],\"l\":[0,0,0,10,0,-20,0,0]},"
      "\"crop\":{\"x\":0.05,\"y\":0.05,\"w\":0.9,\"h\":0.9,\"angle\":4}}"},
+    /* Stage 9's locally adaptive part on its own (appended: the indexes above are used below). */
+    {"highlights -100, shadows +100 (local)", "{\"highlights\":-100,\"shadows\":100}"},
 };
+#define CASE_TONE_LOCAL (NCASES - 1)
 #define NCASES (sizeof CASES / sizeof CASES[0])
 
 /* Best of `runs` renders, in milliseconds; negative on error. */
@@ -215,6 +218,33 @@ int main(void)
         printf("  rgba16  %-36s %7.1f ms  %6.1f ns/pixel\n", CASES[1].name, ms, ms * 1e6 / ((double)w * h));
     }
 
+    /* Stage 9's grid (pipeline/tone_local.c): what the first render with highlights or shadows
+     * pays once per base, and what a change of white balance or exposure pays after that. */
+    printf("\ntone-grid  %ux%u base, %s on the pool\n", (unsigned)w, (unsigned)h, isa);
+    {
+        okp__plan *plan = malloc(sizeof *plan);
+        if (!plan) return 1;
+        double first = 1e30, again = 1e30;
+        for (int rep = 0; rep < 5; rep++) {
+            okp_base *fresh = NULL;
+            if (okp_base_build(conf[SIMD_POOL].img, 4, 0, NULL, &fresh, &err) != OKP_OK) return 1;
+            okp_params tp = params[CASE_TONE_LOCAL];
+            t0 = now_ms();
+            if (okp__plan_build(plan, fresh, &tp, &err) != OKP_OK) return 1;
+            double dt = now_ms() - t0;
+            if (dt < first) first = dt;
+            tp.exposure = 0.1f * (float)(rep + 1);
+            t0 = now_ms();
+            if (okp__plan_build(plan, fresh, &tp, &err) != OKP_OK) return 1;
+            dt = now_ms() - t0;
+            if (dt < again) again = dt;
+            okp_base_free(fresh);
+        }
+        printf("  %-44s %7.2f ms\n", "one-off build (grid + coefficients)", first);
+        printf("  %-44s %7.2f ms\n", "coefficients only (exposure or WB changed)", again);
+        free(plan);
+    }
+
     printf("\nhistogram (whole image reduced to 1024 px), ms: scalar 1 thread | %s, pool\n", isa);
     {
         static uint32_t hist[4][256];
@@ -286,7 +316,11 @@ int main(void)
 
         fill_rows(1.5f); /* scene-referred, some values above white */
         TIME_KERNEL("7+8 matrix", k->matrix(plan->matrix, g_r, g_g, g_b, KERNEL_N));
-        TIME_KERNEL("9   tone", k->tone(&plan->tone, g_r, g_g, g_b, KERNEL_N));
+        {
+            static const float pos[4] = {3.0f, 0.12f, 40.0f, 0.0f};
+            TIME_KERNEL("9   tone_local (highlights, shadows)", k->tone_local(&plan->tone_local, pos, g_r, g_g, g_b, KERNEL_N));
+        }
+        TIME_KERNEL("9   tone (whites, blacks)", k->tone(&plan->tone, g_r, g_g, g_b, KERNEL_N));
         TIME_KERNEL("10  curve (hue-preserving table)", k->curve(&plan->curve, g_r, g_g, g_b, KERNEL_N));
         TIME_KERNEL("10  clamp01 (look linear)", k->clamp01(g_r, g_g, g_b, KERNEL_N));
         fill_rows(1.0f); /* display-referred from here on */
