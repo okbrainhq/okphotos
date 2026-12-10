@@ -1260,7 +1260,10 @@ Names are ignored as stated at the top of this section. After a scan whose `in_r
 UI sends `folder` and `role` from it as `folder` and `tier`.
 
 → `202 {"job_id": "j_00043"}` (job kind `import_in_place`). Job result:
-`{"added": 40, "known": 810, "damaged": […as above…], "failed": […]}`. Errors: `503 root_offline`
+`{"added": 40, "known": 810, "damaged": […as above…], "failed": […]}`; each entry of `damaged` and
+`failed` also has `root` (`working` or `picked`), and its `rel` is the path below that root.
+`known` counts files the catalog already has at that place and files with the bytes of an asset
+of the library (not catalogued twice). Errors: `503 root_offline`
 (extra `root`), `409 job_running`, `400 bad_request` (`param`).
 
 ---
@@ -1490,7 +1493,7 @@ Op object:
 |---|---|
 | `kind` | `store`, `promote`, `demote`, `move`, `sidecar_put`, `trash`, and the repair kinds of 8.6 |
 | `state` | `queued`; `running`; `retrying` (failed with a retryable error, waiting for `next_try_at`); `blocked` (its root is offline or stalled); `done`; `failed` (needs attention; `last_error` says why); `skipped` (no longer wanted when its turn came, for example the photo was unpicked again); `cancelled` (the batch was cancelled before the op started). These are the values of `ops.state` (STORAGE.md section 8) |
-| `step` | the next step of the op's state machine, with the names of STORAGE.md section 8. `store`: `mkdir`, `put`, `verify`, `commit`, `unpin`. `promote`/`demote`: `local`, `mkdir`, `put`, `verify`, `commit`, `sidecar`, `recheck`, `release`, `done`. `sidecar_put`: `build`, `remove`, `put`, `commit`. `move` and `trash`: `mkdir`, `rename`, `rename_sidecar`, `commit`. Repair kinds (8.6): step names not fixed yet; WP-B7 adds them here and in STORAGE.md 8 in a `contract:` commit, and until then the UI shows `step` as an opaque string |
+| `step` | the next step of the op's state machine, with the names of STORAGE.md section 8. `store`: `mkdir`, `put`, `verify`, `commit`, `unpin`. `promote`/`demote`: `local`, `mkdir`, `put`, `verify`, `commit`, `sidecar`, `recheck`, `release`, `done`. `sidecar_put`: `build`, `remove`, `put`, `commit`. `move` and `trash`: `mkdir`, `rename`, `rename_sidecar`, `commit`. Repair kinds (8.6, STORAGE.md 8.7): `restore`: `local`, `check`, `put`, `verify`, `commit`. `adopt`: `check`, `adopt`. `forget`: `check`, `commit`. `remove_part`: `remove`. `release_duplicate`: `verify`, `check`, `release` |
 | `last_error` | `null`, or `{"error": CODE, "message": TEXT}` with codes such as `io_error`, `no_space`, `timeout`, `hash_mismatch`, `rename_refused`, `dest_exists`, `source_missing` |
 | `batch_id` | `null` for `store` operations |
 
@@ -1548,11 +1551,19 @@ Job result:
 ```json
 {
   "depth": "quick", "checked": 33634, "bytes_hashed": 0,
-  "findings": {"missing": 1, "unknown": 3, "size_mismatch": 0, "hash_mismatch": 0, "leftover_part": 2, "both_tiers": 1, "sidecar_stale": 4},
-  "plan_id": "r_20261210T081500Z",
-  "complete": true
+  "findings": {"missing": 1, "unknown": 3, "size_mismatch": 0, "hash_mismatch": 0, "leftover_part": 2, "both_tiers": 1, "sidecar_stale": 4, "misplaced": 0},
+  "plan_id": "r_20261210T081500Z_12",
+  "complete": true,
+  "sidecars_applied": 0
 }
 ```
+
+`misplaced` counts assets whose recorded copy is missing while a file with their name and size is
+elsewhere on a tier root (repair `adopt`, re-pointing the asset once the hash agrees).
+`sidecars_applied` counts sidecars newer than the catalog whose metadata was taken over (only in
+the verify after a restore, STORAGE.md 11). `complete` is `false` in the partial result of a
+cancelled or failed job and for a deep verify that ended its slice; a root that is offline or goes
+away during the verify ends the job `failed` with `root_offline` and nothing is reported for it.
 
 `plan_id` is `null` when there are no findings. Otherwise it names a stored **repair plan**, read
 with `GET /api/storage/plan?plan_id=` and `…/plan/items`, and applied with `POST /api/storage/apply`
@@ -1565,6 +1576,13 @@ like any plan. Its groups:
 | `adopt` | `unknown` (a file on a tier root that the catalog does not have) | adds it in place (as `POST /api/import/in-place` would) |
 | `remove_part` | `leftover_part` | removes a `.part-` file that no live operation owns |
 | `release_duplicate` | `both_tiers` | verifies the copy in the asset's `want_tier` and removes the other one |
+
+Repair items (`…/plan/items`) have two more members: `finding` (the finding it repairs) and
+`detail` (text or `null`). `src` and `dst`: `restore` has `dst` (the recorded place, written
+again); `adopt` has `src` (the file found) and, for `misplaced`, `dst` (the asset's recorded
+place); `forget` has `src` (the recorded place); `remove_part` has `src`; `release_duplicate` has
+`src` (the extra copy, removed) and `dst` (the copy kept). A group is applied once: applying the
+same plan again with only applied groups is `409 plan_empty`.
 
 `sidecar_stale` findings need no repair kind: they show up as `sidecar_put` in the normal plan.
 A repair plan is stale (`409 plan_stale`, `current_plan_id: null`) once a newer verify of the same
@@ -1585,8 +1603,10 @@ Listing the trash is `GET /api/assets?trashed=1`; restoring is `POST /api/assets
 ### Reserved
 
 `/api/storage/rebuild*` is reserved for the catalog rebuild of PLAN 6.10 (WP-B7). It has no v1
-contract and no route yet (a request gets `404 not_found`); WP-B7 adds the shape, the section 12
-entry and the route in one `contract:` commit.
+contract and no route yet (a request gets `404 not_found`). The rebuild itself exists
+(internal/reconcile: `Rebuild` builds a candidate catalog and a report of what it found and what
+it cannot recover, STORAGE.md 11; `InstallCandidate` swaps it in with the catalog closed); its
+HTTP shape is added with a route in a later `contract:` commit.
 
 ---
 

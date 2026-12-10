@@ -453,8 +453,7 @@ is off (API.md 8.2), and apply takes the groups that are not held unless the req
 Every operation is a row in `ops` and a resumable state machine. `ops.step` names the next step to
 run; it is advanced in the catalog transaction that records the step's result. This section
 defines the six kinds of the normal plan; the repair kinds of a verify plan (section 11) use the
-same states, and their step names are left to WP-B7, which adds them here and in API.md 8.4 in a
-`contract:` commit.
+same states and are defined in 8.7.
 
 `ops.state` (the API shows the same values, API.md 8.4): `queued`, `running`, `retrying` (a
 retryable error; the next attempt is at `next_try_at`), `blocked` (the root it needs is offline or
@@ -577,6 +576,35 @@ working tier, because it may be the only copy, but:
   name-based matching may pair them);
 - every damaged file is listed in the import report.
 
+### 8.7 Repair operations (a verify's repair plan, section 11)
+
+Run by the storage engine like the kinds above (states, replay rule, blocked on an offline root,
+retries, the batch and its `storage_apply` job). `src` and `dst` are as in API.md 8.6. No repair
+deletes or overwrites an original that the catalog cannot account for.
+
+| Kind | Steps | Root of each step | Effect |
+|---|---|---|---|
+| `restore` | `local` → `check` → `put` → `verify` → `commit` | –, dst, dst, dst, – | write the asset again at its recorded place (`dst`) from an intact SSD copy |
+| `adopt` | `check` → `adopt` | dst (or src for an unknown file), src | catalogue the file at `src` where it is |
+| `forget` | `check` → `commit` | src, – | remove the asset from the catalog |
+| `remove_part` | `remove` | src | remove a temp file |
+| `release_duplicate` | `verify` → `check` → `release` | dst, src, src | remove the extra copy at `src` |
+
+| Step | Action | Already done when |
+|---|---|---|
+| `restore.local` | Find an intact local copy: the cache's original (hashed again; a bad one is dropped from the cache) or the inbox copy; pin it. None: `failed` (`source_missing`), forget is the remaining repair | (cheap to repeat) |
+| `restore.check` | Read the recorded copy: intact again (a remounted root) → `skipped`, `stored_verified_at` set; missing → next; different bytes → moved into `.okphotos/trash/…` (`.bad-<op>-<n>`, never deleted here) → next | the place is empty |
+| `restore.put`, `restore.verify` | as `put` and `verify` of 8.1 (a copy this operation wrote that reads back wrong is moved into the trash and written again) | destination present with the asset's size |
+| `restore.commit` | **Commit point.** `stored_verified_at` = now | recorded |
+| `adopt.check` | For a known asset (misplaced): its recorded copy must still be missing; back with its size → `skipped` | – |
+| `adopt.adopt` | **Commit point**, in one catalog transaction of the adopter (internal/reconcile): `Fetch` the file once into the cache; a known asset whose hash it has is re-pointed to it (`tier`, `stored_path`, a newer sidecar beside it taken over); any other file is added in place (section 11). An empty file fails (`bad_request`); the bytes of another asset are left alone (`done`, no asset) | the file is catalogued at `src` |
+| `forget.check` | Read the recorded copy: intact again → `skipped` | – |
+| `forget.commit` | **Commit point.** Delete the asset row (keywords, collection memberships and edit history go with it; a stack keeps a top). The files at the recorded place, if any, stay | the row is gone |
+| `remove_part.remove` | `Remove` the temp file, unless the operation named in its name is live again (`skipped`) | it is absent |
+| `release_duplicate.verify` | Read the copy the catalog records (`dst`): it must hash to the asset, else `failed` and nothing is removed | – |
+| `release_duplicate.check` | Read the extra copy (`src`): it must hash to the asset, else `failed` (`dest_exists`) and it stays | – |
+| `release_duplicate.release` | `Remove` the extra copy, then its sidecar | both are gone |
+
 ---
 
 ## 9. Sidecars
@@ -693,6 +721,39 @@ directory.
   with `.` (`._*` AppleDouble files, `.part-` leftovers) are never catalogued (section 13).
 - **Rebuild catalog**: build a candidate catalog from the roots and the sidecars, show it for
   review, then promote it to be the catalog. Marks are taken from the sidecars as stored (R5).
+
+Decisions of WP-B7:
+
+- **Findings and repairs.** Besides those of API.md 8.6, `misplaced`: an asset's recorded copy is
+  missing and a file with its name and size is elsewhere on a tier root (the other tier, or
+  another folder): repair `adopt`, which re-points the asset to that file once its hash agrees.
+  A missing copy whose bytes are found nowhere is `restore` when an intact SSD copy exists, else
+  `forget` (held). `both_tiers` is `release_duplicate` when the asset is in the tier it wants;
+  otherwise the planned promote or demote takes the copy over. A sidecar with no original beside
+  it is reported `unknown` and left in place (it is a recovery path).
+- **`sidecar_stale`** is recorded in the catalog: verify sets `sidecar_rev_stored` to 0 (or, when
+  the metadata is all default, one past `meta_rev`), so that the normal plan's `sidecar_put`
+  rewrites or removes it. A sidecar of a newer format version is not reported (never rewritten).
+- **Nothing is reported missing for a root that went away**: a verify checks every walked root's
+  marker afresh after the walk (waiting out the cached check) and ends `root_offline` with
+  nothing recorded when one is gone.
+- **Verify runs and findings** are catalog tables (migration 0003): the stored repair plan, and
+  the position of a deep verify. A deep verify records each file's result and its position in
+  one transaction: cancelled, ended by its slice, stopped by a root error, or killed, it
+  continues at the next file the next time, without reading a finished file again. It yields to
+  foreground work between files and holds a byte rate.
+- **After a restore** (`backup.ReconcileNeeded`), a complete verify of both tier roots takes over
+  the metadata of sidecars newer than the restored catalog (R5) and clears the flag; its repair
+  plan brings back photos imported or moved since the snapshot.
+- **Add in place** of a file in the picked root without a sidecar sets the flag `pick` (R4), so
+  no demotion is planned and the plan writes its sidecar.
+- **A rebuild cannot recover**: collections and their membership; saved filters and presets; edit
+  history beyond the current edit; marks, keywords and edits changed after the last apply; the
+  metadata of a photo whose sidecar is missing, unreadable, of a newer version or for other
+  bytes; photos in the trash; photos still only in the inbox; import records and source paths;
+  asset ids; operations, batches, backups and verify runs; the settings stored in the catalog
+  (`config.json` has them). Two copies of one photo keep one asset (the copy in the tier its
+  flag asks for); a name clash across tiers gets a `-2` name (the next apply renames the file).
 
 ---
 
