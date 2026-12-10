@@ -236,6 +236,12 @@ func toRGBA(img image.Image, dw, dh int) *image.RGBA {
 
 // resizeRGBA downsizes an RGBA image (alpha ignored) to dw x dh.
 func resizeRGBA(src *image.RGBA, dw, dh int) *image.RGBA {
+	return resizeRGBAExtent(src, float64(src.Rect.Dx()), float64(src.Rect.Dy()), dw, dh)
+}
+
+// resizeRGBAExtent downsizes the top-left extW x extH samples of an RGBA image (alpha ignored;
+// the extent may end inside the last column and row) to dw x dh.
+func resizeRGBAExtent(src *image.RGBA, extW, extH float64, dw, dh int) *image.RGBA {
 	w, h := src.Rect.Dx(), src.Rect.Dy()
 	rgb := make([]byte, w*h*3)
 	for y := 0; y < h; y++ {
@@ -245,7 +251,7 @@ func resizeRGBA(src *image.RGBA, dw, dh int) *image.RGBA {
 		}
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	writeRGB(boxPlane(rgb, 3*w, 3, w, h, float64(w), float64(h), dw, dh), dst)
+	writeRGB(boxPlane(rgb, 3*w, 3, w, h, extW, extH, dw, dh), dst)
 	return dst
 }
 

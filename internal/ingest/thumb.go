@@ -56,24 +56,87 @@ type Renditions struct {
 // MakeRenditions decodes a JPEG stream (a camera-embedded preview or a JPEG original), applies
 // the EXIF orientation o (1..8) and returns a preview fitting PreviewSize and a thumbnail fitting
 // ThumbSize, encoded with enc (nil: EncodeC). The source is never enlarged.
+//
+// The core's decoder (imaging.DecodeJPEG) decodes at the smallest of 1/1, 1/2, 1/4 and 1/8
+// size that still covers PreviewSize, so a 47 MP preview is never made at full size; the
+// rest of the reduction is the area resize of resize.go. A JPEG the core does not decode
+// (progressive, arithmetic coded, 12-bit, CMYK, RGB components, several scans), and any
+// stream it reports as damaged, goes through Go's image/jpeg at full size as before, so
+// every file that image/jpeg reads still gets its renditions.
 func MakeRenditions(r io.Reader, o int, enc Encoder) (Renditions, error) {
-	if enc == nil {
-		enc = EncodeC
-	}
-	img, err := decodeJPEG(r)
+	data, err := io.ReadAll(r)
 	if err != nil {
 		return Renditions{}, err
 	}
+	return renditionsOfJPEG(data, o, enc, false)
+}
+
+// renditionsOfJPEG is MakeRenditions over the bytes of a JPEG; goOnly skips the core's decoder
+// (the fallback path, kept selectable for comparisons).
+func renditionsOfJPEG(data []byte, o int, enc Encoder, goOnly bool) (Renditions, error) {
+	if enc == nil {
+		enc = EncodeC
+	}
+	prev, w, h, err := previewOfJPEG(data, goOnly)
+	if err != nil {
+		return Renditions{}, err
+	}
+	out, err := renditionsOfRGBA(orient(prev, o), enc)
+	out.Width, out.Height = w, h
+	return out, err
+}
+
+// previewOfJPEG decodes a JPEG and reduces it to fit PreviewSize (not enlarged, EXIF orientation
+// not applied); w and h are the size of the JPEG's frame.
+func previewOfJPEG(data []byte, goOnly bool) (prev *image.RGBA, w, h int, err error) {
+	if !goOnly {
+		if prev, w, h, err = scaledPreview(data, PreviewSize); err == nil {
+			return prev, w, h, nil
+		}
+	}
+	img, err := decodeJPEG(bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, 0, err
+	}
 	b := img.Bounds()
 	if int64(b.Dx())*int64(b.Dy()) > maxDecodePixels || b.Dx() < 1 || b.Dy() < 1 {
-		return Renditions{}, fmt.Errorf("JPEG of %d x %d is out of range", b.Dx(), b.Dy())
+		return nil, 0, 0, fmt.Errorf("JPEG of %d x %d is out of range", b.Dx(), b.Dy())
 	}
 	pw, ph := fitSize(b.Dx(), b.Dy(), PreviewSize)
-	prev := orient(toRGBA(img, pw, ph), o)
-	img = nil // let the full-size decode go before encoding
-	out, err := renditionsOfRGBA(prev, enc)
-	out.Width, out.Height = b.Dx(), b.Dy()
-	return out, err
+	return toRGBA(img, pw, ph), b.Dx(), b.Dy(), nil
+}
+
+// decodeScale is the reduction the core's decoder is asked for: the largest of 8, 4 and 2 whose
+// picture still has maxEdge pixels on its long edge, else 1.
+func decodeScale(w, h, maxEdge int) int {
+	for _, s := range []int{8, 4, 2} {
+		if sw, sh := imaging.JPEGScaledSize(w, h, s); max(sw, sh) >= maxEdge {
+			return s
+		}
+	}
+	return 1
+}
+
+// scaledPreview is the fast path of previewOfJPEG: the core's decoder at decodeScale, then the
+// area resize over what is left (a factor below 2). The result has the size fitSize gives for
+// the full frame, as the image/jpeg path. Every error means "use the other path".
+func scaledPreview(data []byte, maxEdge int) (*image.RGBA, int, int, error) {
+	info, err := imaging.ReadJPEGInfo(data)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	w, h := info.Width, info.Height
+	s := decodeScale(w, h, maxEdge)
+	img, err := imaging.DecodeJPEG(data, s)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	pw, ph := fitSize(w, h, maxEdge)
+	if pw != img.Rect.Dx() || ph != img.Rect.Dy() {
+		// The decoded picture covers w/s x h/s samples of its grid (the last one partly).
+		img = resizeRGBAExtent(img, float64(w)/float64(s), float64(h)/float64(s), pw, ph)
+	}
+	return img, w, h, nil
 }
 
 // renditionsOfRGBA encodes an upright image as preview (fit to PreviewSize) and thumbnail (fit
@@ -123,10 +186,9 @@ func decodeJPEG(r io.Reader) (img image.Image, err error) {
 
 // renditionsOfFile is MakeRenditions over a file.
 func renditionsOfFile(p string, o int, enc Encoder) (Renditions, error) {
-	f, err := os.Open(p)
+	data, err := os.ReadFile(p)
 	if err != nil {
 		return Renditions{}, err
 	}
-	defer f.Close()
-	return MakeRenditions(f, o, enc)
+	return renditionsOfJPEG(data, o, enc, false)
 }
