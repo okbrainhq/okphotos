@@ -883,6 +883,28 @@ static void test_tone_local_kernel(void)
 
 /* ---- the JPEG decoder's kernels (simd/idct*.c): scaled IDCT and Y'CbCr rows ---- */
 
+/* The two passes of okp_simd.h written straight from the definition, for every size: the
+ * scalar reference has a short path for 2 x 2, and must still be this. */
+static void idct_by_definition(const int16_t coef[64], uint8_t *out, size_t stride, int nh, int nv)
+{
+    const int lh = nh == 8 ? 3 : nh == 4 ? 2 : nh == 2 ? 1 : 0, lv = nv == 8 ? 3 : nv == 4 ? 2 : nv == 2 ? 1 : 0;
+    int32_t   t[8][8];
+    for (int v = 0; v < nv; v++)
+        for (int x = 0; x < nh; x++) {
+            int64_t s = 0;
+            for (int u = 0; u < nh; u++) s += (int64_t)coef[v * 8 + u] * okp__idct_basis[lh][u][x];
+            s = (s + 1024) >> 11;
+            t[v][x] = (int32_t)(s < -32768 ? -32768 : s > 32767 ? 32767 : s);
+        }
+    for (int y = 0; y < nv; y++)
+        for (int x = 0; x < nh; x++) {
+            int64_t s = 0;
+            for (int v = 0; v < nv; v++) s += (int64_t)t[v][x] * okp__idct_basis[lv][v][y];
+            s = ((s + 65536) >> 17) + 128;
+            out[(size_t)y * stride + (size_t)x] = (uint8_t)(s < 0 ? 0 : s > 255 ? 255 : s);
+        }
+}
+
 static void test_jpeg_decoder_kernels(void)
 {
     for (int isa = OKP__ISA_AVX2; isa <= OKP__ISA_NEON; isa++) {
@@ -919,6 +941,10 @@ static void test_jpeg_decoder_kernels(void)
                     memset(got, 0x3C, sizeof got);
                     okp__idct_scalar(coef, want + 16 + 2, 16, nh, nv);
                     idct(coef, got + 16 + 2, 16, nh, nv);
+                    uint8_t def[12 * 16];
+                    memset(def, 0x3C, sizeof def);
+                    idct_by_definition(coef, def + 16 + 2, 16, nh, nv);
+                    if (memcmp(want, def, sizeof want) != 0) bad++;
                     blocks++;
                     /* the same samples, and nothing written outside nh x nv */
                     if (memcmp(want, got, sizeof want) != 0) bad++;

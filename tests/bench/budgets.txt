@@ -42,14 +42,14 @@ thumb.read_p95               5       ms    enforced             cache read of on
 thumb.read_p50               5       ms    enforced             the same, p50
 
 # PLAN 7.7 "thumbnail + 2048 px preview during import <= 250 ms per photo"
-# (internal/ingest BenchmarkRenditionsQ2: Go decode of a 47 MP embedded JPEG, resize, encode).
-# Still over after WP-A6, and no package owns the fix yet. Of about 700 ms on this machine the
-# core runs only the JPEG encodes (preview and thumbnail, about 15-25 ms, SIMD DCT since
-# WP-A8a); Go's image/jpeg decode of the 47 MP JPEG (about 340 ms of one core) and the Go
-# resize (about 175 ms) are the rest. Meeting 250 ms needs a JPEG decoder that scales in the
-# DCT domain (decode the 8368 px frame at 1/4, about 2092 px, directly), which is new API and
-# new ingest code (internal/ingest/doc.go), not a faster kernel.
-import.renditions_q2         250     ms    expected-fail:unowned thumbnail + preview from a 47 MP JPEG (Go decode dominates)
+# (internal/ingest BenchmarkRenditionsQ2, one thread: a synthetic 8368 x 5584 JPEG, the size of
+# a Leica Q2 embedded preview, to an upright 2048 px preview and a 384 px thumbnail).
+# Met since the core has a JPEG decoder that scales in the DCT domain (okp_jpeg_decode,
+# docs/PIPELINE.md 13.1): the frame is decoded at 1/4 size directly (about 126 ms for the
+# benchmark's 35 MB of entropy-coded data; 34 ms for a real Q2 preview), then a small area
+# resize and the orientation in Go (about 43 ms) and the core's two JPEG encodes (about 50 ms
+# for this picture). About 225 ms; it was 660-700 ms with Go's image/jpeg decode and resize.
+import.renditions_q2         250     ms    enforced             thumbnail + preview from a 47 MP JPEG (core decode at 1/4, one thread)
 
 # PLAN 7.7 "slider change to new frame, 2048 px preview: <= 33 ms end to end, <= 16 ms in C".
 # core/tests/bench_render.c (SIMD kernels on the context's worker pool since WP-A6; it also

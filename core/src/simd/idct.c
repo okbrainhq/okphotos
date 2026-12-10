@@ -50,8 +50,25 @@ static inline int32_t sat16(int32_t v)
     return v < -32768 ? -32768 : v > 32767 ? 32767 : v;
 }
 
+static inline uint8_t clamp8(int32_t p)
+{
+    return (uint8_t)(p < 0 ? 0 : p > 255 ? 255 : p);
+}
+
 void okp__idct_scalar(const int16_t coef[64], uint8_t *out, size_t stride, int nh, int nv)
 {
+    if (nh == 2 && nv == 2) {
+        /* The 1/4-size decode of a camera preview spends its IDCT time here: the same two
+         * passes written out for the basis {{5793, 5793}, {5793, -5793}}. */
+        const int32_t a = coef[0] * 5793, b = coef[1] * 5793, c = coef[8] * 5793, d = coef[9] * 5793;
+        const int32_t t00 = sat16((a + b + (1 << 10)) >> 11), t01 = sat16((a - b + (1 << 10)) >> 11);
+        const int32_t t10 = sat16((c + d + (1 << 10)) >> 11), t11 = sat16((c - d + (1 << 10)) >> 11);
+        out[0] = clamp8(((t00 * 5793 + t10 * 5793 + (1 << 16)) >> 17) + 128);
+        out[1] = clamp8(((t01 * 5793 + t11 * 5793 + (1 << 16)) >> 17) + 128);
+        out[stride] = clamp8(((t00 * 5793 - t10 * 5793 + (1 << 16)) >> 17) + 128);
+        out[stride + 1] = clamp8(((t01 * 5793 - t11 * 5793 + (1 << 16)) >> 17) + 128);
+        return;
+    }
     const int16_t (*mh)[8] = okp__idct_basis[lg2(nh)];
     const int16_t (*mv)[8] = okp__idct_basis[lg2(nv)];
     int32_t t[8][8];

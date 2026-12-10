@@ -1,10 +1,12 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -65,12 +67,21 @@ func (in *Ingester) ScanThumbnail(ctx context.Context, s *Scan, index int) ([]by
 	return nil, ErrNoPreview
 }
 
-// thumbnailOf decodes a JPEG stream and encodes an upright thumbnail only.
+// thumbnailOf decodes a JPEG stream and encodes an upright thumbnail only: with the core's
+// decoder at the smallest scale that still covers ThumbSize (1/8 for a 47 MP preview), or
+// through image/jpeg when the core does not decode the stream (see MakeRenditions).
 func thumbnailOf(f *os.File, o int, enc Encoder) ([]byte, error) {
 	if enc == nil {
 		enc = EncodeC
 	}
-	img, err := decodeJPEG(f)
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrNoPreview, err)
+	}
+	if t, _, _, err := scaledPreview(data, ThumbSize); err == nil {
+		return enc(orient(t, o), thumbQuality)
+	}
+	img, err := decodeJPEG(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNoPreview, err)
 	}
