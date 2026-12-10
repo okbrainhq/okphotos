@@ -73,7 +73,9 @@ func TestRenderChart(t *testing.T) {
 	}
 	defer ctx.Close()
 
-	pix, w, h, err := ctx.RenderChart(480, 320, nil)
+	// Look "linear" shows the chart's own values (docs/PIPELINE.md section 9); the default
+	// look "standard" puts a tone curve on top (core/tests/test_render.c pins that one).
+	pix, w, h, err := ctx.RenderChart(480, 320, []byte(`{"look":"linear"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +102,7 @@ func TestRenderChart(t *testing.T) {
 	}
 
 	// Params reach the renderer: one stop down darkens the yellow bar to 165.
-	dark, _, _, err := ctx.RenderChart(480, 320, []byte(`{"exposure":-1}`))
+	dark, _, _, err := ctx.RenderChart(480, 320, []byte(`{"look":"linear","exposure":-1}`))
 	if err != nil {
 		t.Fatal(err)
 	}
