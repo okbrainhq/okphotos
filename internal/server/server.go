@@ -89,6 +89,8 @@ type Server struct {
 	jobs     *jobs.Manager
 	router   router
 
+	chart ChartRenderer // GET /api/dev/chart; nil renders on core directly
+
 	library  atomic.Pointer[libraryBox]
 	serving  atomic.Bool
 	stopping atomic.Bool
