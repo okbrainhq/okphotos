@@ -1,73 +1,76 @@
 /*
- * render.c - okp_render, okp_render_size and okp_histogram.
+ * render.c - okp_render, okp_render_size and okp_histogram: pipeline stages 7-13.
  *
- * WP-00 STUB of pipeline stages 7-13. It applies the geometry (stage 12, point of view only:
- * bilinear sampling, no area filter), exposure (stage 8) and a plain output transform (stage 13:
- * Rec.2020 -> sRGB matrix, clip, sRGB transfer curve, no gamut mapping, no dither). Every other
- * parameter is accepted and ignored. WP-A5 replaces this file with the scalar reference pipeline;
- * the entry-point argument checks below are part of the contract and stay.
+ * This file is the driver only. The maths of each stage lives in its own file (wb.c, tone.c,
+ * curves.c, colour.c, resample.c, output.c); pipeline/stages.h describes how they fit together
+ * and where the kernel boundary for SIMD and threading (WP-A6) is. The argument checks at the top
+ * of the public functions are part of the contract (core/tests/test_api.c, test_render.c).
  */
-#include "okp_internal.h"
+#include "pipeline/stages.h"
 
-#include <math.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 int okp__cap_render(void)
 {
-    return 0; /* WP-A5 returns 1 */
+    return 1;
 }
 
-/* sRGB transfer curve (IEC 61966-2-1), linear 0..1 -> encoded 0..1. */
-static float srgb_encode(float v)
+const okp__kernels okp__kernels_scalar = {
+    okp__k_resample,       okp__k_matrix, okp__k_tone,       okp__k_curve,   okp__k_clamp01,
+    okp__k_channel_curves, okp__k_colour, okp__k_to_display, okp__k_encode8, okp__k_encode16,
+};
+
+const okp__kernels *okp__render_kernels(const okp_ctx *ctx)
 {
-    return v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+    /* WP-A6: return the AVX2 or NEON set here unless ctx->opts.flags has OKP_CTX_NO_SIMD. */
+    (void)ctx;
+    return &okp__kernels_scalar;
 }
 
-/* 8-bit output goes through a table indexed by 16-bit linear values. */
-static uint8_t       g_lut8[65536];
-static pthread_once_t g_lut_once = PTHREAD_ONCE_INIT;
-
-static void lut_init(void)
+static size_t row_floats(uint32_t out_w)
 {
-    for (int i = 0; i < 65536; i++) {
-        float e = srgb_encode((float)i / 65535.0f);
-        g_lut8[i] = (uint8_t)(e * 255.0f + 0.5f);
+    /* One planar row, padded for kernels that overrun (OKP__ROW_PAD), a whole number of 64-byte
+     * lines so the three rows of a strip all start aligned. */
+    return (((size_t)out_w + OKP__ROW_PAD) + 15u) & ~(size_t)15u;
+}
+
+size_t okp__render_scratch_floats(const okp__sampler *s)
+{
+    return 3 * row_floats(s->out_w) + ((s->tmp_floats + 15u) & ~(size_t)15u);
+}
+
+int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float *scratch)
+{
+    const okp__kernels *k = job->k;
+    const okp__plan *plan = job->plan;
+    const okp__sampler *s = job->sampler;
+    const size_t n = s->out_w, len = row_floats(s->out_w);
+    float *r = scratch, *g = scratch + len, *b = scratch + 2 * len, *tmp = scratch + 3 * len;
+    const int sixteen = job->fmt == OKP_PIX_RGBA16 || job->fmt == OKP_PIX_RGB16;
+    const int channels = job->fmt == OKP_PIX_RGBA8 || job->fmt == OKP_PIX_RGBA16 ? 4 : 3;
+
+    for (uint32_t oy = y0; oy < y1; oy++) {
+        /* A row costs well under a millisecond, so one check per row meets the 10 ms target. */
+        if (okp__cancelled(job->cancel)) return OKP_E_CANCELLED;
+        k->resample(s, oy, r, g, b, tmp);
+        if (plan->stages & OKP__ST_MATRIX) k->matrix(plan->matrix, r, g, b, n);
+        if (plan->stages & OKP__ST_TONE) k->tone(&plan->tone, r, g, b, n);
+        if (plan->stages & OKP__ST_CURVE) k->curve(&plan->curve, r, g, b, n);
+        else k->clamp01(r, g, b, n);
+        if (plan->stages & OKP__ST_CHANNEL_CURVES) {
+            /* curve.r / g / b act on sRGB-primaries channels (curves.c): there and back. */
+            k->to_display(r, g, b, n);
+            k->channel_curves(&plan->channel_curves, r, g, b, n);
+            k->matrix(okp__srgb_to_rec2020, r, g, b, n);
+        }
+        if (plan->stages & OKP__ST_COLOUR) k->colour(&plan->colour, r, g, b, n);
+        k->to_display(r, g, b, n);
+        uint8_t *dst = job->dst + (size_t)oy * job->stride;
+        if (sixteen) k->encode16(r, g, b, n, channels, dst);
+        else k->encode8(r, g, b, n, 0, oy, channels, dst);
     }
-}
-
-static inline float clamp01(float v)
-{
-    /* Written so that NaN maps to 0. */
-    return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
-}
-
-/* Bilinear sample of the base at continuous base coordinates; black outside the image. */
-static void sample(const okp_base *base, double bx, double by, float rgb[3])
-{
-    double fx = bx - 0.5, fy = by - 0.5;
-    if (fx < -0.5 || fy < -0.5 || fx > base->width - 0.5 || fy > base->height - 0.5) {
-        rgb[0] = rgb[1] = rgb[2] = 0.0f;
-        return;
-    }
-    if (fx < 0) fx = 0;
-    if (fy < 0) fy = 0;
-    uint32_t x0 = (uint32_t)fx, y0 = (uint32_t)fy;
-    if (x0 > base->width - 1) x0 = base->width - 1;
-    if (y0 > base->height - 1) y0 = base->height - 1;
-    uint32_t x1 = x0 + 1 < base->width ? x0 + 1 : x0;
-    uint32_t y1 = y0 + 1 < base->height ? y0 + 1 : y0;
-    float ax = (float)(fx - x0), ay = (float)(fy - y0);
-    if (ax > 1.0f) ax = 1.0f;
-    if (ay > 1.0f) ay = 1.0f;
-    const float *r0 = base->px + (size_t)y0 * base->stride;
-    const float *r1 = base->px + (size_t)y1 * base->stride;
-    for (int c = 0; c < 3; c++) {
-        float top = r0[(size_t)x0 * 3 + c] * (1.0f - ax) + r0[(size_t)x1 * 3 + c] * ax;
-        float bot = r1[(size_t)x0 * 3 + c] * (1.0f - ax) + r1[(size_t)x1 * 3 + c] * ax;
-        rgb[c] = top * (1.0f - ay) + bot * ay;
-    }
+    return OKP_OK;
 }
 
 static int check_view(const okp_view *view, okp_err *err)
@@ -114,39 +117,38 @@ int okp_render(okp_base *base, const okp_params *params, const okp_view *view, o
     okp__geom g;
     rc = okp__geom_init(&g, base->width, base->height, base->img->orientation, params, view->flags, err);
     if (rc != OKP_OK) return rc;
-    pthread_once(&g_lut_once, lut_init);
+    if (okp__cancelled(cancel)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
 
-    const float gain = powf(2.0f, params->exposure);
-    const int sixteen = fmt == OKP_PIX_RGBA16 || fmt == OKP_PIX_RGB16;
-    const int alpha = fmt == OKP_PIX_RGBA8 || fmt == OKP_PIX_RGBA16;
+    /* Per-render scratch: the plan, then one strip's rows once the sampler says how many. */
+    okp__plan *plan = okp__aligned_alloc(sizeof *plan);
+    if (!plan) return okp__fail(err, OKP_E_NOMEM, "out of memory");
+    float *scratch = NULL;
+    okp__sampler sampler;
+    memset(&sampler, 0, sizeof sampler);
 
-    for (uint32_t oy = 0; oy < view->out_h; oy++) {
-        if ((oy & 15u) == 0 && okp__cancelled(cancel)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
-        uint8_t *row = dst + (size_t)oy * stride;
-        double v = view->y + (oy + 0.5) / view->out_h * view->h;
-        for (uint32_t ox = 0; ox < view->out_w; ox++) {
-            double u = view->x + (ox + 0.5) / view->out_w * view->w;
-            double bx, by;
-            okp__geom_dev_to_base(&g, u, v, &bx, &by);
-            float in[3], lin[3];
-            sample(base, bx, by, in);
-            for (int c = 0; c < 3; c++) {
-                lin[c] = clamp01(gain * (okp__rec2020_to_srgb[c][0] * in[0] + okp__rec2020_to_srgb[c][1] * in[1] +
-                                         okp__rec2020_to_srgb[c][2] * in[2]));
-            }
-            if (sixteen) {
-                uint16_t px[4];
-                for (int c = 0; c < 3; c++) px[c] = (uint16_t)(srgb_encode(lin[c]) * 65535.0f + 0.5f);
-                px[3] = 65535;
-                memcpy(row + (size_t)ox * bpp, px, bpp);
-            } else {
-                uint8_t *px = row + (size_t)ox * bpp;
-                for (int c = 0; c < 3; c++) px[c] = g_lut8[(uint32_t)(lin[c] * 65535.0f + 0.5f)];
-                if (alpha) px[3] = 255;
-            }
-        }
+    rc = okp__plan_build(plan, base, params, err);
+    if (rc == OKP_OK) rc = okp__sampler_init(&sampler, base, &g, view, err);
+    if (rc == OKP_OK) {
+        scratch = okp__aligned_alloc(okp__render_scratch_floats(&sampler) * sizeof(float));
+        if (!scratch) rc = okp__fail(err, OKP_E_NOMEM, "out of memory");
     }
-    return OKP_OK;
+    if (rc == OKP_OK) {
+        okp__render_job job;
+        job.k = okp__render_kernels(base->img->ctx);
+        job.plan = plan;
+        job.sampler = &sampler;
+        job.fmt = fmt;
+        job.dst = dst;
+        job.stride = stride;
+        job.cancel = cancel;
+        /* WP-A6 splits [0, out_h) into strips here, one scratch block per worker. */
+        rc = okp__render_rows(&job, 0, view->out_h, scratch);
+        if (rc == OKP_E_CANCELLED) okp__fail(err, OKP_E_CANCELLED, "cancelled");
+    }
+    okp__aligned_free(scratch);
+    okp__sampler_free(&sampler);
+    okp__aligned_free(plan);
+    return rc;
 }
 
 int okp_histogram(okp_base *base, const okp_params *params, uint32_t hist[4][256], okp_err *err)
@@ -176,8 +178,10 @@ int okp_histogram(okp_base *base, const okp_params *params, uint32_t hist[4][256
             hist[0][p[0]]++;
             hist[1][p[1]]++;
             hist[2][p[2]]++;
-            uint32_t luma = (uint32_t)(0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2] + 0.5f);
-            hist[3][luma > 255 ? 255 : luma]++;
+            /* round(0.2126 R + 0.7152 G + 0.0722 B) of the encoded values, in integers:
+             * the weights times 10000 sum to exactly 10000, so the result cannot pass 255. */
+            uint32_t luma = (2126u * p[0] + 7152u * p[1] + 722u * p[2] + 5000u) / 10000u;
+            hist[3][luma]++;
         }
     }
     okp_pixels_free(px);

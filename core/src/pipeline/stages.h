@@ -1,0 +1,361 @@
+/*
+ * stages.h - pipeline stages 7-13 (docs/PIPELINE.md sections 3 and 16): the render plan, the
+ * per-stage kernels and the strip driver. WP-A5 owns this header and the scalar reference
+ * implementation; WP-A6 adds SIMD kernels and a thread pool against it; WP-A8b drives the same
+ * kernels from okp_export.
+ *
+ * HOW A RENDER RUNS
+ * -----------------
+ *   okp_render
+ *     okp__plan_build      params -> okp__plan: one 3x3 matrix and the lookup tables of stages
+ *                          9, 10 and 11. No pixels.
+ *     okp__sampler_init    geometry + view -> okp__sampler: the affine map from output pixels to
+ *                          the base, tap counts and (axis-aligned case) the column weights.
+ *     okp__render_rows     for every output row: the kernels below, in this order, on one row of
+ *                          planar float32 scratch (r[], g[], b[], n = out_w).
+ *
+ *   order  kernel       stage  input -> output of the row
+ *   1      resample     12     base (interleaved RGB) -> planar scene-linear Rec.2020
+ *   2      matrix       7 + 8  white-balance delta and exposure folded into one 3x3 matrix
+ *   3      tone         9      highlights, shadows, whites, blacks: gain and offset by luminance
+ *   4      curve        10     look curve, clamp to 0..1, contrast, curve.rgb: one table, applied
+ *                              to the smallest and largest channel of each pixel so hue is kept.
+ *                              From here on the row is display-referred, linear, 0..1.
+ *          (clamp01)           what `curve` reduces to for look "linear", no contrast, no curve
+ *   5      channel_curves 10   curve.r / g / b (only when one is set). They act on the channels of
+ *                              the sRGB primaries, the ones the histogram shows, so this step is
+ *                              three kernels: to_display, channel_curves, matrix (back to Rec.2020)
+ *   6      colour       11     HSL bands, vibrance, saturation in Oklab
+ *   7      to_display   13a    Rec.2020 -> linear sRGB, gamut mapped into 0..1
+ *   8      encode8/16   13b    sRGB transfer curve, dither (8 bit), pack into the destination
+ *
+ * Stage 12 runs FIRST: resampling is done once, in scene-linear light, and every later stage
+ * touches output pixels only. Stages 7 and 8 are linear and commute with it exactly; for the
+ * non-linear stages this is the same order a preview base already implies (it is a reduction of
+ * the full-resolution image).
+ *
+ * THE KERNEL BOUNDARY (for WP-A6)
+ * -------------------------------
+ *  - A kernel is a pure function of its table and one row. Rows are independent, so any split of
+ *    [0, out_h) into strips may run in parallel: call okp__render_rows once per strip with a
+ *    scratch buffer of its own. Nothing in the job is written during a render.
+ *  - Scratch rows are 64-byte aligned and padded: a kernel may read and write up to
+ *    OKP__ROW_PAD floats past n (the values there are unspecified and never used). The resample
+ *    kernel gets a fourth block, okp__sampler.tmp_floats long, for its intermediate line.
+ *  - Point kernels work in place on planar r, g, b. They must accept any float input, including
+ *    negative values, values above 1, Inf and NaN, and must not trap. The curve kernel (or
+ *    clamp01) is the point where everything is forced into 0..1 and NaN becomes 0.
+ *  - A kernel is skipped when its bit is clear in okp__plan.stages (the stage is the identity for
+ *    these params). to_display and encode always run.
+ *  - Table lookups are "index = x * N, linear interpolation between entries i and i + 1"; every
+ *    table has N + 2 entries so that index N needs no special case. The index domains:
+ *      tone    u = sqrt(sqrt(min(Y, OKP__TONE_Y_MAX) / OKP__TONE_Y_MAX))  (Y = Rec.2020 luminance)
+ *      curve, channel_curves   u = sqrt(clamp(x, 0, 1))
+ *      oetf    u = sqrt(clamp(x, 0, 1))
+ *      cbrt    u = sqrt(clamp(x, 0, 1))   (the cube roots of Oklab, stage 11)
+ *      hue     the diamond angle of Oklab (a, b), no trigonometry: okp__hue_index
+ *  - Dither is a pure function of the output pixel position (okp__dither), so strips and SIMD
+ *    lanes agree without shared state.
+ *  - Neutrals are exact, not approximate: the colour and to_display kernels evaluate their
+ *    matrices in "first channel plus weighted differences" form (their rows sum to 1 or 0), and
+ *    the curve kernel maps min and max, so r == g == b in gives r == g == b out, bit for bit.
+ *    Tests rely on it (saturation -100 gives R == G == B in every pixel); a SIMD kernel must
+ *    keep the same form.
+ *  - A SIMD build fills an okp__kernels of its own and returns it from okp__render_kernels
+ *    (render.c); every entry it leaves pointing at the scalar function stays correct.
+ *    Scalar and SIMD output may differ by at most one 8-bit code value (docs/PIPELINE.md 7).
+ */
+#ifndef OKP_PIPELINE_STAGES_H
+#define OKP_PIPELINE_STAGES_H
+
+#include "okp_internal.h"
+
+#define OKP__TONE_LUT_N  2048
+#define OKP__TONE_Y_MAX  16.0f
+#define OKP__CURVE_LUT_N 4096
+#define OKP__OETF_LUT_N  4096
+#define OKP__HUE_LUT_N   1024
+#define OKP__CBRT_LUT_N  4096
+#define OKP__MAX_TAPS    8u  /* resampling taps per axis; reductions beyond 8x undersample */
+#define OKP__ROW_PAD     16u /* floats a kernel may touch past the end of a row */
+
+#define OKP__MID_GREY 0.18
+
+/* Rec.2020 luminance weights (ITU-R BT.2020-2, table 4). */
+#define OKP__LUMA_R 0.2627f
+#define OKP__LUMA_G 0.6780f
+#define OKP__LUMA_B 0.0593f
+
+/* ---- small matrix helpers and colour tables (colourspace.c) ---- */
+
+void okp__mat3_mul(const double a[3][3], const double b[3][3], double out[3][3]);
+/* Returns 0 when the matrix is singular (out is then untouched). */
+int  okp__mat3_inv(const double m[3][3], double out[3][3]);
+void okp__mat3_apply(const double m[3][3], const double v[3], double out[3]);
+
+/* sRGB transfer curve (IEC 61966-2-1). Both clamp nothing: callers pass 0..1. */
+double okp__srgb_oetf(double linear);
+double okp__srgb_eotf(double encoded);
+
+/* Tables that depend on nothing but constants. Built once (pthread_once). */
+typedef struct okp__cs_tables {
+    double work_to_xyz[3][3], xyz_to_work[3][3]; /* linear Rec.2020 <-> CIE XYZ, D65           */
+    double work_to_lms[3][3], lms_to_work[3][3]; /* Oklab M1 composed with the working space   */
+    double lms_to_lab[3][3], lab_to_lms[3][3];   /* Oklab M2 and its inverse                   */
+    double band_hue[OKP_HSL_BANDS];              /* Oklch hue of each HSL band centre, radians,
+                                                    ascending from red, all inside [0, 2 pi)   */
+    float  oetf[OKP__OETF_LUT_N + 2];            /* sRGB OETF over u = sqrt(linear)            */
+    float  cbrt[OKP__CBRT_LUT_N + 2];            /* cube root of x in 0..1 over u = sqrt(x)    */
+} okp__cs_tables;
+
+const okp__cs_tables *okp__cs(void);
+
+/* Linear Rec.2020 -> Oklab and back (Bjorn Ottosson, "A perceptual color space for image
+ * processing", 2020), in double precision; the kernels use float copies of the same matrices. */
+void okp__work_to_oklab(const double rgb[3], double lab[3]);
+void okp__oklab_to_work(const double lab[3], double rgb[3]);
+
+/* ---- stage 7: white balance delta (wb.c) ---- */
+
+/*
+ * THE HOOK FOR WP-A3. Everything the renderer knows about white balance goes through these
+ * three functions; A3 replaces their bodies with the profile-based dual-illuminant maths and the
+ * renderer does not change.
+ */
+
+/* The as-shot white balance of an image on the scales of docs/PARAMS.md. Until WP-A3 lands every
+ * image reports 5500 K, tint 0 (the generic default), so "custom 5500 / 0" is the identity. */
+void okp__wb_as_shot(const okp_image *img, double *temp, double *tint);
+/* CIE 1931 xy chromaticity of the light described by (temp, tint): the Planckian locus at `temp`
+ * moved by tint / 3000 in CIE 1960 uv, at a right angle to the locus, towards green for a
+ * positive tint (so a positive tint renders the picture more magenta). Towards green the offset
+ * is rolled off so the light keeps z = 1 - x - y above 0.02; this only bites below about 4000 K,
+ * where the locus is close to the edge of the diagram. */
+void okp__wb_illuminant_xy(double temp, double tint, double xy[2]);
+/* The stage 7 matrix in the working space for these params: maps the base (balanced for the
+ * as-shot light) to the picture balanced for the light the params name. Returns 1 when it is
+ * the identity (m is then exactly the unit matrix). */
+int okp__wb_matrix(const okp_base *base, const okp_params *params, double m[3][3]);
+
+/* ---- stage 9: tone (tone.c) ---- */
+
+typedef struct okp__tone {
+    float lut[OKP__TONE_LUT_N + 2][2]; /* [i][0] gain, [i][1] offset: out = in * gain + offset */
+} okp__tone;
+
+/* Sliders are -100..100. The four maps are composed: highlights, shadows, whites, blacks. */
+void okp__tone_build(okp__tone *t, double highlights, double shadows, double whites, double blacks);
+/* The map itself for one luminance (the exact function the table samples): returns the gain and
+ * writes the additive offset. New luminance of a neutral pixel = y * gain + offset. */
+double okp__tone_eval(double y, double highlights, double shadows, double whites, double blacks,
+                      double *offset);
+
+/* ---- stage 10: look curve, contrast, user curves (curves.c) ---- */
+
+/* The base curve of a look: scene-linear in, display-linear out; 0 -> 0, 0.18 -> 0.18, 1 -> 1.
+ * THE HOOK FOR WP-A3: a profile's own curve replaces OKP_LOOK_STANDARD here. */
+double okp__look_curve(uint32_t look, double x);
+/* Contrast -100..100 on an sRGB-encoded value 0..1; pivots on encoded middle grey. */
+double okp__contrast_curve(double contrast, double encoded);
+
+/* Monotone cubic interpolation of curve points (Fritsch and Carlson 1980): no overshoot between
+ * points, flat outside the first and last point. */
+typedef struct okp__spline {
+    uint32_t n;
+    double   x[OKP_CURVE_MAX_POINTS], y[OKP_CURVE_MAX_POINTS], m[OKP_CURVE_MAX_POINTS];
+} okp__spline;
+void   okp__spline_init(okp__spline *s, const okp_curve *curve); /* n == 0: identity */
+double okp__spline_eval(const okp__spline *s, double x);
+
+/* The master curve: look curve -> clamp -> sRGB encode -> contrast -> curve.rgb -> decode, as a
+ * table over u = sqrt(scene value clamped to 0..1). */
+typedef struct okp__curve {
+    float lut[OKP__CURVE_LUT_N + 2];
+} okp__curve;
+/* curve.r, curve.g, curve.b on display-linear values: decode(curve(encode(x))) per channel, over
+ * u = sqrt(x). The channels are those of the sRGB primaries (see okp__render_rows). */
+typedef struct okp__channel_curves {
+    float lut[3][OKP__CURVE_LUT_N + 2];
+} okp__channel_curves;
+
+/* Returns 1 when the master curve is the identity on 0..1 (look linear, contrast 0, no
+ * curve.rgb): stage 10 is then the clamp kernel and the table is not filled. */
+int okp__curve_build(okp__curve *c, const okp_params *params);
+/* Returns 1 when no channel has a curve (the table is then not filled). */
+int okp__channel_curves_build(okp__channel_curves *c, const okp_params *params);
+
+/* ---- stage 11: colour in Oklab (colour.c) ---- */
+
+#define OKP__COLOUR_HSL        0x1u
+#define OKP__COLOUR_VIBRANCE   0x2u
+#define OKP__COLOUR_SATURATION 0x4u
+
+#define OKP__VIBRANCE_C0  0.10f /* chroma at which vibrance has half its effect      */
+#define OKP__HSL_L_C0     0.04f /* chroma at which HSL lightness has half its effect */
+#define OKP__HSL_L_RANGE  0.40  /* l = +-100 scales Oklab L by 1 +- this             */
+#define OKP__HSL_H_RANGE  30.0  /* h = +-100 turns the hue by this many degrees      */
+
+typedef struct okp__colour {
+    uint32_t flags;                     /* OKP__COLOUR_*                                        */
+    float    to_lms[3][3], from_lms[3][3];
+    float    to_lab[3][3], from_lab[3][3];
+    float    vibrance;                  /* -1..1                                                */
+    float    saturation;                /* chroma factor, 0..2                                  */
+    float    hue[OKP__HUE_LUT_N + 2][3]; /* per hue: s * cos(dh), s * sin(dh), lightness coeff. */
+} okp__colour;
+
+/* Returns 1 when stage 11 is the identity. */
+int okp__colour_build(okp__colour *c, const okp_params *params);
+/* Weights of the eight HSL bands at an Oklch hue (radians, any value); they sum to 1. */
+void okp__hsl_band_weights(double hue, double w[OKP_HSL_BANDS]);
+
+/* Position on the hue table for an Oklab (a, b): the "diamond angle", a monotone function of the
+ * true angle that needs one division and no trigonometry. Returns 0..OKP__HUE_LUT_N. */
+static inline float okp__hue_index(float a, float b)
+{
+    float d = (a < 0.0f ? -a : a) + (b < 0.0f ? -b : b);
+    if (!(d > 1e-20f)) return 0.0f;
+    float q = a / d;                             /* -1..1                        */
+    float p = b >= 0.0f ? 1.0f - q : 3.0f + q;   /* 0..4 for an angle of 0..2 pi */
+    return p * (float)(OKP__HUE_LUT_N / 4);
+}
+/* The Oklch hue (radians, 0..2 pi) that table position i (0..OKP__HUE_LUT_N) stands for. */
+double okp__hue_of_index(double i);
+
+/* ---- the plan: everything a render needs that depends on params only (plan.c) ---- */
+
+#define OKP__ST_MATRIX 0x01u /* stages 7 + 8 */
+#define OKP__ST_TONE   0x02u /* stage 9      */
+#define OKP__ST_CURVE  0x04u /* stage 10 master curve through the table; clear = clamp01 */
+#define OKP__ST_COLOUR 0x08u /* stage 11     */
+#define OKP__ST_CHANNEL_CURVES 0x10u /* stage 10, curve.r / g / b */
+
+typedef struct okp__plan {
+    uint32_t    stages;       /* OKP__ST_* : kernels that are not the identity */
+    float       matrix[3][3]; /* stage 7 (white balance) times stage 8 (2^exposure) */
+    okp__tone   tone;
+    okp__curve  curve;
+    okp__channel_curves channel_curves;
+    okp__colour colour;
+} okp__plan;
+
+/* Fills a plan (about 95 KB: allocate it, do not put it on the stack of a small thread). `base`
+ * supplies the as-shot white balance and the pixels for wb.mode "auto". */
+int okp__plan_build(okp__plan *plan, const okp_base *base, const okp_params *params, okp_err *err);
+
+/* ---- stage 12: geometry and resampling (resample.c) ---- */
+
+#define OKP__SAMPLE_AXIS   1 /* output x runs along base x                              */
+#define OKP__SAMPLE_AXIS_T 2 /* output x runs along base y (transposed: 90 / 270 turns) */
+#define OKP__SAMPLE_AFFINE 3 /* crop angle (or a reduction beyond OKP__MAX_TAPS):
+                                per-pixel affine map, black outside the image           */
+
+/*
+ * The map from output pixels to the base. Output pixel centre (ox, oy) shows base point
+ *   (bx, by) = (ox0, oy0) + ox * (dxx, dxy) + oy * (dyx, dyy)        (docs/PIPELINE.md 6 and 7)
+ * in continuous base coordinates. Filter: when one output pixel covers f > 1 base pixels along
+ * an axis, n = ceil(f) bilinear taps are spread over (f - 1) base pixels and averaged, which is
+ * the exact box filter for whole-number reductions and plain bilinear interpolation for f <= 1.
+ *
+ * In the two axis-aligned modes the filter is separable and the taps along the output x axis are
+ * folded, once per render, into `col_span` weights per output column over consecutive base
+ * positions (base x for AXIS, base y for AXIS_T). A row then needs one weighted sum of a few base
+ * lines into `tmp` and one short weighted sum per output pixel.
+ */
+typedef struct okp__sampler {
+    const okp_base *base;
+    uint32_t  out_w, out_h;
+    int       mode;           /* OKP__SAMPLE_* */
+    double    ox0, oy0;
+    double    dxx, dxy, dyx, dyy;
+    uint32_t  nx, ny;         /* taps along output x and y, 1..OKP__MAX_TAPS */
+    double    sx, sy;         /* tap spacing as a fraction of one output pixel */
+    /* Axis-aligned modes only. */
+    uint32_t  col_first;      /* first base position (along the axis output x runs on) any column reads */
+    uint32_t  col_count;      /* how many consecutive positions from col_first are read                  */
+    uint32_t  col_span;       /* weights per output column, 1..OKP__MAX_TAPS + 1                         */
+    uint32_t *col_start;      /* [out_w] first position of a column's weights, relative to col_first     */
+    float    *col_w;          /* [out_w * col_span] the weights; each column's sum to 1                  */
+    int       col_exact;      /* col_span == 1: every column is one base position with weight 1          */
+    size_t    tmp_floats;     /* scratch the resample kernel needs for one row (0 for AFFINE)            */
+} okp__sampler;
+
+int  okp__sampler_init(okp__sampler *s, const okp_base *base, const okp__geom *g, const okp_view *view,
+                       okp_err *err);
+void okp__sampler_free(okp__sampler *s);
+
+/* ---- stage 13 helpers (output.c) ---- */
+
+/* Ordered dither value for an output pixel, in [1/64, 63/64): the R2 low-discrepancy sequence
+ * (Roberts 2018) in exact 32-bit integer arithmetic. 8-bit code = floor(encoded * 255 + d). */
+static inline float okp__dither(uint32_t ox, uint32_t oy)
+{
+    uint32_t h = ox * 3242174889u + oy * 2447445413u; /* 2^32 / 1.3247..., 2^32 / 1.3247...^2 */
+    return 0.015625f + (float)(h >> 8) * (0.96875f / 16777216.0f);
+}
+
+/* ---- kernels ---- */
+
+typedef struct okp__kernels {
+    /* Stage 12. Fills r, g, b [0, s->out_w) for output row oy. `tmp` is s->tmp_floats floats of
+     * 64-byte aligned scratch private to the caller. */
+    void (*resample)(const okp__sampler *s, uint32_t oy, float *r, float *g, float *b, float *tmp);
+    /* Stages 7 + 8. */
+    void (*matrix)(const float m[3][3], float *r, float *g, float *b, size_t n);
+    /* Stage 9. */
+    void (*tone)(const okp__tone *t, float *r, float *g, float *b, size_t n);
+    /* Stage 10. Exactly one of curve and clamp01 runs. Both leave every value in 0..1
+     * (NaN -> 0) and keep the hue of the pixel: the table (or the clamp) is applied to the
+     * smallest and the largest channel and the middle one keeps its relative position. */
+    void (*curve)(const okp__curve *c, float *r, float *g, float *b, size_t n);
+    void (*clamp01)(float *r, float *g, float *b, size_t n);
+    /* Stage 10, per-channel user curves. Input and output 0..1, linear sRGB primaries. */
+    void (*channel_curves)(const okp__channel_curves *c, float *r, float *g, float *b, size_t n);
+    /* Stage 11. Input 0..1; output is not clamped. */
+    void (*colour)(const okp__colour *c, float *r, float *g, float *b, size_t n);
+    /* Stage 13a. Display-linear Rec.2020 -> linear sRGB inside 0..1. */
+    void (*to_display)(float *r, float *g, float *b, size_t n);
+    /* Stage 13b. `channels` is 3 or 4 (alpha written opaque). (ox, oy) is the output position of
+     * the first pixel (dither phase). dst may be unaligned. */
+    void (*encode8)(const float *r, const float *g, const float *b, size_t n, uint32_t ox, uint32_t oy,
+                    int channels, uint8_t *dst);
+    void (*encode16)(const float *r, const float *g, const float *b, size_t n, int channels, uint8_t *dst);
+} okp__kernels;
+
+extern const okp__kernels okp__kernels_scalar;
+
+/* The scalar reference kernels, one per file, also callable directly (tests, export). */
+void okp__k_resample(const okp__sampler *s, uint32_t oy, float *r, float *g, float *b, float *tmp);
+void okp__k_matrix(const float m[3][3], float *r, float *g, float *b, size_t n);
+void okp__k_tone(const okp__tone *t, float *r, float *g, float *b, size_t n);
+void okp__k_curve(const okp__curve *c, float *r, float *g, float *b, size_t n);
+void okp__k_clamp01(float *r, float *g, float *b, size_t n);
+void okp__k_channel_curves(const okp__channel_curves *c, float *r, float *g, float *b, size_t n);
+void okp__k_colour(const okp__colour *c, float *r, float *g, float *b, size_t n);
+void okp__k_to_display(float *r, float *g, float *b, size_t n);
+void okp__k_encode8(const float *r, const float *g, const float *b, size_t n, uint32_t ox, uint32_t oy,
+                    int channels, uint8_t *dst);
+void okp__k_encode16(const float *r, const float *g, const float *b, size_t n, int channels, uint8_t *dst);
+
+/* ---- the strip driver (render.c) ---- */
+
+typedef struct okp__render_job {
+    const okp__kernels *k;
+    const okp__plan    *plan;
+    const okp__sampler *sampler;
+    okp_pixfmt          fmt;
+    uint8_t            *dst;
+    size_t              stride; /* bytes */
+    const okp_cancel   *cancel;
+} okp__render_job;
+
+/* Floats of scratch one strip needs: three padded planar rows of out_w pixels plus the
+ * resampler's own (s->tmp_floats). */
+size_t okp__render_scratch_floats(const okp__sampler *s);
+/* Renders output rows [y0, y1). `scratch` is 64-byte aligned, okp__render_scratch_floats long
+ * and private to the caller. Returns OKP_OK or OKP_E_CANCELLED; checks the flag once per row. */
+int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float *scratch);
+/* The kernel set for a context (scalar until WP-A6 adds dispatch). */
+const okp__kernels *okp__render_kernels(const okp_ctx *ctx);
+
+#endif /* OKP_PIPELINE_STAGES_H */

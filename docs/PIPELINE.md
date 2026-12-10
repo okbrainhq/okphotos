@@ -12,7 +12,7 @@ signatures and ownership rules), `docs/PARAMS.md` (develop parameters).
 Contents: 1 camera support · 2 camera profiles · 3 stages · 4 colour and number conventions ·
 5 the base image · 6 geometry · 7 render, views and histogram · 8 metadata JSON · 9 synthetic
 chart · 10 `okphotoctl` · 11 source layout and build · 12 C rules · 13 performance targets ·
-14 what is a stub today · 15 decisions beyond PLAN.md
+14 what is a stub today · 15 decisions beyond PLAN.md · 16 stages 7–13 in detail
 
 ---
 
@@ -115,6 +115,11 @@ Design points:
 - Every stage has a scalar reference implementation. SIMD versions are tested against it.
 - A better demosaic and locally adaptive highlights/shadows are later upgrades behind the same
   parameters.
+- **Order of execution in a render.** The numbers above are the order in which the stages are
+  *defined*. `okp_render` runs stage 12 first (it resamples the base to the output grid once, in
+  scene-linear light) and then stages 7–11 and 13 on output pixels only. Stages 7 and 8 are linear
+  and commute with resampling exactly; for the others this is the order a preview base already
+  implies, since it is itself a reduction of the full-resolution image. Section 16 has the detail.
 
 ## 4. Colour and number conventions
 
@@ -125,8 +130,11 @@ Design points:
 - **Output**: sRGB primaries, D65, the sRGB transfer curve of IEC 61966-2-1. Conversion between
   the two linear spaces uses the matrices of ITU-R BT.2087 (exported as `okp__rec2020_to_srgb` and
   `okp__srgb_to_rec2020` from `core/src/pipeline/chart.c`).
-- **8-bit output** is `round(encoded × 255)`; 16-bit output is `round(encoded × 65535)` in native
-  byte order. Alpha, where a format has it, is opaque.
+- **8-bit output** is `round(encoded × 255)` on average: it is dithered,
+  `floor(encoded × 255 + d)` with an ordered pattern `d` of mean ½ that depends on the output
+  pixel position only (section 16.8). A value that already sits on a code (black, white, a flat
+  8-bit patch) is never changed by the dither. 16-bit output is `round(encoded × 65535)` in
+  native byte order, not dithered. Alpha, where a format has it, is opaque.
 - **Pixel coordinates**: pixel `(i, j)` covers `[i, i+1) × [j, j+1)`; its centre is
   `(i + 0.5, j + 0.5)`; the origin is the top-left corner. Normalised coordinates divide by the
   image size, so the image is `[0,1] × [0,1]` whatever its resolution.
@@ -204,8 +212,9 @@ upright image and the angle is 0; rotate and flip still apply.
   output size; the caller keeps the aspect ratio.
 - **Choosing the scale** is the caller's job (WP-C3): use the smallest base whose developed pixel
   density covers the view (`w × developed_width ≥ out_w`), and scale 1 tiles for 1:1.
-- **Resampling** (WP-A7): area-weighted when reducing, at least bilinear when enlarging. The stub
-  is bilinear point sampling.
+- **Resampling**: area-weighted when reducing, bilinear when enlarging (section 16.7; WP-A7
+  replaces the filter with its high-quality one). Up to 8× reduction per axis is filtered
+  properly; beyond that the render undersamples, so pick a smaller base scale.
 - **Formats**: `OKP_PIX_RGBA8` (the interactive format), `RGB8`, `RGBA16`, `RGB16`.
 - **Colour space**: sRGB in v1. `OKP_CS_DISPLAY_P3` is reserved and returns `unsupported`.
 - **Threads**: one render per base at a time (the caller serialises); renders on different bases
@@ -214,7 +223,9 @@ upright image and the angle is 0; rotate and flip still apply.
   The destination then holds unspecified pixels.
 - **Determinism**: the same base, params, view and format give the same bytes on one machine and
   build. Scalar and SIMD paths may differ by at most 1 code value in 8-bit output (WP-A6 tests
-  this).
+  this). The dither pattern is anchored at the top-left pixel of the *output buffer*, so two
+  views of the same area with different origins can differ by one 8-bit code per channel; 16-bit
+  views tile exactly (to rounding of the coordinates).
 
 `okp_histogram(base, params, hist)` renders the whole developed image (crop applied) reduced so
 its long edge is at most 1024 pixels and counts 8-bit sRGB values: `hist[0..2]` are R, G, B and
@@ -297,7 +308,7 @@ The chart is a **pure function of normalised position** (`okp__chart_rgb(u, v)`)
 centres, so every size and scale shows the same picture. Defined in linear sRGB, stored in the
 working space. `u` runs left to right, `v` top to bottom:
 
-| Region | Content (linear sRGB) | sRGB 8-bit at default params |
+| Region | Content (linear sRGB) | sRGB 8-bit with look `linear` |
 |---|---|---|
 | frame, 0.4 % on every side | 18 % grey | 118 |
 | corners, 5 % squares inside the frame | top-left red, top-right green, bottom-left blue, bottom-right white (identify rotation and flips) | 255 in the lit channels |
@@ -309,7 +320,13 @@ working space. `u` runs left to right, `v` top to bottom:
 | `v ≥ 0.82`, `u < 0.5` | zone plate (resampling and aliasing) | |
 | `v ≥ 0.82`, `u ≥ 0.5` | six memory-colour patches: two skin tones, sky, foliage, sand, dark grey | |
 
-`core/tests/test_render.c` pins the values in the right-hand column.
+`core/tests/test_render.c` pins the values in the right-hand column. They are the chart's own
+values, shown by `{"look":"linear"}` (no base curve). The generic defaults use look `standard`,
+which keeps black, the 18 % frame (118), white and the pure corner markers where they are and
+moves everything between: the 75 % bars render at about 234 to 239, the 50 % ramp at 199 instead
+of 188.
+`GET /api/dev/chart` renders with look `linear`. Reference renders for 21 sets of params are in
+`testdata/golden/render/` (`core/tests/golden/render_golden_test.go`).
 
 ## 10. `okphotoctl`
 
@@ -354,12 +371,15 @@ core/src/util/              errors, buffers, aligned alloc, cancel flags, JSON r
 core/src/container/         image.c (API entry points), synthetic.c, open.c (A1: TIFF/EXIF/DNG/ARW)
 core/src/decode/            A2: dng_packed.c, arw2_lossy.c; A2b: lj92.c, arw_lossless.c, arw_raw.c
 core/src/profile/           A3: generated profile table, matching, dual-illuminant maths
-core/src/pipeline/          params.c, chart.c, base.c (A4), render.c (A5), stage files
+core/src/pipeline/          params.c, chart.c, base.c (A4); stages 7-13 (A5): stages.h (the kernel
+                            boundary), render.c (driver), plan.c, colourspace.c, wb.c, tone.c,
+                            curves.c, colour.c, resample.c, output.c
 core/src/geometry/          developed.c (the mapping of section 6), lens.c (A7), warp, resample
 core/src/encode/            jpeg.c (A8a), export.c, icc.c, exif_write.c, tiff.c (A8b)
 core/src/simd/              dispatch.c (A6); kernels as <name>.c (scalar), <name>_avx2.c, <name>_neon.c
 core/src/cli/               okphotoctl.c
-core/tests/                 okp_test.h, test_*.c, bench_*.c, fuzz_*.c, corpus/<fuzz target>/
+core/tests/                 okp_test.h, test_*.c, bench_*.c, fuzz_*.c, corpus/<fuzz target>/,
+                            golden/ (Go test over okphotoctl: reference renders of the chart)
 ```
 
 `core/core.mk` finds everything by wildcard: a new `.c` file under `core/src/<dir>/` joins
@@ -414,12 +434,16 @@ them into pass/fail budgets.
 | Thumbnail + 2048 px preview during import | ≤ 250 ms per photo |
 | Grid thumbnail served from SSD | ≤ 5 ms |
 
-The wave-0 stub renders a 2092 × 1396 frame in about 70 ms single-threaded on this machine
-(`core/tests/bench_render.c`); it is not gated.
+`make bench` (`core/tests/bench_render.c`) prints the scalar, single-threaded baseline of stages
+7–13 that WP-A6 starts from; nothing is gated yet. On this machine, for a 2048 × 1366 RGBA8
+preview from the 2092 × 1396 base of a 47 MP image: 27 ms with look `linear` and neutral params
+(resample and output transform only), 36 ms at the defaults, about 120 ms with every stage
+active (the Oklab stage is half of that). The histogram takes 12–32 ms. The benchmark also
+prints each kernel in ns per pixel.
 
 ## 14. What is a stub today
 
-`okp_capabilities()` after WP-00: `synthetic`, `params`.
+`okp_capabilities()` after WP-00: `synthetic`, `params`. WP-A5 adds `render`.
 
 | Function | State after WP-00 |
 |---|---|
@@ -429,7 +453,7 @@ The wave-0 stub renders a 2092 × 1396 frame in about 70 ms single-threaded on t
 | `okp_params_init/default/parse/json` | real (no image-specific defaults until A7) |
 | `okp_base_build`, `okp_base_free`, `okp_base_get_info` | real for synthetic images at all four scales; `not_implemented` for files (A4) |
 | `okp_render_size` | real |
-| `okp_render`, `okp_histogram` | **stub**: geometry (bilinear), `exposure`, plain sRGB output transform; all other parameters ignored (A5) |
+| `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8): stages 7–13, scalar and single-threaded (section 16). Still open: tile-based scale-1 bases give `not_implemented` (A4); white balance uses a provisional profile-free model and a fixed as-shot value (A3); `sharpen` is not applied (A8b, stage 14); `OKP_CTX_NO_SIMD` and `threads` have nothing to switch yet (A6) |
 | `okp_open_path`, `okp_open_mem`, `okp_embedded_preview` | `not_implemented` (A1) |
 | `okp_jpeg_encode` | `not_implemented` (A8a) |
 | `okp_export` | `not_implemented` (A8b) |
@@ -464,3 +488,168 @@ The wave-0 stub renders a 2092 × 1396 frame in about 70 ms single-threaded on t
     metadata and preview.
 13. **Metadata JSON shape** (section 8) and the **`okphotoctl` interface** (section 10).
 14. **The synthetic chart** layout (section 9), including a highlight ramp above white.
+16. **Stage 12 runs first in a render** (section 3), and stages 7 + 8 are one matrix.
+17. **Look `standard` is not the identity.** The chart values of section 9 are those of look
+    `linear`; the generic default look moves everything between black, middle grey and white.
+18. **Display-referred from stage 10 on.** Stage 10 ends with a clamp to 0..1 for every look
+    (a curve "continues flat" outside its ends, so the identity curve already means that).
+    Stages 11 and 13 work on display-referred values; scene values above 1 are brought into view
+    by exposure, highlights and whites, before stage 10.
+19. **Tone curves keep hue.** The look curve, contrast and `curve.rgb` are applied to the smallest
+    and largest channel of a pixel, the middle one keeping its relative position; the same rule
+    with a clamp in place of the curve is the clip of stage 10 and the gamut map of stage 13.
+20. **`curve.r/g/b` act on the channels of the sRGB primaries**, the ones the histogram shows,
+    whatever the working or output space.
+21. **8-bit output is dithered** (section 4); 16-bit output is not.
+22. **White balance before WP-A3**: every image counts as shot at 5500 K, tint 0, and the
+    temp/tint scales are black body + Duv with a Bradford adaptation in the working space.
+23. **HSL hue shifts can cross** when two neighbouring bands are pushed hard towards each other
+    (±30° each, centres as little as 24° apart). The result stays continuous; keeping hue order
+    would have meant a much weaker slider.
+
+## 16. Stages 7–13 in detail (WP-A5)
+
+The scalar reference implementation. Code: `core/src/pipeline/`; the per-stage kernels, their
+tables and the strip driver are declared and documented in `core/src/pipeline/stages.h`, which is
+the boundary WP-A6 (SIMD, threads) and WP-A8b (export) build on. Every formula below is tested in
+`core/tests/test_stages.c`; every slider end to end in `core/tests/test_sliders.c`.
+
+A render builds a **plan** from the params (one 3 × 3 matrix and a handful of lookup tables; no
+pixels, well under a millisecond), a **sampler** from the geometry and the view, and then runs
+the kernels row by row on planar float32 scratch:
+
+```
+resample (12) → matrix (7 + 8) → tone (9) → curve or clamp (10) → channel curves (10)
+             → colour (11) → to_display (13a) → encode (13b)
+```
+
+A stage whose params are neutral is skipped. With look `linear` and everything else at its
+default only resample, clamp, to_display and encode run: the pipeline is the identity up to the
+output transform.
+
+### 16.1 Stage 7: white balance delta
+
+The base is balanced for the as-shot light. A different choice is a chromatic adaptation in the
+working space from the as-shot white to the chosen one: linear Bradford (Lam 1985), diagonal
+`as-shot / chosen` in cone space.
+
+- `(temp, tint)` → chromaticity: the Planckian locus at `temp` (Planck's law integrated against
+  the CIE 1931 observer; analytic fit of Wyman, Sloan and Shirley, JCGT 2013), moved by
+  `tint / 3000` in CIE 1960 uv at a right angle to the locus, towards green for a positive tint.
+  A higher temperature therefore renders warmer and a higher tint more magenta, over the whole
+  range (2000–50000 K, ±150). Below about 4000 K the locus runs close to the edge of the
+  chromaticity diagram, so the offset towards green is rolled off (plain up to half the distance
+  at which `z = 1 − x − y` would reach 0.02, exponential approach beyond): every pair in range is
+  a light with some blue in it and the gains stay positive and bounded.
+- `as_shot`: identity. Presets: the pairs of PARAMS.md section 3. `custom`: the params' pair.
+- `auto`: grey world on a grid of at most 256 × 256 base pixels (near-black and near-clipped
+  pixels left out), as a diagonal gain that keeps the mean luminance, each gain within 0.25–4.
+- **Provisional until WP-A3**: `okp__wb_as_shot` reports 5500 K, tint 0 for every image, so
+  `custom 5500 / 0` and `flash` are the identity. A3 replaces the three `okp__wb_*` functions
+  (`stages.h`) with the profile's dual-illuminant maths; nothing else changes.
+
+### 16.2 Stage 8: exposure
+
+A gain of `2^exposure`, folded with stage 7 into one matrix.
+
+### 16.3 Stage 9: tone
+
+Global and luminance based. With `Y` the Rec.2020 luminance of a pixel and `x = log2(Y / 0.18)`
+(stops from middle grey), every channel gets `rgb · gain(Y) + offset(Y)`. The map of `Y` is four
+maps applied in this order (`a` = slider / 100, `ss` = smoothstep):
+
+| Slider | Map of Y | Reach |
+|---|---|---|
+| `highlights` | `Y · 2^(a · ss(x; 0, 3.5))` | up to ±1 stop, reached at scene 2.0 (one stop above white); nothing below middle grey. −100 brings scene 2.0 down to 1.0 |
+| `shadows` | `Y · 2^(2a · (1 − ss(x; −5, 0.5)))` | ±2 stops in the deep shadows; nothing above 0.25 |
+| `whites` | `Y · 2^(a · ss(x; 0, 2.47))` | ±1 stop at scene white (1.0) and above: moves the white point |
+| `blacks` < 0 | `Y · (1 − e^(−Y / t))`, `t = −0.04 a` | a soft toe; white stays |
+| `blacks` > 0 | `Y + 0.02 a · e^(−Y / 0.25)` | lifts black to 0.02 (the only additive part: a grey veil) |
+
+Each map is increasing in `Y` for every slider value and increasing in its slider for every `Y`,
+so no combination of sliders can invert tones. Hue and linear saturation are kept. `highlights`
+−100 with `whites` −100 shows the chart's whole 0–4 highlight ramp.
+
+### 16.4 Stage 10: look, contrast, curves
+
+The master curve `T` is one function of one variable:
+
+```
+scene-linear → look curve → clamp 0..1 → sRGB encode → contrast → curve.rgb → sRGB decode
+```
+
+- **Look curve**: `y = (1 + s) xⁿ / (xⁿ + s)` (Naka–Rushton), `s` solved so that `0.18 → 0.18`;
+  `0 → 0` and `1 → 1` always. `standard`: n = 1.4 (contrast 1.26 at middle grey); `neutral`:
+  n = 1.15 (1.09); `linear`: identity. Looks change contrast, never exposure. A profile's own
+  curve (WP-A3) replaces `standard` in `okp__look_curve`.
+- **Contrast**, on encoded values with pivot `p = encode(0.18) = 0.461`:
+  `p (e / p)^k` below and `1 − (1 − p)((1 − e) / (1 − p))^k` above, `k = 2^(0.8 · contrast / 100)`.
+  Black, middle grey and white stay.
+- **Curves**: monotone cubic interpolation of the control points (Fritsch–Carlson; no overshoot
+  between points), flat outside the first and last point. A falling curve is allowed.
+- **How `T` meets a pixel**: it is evaluated for the smallest and the largest channel, and the
+  pixel is mapped by the affine function that sends `min → T(min)`, `max → T(max)`. The middle
+  channel keeps its relative position, so hue does not change, while saturation follows the
+  curve as it would per channel. With `T` = clamp this is the stage's clip: an overexposed colour
+  fades to white without a hue shift.
+- **`curve.r`, `curve.g`, `curve.b`** run after that, per channel, on the sRGB-encoded channels
+  of the **sRGB primaries** (convert with the stage 13 gamut map, apply, convert back).
+
+### 16.5 Stage 11: colour in Oklab
+
+Oklab (Ottosson 2020) of the display-referred value, with the matrices normalised so that a
+neutral pixel has `a = b = 0` exactly and leaves the stage with `R = G = B` exactly. In order:
+
+1. **HSL bands.** Centres are the Oklch hues of the sRGB colours of PARAMS.md section 4:
+
+   | Band | red | orange | yellow | green | aqua | blue | purple | magenta |
+   |---|---|---|---|---|---|---|---|---|
+   | Oklch hue | 29.23° | 52.98° | 109.77° | 142.50° | 194.77° | 264.05° | 293.94° | 328.36° |
+
+   Between two neighbouring centres the two weights cross over with a smoothstep (weight 1 at a
+   band's own centre, 0 at its neighbours', sum 1 everywhere). With `H`, `S`, `L` the weighted
+   sums of the band sliders / 100: hue turns by `30° · H` (positive = towards the next band in
+   the list), chroma scales by `1 + S`, and lightness by `1 + 0.4 · L · C² / (C² + 0.04²)` (the
+   last factor fades the change out for neutrals).
+2. **Vibrance** `v`: chroma `C · (1 + v · w)`, `w = 0.1² / (0.1² + C²)`: full effect on muted
+   colours, a tenth of it on the most saturated ones; the order of chromas is kept.
+3. **Saturation**: chroma `C · (1 + saturation / 100)`; −100 is monochrome.
+
+HSL runs before saturation, so with `saturation: -100` the band lightness sliders are a
+black-and-white mixer.
+
+### 16.6 Histogram
+
+As section 7: `okp_histogram` is the count of an RGBA8 render of the whole developed image at
+long edge ≤ 1024 (dither included, which keeps the histogram free of combing).
+
+### 16.7 Stage 12: geometry and resampling
+
+The mapping of section 6 is affine, so the sampler stores it as an origin and two step vectors.
+With `f` the number of base pixels one output pixel covers along an output axis: `f ≤ 1` is one
+bilinear tap; `f > 1` averages `n = ceil(f)` bilinear taps spread evenly over `f − 1` base
+pixels, which is the exact box (area) average for whole-number reductions and continuous in `f`.
+Without a crop angle the filter is separable and samples never leave the image (coordinates
+clamp at the edge); with one, each tap is mapped on its own and a tap outside the image is black.
+`n` is capped at 8 per axis.
+
+### 16.8 Stage 13: output
+
+- **Gamut map** (`to_display`): Rec.2020 → linear sRGB (BT.2087 matrix); a colour with all three
+  channels in 0..1 is untouched. Otherwise the smallest channel goes to `clamp(min)` and the
+  largest to `clamp(max)` with the middle one keeping its relative position: a negative channel
+  is raised to 0 (saturation clipped at the gamut surface, hue and value kept), a channel above
+  1 is lowered to 1. Closed form, continuous, never amplifies a small excursion, never dulls a
+  legal sRGB colour.
+- **Transfer curve**: IEC 61966-2-1, from a table accurate to 1e-6.
+- **Dither** (8 bit only): `d(ox, oy) = 1/64 + 31/32 · frac(ox · α₁ + oy · α₂)` with the R2
+  sequence constants `α₁ = 0.7548776662`, `α₂ = 0.5698402910` (Roberts 2018), evaluated in
+  32-bit integer arithmetic; one value for all three channels of a pixel, so greys stay grey.
+  Because `d` keeps 1/64 away from 0 and 1, a value within 1/64 of a code is never moved.
+
+### 16.9 Robustness
+
+Any float in the base is accepted: negative values, values above 1, infinities and NaN come out
+as ordinary pixels (stage 10 is where everything is forced into 0..1). `okp_render` checks the
+cancel flag once per output row. `core/tests/fuzz_render.c` drives the whole path with fuzzed
+params, views and planted float values under ASan and UBSan.

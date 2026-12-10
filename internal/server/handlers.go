@@ -63,7 +63,8 @@ func (s *Server) handleChart(w http.ResponseWriter, r *http.Request, _ Params) {
 		WriteError(w, herr)
 		return
 	}
-	params := []byte(`{"v":1,"exposure":` + strconv.FormatFloat(exposure, 'f', 4, 64) + `}`)
+	// Look "linear" shows the chart's own values (docs/PIPELINE.md section 9): no base curve.
+	params := []byte(`{"v":1,"look":"linear","exposure":` + strconv.FormatFloat(exposure, 'f', 4, 64) + `}`)
 	pix, pw, ph, err := s.core.RenderChart(width, height, params)
 	if err != nil {
 		WriteError(w, CoreError(err))

@@ -85,8 +85,21 @@ every file; which corrections a file actually has is reported by `okp_image_info
 views rendered from the full-resolution base (scale 1). Preview scales 2, 4 and 8 ignore it.
 `OKP_EXPORT_NO_SHARPEN` turns it off for one export.
 
-**Until WP-A5 lands** the renderer is a stub that honours `exposure`, `crop`, `rotate` and
-`flip_h` only. Every other key is validated, stored and ignored.
+**What the renderer does with each key** is specified in `docs/PIPELINE.md` section 16 (stages
+7–13, WP-A5). Every key above is honoured by `okp_render` except: `profile` (WP-A3), the `lens`
+switches (they belong to the base, WP-A7) and `sharpen` (stage 14, WP-A8b). Things worth knowing
+when building a UI on top:
+
+- `look` changes contrast, not exposure: black, middle grey (18 %) and white are the same in all
+  three looks. `linear` with every other key at its default is the identity up to the output
+  transform; the default look `standard` is not.
+- `highlights` and `whites` at −100 recover one stop above sensor white each (two together);
+  `blacks` +100 lifts black to 2 % linear; no combination of tone sliders can invert tones.
+- `contrast` and the curves work on sRGB-encoded values, the axis of the histogram. `contrast`
+  pivots on middle grey. `curve.rgb` keeps hue; `curve.r/g/b` act on the red, green and blue the
+  histogram shows.
+- `saturation: -100` is monochrome, and `hsl.l` still acts on the original colours then, which
+  makes it a black-and-white mixer.
 
 ## 3. White balance
 
@@ -111,7 +124,9 @@ views rendered from the full-resolution base (scale 1). Preview scales 2, 4 and 
   the user first moves a WB slider, the UI switches to `mode: "custom"` starting from those values.
 - The temperature and tint scales follow the profile's dual-illuminant maths (WP-A3): `temp` and
   `tint` describe the light the picture was taken in, and a neutral patch shot under that light
-  renders neutral.
+  renders neutral. Until WP-A3 lands the renderer uses a profile-free model (black body + tint,
+  `docs/PIPELINE.md` section 16.1) and treats every image as shot at 5500 K, tint 0: `custom`
+  with those values, and the `flash` preset, change nothing.
 - White balance is applied at its as-shot value before demosaicing; the user's choice is a
   relative gain at stage 7 (PLAN 7.3), so changing it never re-runs stages 1–6.
 
@@ -119,22 +134,23 @@ views rendered from the full-resolution base (scale 1). Preview scales 2, 4 and 
 
 Index 0 to 7: **red, orange, yellow, green, aqua, blue, purple, magenta**. The centre of each band
 is the Oklch hue of the sRGB colour below; a band's weight falls off smoothly to zero at the
-centres of its two neighbours, and the weights of all bands sum to 1 at every hue. WP-A5 records
-the resulting hue angles in `docs/PIPELINE.md`.
+centres of its two neighbours, and the weights of all bands sum to 1 at every hue. The hue angles
+are computed by the core (`docs/PIPELINE.md` section 16.5) and pinned by a test.
 
-| Index | Band | Centre (sRGB) |
-|---|---|---|
-| 0 | red | `#FF0000` |
-| 1 | orange | `#FF8000` |
-| 2 | yellow | `#FFFF00` |
-| 3 | green | `#00FF00` |
-| 4 | aqua | `#00FFFF` |
-| 5 | blue | `#0000FF` |
-| 6 | purple | `#8000FF` |
-| 7 | magenta | `#FF00FF` |
+| Index | Band | Centre (sRGB) | Oklch hue |
+|---|---|---|---|
+| 0 | red | `#FF0000` | 29.23° |
+| 1 | orange | `#FF8000` | 52.98° |
+| 2 | yellow | `#FFFF00` | 109.77° |
+| 3 | green | `#00FF00` | 142.50° |
+| 4 | aqua | `#00FFFF` | 194.77° |
+| 5 | blue | `#0000FF` | 264.05° |
+| 6 | purple | `#8000FF` | 293.94° |
+| 7 | magenta | `#FF00FF` | 328.36° |
 
-`h` ±100 shifts the hue of a band by up to ±30° towards its neighbours; `s` and `l` scale chroma
-and lightness. Zero is always the identity.
+`h` ±100 shifts the hue of a band by ±30° (positive: towards the next band in the list); `s`
+±100 scales chroma by 0 to 2; `l` ±100 scales lightness by up to ±40 %, less for muted colours
+and not at all for greys. Zero is always the identity.
 
 ## 5. Validation and canonical form
 
