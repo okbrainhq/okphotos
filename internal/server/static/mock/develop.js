@@ -41,6 +41,8 @@ export class Develop {
     this.addPreset({name: "Mono soft", groups: ["color", "tone"], params: {v: 1, saturation: -100, contrast: -10, shadows: 15}}, t);
     this.persist = persistStore(m);
     this.touched = new Set();
+    this.exportDelay = 30;
+    this.exportFaults = {n: 0, code: "io_error"};
     this.restore();
   }
 
@@ -424,72 +426,131 @@ export class Develop {
   }
 
   // ---- export (6.6) --------------------------------------------------------------------------
-
+  //
+  // Checks run in the order of the real handler (internal/develop/export.go): body fields, ids or
+  // filter, the options (dest first), the filter, the ids, then the destination is created. The
+  // per-item behaviour follows the real job too (WP-D6):
+  //   - progress unit "assets", the message is the asset's name;
+  //   - an asset that cannot be developed is skipped as unsupported_file; an existing output name
+  //     under on_conflict "skip" is skipped as dest_exists (names are looked up in the mock
+  //     filesystem, where every exported file is written, so a second export into the same
+  //     folder meets the first one's files);
+  //   - without "export" in the core capabilities (GET /api/status core.caps) JPEG is rendered
+  //     by the fallback (a warning in the job log) and TIFF items fail with not_implemented, as
+  //     on the daemon until WP-A8b. control.setCoreCaps([... "export"]) is the switch;
+  //   - control.failNextExports(n, code) fails the next n items (io_error by default);
+  //   - exportDelay (ms per item, default 30, divided by the mock's speed) paces the job.
   export(body) {
     const allowed = ["ids", "filter", "dest", "format", "quality", "subsampling", "long_edge", "colorspace", "sharpen", "metadata", "on_conflict"];
     for (const k of Object.keys(body)) if (!allowed.includes(k)) throw badRequest(k, `unknown field "${k}"`);
-    if ((body.ids === undefined) === (body.filter === undefined)) throw badRequest("ids", "exactly one of ids and filter is required");
+    if ((body.ids === undefined || body.ids === null) === (body.filter === undefined || body.filter === null)) throw badRequest("ids", "give exactly one of ids and filter");
+    const useIds = body.ids !== undefined && body.ids !== null;
+    if (useIds && (!Array.isArray(body.ids) || body.ids.length < 1 || body.ids.length > 50000)) throw badRequest("ids", "ids must list 1 to 50000 asset ids");
+    if (typeof body.dest !== "string" || !isCleanAbs(body.dest)) throw badRequest("dest", "dest must be an absolute, clean path");
+    const roots = ["working", "picked", "backup"].map((r) => this.m.storage.roots[r].path).filter(Boolean);
+    if ([...roots, this.m.stateDir, this.m.cacheDir].some((r) => isInside(body.dest, r))) {
+      throw badRequest("dest", "dest must not be inside a storage root, the state or the cache directory");
+    }
     const opt = (k, values, dflt) => {
       if (body[k] === undefined) return dflt;
       if (!values.includes(body[k])) throw badRequest(k, `${k} must be one of ${values.join(", ")}`);
       return body[k];
     };
     const format = opt("format", ["jpeg", "tiff8", "tiff16"], "jpeg");
-    if (body.quality !== undefined && (!isInt(body.quality) || body.quality < 1 || body.quality > 100)) throw badRequest("quality", "quality must be 1 to 100");
+    if (body.quality !== undefined && (!isInt(body.quality) || body.quality < 1 || body.quality > 100)) throw badRequest("quality", "quality must be from 1 to 100");
     opt("subsampling", ["444", "420"], "420");
     if (body.long_edge !== undefined && (!isInt(body.long_edge) || (body.long_edge !== 0 && (body.long_edge < 16 || body.long_edge > 65535)))) {
-      throw badRequest("long_edge", "long_edge must be 0 or 16 to 65535");
+      throw badRequest("long_edge", "long_edge must be 0 or from 16 to 65535");
     }
     opt("colorspace", ["srgb"], "srgb");
     opt("sharpen", ["none", "screen", "print"], "screen");
     opt("metadata", ["all", "no_gps", "none"], "all");
     const onConflict = opt("on_conflict", ["suffix", "skip", "replace"], "suffix");
-    if (typeof body.dest !== "string" || !isCleanAbs(body.dest)) throw badRequest("dest", "dest must be an absolute, clean path");
-    const roots = ["working", "picked", "backup"].map((r) => this.m.storage.roots[r].path).filter(Boolean);
-    if ([...roots, this.m.stateDir, this.m.cacheDir].some((r) => isInside(body.dest, r))) {
-      throw badRequest("dest", "dest must not be inside a storage root, the state or the cache directory");
-    }
-    if (isInside(body.dest, "/root") || isInside(body.dest, "/media/mock/ARCHIVE")) throw fail(403, "fs_denied", `${body.dest} is not writable`);
-    const st = this.m.fs.stat(body.dest);
-    if (st && !st.dir) throw fail(400, "fs_not_dir", `${body.dest} is not a directory`);
     let ids;
-    if (body.ids !== undefined) {
+    if (!useIds) {
+      const f = parseFilterString(body.filter, this.lib);
+      ids = select(this.lib, f).ids;
+    } else {
       ids = reqIds(body, "ids", 50000);
       const unknown = ids.filter((id) => !this.lib.has(id));
       if (unknown.length) throw fail(404, "asset_not_found", "unknown asset ids", {ids: unknown});
-    } else {
-      const f = parseFilterString(body.filter, this.lib);
-      ids = select(this.lib, f).ids;
     }
+    this.makeDest(body.dest);
     const ext = format === "jpeg" ? ".jpg" : ".tif";
-    const job = this.m.jobs.start("export", {total: ids.length, unit: "files", run: async (ctx) => {
+    const exporter = this.m.coreCaps.includes("export");
+    const job = this.m.jobs.start("export", {total: ids.length, unit: "assets", run: async (ctx) => {
       const result = {dest: body.dest, exported: 0, skipped: [], failed: [], files: []};
       ctx.partial = result;
-      const used = new Set();
+      ctx.log("info", `export of ${ids.length} assets to ${body.dest}`);
+      let warned = false;
       for (let k = 0; k < ids.length; k++) {
         const id = ids[k];
         const i = id - 1;
-        await ctx.sleep(30);
-        if (!this.lib.developOf(i).ok) { result.skipped.push({id, reason: "unsupported_file"}); ctx.progress(k + 1); continue; }
-        const role = this.lib.tier[i] === 1 ? "picked" : "working";
-        if (this.lib.local[i] === 0 && this.lib.tier[i] !== 2 && !this.m.storage.online(role)) {
-          result.failed.push({id, error: "root_offline", message: `the ${role} root is not online`});
-          ctx.progress(k + 1);
+        const name = this.lib.has(id) ? this.lib.names[i] : "";
+        ctx.progress(k, undefined, name);
+        await ctx.sleep(this.exportDelay);
+        if (!this.lib.has(id)) { result.failed.push({id, error: "asset_not_found", message: "the asset no longer exists"}); ctx.progress(k + 1); continue; }
+        if (!this.lib.developOf(i).ok) { result.skipped.push({id, reason: "unsupported_file"}); ctx.progress(k + 1, undefined, name); continue; }
+        const stem = name.replace(/\.[^.]+$/, "");
+        let out = stem + ext;
+        const exists = (n) => !!this.m.fs.stat(`${body.dest}/${n}`);
+        if (exists(out)) {
+          if (onConflict === "skip") { result.skipped.push({id, reason: "dest_exists"}); ctx.progress(k + 1, undefined, name); continue; }
+          if (onConflict === "suffix") { let n = 2; while (exists(`${stem}-${n}${ext}`)) n++; out = `${stem}-${n}${ext}`; }
+        }
+        const failure = this.exportFailure(i, format, exporter);
+        if (failure) {
+          ctx.log("error", `${name} (asset ${id}): ${failure.message}`);
+          result.failed.push({id, ...failure});
+          ctx.progress(k + 1, undefined, name);
           continue;
         }
-        const stem = this.lib.names[i].replace(/\.[^.]+$/, "");
-        let name = stem + ext;
-        if (used.has(name.toLowerCase())) {
-          if (onConflict === "skip") { result.skipped.push({id, reason: "exists"}); ctx.progress(k + 1); continue; }
-          if (onConflict === "suffix") { let n = 2; while (used.has(`${stem}-${n}${ext}`.toLowerCase())) n++; name = `${stem}-${n}${ext}`; }
+        if (format === "jpeg" && !exporter && !warned) {
+          warned = true;
+          ctx.log("warn", "the C core has no exporter yet (WP-A8b): JPEG files are rendered without ICC profile, EXIF or output sharpening");
         }
-        used.add(name.toLowerCase());
+        this.m.fs.file(`${body.dest}/${out}`, 1000000 + (fnv(`${id}-${out}`) % 9000000), "export", this.m.now());
         result.exported++;
-        if (result.files.length < 1000) result.files.push(name);
+        if (result.files.length < 1000) result.files.push(out);
         ctx.progress(k + 1, undefined, name);
       }
+      ctx.log("info", `exported ${result.exported}, skipped ${result.skipped.length}, failed ${result.failed.length}`);
       return result;
     }});
     return {job_id: job.id};
+  }
+
+  // The output directory is created if missing (403 fs_denied where it cannot be, 400 fs_not_dir
+  // when the path or a parent is a file).
+  makeDest(dest) {
+    const fsx = this.m.fs;
+    let p = dest;
+    const missing = [];
+    for (;;) {
+      const st = fsx.stat(p);
+      if (st) {
+        if (!st.dir) throw fail(400, "fs_not_dir", `${dest} is not a directory`);
+        if (!st.writable) throw fail(403, "fs_denied", `cannot create or write ${dest}`);
+        break;
+      }
+      missing.push(p);
+      p = p.slice(0, p.lastIndexOf("/")) || "/";
+    }
+    for (const dir of missing.reverse()) fsx.mkdir(dir);
+  }
+
+  // Why item i fails, or null: an injected fault, TIFF without the core's exporter, a root that
+  // is offline for an asset that is not in the cache.
+  exportFailure(i, format, exporter) {
+    if (this.exportFaults.n > 0) {
+      this.exportFaults.n--;
+      return {error: this.exportFaults.code, message: `injected ${this.exportFaults.code} (mock)`};
+    }
+    if (format !== "jpeg" && !exporter) return {error: "not_implemented", message: "export is not implemented yet (WP-A8b)"};
+    const role = this.lib.tier[i] === 1 ? "picked" : "working";
+    if (this.lib.local[i] === 0 && this.lib.tier[i] !== 2 && !this.m.storage.online(role)) {
+      return {error: "root_offline", message: `the ${role} root is not online`};
+    }
+    return null;
   }
 }

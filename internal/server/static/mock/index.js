@@ -22,6 +22,11 @@
 //                                      reconnects after ms with a fresh `hello`, like a daemon
 //                                      restart
 //   emit(type, data)                   sends an arbitrary SSE event
+//   setCoreCaps(caps)                  the core capabilities GET /api/status reports (default
+//                                      ["synthetic", "params"]); with "export" in it, TIFF export
+//                                      works, without it TIFF items fail with not_implemented
+//                                      (WP-D6, as the daemon until WP-A8b)
+//   failNextExports(n, code)           the next n export items fail with code (io_error)
 //   reset()                            rebuilds the whole mock state from the seed
 //   dispose()                          stops timers and closes streams (Node tests)
 //   state                              the internal state (lib, storage, jobs, ...) for tests
@@ -42,6 +47,8 @@ import {Backup, defaultSettings, mergeSettings} from "./backup.js";
 import {makePlaceholders} from "./images.js";
 import {chart} from "./render.js";
 
+// Every capability of okp_capabilities (API.md 2, GET /api/status): core.stub is true until all are there.
+const CORE_CAPS = ["synthetic", "params", "container", "decode", "profiles", "base", "render", "simd", "geometry", "jpeg", "export"];
 const STATE_DIR = "/home/mock/.local/share/okphotos/state";
 const CACHE_DIR = "/home/mock/.cache/okphotos";
 
@@ -54,7 +61,7 @@ function buildState(opts, images) {
   const bus = new Bus();
   const m = {
     opts, speed, bus, images, timers: new Set(), stateDir: STATE_DIR, cacheDir: CACHE_DIR,
-    startedAt: Date.now(), libraryId: null, restoring: false, inboxPaused: false,
+    startedAt: Date.now(), libraryId: null, coreCaps: ["synthetic", "params"], restoring: false, inboxPaused: false,
     settings: defaultSettings(), streams: 0, sources: new Set(),
     now: () => Date.now(),
     shaOf,
@@ -172,7 +179,7 @@ function statusBody(m) {
   return {
     app: "okphotos", version: "0.1.0-dev", api: 1, pid: 41234, started_at: ts(m.startedAt), port: 8780,
     state_dir: m.stateDir, cache_dir: m.cacheDir,
-    core: {version: "0.1.0-dev", abi: 1, stub: true, caps: ["synthetic", "params"]},
+    core: {version: "0.1.0-dev", abi: 1, stub: CORE_CAPS.some((c) => !m.coreCaps.includes(c)), caps: [...m.coreCaps]},
     library,
   };
 }
@@ -609,6 +616,8 @@ export async function createMock(options = {}) {
     failNextOps: (n) => { m.storage.failNext = n; },
     disconnectEvents: (ms = 500) => { for (const s of [...sources]) s._disconnect(ms); },
     emit: (type, data) => m.bus.emit(type, data),
+    setCoreCaps: (caps) => { m.coreCaps = CORE_CAPS.filter((c) => caps.includes(c)); },
+    failNextExports: (n, code = "io_error") => { m.develop.exportFaults = {n, code}; },
     reset() {
       const live = [...sources];
       dispose();
