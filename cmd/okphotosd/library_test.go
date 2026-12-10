@@ -99,9 +99,10 @@ func TestDaemonOpensCatalog(t *testing.T) {
 
 // TestSeededLibraryWithoutRoots: a STATE with a catalog and a library id but no roots in
 // config.json (what tests/ui/seedlib leaves for the browser passes) starts and serves: the
-// library, roots that are not configured, no storage engine, and export. The daemon runs with
-// umask 077, but exported files and the folders an export creates get the umask the daemon was
-// started with (022 here).
+// library, roots that are not configured, no storage engine, and export: the synthetic chart
+// before WP-A4, root_offline per asset after (no original anywhere). The daemon runs with umask
+// 077, but the folders an export creates (and its files, before WP-A4; the file mode is unit
+// tested in internal/develop) get the umask the daemon was started with (022 here).
 func TestSeededLibraryWithoutRoots(t *testing.T) {
 	isolateHome(t)
 	dir := t.TempDir()
@@ -151,12 +152,23 @@ func TestSeededLibraryWithoutRoots(t *testing.T) {
 	if j["state"] != "done" {
 		t.Fatalf("export: %v", j)
 	}
-	names := files(dest)
-	if len(names) == 0 {
-		t.Fatalf("nothing exported: %v", j)
+	modes := map[string]os.FileMode{filepath.Join(dir, "out"): 0o755, dest: 0o755}
+	res := j["result"].(map[string]any)
+	if realBases() {
+		// The core builds real bases (WP-A4): an asset develops from its original, which a
+		// seeded STATE does not have (not in the cache, no root): root_offline per asset.
+		failed := res["failed"].([]any)
+		if len(failed) != 2 || failed[0].(map[string]any)["error"] != "root_offline" || len(files(dest)) != 0 {
+			t.Fatalf("export without originals: %v", j)
+		}
+	} else {
+		names := files(dest)
+		if len(names) == 0 {
+			t.Fatalf("nothing exported: %v", j)
+		}
+		modes[filepath.Join(dest, names[0])] = 0o644
 	}
-	for p, want := range map[string]os.FileMode{filepath.Join(dir, "out"): 0o755, dest: 0o755,
-		filepath.Join(dest, names[0]): 0o644} {
+	for p, want := range modes {
 		fi, err := os.Stat(p)
 		if err != nil {
 			t.Fatal(err)
