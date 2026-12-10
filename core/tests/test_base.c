@@ -1255,6 +1255,52 @@ static void test_wb_pick_on_tiles(void)
     close_file(&f);
 }
 
+/* The picker's "clipped" against stage 3 (docs/PIPELINE.md 16.10 and 17.3), for every profile:
+ * a neutral patch whose green photosites are below the knee of the highlight rule is measured
+ * light and is picked; from the knee on the rule may have rebuilt them, and the patch is
+ * refused, as it is at the clip level. The clip level is the profile's linear_max, which lies
+ * below the white level on the Sony bodies: 0.94 of it is 0.88 of the white level there. */
+static void test_wb_pick_knee(void)
+{
+    for (uint32_t p = 0; p < okp__profile_table_n; p++) {
+        const okp__profile *prof = &okp__profile_table[p];
+        bb_opts o = BB_DEFAULTS;
+        o.model = prof->models[0];
+        o.black[0] = o.black[1] = o.black[2] = o.black[3] = (uint16_t)prof->black[0];
+        o.white = (uint32_t)prof->white;
+        o.neutral[0] = 4400;
+        o.neutral[1] = 10000;
+        o.neutral[2] = 6100;
+        const double clip = prof->linear_max[0] > 0 ? prof->linear_max[0] : prof->white;
+        static const double level[3] = {0.86, 0.94, 1.0}; /* green, as a fraction of the clip level */
+        const uint32_t W = 96, H = 64;
+        for (int k = 0; k < 3; k++) {
+            uint16_t *cfa = malloc(sizeof *cfa * W * H);
+            for (uint32_t y = 0; y < H; y++)
+                for (uint32_t x = 0; x < W; x++) {
+                    const int pos = (int)(((y & 1) << 1) | (x & 1));
+                    cfa[y * W + x] = (uint16_t)(o.black[pos] + level[k] * (clip - o.black[pos]) * (o.neutral[o.cfa[pos]] / 10000.0) + 0.5);
+                }
+            tfile f;
+            CHECK_EQ_INT(open_cfa(&f, cfa, W, H, &o, NULL), OKP_OK);
+            okp_params params;
+            okp_params_init(&params);
+            for (int scale = 1; scale <= 2; scale++) {
+                okp_base *b = NULL;
+                okp_err err;
+                CHECK_EQ_INT(okp_base_build(f.img, scale, 0, NULL, &b, &err), OKP_OK);
+                okp_wb_pick pk = {99, 0, 0};
+                CHECK_EQ_INT(okp_base_wb_pick(b, &params, 0.5, 0.5, 0, &pk, &err), OKP_OK);
+                CHECK_EQ_INT((int)pk.status, k == 0 ? OKP_WB_PICK_OK : OKP_WB_PICK_CLIPPED);
+                if ((int)pk.status != (k == 0 ? OKP_WB_PICK_OK : OKP_WB_PICK_CLIPPED))
+                    fprintf(stderr, "profile %s, green at %.2f of the clip level, scale %d\n", prof->id, level[k], scale);
+                okp_base_free(b);
+            }
+            close_file(&f);
+        }
+    }
+}
+
 /* A render from tiles is bit-identical to the render from the same pixels held whole. */
 static void test_render_tiled_equals_whole(void)
 {
@@ -1929,6 +1975,7 @@ int main(int argc, char **argv)
     RUN(test_neutral_every_profile);
     RUN(test_overexposed_renders_white);
     RUN(test_wb_pick_on_tiles);
+    RUN(test_wb_pick_knee);
     RUN(test_render_tiled_equals_whole);
     RUN(test_tile_cache_bound);
     RUN(test_cancel);

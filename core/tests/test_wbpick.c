@@ -467,24 +467,26 @@ static void test_camera(void)
     p.crop_angle = 5.0f;
     geometry_case(b, &p, 0, "camera geometry");
 
-    /* Clipped: a camera channel at the sensor's clip level, in the base after stages 3 and 6.
-       Green clips at 1.0 after the as-shot multipliers (G = 1); red and blue at 1 / their
-       neutral. A grey just under clipping in every channel is fine. */
+    /* Clipped: a camera channel at the knee of the highlight rule (OKP__HL_KNEE of the sensor's
+       clip level, where stage 3 starts to replace measured values), in the base after stages
+       3 and 6. A channel just under the knee is fine; one between the knee and the clip level
+       is refused like one at the clip level. */
     linear_params(&p);
     double black = 0;
     for (int i = 0; i < 4; i++) black = ic.levels.black[i] > black ? ic.levels.black[i] : black;
     double clip = (ic.levels.linear_max - black) / (ic.levels.white - black);
     for (int ch = 0; ch < 3; ch++) {
-        for (int at = 0; at < 2; at++) {
+        static const double level[4] = {0.89, 0.91, 0.95, 1.0}; /* of the clip level; knee: 0.9 */
+        for (int at = 0; at < 4; at++) {
             double cam[3] = {0.3, 0.3, 0.3}, bal[3], rgb[3];
-            cam[ch] = at ? clip : 0.95 * clip;
+            cam[ch] = level[at] * clip;
             for (int c = 0; c < 3; c++) bal[c] = cam[c] * ic.wb_mul[c];
             okp__m3_vec(ic.cam_to_work, bal, rgb);
             fill(b, (double[3]){0.3, 0.3, 0.3});
             /* One pixel of the window: the file is EXIF orientation 6, so the centre of the
                developed image (upright 32 x 48) is base pixel (24, 16). */
             set_px(b, 24, 16, rgb);
-            CHECK_EQ_INT(pick_status(b, &p, 0, 0.5, 0.5), at ? OKP_WB_PICK_CLIPPED : OKP_WB_PICK_OK);
+            CHECK_EQ_INT(pick_status(b, &p, 0, 0.5, 0.5), at ? OKP_WB_PICK_CLIPPED : OKP_WB_PICK_OK); /* 0.89: ok */
         }
     }
     /* Too dark: a channel of the camera RGB below 1/1024 of the white level. */
