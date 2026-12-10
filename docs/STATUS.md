@@ -93,11 +93,12 @@ branch's code (the final commit adds only this file).
 ## Budgets not enforced (`tests/bench/budgets.txt`)
 
 - No row is `expected-fail` any more. `import.renditions_q2` (250 ms: thumbnail + 2048 px
-  preview from a 47 MP embedded JPEG) is **enforced** and measures about 225 ms on one thread
-  (660–700 ms before): the core's JPEG decoder (`okp_jpeg_decode`, docs/PIPELINE.md 13.1) decodes
-  the frame at 1/4 size in the DCT domain. Real previews of the sample set take 93 ms (Q2),
-  104 ms (A7C II), 136 ms (A7 IV) and 45 ms (RX100 VII). Progressive, arithmetic-coded, 12-bit,
-  CMYK and RGB JPEGs still go through Go's `image/jpeg` at the old speed.
+  preview from a 47 MP embedded JPEG) is **enforced** and measures 174 ms on one thread (672 ms
+  through `image/jpeg`, the only path before): the core's JPEG decoder (`okp_jpeg_decode`,
+  docs/PIPELINE.md 13.1) decodes the frame at 1/4 size in the DCT domain. Real previews of the
+  sample set take 66 ms (Q2), 75 ms (A7C II), 107 ms (A7 IV) and 29 ms (RX100 VII) on a quiet
+  machine. Progressive, arithmetic-coded, 12-bit, CMYK and RGB JPEGs still go through Go's
+  `image/jpeg` at the old speed (no file of the sample set is one).
 - 24 rows are `report` (no PLAN target; recorded for trends): `api.deep_page_p50`,
   `api.ids_p50`, `api.marks_1000_p50`, `api.status_p50`, the one-thread and scalar variants of
   decode/base/export, viewport and all-tile timings, `base.q2_proxy_write_mt`,

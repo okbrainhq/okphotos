@@ -45,10 +45,11 @@ thumb.read_p50               5       ms    enforced             the same, p50
 # (internal/ingest BenchmarkRenditionsQ2, one thread: a synthetic 8368 x 5584 JPEG, the size of
 # a Leica Q2 embedded preview, to an upright 2048 px preview and a 384 px thumbnail).
 # Met since the core has a JPEG decoder that scales in the DCT domain (okp_jpeg_decode,
-# docs/PIPELINE.md 13.1): the frame is decoded at 1/4 size directly (about 126 ms for the
-# benchmark's 35 MB of entropy-coded data; 34 ms for a real Q2 preview), then a small area
-# resize and the orientation in Go (about 43 ms) and the core's two JPEG encodes (about 50 ms
-# for this picture). About 225 ms; it was 660-700 ms with Go's image/jpeg decode and resize.
+# docs/PIPELINE.md 13.1): the frame is decoded at 1/4 size directly (about 80 ms for the
+# benchmark's 35 MB of entropy-coded data; 22 ms for a real Q2 preview), then a small area
+# resize and the orientation in Go and the core's two JPEG encodes. 174-179 ms on a quiet
+# machine; the same picture through Go's image/jpeg decode and full-size resize, the only path
+# before, takes 672 ms (BenchmarkRenditionsQ2ImageJPEG).
 import.renditions_q2         250     ms    enforced             thumbnail + preview from a 47 MP JPEG (core decode at 1/4, one thread)
 
 # PLAN 7.7 "slider change to new frame, 2048 px preview: <= 33 ms end to end, <= 16 ms in C".

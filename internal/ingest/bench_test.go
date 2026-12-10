@@ -29,17 +29,38 @@ func BenchmarkResizeQ2Preview(b *testing.B) {
 	}
 }
 
-// BenchmarkRenditionsQ2: the whole thumbnail + preview path from a 47 MP JPEG (decode, resize,
-// orient, encode), the PLAN 7.7 "thumbnail + 2048 px preview during import" item.
-func BenchmarkRenditionsQ2(b *testing.B) {
+// q2JPEG is q2Sized as Go's encoder writes it (4:2:0, quality 85): 35 MB of entropy-coded data,
+// far more than a camera's embedded preview of that size (1 to 3 MB).
+func q2JPEG(b *testing.B) []byte {
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, q2Sized(), &jpeg.Options{Quality: 85}); err != nil {
 		b.Fatal(err)
 	}
-	b.SetBytes(int64(buf.Len()))
+	return buf.Bytes()
+}
+
+// BenchmarkRenditionsQ2: the whole thumbnail + preview path from a 47 MP JPEG (the core's decode
+// at 1/4 size, resize, orient, encode), the PLAN 7.7 "thumbnail + 2048 px preview during import"
+// item (budget import.renditions_q2). One thread.
+func BenchmarkRenditionsQ2(b *testing.B) {
+	data := q2JPEG(b)
+	b.SetBytes(int64(len(data)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := MakeRenditions(bytes.NewReader(buf.Bytes()), 6, nil); err != nil {
+		if _, err := MakeRenditions(bytes.NewReader(data), 6, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkRenditionsQ2ImageJPEG: the same through the fallback path (Go's image/jpeg at full
+// size and the area resize), which was the only path before the core had a JPEG decoder.
+func BenchmarkRenditionsQ2ImageJPEG(b *testing.B) {
+	data := q2JPEG(b)
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := renditionsOfJPEG(data, 6, nil, true); err != nil {
 			b.Fatal(err)
 		}
 	}

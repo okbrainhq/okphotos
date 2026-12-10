@@ -138,23 +138,25 @@
 // the scaled path to be at least as close to a Lanczos reference as the image/jpeg path's:
 // +0.1 dB on the Q2, +2.3 and +3.6 dB on the Sony bodies).
 //
-// Measured on the sample set (TestSamplesRenditionTiming: medians, one thread, the machine at
-// a load average of 5-6), the import's path and the image/jpeg path it replaced:
+// Measured on the sample set (TestSamplesRenditionTiming: medians of 5, one thread, the machine
+// quiet at a load average of 1.2 to 1.6), the import's path and the image/jpeg path it replaced:
 //
 //	embedded JPEG          core decode    resize, orient,   encode C / Go         whole       image/jpeg path:
 //	                                      thumbnail resize  (preview + thumbnail) rendition   decode, resize, whole
-//	Q2      8368 x 5584    34 ms at 1/4   35 ms             22 ms / 44 ms          93 ms      311 ms, 147 ms, 487 ms
-//	A7C II  7008 x 4672    37 ms at 1/2   45 ms             23 ms / 47 ms         104 ms      222 ms, 130 ms, 381 ms
-//	A7 IV   6224 x 4672    50 ms at 1/2   46 ms             33 ms / 61 ms         136 ms      246 ms, 125 ms, 418 ms
-//	RX100   1616 x 1080    10 ms at 1/1   14 ms             20 ms / 40 ms          45 ms       21 ms,  33 ms,  81 ms
+//	Q2      8368 x 5584    22 ms at 1/4   26 ms             16 ms / 31 ms          66 ms      219 ms, 105 ms, 348 ms
+//	A7C II  7008 x 4672    36 ms at 1/2   38 ms             16 ms / 33 ms          75 ms      171 ms,  93 ms, 268 ms
+//	A7 IV   6224 x 4672    45 ms at 1/2   36 ms             23 ms / 43 ms         107 ms      169 ms,  90 ms, 300 ms
+//	RX100   1616 x 1080     7 ms at 1/1   11 ms             13 ms / 25 ms          29 ms       14 ms,  31 ms,  58 ms
 //
 // The C encoder is about twice as fast as image/jpeg, so it is the default (Config.Encoder;
-// EncodeGo is the alternative). A Q2 photo therefore costs about 0.1 s of one core, inside the
-// 250 ms per photo of PLAN 7.7; the budget's benchmark (BenchmarkRenditionsQ2: a synthetic
+// EncodeGo is the alternative). A Q2 photo therefore costs about 0.07 s of one core, inside the
+// 250 ms per photo of PLAN 7.7. The budget's benchmark (BenchmarkRenditionsQ2: a synthetic
 // 47 MP JPEG with 35 MB of entropy-coded data, far more than a camera preview's 1-3 MB) takes
-// about 225 ms, against 660-700 ms before, and `make bench-gate` enforces it. The decoder runs
-// on the worker's own thread: the import renders Config.Workers photos in parallel, and no
-// camera of the sample set writes restart markers that would let one photo be split.
+// 174-179 ms, of which the core's decode is about 80 ms, against 672 ms through image/jpeg
+// (BenchmarkRenditionsQ2ImageJPEG, same machine state); `make bench-gate` enforces it. The
+// decoder runs on the worker's own thread: the import renders Config.Workers photos in
+// parallel, and no camera of the sample set writes restart markers that would let one photo
+// be split.
 //
 // Whole imports (TestSamplesImport, TestImportDriveSlice; SSD scratch library, a store
 // stand-in that re-hashes and adopts each inbox file):

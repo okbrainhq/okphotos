@@ -578,8 +578,8 @@ of it. Every full-resolution tile of a 47 MP file develops in about 50 ms, the d
 the 1.5 s export (WP-A8b has the rest; its JPEG encode of 47 MP takes 85–115 ms).
 
 **Thumbnail + preview during import** is met since the core has a JPEG decoder (section 13.1):
-`internal/ingest` BenchmarkRenditionsQ2 (`import.renditions_q2`, enforced) takes about 225 ms on
-one thread, against 660–700 ms before; real camera previews take 45–135 ms.
+`internal/ingest` BenchmarkRenditionsQ2 (`import.renditions_q2`, enforced) takes 174–179 ms on
+one thread, against 672 ms through `image/jpeg`; real camera previews take 29–107 ms.
 
 `core/tests/bench_export.c` (WP-A8b) measures the whole export, decode to JPEG: 340–490 ms for a
 47 MP Q2 file on all threads, 0.95–1.2 s on one; with the lens warp every real Q2 file carries
@@ -635,19 +635,22 @@ result to the preview size (a factor below 2: three taps per axis); the EXIF ori
 applied; the core's encoder writes preview and thumbnail as before. Sizes and orientation are
 those of the `image/jpeg` path, which stays as the fallback for refused and damaged streams.
 
-Measured on the embedded previews of the sample set (`TestSamplesRenditionTiming`: medians,
-one thread, machine at a load average of 5–6), in ms:
+Measured on the embedded previews of the sample set (`TestSamplesRenditionTiming`: medians of
+5, one thread, the machine quiet at a load average of 1.2–1.6), in ms:
 
-| Embedded JPEG | decode scale | core decode | resize + orient + thumbnail resize | encodes (C) | whole rendition | before (`image/jpeg` path) |
+| Embedded JPEG | decode scale | core decode | resize + orient + thumbnail resize | encodes (C) | whole rendition | before (`image/jpeg` path): decode, resize, whole |
 |---|---|---|---|---|---|---|
-| Q2, 8368 × 5584 | 1/4 | 34 | 35 | 22 | 93 | 487 |
-| A7C II, 7008 × 4672 | 1/2 | 37 | 45 | 23 | 104 | 381 |
-| A7 IV, 6224 × 4672 | 1/2 | 50 | 46 | 33 | 136 | 418 |
-| RX100 VII, 1616 × 1080 | 1/1 | 10 | 14 | 20 | 45 | 81 |
+| Q2, 8368 × 5584 | 1/4 | 22 | 26 | 16 | 66 | 219, 105, 348 |
+| A7C II, 7008 × 4672 | 1/2 | 36 | 38 | 16 | 75 | 171, 93, 268 |
+| A7 IV, 6224 × 4672 | 1/2 | 45 | 36 | 23 | 107 | 169, 90, 300 |
+| RX100 VII, 1616 × 1080 | 1/1 | 7 | 11 | 13 | 29 | 14, 31, 58 |
 
 The budget's benchmark (BenchmarkRenditionsQ2) is harder than a camera file: a synthetic
 8368 × 5584 picture that Go's encoder turns into 35 MB of entropy-coded data (a Q2 preview is
-1–3 MB), about 225 ms: decode 126, resize and orientation 43, encodes 50.
+1–3 MB). It takes 174–179 ms (`make bench-gate`: 174 ms, best of three), of which the core's
+decode is about 80 ms; the same picture through the `image/jpeg` path
+(BenchmarkRenditionsQ2ImageJPEG) takes 672 ms. With the machine busy (load 5–6) the same
+measurements were 225 ms for the benchmark and 93, 104, 136 and 45 ms for the four cameras.
 
 Quality (`TestSamplesJPEGDecoder`, PSNR of the 2048 px preview against a Lanczos-3 reduction of
 the full-size decode): the scaled decode is at least as close to the reference as the
