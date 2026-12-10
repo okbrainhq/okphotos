@@ -128,6 +128,8 @@ func TestDeepVerifyResumesAfterKill(t *testing.T) {
 
 func runKillResume(t *testing.T, layout storagetest.Layout, after, read int) bool {
 	t.Helper()
+	before, err := layout.Snapshots()
+	must(t, err)
 	dir := t.TempDir()
 	commits1 := filepath.Join(dir, "commits1")
 	cfg := workerConfig{Dir: layout.Dir, Mode: "deep", KillAfter: after, CommitLog: commits1}
@@ -174,6 +176,19 @@ func runKillResume(t *testing.T, layout storagetest.Layout, after, read int) boo
 	noViolations(t, "I1", filterRot(e.CheckI1(ctxT(t))))
 	if n := countRows(t, e, "SELECT count(*) FROM verify_findings WHERE finding = 'hash_mismatch'"); n != 1 {
 		t.Errorf("%d hash_mismatch findings recorded, want 1", n)
+	}
+	// I4: the verify read the roots and wrote nothing to them.
+	afterSnap, err := layout.Snapshots()
+	must(t, err)
+	for role := range before {
+		for rel, fi := range before[role] {
+			if afterSnap[role][rel] != fi {
+				t.Errorf("%s:%s changed", role, rel)
+			}
+		}
+		if g := storagetest.Gained(before[role], afterSnap[role]); len(g) > 0 {
+			t.Errorf("%s gained %v", role, g)
+		}
 	}
 	return true
 }

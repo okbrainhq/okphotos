@@ -253,6 +253,7 @@ func crashMatrix(t *testing.T, every int) {
 // operation (and of the sync operations the repairs lead to), restart, converge.
 func TestGateRepairCrashMatrix(t *testing.T) {
 	gate(t)
+	t.Log("GATE-COVERS: I1 I2 I3")
 	crashMatrix(t, 1)
 }
 
@@ -368,6 +369,7 @@ func runRepairFault(t *testing.T, fc faultCase) {
 // the watchdog, and markers vanishing or turning foreign mid-batch.
 func TestGateRepairFaults(t *testing.T) {
 	gate(t)
+	t.Log("GATE-COVERS: I1 I2 I3 I8")
 	for _, fc := range repairFaults() {
 		t.Run(strings.ReplaceAll(fc.name, " ", "_"), func(t *testing.T) { runRepairFault(t, fc) })
 	}
@@ -433,6 +435,7 @@ func inPlaceKill(t *testing.T, nth int) {
 // TestGateInPlaceKill kills add in place at every read of a root.
 func TestGateInPlaceKill(t *testing.T) {
 	gate(t)
+	t.Log("GATE-COVERS: I3 I4")
 	for nth := 1; nth <= 12; nth++ {
 		t.Run(fmt.Sprint("read", nth), func(t *testing.T) { inPlaceKill(t, nth) })
 	}
@@ -452,6 +455,7 @@ func TestInPlaceKillSample(t *testing.T) {
 // file.
 func TestGateDeepVerifyKill(t *testing.T) {
 	gate(t)
+	t.Log("GATE-COVERS: I1 I4")
 	n := len(deepNames()) + len(baseNames)
 	for k := 1; k <= n; k++ {
 		t.Run(fmt.Sprint("after", k), func(t *testing.T) {
