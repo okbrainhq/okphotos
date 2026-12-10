@@ -456,7 +456,13 @@ func (e *env) waitStored() {
 	e.eventually("every import stored", func() bool {
 		st := e.ok(200, "GET", "/api/status", nil)
 		lib, _ := st["library"].(map[string]any)
-		return lib != nil && lib["inbox"].(map[string]any)["count"].(float64) == 0
+		if lib == nil || lib["inbox"].(map[string]any)["count"].(float64) != 0 {
+			return false
+		}
+		// The inbox empties before the store operation's last step (unpin) ends, and an asset
+		// with a non-terminal operation gets nothing in the plan: wait for the store ops too.
+		p := e.ok(200, "GET", "/api/storage/plan", nil)
+		return p["in_flight"].(map[string]any)["store"].(float64) == 0
 	})
 }
 
