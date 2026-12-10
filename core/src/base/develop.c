@@ -13,6 +13,7 @@
  * tile or band once every thread has had one.
  */
 #include "base/base.h"
+#include "base/base_simd.h" /* WP-A6: the kernels of the context (scalar or SIMD, same bits) */
 
 #include "decode/decode.h"
 #include "profile/profile.h"
@@ -235,7 +236,7 @@ static int fetch_linear(const okp__develop *dv, int64_t x0, int64_t y0, size_t w
         row.scale[1] = dv->scale[py + 1];
         row.delta_v = r->black_delta_v ? r->black_delta_v[y - r->active[1]] : 0.0f;
         float *restrict out = lin + (size_t)(y - y0) * stride;
-        okp__k_linearize(cfa + (size_t)(y - iy0) * cfa_stride, out + left, wi, &row);
+        okp__base_kernels_for(dv->img->ctx)->linearize(cfa + (size_t)(y - iy0) * cfa_stride, out + left, wi, &row);
         /* Mirror the columns past the valid area (the source always lies in the decoded span;
          * the clamp is a guard for degenerate sizes). */
         for (int64_t x = x0; x < x1; x++) {
@@ -349,6 +350,7 @@ int okp__develop_camera_rect(okp__develop *dv, uint32_t scale, uint32_t x, uint3
     float *wbd = lin + lstride * lh;
     float *bin2 = wbd + vstride * vh;                /* scale / 2 rows of rw / 2 pixels */
     float *bin4 = bin2 + (scale / 2) * half;         /* two rows of rw / 4 pixels       */
+    const okp__base_kernels *k = okp__base_kernels_for(dv->img->ctx);
 
     int rc = fetch_linear(dv, rx - (int64_t)ml, ry - (int64_t)ml, lw, lh, cfa, cfa_stride, lin, lstride, cancel, err);
     if (rc != OKP_OK) goto done;
@@ -362,7 +364,7 @@ int okp__develop_camera_rect(okp__develop *dv, uint32_t scale, uint32_t x, uint3
             goto done;
         }
         const float *mid = lin + (j + 1) * lstride + 1;
-        okp__k_pregain(mid - lstride, mid, mid + lstride, wbd + j * vstride, vw, site_colour(dv, vx, vy + (int64_t)j) == OKP__CFA_G,
+        k->pregain(mid - lstride, mid, mid + lstride, wbd + j * vstride, vw, site_colour(dv, vx, vy + (int64_t)j) == OKP__CFA_G,
                        row_colour(dv, vy + (int64_t)j), &dv->pregain);
     }
 
@@ -374,7 +376,7 @@ int okp__develop_camera_rect(okp__develop *dv, uint32_t scale, uint32_t x, uint3
                 goto done;
             }
             const float *c0 = wbd + (j + mv) * vstride + mv;
-            okp__k_mhc(c0 - 2 * vstride, c0 - vstride, c0, c0 + vstride, c0 + 2 * vstride, dst + j * dst_stride, rw,
+            k->mhc(c0 - 2 * vstride, c0 - vstride, c0, c0 + vstride, c0 + 2 * vstride, dst + j * dst_stride, rw,
                        site_colour(dv, rx, ry + (int64_t)j) == OKP__CFA_G, row_colour(dv, ry + (int64_t)j));
         }
     } else {
@@ -389,17 +391,17 @@ int okp__develop_camera_rect(okp__develop *dv, uint32_t scale, uint32_t x, uint3
             const float *rows = wbd + j * scale * vstride;
             float *out = dst + j * dst_stride;
             if (scale == 2) {
-                okp__k_bin2(rows, rows + vstride, out, w, first_is_g, colour);
+                k->bin2(rows, rows + vstride, out, w, first_is_g, colour);
                 continue;
             }
-            for (uint32_t k = 0; k < scale / 2; k++)
-                okp__k_bin2(rows + 2 * k * vstride, rows + (2 * k + 1) * vstride, bin2 + k * half, rw / 2, first_is_g, colour);
+            for (uint32_t q = 0; q < scale / 2; q++)
+                k->bin2(rows + 2 * q * vstride, rows + (2 * q + 1) * vstride, bin2 + q * half, rw / 2, first_is_g, colour);
             if (scale == 4) {
-                okp__k_box2(bin2, bin2 + half, out, w);
+                k->box2(bin2, bin2 + half, out, w);
             } else {
-                okp__k_box2(bin2, bin2 + half, bin4, rw / 4);
-                okp__k_box2(bin2 + 2 * half, bin2 + 3 * half, bin4 + quarter, rw / 4);
-                okp__k_box2(bin4, bin4 + quarter, out, w);
+                k->box2(bin2, bin2 + half, bin4, rw / 4);
+                k->box2(bin2 + 2 * half, bin2 + 3 * half, bin4 + quarter, rw / 4);
+                k->box2(bin4, bin4 + quarter, out, w);
             }
         }
     }
@@ -414,6 +416,6 @@ int okp__develop_rect(okp__develop *dv, uint32_t scale, uint32_t x, uint32_t y, 
     int rc = okp__develop_camera_rect(dv, scale, x, y, w, h, dst, dst_stride, cancel, err);
     if (rc == OKP_OK) rc = lens_slot(dv, scale, x, y, w, h, dst, dst_stride, cancel, err);
     if (rc != OKP_OK) return rc;
-    for (uint32_t j = 0; j < h; j++) okp__k_cam_to_work(dst + (size_t)j * dst_stride, w, dv->cam);
+    for (uint32_t j = 0; j < h; j++) okp__base_kernels_for(dv->img->ctx)->cam_to_work(dst + (size_t)j * dst_stride, w, dv->cam);
     return OKP_OK;
 }

@@ -20,6 +20,7 @@
 #include "base_build.h"
 
 #include "base/base.h"
+#include "base/base_simd.h"
 #include "pipeline/stages.h"
 #include "simd/okp_simd.h"
 
@@ -360,6 +361,139 @@ static void test_dispatch(void)
 }
 
 /* ---------------------------------------------------------------------------------------- */
+/* Base kernels (stages 2, 3, 4, 6): bit for bit on every architecture (fp_exact.h)          */
+/* ---------------------------------------------------------------------------------------- */
+
+#define BMAX 700 /* sites or pixels per row */
+#define BPAD 32  /* floats of margin on each side */
+
+/* A row of floats with readable margins (the stencils read up to two sites outside). */
+static float *brow(float *mem, size_t off)
+{
+    return mem + BPAD + off;
+}
+
+/* Linear CFA values that exercise the highlight rule: mostly below the knee, many between the
+ * knee and the clip level, some clipped, some above, some negative (noise below black). */
+static void fill_linear(float *v, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        const double p = rnd();
+        if (p < 0.4) v[i] = (float)(rnd() * 0.85);
+        else if (p < 0.75) v[i] = (float)(0.85 + rnd() * 0.2);
+        else if (p < 0.9) v[i] = (float)(0.9 + rnd() * 0.6);
+        else if (p < 0.95) v[i] = (float)(-0.02 * rnd());
+        else v[i] = EDGE[(size_t)(rnd() * 12) % 12]; /* zeros, denormals, 1, 0.5 */
+    }
+}
+
+static void test_base_kernels(void)
+{
+    float *mem[8], *ref = okp__aligned_alloc((3 * BMAX + 2 * BPAD) * sizeof(float));
+    for (int k = 0; k < 8; k++) mem[k] = okp__aligned_alloc((3 * BMAX + 2 * BPAD + 8) * sizeof(float));
+    uint16_t *raw = malloc((BMAX + 16) * sizeof *raw);
+    float *dh = malloc((BMAX + 16) * sizeof *dh);
+    uint16_t table[300];
+    for (int i = 0; i < 300; i++) table[i] = (uint16_t)(i * i / 6);
+    int sets = 0;
+    for (int isa = 1; isa <= 2; isa++) {
+        const okp__base_kernels *K = okp__base_kernels_isa(isa), *S = &okp__base_kernels_scalar;
+        if (!K) continue;
+        sets++;
+        int ok[6] = {1, 1, 1, 1, 1, 1};
+        static const char *const names[6] = {"linearize", "pregain", "mhc", "bin2", "box2", "cam_to_work"};
+        for (int trial = 0; trial < 400; trial++) {
+            const size_t n = trial < 70 ? (size_t)trial : 1 + (size_t)(rnd() * (BMAX - 1));
+            const size_t off = (size_t)trial % 8;
+            const int first_is_g = (trial >> 1) & 1, colour = (trial >> 2) & 1 ? OKP__CFA_B : OKP__CFA_R;
+            float *r[5];
+            for (int k = 0; k < 5; k++) {
+                r[k] = brow(mem[k], off);
+                fill_linear(r[k] - BPAD + (BPAD > 8 ? 8 : 0), n + 2 * BPAD - 16);
+            }
+
+            /* Stage 2. */
+            okp__lin_row lr;
+            memset(&lr, 0, sizeof lr);
+            lr.black[0] = 512.0f + (float)(rnd() * 10), lr.black[1] = 511.0f;
+            lr.scale[0] = 1.0f / (16383.0f - lr.black[0]), lr.scale[1] = 1.0f / 15871.5f;
+            lr.delta_v = trial % 3 ? 0.0f : (float)(rnd() * 3 - 1);
+            lr.x0 = (uint32_t)(rnd() * 1000);
+            if (trial % 11 == 0) lr.table = table, lr.table_n = 300;
+            if (trial % 13 == 0) lr.delta_h = dh;
+            for (size_t i = 0; i < n + 16; i++) {
+                raw[i] = (uint16_t)(rnd() < 0.05 ? (rnd() < 0.5 ? 0 : 65535) : rnd() * 16400);
+                dh[i] = (float)(rnd() * 4 - 2);
+            }
+            float *out = brow(mem[5], off);
+            for (size_t i = 0; i < n + 8; i++) out[i] = SENTINEL;
+            S->linearize(raw, ref, n, &lr);
+            K->linearize(raw, out, n, &lr);
+            ok[0] &= same_floats("linearize", ref, out, n, 0) && bits(out[n]) == bits(SENTINEL);
+
+            /* Stage 3: multipliers of a daylight shot, the Sony clip level for green. */
+            okp__pregain pg;
+            pg.wb[0] = 2.1f, pg.wb[1] = 1.0f, pg.wb[2] = 1.55f;
+            pg.clip[0] = 1.0f, pg.clip[1] = 15360.0f / 16383.0f, pg.clip[2] = 0.97f;
+            pg.white_out = 0.0f;
+            for (int c = 0; c < 3; c++) {
+                pg.knee[c] = OKP__HL_KNEE * pg.clip[c];
+                pg.knee_inv[c] = 1.0f / (pg.clip[c] - pg.knee[c]);
+                if (pg.clip[c] * pg.wb[c] > pg.white_out) pg.white_out = pg.clip[c] * pg.wb[c];
+            }
+            for (size_t i = 0; i < n + 8; i++) out[i] = SENTINEL;
+            S->pregain(r[1], r[2], r[3], ref, n, first_is_g, colour, &pg);
+            K->pregain(r[1], r[2], r[3], out, n, first_is_g, colour, &pg);
+            ok[1] &= same_floats("pregain", ref, out, n, 0) && bits(out[n]) == bits(SENTINEL);
+
+            /* Stage 4, scale 1. */
+            for (size_t i = 0; i < 3 * n + 8; i++) out[i] = SENTINEL;
+            S->mhc(r[0], r[1], r[2], r[3], r[4], ref, n, first_is_g, colour);
+            K->mhc(r[0], r[1], r[2], r[3], r[4], out, n, first_is_g, colour);
+            ok[2] &= same_floats("mhc", ref, out, 3 * n, 0) && bits(out[3 * n]) == bits(SENTINEL);
+
+            /* Stage 4, scale 2: n quads from rows of 2 n sites. */
+            const size_t q = n / 2;
+            for (size_t i = 0; i < 3 * q + 8; i++) out[i] = SENTINEL;
+            S->bin2(r[1], r[2], ref, q, first_is_g, colour);
+            K->bin2(r[1], r[2], out, q, first_is_g, colour);
+            ok[3] &= same_floats("bin2", ref, out, 3 * q, 0) && bits(out[3 * q]) == bits(SENTINEL);
+
+            /* Stage 4, scales 4 and 8: n / 6 pixels from rows of n / 3 pixels. */
+            const size_t h = n / 6;
+            for (size_t i = 0; i < 3 * h + 8; i++) out[i] = SENTINEL;
+            S->box2(r[1], r[2], ref, h);
+            K->box2(r[1], r[2], out, h);
+            ok[4] &= same_floats("box2", ref, out, 3 * h, 0) && bits(out[3 * h]) == bits(SENTINEL);
+
+            /* Stage 6, in place. Rows sum to 1 as in the profiles. */
+            float m[3][2];
+            for (int i = 0; i < 3; i++) m[i][0] = (float)(rnd() * 2 - 0.5), m[i][1] = (float)(rnd() * 2 - 0.5);
+            const size_t px = n / 3;
+            float *in = brow(mem[6], off);
+            fill3(in, in + BMAX, in + 2 * BMAX, px, -0.2f, 2.5f, 1);
+            for (size_t i = 0; i < px; i++) {
+                ref[3 * i] = in[i], ref[3 * i + 1] = in[BMAX + i], ref[3 * i + 2] = in[2 * BMAX + i];
+                out[3 * i] = in[i], out[3 * i + 1] = in[BMAX + i], out[3 * i + 2] = in[2 * BMAX + i];
+            }
+            out[3 * px] = SENTINEL;
+            S->cam_to_work(ref, px, (const float(*)[2])m);
+            K->cam_to_work(out, px, (const float(*)[2])m);
+            ok[5] &= same_floats("cam_to_work", ref, out, 3 * px, 0) && bits(out[3 * px]) == bits(SENTINEL);
+        }
+        for (int k = 0; k < 6; k++) {
+            if (!ok[k]) fprintf(stderr, "  %s: %s differs from the scalar reference\n", okp__simd_isa_name((okp__isa)isa), names[k]);
+            CHECK(ok[k]);
+        }
+    }
+    if (!sets) printf("     no SIMD set on this machine: nothing to compare\n");
+    for (int k = 0; k < 8; k++) okp__aligned_free(mem[k]);
+    okp__aligned_free(ref);
+    free(raw);
+    free(dh);
+}
+
+/* ---------------------------------------------------------------------------------------- */
 /* The whole pipeline                                                                        */
 /* ---------------------------------------------------------------------------------------- */
 
@@ -528,13 +662,55 @@ static void test_pipeline_raw(void)
     free(cfa);
 }
 
+/* The base of a synthetic RAW file is the same bits with the SIMD and the scalar kernels, at
+ * every scale (preview scales whole, scale 1 through tiles). */
+static void test_base_same_bits(void)
+{
+    const uint32_t W = 1203, H = 803; /* odd sizes: rows end inside a vector */
+    bb_opts o = BB_DEFAULTS;
+    o.has_active = 1;
+    o.active[0] = 3, o.active[1] = 5, o.active[2] = H - 2, o.active[3] = W - 4; /* odd origin: other phase */
+    uint16_t *cfa = malloc(sizeof *cfa * W * H);
+    for (uint32_t y = 0; y < H; y++)
+        for (uint32_t x = 0; x < W; x++) {
+            double v = 512 + (16383 - 512) * (0.1 + 1.2 * x / W) * (0.7 + 0.3 * rnd());
+            cfa[(size_t)y * W + x] = (uint16_t)(v > 16383 ? 16383 : v);
+        }
+    size_t len = 0;
+    uint8_t *file = bb_dng(cfa, W, H, &o, &len);
+    pair p[4];
+    for (int k = 0; k < 4; k++) {
+        CHECK(pair_open(&p[k], file, len, 1 << k));
+        okp_base *a = p[k].base[0], *b = p[k].base[1];
+        if (!a || !b) continue;
+        const size_t row = (size_t)a->width * 3;
+        float *x = malloc(row * sizeof(float)), *y = malloc(row * sizeof(float));
+        int same = 1;
+        okp_err err;
+        for (uint32_t j = 0; j < a->height && same; j++) {
+            CHECK_EQ_INT(okp__base_read_rect(a, 0, j, a->width, 1, x, row, 1, NULL, &err), OKP_OK);
+            CHECK_EQ_INT(okp__base_read_rect(b, 0, j, b->width, 1, y, row, 1, NULL, &err), OKP_OK);
+            same = memcmp(x, y, row * sizeof(float)) == 0;
+        }
+        if (!same) fprintf(stderr, "  scale %d: the SIMD base differs from the scalar one\n", 1 << k);
+        CHECK(same);
+        free(x);
+        free(y);
+        pair_close(&p[k]);
+    }
+    free(file);
+    free(cfa);
+}
+
 int main(void)
 {
     printf("     instruction set in use: %s\n", okp__simd_isa_name(okp__simd_isa()));
     RUN(test_dispatch);
     RUN(test_planar_kernels);
     RUN(test_encoders);
+    RUN(test_base_kernels);
     RUN(test_pipeline_chart);
     RUN(test_pipeline_raw);
+    RUN(test_base_same_bits);
     return okp_test_finish();
 }
