@@ -472,6 +472,8 @@ func TestRouting(t *testing.T) {
 		{"DELETE", "/api/status", 405, "method_not_allowed"},
 		{"PUT", "/api/assets/marks", 405, "method_not_allowed"},
 		{"POST", "/api/assets/7", 405, "method_not_allowed"},
+		{"GET", "/api/assets/keywords", 405, "method_not_allowed"},
+		{"GET", "/api/assets/marks", 405, "method_not_allowed"},
 		{"PATCH", "/api/storage/roots", 405, "method_not_allowed"},
 	} {
 		res, body := do(t, s, c.method, c.path, hdr)
@@ -506,13 +508,21 @@ func TestRouterPrecedence(t *testing.T) {
 	if r, _, known := rt.find("POST", "/api/assets/42"); r != nil || !known {
 		t.Errorf("POST on a GET path: route=%v known=%v", r, known)
 	}
+	// A literal endpoint of another method wins over a {name} pattern of this one (405).
+	rt.add("POST", "/api/assets/keywords", "C2", mk("keywords"))
+	if r, _, known := rt.find("GET", "/api/assets/keywords"); r != nil || !known {
+		t.Errorf("GET on a POST-only literal path: route=%v known=%v", r, known)
+	}
+	if r, _, _ := rt.find("POST", "/api/assets/keywords"); r == nil || r.pattern != "/api/assets/keywords" {
+		t.Errorf("POST /api/assets/keywords: route=%v", r)
+	}
 	if r, _, known := rt.find("GET", "/api/other"); r != nil || known {
 		t.Errorf("unknown path: route=%v known=%v", r, known)
 	}
 	rt.add("GET", "/api/assets/facets", "C2", mk("replaced"))
 	r, params, _ := rt.find("HEAD", "/api/assets/facets")
 	r.handle(nil, nil, params)
-	if hit != "replaced:" || len(rt.routes) != 3 {
+	if hit != "replaced:" || len(rt.routes) != 4 {
 		t.Errorf("re-registration: hit=%s routes=%d", hit, len(rt.routes))
 	}
 }

@@ -68,25 +68,35 @@ func (r *route) match(parts []string) (Params, bool) {
 // find returns the route for a method and path. When the path exists under another method only,
 // pathKnown is true and the caller answers 405. Literal segments win over {name} segments, so
 // "/api/assets/facets" is never taken for "/api/assets/{id}". HEAD uses the GET route.
+//
+// The literal rule holds across methods too: a path that names a literal endpoint of another
+// method is that endpoint, so "GET /api/assets/keywords" is 405 (the endpoint is POST only)
+// rather than "GET /api/assets/{id}" with id "keywords".
 func (rt *router) find(method, path string) (found *route, params Params, pathKnown bool) {
 	if method == http.MethodHead {
 		method = http.MethodGet
 	}
 	parts := strings.Split(path, "/")
-	bestLiterals := -1
+	bestLiterals, bestAny := -1, -1
 	for _, r := range rt.routes {
 		p, ok := r.match(parts)
 		if !ok {
 			continue
 		}
 		pathKnown = true
+		literals := len(r.parts) - len(p)
+		if literals > bestAny {
+			bestAny = literals
+		}
 		if r.method != method {
 			continue
 		}
-		literals := len(r.parts) - len(p)
 		if literals > bestLiterals {
 			found, params, bestLiterals = r, p, literals
 		}
+	}
+	if found != nil && bestLiterals < bestAny {
+		return nil, nil, true
 	}
 	return found, params, pathKnown
 }

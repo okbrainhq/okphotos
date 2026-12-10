@@ -33,6 +33,10 @@ API version: **1** (`"api": 1` in `GET /api/status`).
 - Paths: `/` and `/static/*` serve the embedded UI; `/api/*` is JSON (plus two binary responses);
   `/img/*` serves JPEG renditions. Anything else is `404 not_found`.
 - `HEAD` is accepted wherever `GET` is and returns the same headers with no body.
+- A path that names a literal endpoint belongs to that endpoint under every method: a wrong
+  method is `405 method_not_allowed`, never another endpoint whose pattern has a `{name}`
+  segment there. `GET /api/assets/keywords` is `405` (the endpoint is `POST`), not
+  `GET /api/assets/{id}` with the id `keywords`.
 
 ### 1.2 Guards
 
@@ -187,6 +191,11 @@ After that:
 }
 ```
 
+`assets` counts the assets that are not in the trash and `trashed` those that are. `picked` counts
+the assets not in the trash whose **actual** tier is `picked` (stored on the picked root), not the
+pick flag: a photo picked but not yet promoted is not counted, and `assets - picked - inbox.count`
+is roughly what the working root holds. `inbox` counts the assets not yet stored on a root
+(actual tier `inbox`, trashed ones included) and their bytes.
 `pending_ops` counts operations in the current plan plus non-terminal rows in `ops`.
 Root `state` values are defined in 8.1.
 
@@ -360,7 +369,15 @@ unpicked" is `rating=ge:1&flag=none`; "waiting for promotion" is `tier=working&f
 `fields`); parameters in the order of tables 3.2 then 3.3; each list parameter once, as a comma
 list, enum values in table order, strings in byte order, ids ascending; defaults omitted
 (`recursive=0`, `stacks=collapse`, `trashed=0`, `sort=captured_at:asc`, empty `q`); `sort` always
-with its direction; values percent-encoded as `application/x-www-form-urlencoded`. Two queries
+with its direction; values encoded as `application/x-www-form-urlencoded` (space as `+`, every
+byte other than `A-Z a-z 0-9 - _ . ~` percent-encoded) **except `:` and `,`, which are written
+literally**: `rating=ge:3&flag=pick,none&camera=LEICA+Q2`. Requests may use either form, since
+`%3A` and `%2C` decode to the same characters: `rating=ge%3A3` and `rating=ge:3` are the same
+filter. A comma inside a `camera` or `lens` value is the escape `\,` (encoded `%5C,`). Ranges
+are written `MIN..MAX`, `MIN..` or `..MAX` with trailing fraction zeros dropped, and as the bare
+number `N` when both ends are equal (`iso=800..800` → `iso=800`, `focal=24.40..` →
+`focal=24.4..`). `recursive` appears only as `recursive=1` together with `folder`; without
+`folder` it is still validated (`1` or `0`) and then ignored. Two queries
 select the same assets in the same order exactly when their canonical forms are equal.
 
 ### 3.5 Where a filter is accepted
@@ -426,6 +443,12 @@ Detail-only fields:
   "stack_members": [4211, 4212]
 }
 ```
+
+In the detail form `captured_offset`, `stored_path` and `stored_verified_at` are `null` while
+unknown or not stored (an asset in the inbox), `import_id` is `null` for an asset that was not
+imported (added in place or rebuilt), `sidecar_rev_stored` is always an integer (`0` before any
+sidecar), and `stack_members` lists the stack's ids top first, or only the asset's own id when it
+is not stacked. `keywords` and `collections` are `[]` when empty.
 
 | Field | Values and meaning |
 |---|---|
@@ -500,7 +523,7 @@ when a folder is moved into itself or a descendant.
   "next": "eyJrIjoi…",
   "matched": 812,
   "total": 5000,
-  "query": "folder=17&recursive=1&rating=ge:3&sort=captured_at:asc"
+  "query": "folder=17&recursive=1&rating=ge:3"
 }
 ```
 
@@ -650,7 +673,15 @@ Response `200`:
 
 `assets` has one entry per affected asset, stack members added by `with_stack` included, in
 request order (added members directly after the asset that brought them in). `changed` counts
-entries whose marks differ from `prev`. An `assets` event with `reason: "marks"` and a `plan`
+entries whose marks differ from `prev`.
+
+The *Next plan* column of the table above names the **tier** operation. Every write that changes a
+mark also bumps `meta_rev`, so the sidecar on the root is out of date: where the column says
+"nothing", the response reports `"pending": {"kind": "sidecar_put", "state": "planned", "op_id":
+null}` for a stored asset, and the `plan` event counts it under `sidecar_put` (STORAGE.md 7.3
+row 6). "Nothing new" (press `0` before the promotion was applied) leaves the `promote` in place.
+An asset whose values end up unchanged keeps its `pending` as it was. An `assets` event with
+`reason: "marks"` (listing the assets that changed) and a `plan`
 event follow on SSE.
 
 ### 4.6 Trash and moving assets
@@ -674,7 +705,7 @@ with `ids` listing the colliding assets; nothing is applied. `404 folder_not_fou
 
 ### 4.7 Saved filters
 
-**GET /api/filters** → `{"filters": [{"id": 4, "name": "Keepers", "query": "rating=ge:3&sort=captured_at:asc", "created_at": TS, "updated_at": TS}]}`,
+**GET /api/filters** → `{"filters": [{"id": 4, "name": "Keepers", "query": "rating=ge:3&sort=name:asc", "created_at": TS, "updated_at": TS}]}`,
 ordered by name.
 
 **POST /api/filters** `{"name": TEXT, "query": TEXT}` creates; with `"id": N` it replaces name and
@@ -728,15 +759,21 @@ Behaviour of `thumb` and `preview`:
   `Cache-Control: no-store` and `X-OKPhotos-Rev: <current edit_rev>`.
 - The current rendition cannot be produced now (original not on the SSD and its root offline, or a
   render failed) but an older one exists: `200` with the older one, `Cache-Control: no-store`,
-  `X-OKPhotos-Stale: 1`.
+  `X-OKPhotos-Stale: 1` (and `X-OKPhotos-Rev: <current edit_rev>`).
+- Every rendition carries a strong `ETag` naming its content (kind, `sha`, and `rev` for `thumb`
+  and `preview`); a request whose `If-None-Match` lists it gets `304` with the same
+  `Cache-Control` and `ETag` and no body. Range requests are not supported (`Accept-Ranges` is not
+  sent; a `Range` header is ignored).
 - Nothing can be served: `404 no_preview` (the asset kind has no preview: video, HEIC, …) or
-  `503 unavailable` (it would exist if the root were online; extra `root`).
+  `503 unavailable` (it would exist if the root were online; extra `root`: the role holding the
+  original, `working` or `picked`, or `null` for an asset in the inbox).
 
 Until rendered previews exist (WP-A4), thumbnails and previews of unedited RAW files come from the
 embedded JPEG; this is invisible to the client.
 
 `embedded`: `200` with `Cache-Control: private, max-age=31536000, immutable` (the bytes are a
-function of `sha`). `404 no_preview` when the file has none (4.1 `embedded: null`);
+function of `sha`), and the same `ETag` and `If-None-Match` rule. `404 no_preview` when the file
+has none (4.1 `embedded: null`);
 `503 unavailable` when the cached copy was evicted and the root is offline.
 
 ---
@@ -1881,3 +1918,10 @@ Shapes the plan left open and what was chosen. Each can be revisited in a `contr
     filter alike, so a stored `{"v": 1}` is edited.
 28. **Settings and root paths are copied into the catalog** so that restore brings them back
     from a snapshot (PLAN 6.2 keeps them in `config.json`, which stays authoritative).
+29. **Clarifications made by WP-C2** (questions raised by WP-D1): the canonical query keeps `:` and
+    `,` literal and requests may use either encoding (3.4); `library.picked` in status is the
+    actual picked tier, not the pick flag (2); a literal path segment belongs to its endpoint under
+    every method, so a wrong method is `405`, not another endpoint (1.1); a marks write that
+    changes a value reports `sidecar_put` where the marks table says "nothing" (4.5); renditions
+    carry strong `ETag`s and answer `If-None-Match` with `304` (5); the nullable members of the
+    asset detail (4.1).
