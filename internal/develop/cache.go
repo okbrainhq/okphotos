@@ -27,8 +27,8 @@ type sourceEntry struct {
 	orig     Original
 	img      *imaging.Image
 	info     imaging.ImageInfo
-	defaults []byte  // full JSON image defaults (okp_params_default)
-	wbAsShot *wbPair // nil when the file has none (meta wb_as_shot)
+	defaults []byte            // full JSON image defaults (okp_params_default)
+	wbAsShot *wbPair           // nil when the file has none (meta wb_as_shot)
 	proxy    *imaging.ProxyKey // set when img was opened from a proxy (WP-E3)
 }
 

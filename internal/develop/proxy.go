@@ -58,6 +58,17 @@ func (m *Module) firstPreviewScale(src *sourceEntry) int {
 	return first
 }
 
+// ensureProxy writes the proxy of the preview base e when the asset has none (a proxy that
+// was evicted or found damaged while its base stayed cached).
+func (m *Module) ensureProxy(e *baseEntry) {
+	sha := m.proxySHA(e.src)
+	if sha == "" || !m.wantsProxy(e.src, e.key.scale) || m.opts.Proxies.Contains(cache.Proxies, cache.Key{SHA: sha}) {
+		return
+	}
+	m.bases.retain(e)
+	m.writeProxyLater(e)
+}
+
 // writeProxyLater writes the proxy of the base e (referenced for the writer) in the
 // background. Called by the base cache under the module's wait group.
 func (m *Module) writeProxyLater(e *baseEntry) {

@@ -173,6 +173,8 @@ func (s *session) warm(params []byte) {
 	s.mu.Unlock()
 	s.markReady()
 	m.pub.Publish(events.Develop(s.id, stateReady, nil, true))
+	// A base that was still cached was not built now: write its proxy if there is none.
+	m.ensureProxy(be)
 }
 
 // warmFromProxy makes the session ready from the proxy src (referenced by the caller). It
