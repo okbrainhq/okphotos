@@ -128,7 +128,9 @@ void okp__oklab_to_work(const double lab[3], double rgb[3]);
 void okp__wb_as_shot(const okp_image *img, double *temp, double *tint);
 /* CIE 1931 xy chromaticity of the light described by (temp, tint): the Planckian locus at `temp`
  * moved by tint / 3000 in CIE 1960 uv, at a right angle to the locus, towards green for a
- * positive tint (so a positive tint renders the picture more magenta). */
+ * positive tint (so a positive tint renders the picture more magenta). Towards green the offset
+ * is rolled off so the light keeps z = 1 - x - y above 0.02; this only bites below about 4000 K,
+ * where the locus is close to the edge of the diagram. */
 void okp__wb_illuminant_xy(double temp, double tint, double xy[2]);
 /* The stage 7 matrix in the working space for these params: maps the base (balanced for the
  * as-shot light) to the picture balanced for the light the params name. Returns 1 when it is

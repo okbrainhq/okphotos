@@ -205,6 +205,29 @@ static void test_white_balance(void)
     CHECK_EQ_INT(okp__wb_matrix(&base, &p, m), 1); /* as shot */
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) CHECK(m[i][j] == (i == j ? 1.0 : 0.0));
+    /* Every temp/tint pair the params allow is a light with some blue in it, and gives positive,
+     * bounded gains on a neutral that grow more magenta as the tint rises. Below 4000 K the
+     * locus is near the edge of the diagram: a plain +150 offset would leave it. */
+    p.wb_mode = OKP_WB_CUSTOM;
+    for (double temp = 2000; temp <= 50000; temp *= 1.07) {
+        double prev = 0.0;
+        for (double tint = -150; tint <= 150; tint += 2.5) {
+            double xy[2];
+            okp__wb_illuminant_xy(temp, tint, xy);
+            CHECK(xy[0] > 0.0 && xy[1] > 0.0 && 1.0 - xy[0] - xy[1] > 0.019);
+            p.wb_temp = (float)temp;
+            p.wb_tint = (float)tint;
+            okp__wb_matrix(&base, &p, m);
+            double n[3];
+            for (int i = 0; i < 3; i++) n[i] = m[i][0] + m[i][1] + m[i][2];
+            CHECK(n[0] > 0.05 && n[1] > 0.05 && n[2] > 0.05);
+            CHECK(n[0] < 64.0 && n[1] < 64.0 && n[2] < 64.0);
+            double mag = (n[0] + n[2]) / (2.0 * n[1]);
+            CHECK(mag > prev);
+            prev = mag;
+        }
+    }
+    okp_params_init(&p);
     /* Custom at the as-shot values is the identity too. */
     double t0, tint0;
     okp__wb_as_shot(&img, &t0, &tint0);

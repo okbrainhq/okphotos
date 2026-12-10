@@ -21,6 +21,9 @@
 
 #include <math.h>
 
+/* The least z = 1 - x - y a light on the temp/tint scales may have: see okp__wb_illuminant_xy. */
+#define OKP__WB_MIN_Z 0.02
+
 /* Asymmetric Gaussian lobe of the Wyman-Sloan-Shirley fit. */
 static double lobe(double lambda, double mu, double s1, double s2)
 {
@@ -61,8 +64,29 @@ void okp__wb_illuminant_xy(double temp, double tint, double xy[2])
         double du = u2 - u, dv = v2 - v;
         double len = sqrt(du * du + dv * dv);
         if (len > 0.0) {
-            u += tint / 3000.0 * (dv / len);
-            v += tint / 3000.0 * (-du / len);
+            double nu = dv / len, nv = -du / len;
+            double s = tint / 3000.0;
+            /*
+             * Below about 4000 K the locus runs close to the edge of the chromaticity diagram
+             * (z = 1 - x - y is 0.06 at 2000 K), and a large tint towards green would step over
+             * it: a light with no blue at all, or a negative amount, whose adaptation is a
+             * blue gain without bound and then a sign change. z is a ratio of two functions
+             * linear in the offset, so the offset at which it reaches OKP__WB_MIN_Z has a
+             * closed form; the tint is the plain offset up to half of that and approaches it
+             * exponentially beyond (C1, strictly increasing, so the slider stays monotone).
+             */
+            double den = (nu + 10.0 * nv) + OKP__WB_MIN_Z * (2.0 * nu - 8.0 * nv);
+            if (s > 0.0 && den > 0.0) {
+                double lim = ((4.0 - u - 10.0 * v) - OKP__WB_MIN_Z * (2.0 * u - 8.0 * v + 4.0)) / den;
+                if (lim <= 0.0) {
+                    s = 0.0;
+                } else if (s > 0.5 * lim) {
+                    double knee = 0.5 * lim;
+                    s = knee + (lim - knee) * -expm1(-(s - knee) / (lim - knee));
+                }
+            }
+            u += s * nu;
+            v += s * nv;
         }
     }
     double d = 2.0 * u - 8.0 * v + 4.0;
