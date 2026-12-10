@@ -1,45 +1,127 @@
 /*
- * open.c - opening real files: TIFF/EXIF/DNG/ARW container parsing.
- * WP-00 stub; WP-A1 replaces this file (and adds its parser files beside it).
+ * open.c - opening real files (WP-A1): mmap or caller memory, container parse, close, and the
+ * zero-copy embedded preview. The parser lives in tiff.c and parse.c; the JSON in meta.c.
  */
-#include "okp_internal.h"
+#include "container/container.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 int okp__cap_container(void)
 {
-    return 0; /* WP-A1 returns 1 */
+    return 1;
+}
+
+/* A file-backed image: the public struct first, so an okp_image * converts to this type. */
+typedef struct okp__file_image {
+    okp_image      img;
+    okp__container ct;
+} okp__file_image;
+
+const okp__container *okp__image_container(const okp_image *img)
+{
+    if (!img || img->kind != OKP__IMAGE_FILE) return NULL;
+    return &((const okp__file_image *)img)->ct;
+}
+
+static int open_bytes(okp_ctx *ctx, const uint8_t *p, size_t n, int owns_map, okp_image **out, okp_err *err)
+{
+    if ((uint64_t)n > ctx->opts.max_file_bytes)
+        return okp__fail(err, OKP_E_LIMIT, "file of %zu bytes exceeds the limit of %llu", n,
+                         (unsigned long long)ctx->opts.max_file_bytes);
+    okp__file_image *fi = calloc(1, sizeof *fi);
+    if (!fi) return okp__fail(err, OKP_E_NOMEM, "out of memory");
+    int rc = okp__container_parse(&fi->ct, p, n, &ctx->opts, err);
+    if (rc != OKP_OK) {
+        free(fi);
+        return rc;
+    }
+    okp_image *img = &fi->img;
+    img->ctx = ctx;
+    img->kind = OKP__IMAGE_FILE;
+    img->width = fi->ct.img_rect[2];
+    img->height = fi->ct.img_rect[3];
+    img->orientation = fi->ct.exif.orientation ? fi->ct.exif.orientation : 1;
+    img->flags = fi->ct.flags;
+    img->map = p;
+    img->map_len = n;
+    img->owns_map = owns_map;
+    *out = img;
+    return OKP_OK;
 }
 
 int okp_open_path(okp_ctx *ctx, const char *path, okp_image **out, okp_err *err)
 {
     okp__err_clear(err);
     if (!ctx || !path || !out) return okp__fail(err, OKP_E_INVALID, "okp_open_path: NULL argument");
-    return okp__fail(err, OKP_E_NOT_IMPLEMENTED, "opening files is not implemented yet (WP-A1)");
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return okp__fail(err, OKP_E_IO, "cannot open the file: %s", strerror(errno));
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        return okp__fail(err, OKP_E_IO, "cannot stat the file: %s", strerror(e));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return okp__fail(err, OKP_E_IO, "not a regular file");
+    }
+    if (st.st_size == 0) {
+        close(fd);
+        return okp__fail(err, OKP_E_FORMAT, "empty file (0 bytes)");
+    }
+    if ((uint64_t)st.st_size > ctx->opts.max_file_bytes || (uint64_t)st.st_size > SIZE_MAX) {
+        close(fd);
+        return okp__fail(err, OKP_E_LIMIT, "file of %llu bytes exceeds the limit of %llu",
+                         (unsigned long long)st.st_size, (unsigned long long)ctx->opts.max_file_bytes);
+    }
+    size_t n = (size_t)st.st_size;
+    void *map = mmap(NULL, n, PROT_READ, MAP_PRIVATE, fd, 0);
+    int e = errno;
+    close(fd); /* the mapping keeps the file referenced */
+    if (map == MAP_FAILED) return okp__fail(err, OKP_E_IO, "cannot map the file: %s", strerror(e));
+    int rc = open_bytes(ctx, map, n, 1, out, err);
+    if (rc != OKP_OK) munmap(map, n);
+    return rc;
 }
 
 int okp_open_mem(okp_ctx *ctx, const uint8_t *p, size_t n, okp_image **out, okp_err *err)
 {
-    (void)n;
     okp__err_clear(err);
     if (!ctx || !p || !out) return okp__fail(err, OKP_E_INVALID, "okp_open_mem: NULL argument");
-    return okp__fail(err, OKP_E_NOT_IMPLEMENTED, "opening files is not implemented yet (WP-A1)");
+    return open_bytes(ctx, p, n, 0, out, err);
 }
 
 void okp__file_close(okp_image *img)
 {
-    (void)img; /* WP-A1: munmap when img->owns_map */
+    okp__file_image *fi = (okp__file_image *)img;
+    okp__container_free(&fi->ct);
+    if (img->owns_map && img->map) munmap((void *)img->map, img->map_len);
+    img->map = NULL;
 }
 
 int okp__file_meta_json(okp_image *img, okp_buf *out, okp_err *err)
 {
-    (void)img;
-    (void)out;
-    return okp__fail(err, OKP_E_NOT_IMPLEMENTED, "metadata is not implemented yet (WP-A1)");
+    if (okp__container_meta_json(okp__image_container(img), out) != OKP_OK)
+        return okp__fail(err, OKP_E_NOMEM, "out of memory");
+    return OKP_OK;
 }
 
 int okp__file_embedded_preview(okp_image *img, const uint8_t **jpeg, size_t *len, okp_err *err)
 {
-    (void)img;
-    (void)jpeg;
-    (void)len;
-    return okp__fail(err, OKP_E_NOT_IMPLEMENTED, "embedded previews are not implemented yet (WP-A1)");
+    const okp__container *ct = okp__image_container(img);
+    if (ct->best_preview < 0) {
+        if (ct->preview_cut)
+            return okp__fail(err, OKP_E_TRUNCATED, "the embedded preview is cut off by the end of the file");
+        return okp__fail(err, OKP_E_NOT_FOUND, "the image has no embedded preview");
+    }
+    const okp__preview *pv = &ct->preview[ct->best_preview];
+    *jpeg = ct->p + pv->off;
+    *len = (size_t)pv->len;
+    return OKP_OK;
 }

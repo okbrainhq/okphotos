@@ -34,7 +34,7 @@ int okp_embedded_preview(okp_image *img, const uint8_t **jpeg, size_t *len, okp_
 {
     okp__err_clear(err);
     if (!img || !jpeg || !len) return okp__fail(err, OKP_E_INVALID, "okp_embedded_preview: NULL argument");
-    if (!(img->flags & OKP_IMG_HAS_PREVIEW))
-        return okp__fail(err, OKP_E_NOT_FOUND, "the image has no embedded preview");
-    return okp__file_embedded_preview(img, jpeg, len, err);
+    /* A file decides itself: OKP_E_TRUNCATED when its only previews are cut off. */
+    if (img->kind == OKP__IMAGE_FILE) return okp__file_embedded_preview(img, jpeg, len, err);
+    return okp__fail(err, OKP_E_NOT_FOUND, "the image has no embedded preview");
 }
