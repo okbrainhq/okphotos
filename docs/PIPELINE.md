@@ -829,6 +829,17 @@ reads the base before stage 7 and is not affected.
 | base scales 2, 4, 8 against scale 1 (chart, 512 px frame) | mean difference no larger than with the sliders off |
 | tiles with the overview's grid against the whole scale-1 base (`test_base.c`) | 118 of 65535 at worst |
 
+On the sample set (38 RAW files of the four bodies, 1024 px renders from the preview base,
+against the global curve of the build before wave 5; nothing of it is in the repository): with
+both sliders at 0 all 38 renders are byte-identical; `highlights −100` keeps 1.09 × the fine
+detail (RMS of luma against its 9 × 9 mean) in the bright areas of the 14 files that have
+some (1.03–1.21) at the same mean brightness (210 against 208 of 255); `shadows +100` keeps
+1.08 × in the dark areas of 27 files (1.00–1.32; mean 35.0 against 35.2). Preview against
+export at the same size with both sliders at their ends differs by 2.8 codes of 255 on average
+(old curve: 2.7; sliders off: 1.5), preview base against the scale-1 base by 1.5 (old: 1.5):
+what remains is the old order-of-stages difference on noisy dark frames (tone after
+resampling), which the grid neither causes nor removes.
+
 Cost: section 13. The scalar kernel is the definition (`okp__tone_local_gain` in `stages.h`);
 the AVX2 and NEON kernels perform the same operations and are compared bit for bit
 (`test_tone_local.c`, `test_simd.c`).
