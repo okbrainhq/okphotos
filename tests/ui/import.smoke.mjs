@@ -505,11 +505,18 @@ try {
       const status = await fetch(`${base}/api/fs/list`).then((r) => r.status);
       if (status === 501) {
         await dpage.waitFor("/not implemented|Not implemented/i.test(document.querySelector('.imp-browse-error').textContent + document.querySelector('.imp-shortcuts').textContent)", {what: "the 501 explanation"});
+      } else {
+        // The real file browser and shortcuts (WP-C4): the home shortcut, and a listing.
+        assert(status === 200, `GET /api/fs/list: ${status}`);
+        await dpage.waitFor("!!document.querySelector('.imp-shortcut[data-kind=home]')", {what: "the home shortcut"});
       }
       await dpage.press("s");
       await dpage.type("/tmp");
       await dpage.press("Enter");
       await sleep(300);
+      if (status === 200) {
+        await dpage.waitFor("document.querySelector('.imp-browse-error').hidden && !!document.querySelector('.imp-dir, .imp-dir-empty')", {what: "the listing of /tmp"});
+      }
       await dpage.press("Enter", {mods: [MOD]});
       await sleep(300);
       const p = await problemsOf(dpage);

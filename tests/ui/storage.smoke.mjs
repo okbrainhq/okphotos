@@ -328,6 +328,14 @@ try {
     h.note(`daemon: ${reason}`);
   });
   await h.noProblems(dpage, "daemon pass");
+  await h.check("on the daemon with scratch roots Storage shows the roots online and the plan", async () => {
+    await h.setupLibrary();
+    const lpage = await h.open("?mock=0#storage");
+    await lpage.waitFor("document.querySelector('.st-page').dataset.library === '1' && document.querySelectorAll('.st-root[data-state=online]').length === 3", {what: "library and roots"});
+    await lpage.waitFor("document.querySelectorAll('.st-group').length === 4", {what: "the plan's groups"});
+    const p = await lpage.problemList();
+    assert(!p.length, p.join("\n"));
+  });
 } catch (err) {
   h.fail(err);
 }

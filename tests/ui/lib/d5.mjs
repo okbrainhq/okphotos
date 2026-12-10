@@ -100,6 +100,35 @@ export async function harness(name) {
       return p;
     },
     async shot(page, file) { if (shots) await page.screenshot(join(shots, file)); },
+    // The daemon's API from Node (the daemon pass sets up data with it).
+    async daemonApi(method, path, body) {
+      const r = await fetch(`${base}${path}`, {method, headers: {"X-OKPhotos": "1", "Content-Type": "application/json"},
+        body: body === undefined ? undefined : JSON.stringify(body)});
+      return {status: r.status, data: await r.json()};
+    },
+    async daemonJob(id, timeout = 30000) {
+      const end = Date.now() + timeout;
+      for (;;) {
+        const {data} = await h.daemonApi("GET", `/api/jobs/${id}`);
+        if (["done", "failed", "cancelled"].includes(data.job.state)) return data.job;
+        if (Date.now() > end) throw new Error(`job ${id} did not end`);
+        await sleep(100);
+      }
+    },
+    // Creates a library on three scratch roots of the daemon (PUT /api/storage/roots with
+    // create_markers) and waits for their probes; returns the roots body.
+    async setupLibrary() {
+      assert(scratch, "setupLibrary needs the harness's own daemon");
+      const roots = {};
+      for (const role of ["working", "picked", "backup"]) {
+        roots[role] = join(scratch, "roots", role);
+        mkdirSync(roots[role], {recursive: true});
+      }
+      const r = await h.daemonApi("PUT", "/api/storage/roots", {...roots, create_markers: true});
+      assert(r.status === 200, `PUT /api/storage/roots: ${r.status} ${JSON.stringify(r.data)}`);
+      for (const pj of r.data.probe_jobs) await h.daemonJob(pj.job_id);
+      return r.data;
+    },
     async noProblems(page, label) {
       await h.check(`${label}: no exceptions, console errors or CSP violations`, async () => {
         const p = await page.problemList();

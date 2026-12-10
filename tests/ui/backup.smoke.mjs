@@ -199,6 +199,19 @@ try {
     h.note(`daemon: ${reason}`);
   });
   await h.noProblems(dpage, "daemon pass");
+  await h.check("on the daemon with scratch roots Backup lists a real snapshot", async () => {
+    await h.setupLibrary();
+    const run = await h.daemonApi("POST", "/api/backup/run", {});
+    assert(run.status === 202, `backup run: ${run.status}`);
+    const job = await h.daemonJob(run.data.job_id);
+    assert(job.state === "done", `backup job: ${JSON.stringify(job)}`);
+    const lpage = await h.open("?mock=0#backup");
+    await lpage.waitFor(`(document.querySelector('.st-snapshots')?.textContent || '').includes(${JSON.stringify(job.result.snapshot.name)})`, {what: "the snapshot in the list"});
+    assert(!(await lpage.q("document.querySelector('.st-unavailable')")), "shown as unavailable");
+    const p = await lpage.problemList();
+    assert(!p.length, p.join("\n"));
+    h.note(`daemon: ${job.result.snapshot.name}`);
+  });
 } catch (err) {
   h.fail(err);
 }

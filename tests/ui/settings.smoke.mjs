@@ -182,6 +182,15 @@ try {
     h.note(`daemon: ${state}`);
   });
   await h.noProblems(dpage, "daemon pass");
+  await h.check("on the daemon with scratch roots Settings shows the library's roots", async () => {
+    const body = await h.setupLibrary();
+    const lpage = await h.open("?mock=0#settings");
+    await lpage.waitFor("document.querySelector('.st-roots-form')?.dataset.library === '1'", {what: "library in the roots form"});
+    const shown = await lpage.q("[...document.querySelectorAll('.st-roots-form input')].map((i) => i.value).join('|')");
+    for (const r of body.roots) assert(shown.includes(r.path), `${r.role} path ${r.path} not shown: ${shown}`);
+    const p = await lpage.problemList();
+    assert(!p.length, p.join("\n"));
+  });
 } catch (err) {
   h.fail(err);
 }
