@@ -1054,7 +1054,11 @@ Applying a preset is `POST /api/edits/paste` with the preset's `params` and `gro
 | `on_conflict` | `suffix` (default), `skip`, `replace` | when the output file name exists: add `-2`, `-3`, …; skip; or replace |
 
 Output names are the asset name with the extension replaced (`.jpg`, `.tif`). Assets whose
-`develop.ok` is false are skipped and reported. Errors: `400 bad_request` (`param`),
+`develop.ok` is false are skipped and reported. A repeated id in `ids` is exported once. `dest` is
+cleaned (`/a//b/../c/` is `/a/c`) and the result's `dest` is the cleaned path. Exported files and
+the folders the export creates get the permissions of the user's umask at daemon start (a file
+`0644` and a folder `0755` with umask `022`; the daemon's own files stay private), folders that
+exist are left as they are. The job's progress `unit` is `assets`. Errors: `400 bad_request` (`param`),
 `400 bad_filter` (in `filter`), `404 asset_not_found` (extra `ids`), `403 fs_denied` and
 `400 fs_not_dir` for `dest`. Job result:
 
@@ -1397,7 +1401,9 @@ and `free_space` are informational. A step after a failed required step is omitt
 `?plan_id=<plan_id>` returns a stored **repair** plan made by verify (8.6) instead; an unknown or
 expired one is `409 plan_stale` with `current_plan_id: null`; the id of the current sync plan
 returns the sync plan. The query parameter has the same name as in `…/plan/items` and in the
-apply body.
+apply body. While the working or the picked root is not configured (a library without roots,
+such as one restored before its roots are set) there is no sync plan: `503 root_offline` with
+`root` the first such role, here, in `…/plan/items` and in apply.
 
 ```json
 {

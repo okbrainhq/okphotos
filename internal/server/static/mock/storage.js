@@ -265,7 +265,15 @@ export class Storage {
   }
   publicPlan(p) { const {_diff, _items, ...rest} = p; return rest; }
 
+  // API.md 8.2: no plan while a tier root is not configured (a library without roots).
+  needTierRoots() {
+    for (const r of ["working", "picked"]) {
+      if (this.roots[r].state === "unset") throw fail(503, "root_offline", "the working and picked roots are not both configured; set them in Storage", {root: r});
+    }
+  }
+
   getPlan(query) {
+    this.needTierRoots();
     const planId = query.find(([k]) => k === "plan_id")?.[1];
     if (planId !== undefined) {
       const rep = this.repair(planId);
@@ -280,6 +288,7 @@ export class Storage {
   }
 
   planItems(query) {
+    this.needTierRoots();
     const planId = query.find(([k]) => k === "plan_id")?.[1];
     const kind = query.find(([k]) => k === "kind")?.[1];
     if (!planId) throw badRequest("plan_id", "plan_id is required");
@@ -617,6 +626,7 @@ export class Storage {
   // ---- apply (8.3) ---------------------------------------------------------------------------
 
   apply(body) {
+    this.needTierRoots();
     for (const k of Object.keys(body)) if (!["plan_id", "kinds"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
     if (typeof body.plan_id !== "string" || !body.plan_id) throw badRequest("plan_id", "plan_id is required");
     const repair = body.plan_id.startsWith("r_");

@@ -298,6 +298,10 @@ test("mock export: cancel ends with a partial result; dest and request errors as
     assert.deepEqual((await err({ids: [1, 999999], dest: "/tmp/x"})).ids, [999999]);
     assert.equal((await err({ids: [1], dest: "/root/x"})).error, "fs_denied");
     assert.equal((await err({ids: [1], dest: "/media/mock/ARCHIVE/out"})).error, "fs_denied");
+    // API.md 6.6: an untidy dest is cleaned (the result carries the cleaned path); a repeated id is exported once.
+    const tidy = await waitJob(mock, (await call(mock, "POST", "/api/export", {ids: [1, 2, 1], dest: "/tmp//tidy/./x/../"})).body.job_id);
+    assert.equal(tidy.job.result.dest, "/tmp/tidy");
+    assert.equal(tidy.job.progress.total, 2);
     // A file in the way: export once, then use one of its output files as a folder.
     const done = await waitJob(mock, (await call(mock, "POST", "/api/export", {ids: [1], dest: "/tmp/file"})).body.job_id);
     if (done.job.result.exported) assert.equal((await err({ids: [1], dest: `/tmp/file/${done.job.result.files[0]}/sub`})).error, "fs_not_dir");
