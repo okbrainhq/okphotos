@@ -21,7 +21,8 @@
 #   C tests            core/tests/test_*.c, bench_*.c, fuzz_*.c, found by wildcard
 #   Go tests           any package in the module; `make test` runs `go test ./...`
 #   sample tests       Go tests named TestSamples*, using internal/samples to find the set
-#   gate tests         Go tests named TestGate*      (run only by `make storage-gate`)
+#   gate tests         Go tests named TestGate* that skip unless OKPHOTOS_GATE=1, which only
+#                      `make storage-gate` sets (harness: internal/storage/storagetest)
 #   real-mount tests   Go tests named TestRoots*     (run only by `make test-roots`)
 #   drive import tests Go tests named TestImportDrive* (run only by `make test-import-drive`)
 #   UI tests           an executable tests/ui/run.sh (run only by `make test-ui`)
@@ -162,6 +163,11 @@ define run-named-tests
 	$(GO_ENV) "$(GO)" test -count=1 -timeout $(4) -run '^$(2)' -v ./...
 endef
 
+# The gate tests are named TestGate* and skip unless OKPHOTOS_GATE=1, so `make test` does not
+# run them (it runs a sample of both matrices instead: internal/storage TestCrashSample and
+# TestFaultSample). The harness is internal/storage/storagetest; WP-E1 adds its TestGate* tests
+# (backup round trip) in any package and they are picked up here without editing this file.
+storage-gate: export OKPHOTOS_GATE := 1
 storage-gate: build
 	$(GO_CHECK)
 	$(call run-named-tests,storage-gate,TestGate,WP-B4 and WP-E1,$(GATE_TIMEOUT))
