@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -370,11 +371,27 @@ func (e *Engine) rootOnline(role string) bool {
 func InboxDir(stateDir string) string { return filepath.Join(stateDir, "inbox") }
 
 // InboxRel is the path of an imported original below the inbox: `<import-id>/<sha>.<ext>`,
-// with <sha> as 64 lowercase hex characters and <ext> the original's extension, lowercased,
-// without the dot ("bin" when the name has none). WP-B5 writes the file there; the store
-// operation reads it from there.
+// with <sha> as 64 lowercase hex characters and <ext> as OriginalExt gives it. WP-B5 writes
+// the file there; the store operation reads it from there.
 func InboxRel(importID, shaHex, name string) string {
-	return importID + "/" + shaHex + "." + cache.NormExt(filepath.Ext(name))
+	return importID + "/" + shaHex + "." + OriginalExt(name)
+}
+
+// OriginalExt is the extension of an original in the inbox and in the cache's originals/
+// (STORAGE.md 4): the extension of name, lowercased, without the dot; "bin" when the name
+// has none or it is not of the form [a-z0-9]{1,16} (the rule of internal/cache, and the one
+// internal/ingest names its inbox files by).
+func OriginalExt(name string) string {
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(name), "."))
+	if ext == "" || len(ext) > 16 {
+		return "bin"
+	}
+	for i := 0; i < len(ext); i++ {
+		if c := ext[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
+			return "bin"
+		}
+	}
+	return ext
 }
 
 // InboxFile is the absolute path of an imported original in the inbox of stateDir.

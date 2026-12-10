@@ -498,7 +498,7 @@ func (l *Lib) CheckConvergedRules(ctx context.Context, rules FileRules) []string
 			if _, err := os.Stat(storage.InboxFile(l.StateDir(), a.ImportID, a.SHA, a.Name)); err == nil {
 				bad = append(bad, fmt.Sprintf("I3: asset %d is stored but its inbox copy is still there", a.ID))
 			}
-			path, _ := l.Cache.Path(cache.Originals, cache.Key{SHA: a.SHA, Ext: filepath.Ext(a.Name)})
+			path, _ := l.Cache.Path(cache.Originals, cache.Key{SHA: a.SHA, Ext: storage.OriginalExt(a.Name)})
 			_, err := os.Stat(path)
 			if a.LocalState == "cached" && err != nil {
 				bad = append(bad, fmt.Sprintf("I3: asset %d has local_state cached but no cache copy", a.ID))

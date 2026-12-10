@@ -681,3 +681,31 @@ func TestPlanJSONShape(t *testing.T) {
 		t.Fatalf("status %+v", st)
 	}
 }
+
+// Names whose extension the cache cannot use as it is (none, odd characters, too long) are
+// kept in the inbox and in originals/ as ".bin", the way internal/ingest names its inbox
+// files; on the roots they keep their own names.
+func TestStoreOddExtensions(t *testing.T) {
+	for name, want := range map[string]string{
+		"a.DNG": "dng", "a.Arw": "arw", "noext": "bin", "a.DNG~": "bin", "a.tar-gz": "bin",
+		"a.averyveryverylongext": "bin", "a.": "bin", "a.3fr": "3fr",
+	} {
+		if got := storage.OriginalExt(name); got != want {
+			t.Errorf("OriginalExt(%q) = %q, want %q", name, got, want)
+		}
+	}
+	ctx := ctxT(t)
+	lib := newLib(t, storagetest.Options{})
+	ids := stored(t, lib, photo("backup.DNG~", 1, 5000), photo("noext", 2, 6000), photo("c.DNG", 3, 7000))
+	for _, id := range ids {
+		must(t, lib.Flag(ctx, id, "pick"))
+	}
+	_, err := lib.ApplyAll(ctx)
+	must(t, err)
+	for i, name := range []string{"backup.DNG~", "noext", "c.DNG"} {
+		if a := asset(t, lib, ids[i]); a.Tier != "picked" || filepath.Base(a.StoredPath) != name {
+			t.Fatalf("%s: %+v", name, a)
+		}
+	}
+	converged(t, lib)
+}

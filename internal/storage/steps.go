@@ -323,7 +323,7 @@ func (e *Engine) storeUnpin(op *Op, root fsx.Volume, dst string, a *asset) error
 	if serr != nil && !errors.Is(serr, os.ErrNotExist) {
 		return serr
 	}
-	key := cache.Key{SHA: hex.EncodeToString(a.SHA[:]), Ext: filepath.Ext(a.Name)}
+	key := originalKey(a)
 	local := "cached"
 	if serr != nil {
 		// Already moved by an earlier run of this step.
@@ -394,7 +394,7 @@ func hashFile(ctx context.Context, path string) ([32]byte, error) {
 // ---- promote and demote (STORAGE.md 8.2) ----------------------------------------------------
 
 func originalKey(a *asset) cache.Key {
-	return cache.Key{SHA: hex.EncodeToString(a.SHA[:]), Ext: filepath.Ext(a.Name)}
+	return cache.Key{SHA: hex.EncodeToString(a.SHA[:]), Ext: OriginalExt(a.Name)}
 }
 
 // localCopy returns the pinned local copy of the asset, fetching it from the source root on a
