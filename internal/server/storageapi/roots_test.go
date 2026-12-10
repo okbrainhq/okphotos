@@ -1,0 +1,197 @@
+package storageapi_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"okphotos/internal/fsx"
+)
+
+func (e *env) rootsBody(over map[string]any) map[string]any {
+	b := map[string]any{"working": e.roots["working"], "picked": e.roots["picked"], "backup": e.roots["backup"]}
+	for k, v := range over {
+		if v == nil {
+			delete(b, k)
+		} else {
+			b[k] = v
+		}
+	}
+	return b
+}
+
+// PUT /api/storage/roots: every rule of docs/API.md 8.1 and its error.
+func TestPutRootsErrors(t *testing.T) {
+	e := newEnv(t, envOpt{})
+	file := filepath.Join(e.dir, "a-file")
+	os.WriteFile(file, []byte("x"), 0o600)
+	cases := []struct {
+		name   string
+		over   map[string]any
+		status int
+		code   string
+		param  string
+		reason string
+	}{
+		{"missing role", map[string]any{"picked": nil}, 400, "bad_request", "picked", ""},
+		{"wrong type", map[string]any{"backup": 7}, 400, "bad_request", "backup", ""},
+		{"relative", map[string]any{"working": "photos"}, 400, "root_invalid", "working", "not_absolute"},
+		{"not clean", map[string]any{"working": e.roots["working"] + "/"}, 400, "root_invalid", "working", "not_absolute"},
+		{"missing", map[string]any{"picked": filepath.Join(e.dir, "nope")}, 400, "root_invalid", "picked", "not_found"},
+		{"file", map[string]any{"backup": file}, 400, "root_invalid", "backup", "not_dir"},
+		{"same", map[string]any{"picked": e.roots["working"]}, 400, "root_invalid", "picked", "overlap"},
+		{"nested", map[string]any{"picked": e.roots["working"]}, 400, "root_invalid", "picked", "overlap"},
+		{"contains STATE", map[string]any{"backup": e.dir}, 400, "root_invalid", "", "overlap"},
+		{"unknown field", map[string]any{"extra": true}, 400, "bad_request", "extra", ""},
+	}
+	sub := filepath.Join(e.roots["working"], "sub")
+	os.MkdirAll(sub, 0o700)
+	cases[7].over = map[string]any{"picked": sub}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := e.fails(c.status, c.code, "PUT", "/api/storage/roots", e.rootsBody(c.over))
+			if c.param != "" {
+				wantParam(t, m, c.param)
+			}
+			if c.reason != "" && m["reason"] != c.reason {
+				t.Fatalf("reason %v, want %s: %v", m["reason"], c.reason, m)
+			}
+		})
+	}
+	// A root containing STATE (and CACHE) is refused as inside_state or overlap; the scratch
+	// layout puts the roots beside STATE, so check the rule with a root that holds STATE.
+	m := e.fails(400, "root_invalid", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"backup": e.state}))
+	if m["reason"] != "inside_state" {
+		t.Fatalf("STATE as a root: %v", m)
+	}
+	// No markers and no create_markers: 409 marker_missing with every role.
+	m = e.fails(409, "marker_missing", "PUT", "/api/storage/roots", e.rootsBody(nil))
+	if roles, _ := json.Marshal(m["roles"]); string(roles) != `["working","picked","backup"]` {
+		t.Fatalf("roles: %s", roles)
+	}
+	// Another library's marker: 409 root_foreign.
+	other := filepath.Join(e.dir, "other")
+	os.MkdirAll(other, 0o700)
+	var p fsx.RootPath
+	p.UnmarshalText([]byte(other))
+	if _, err := fsx.InitRoot(fsx.Config{Path: p, LibraryID: fsx.NewLibraryID(), Role: fsx.RoleWorking}); err != nil {
+		t.Fatal(err)
+	}
+	m = e.fails(409, "root_foreign", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"working": other, "create_markers": true}))
+	if roles, _ := json.Marshal(m["roles"]); string(roles) != `["working"]` {
+		t.Fatalf("roles: %s", roles)
+	}
+	// Nothing was written anywhere, and there is still no library.
+	for _, role := range []string{"working", "picked", "backup"} {
+		if _, err := os.Stat(filepath.Join(e.roots[role], ".okphotos")); err == nil {
+			t.Fatalf("marker written into %s after a refused PUT", role)
+		}
+	}
+	if e.ok(200, "GET", "/api/storage/roots", nil)["library_id"] != nil {
+		t.Fatal("library created by a refused PUT")
+	}
+
+	// Success creates the library and probes each root; a repeat changes nothing.
+	roots := e.setRoots()
+	for _, r := range roots["roots"].([]any) {
+		rm := r.(map[string]any)
+		pr := rm["probe"].(map[string]any)
+		if pr["ok"] != true || pr["role"] != rm["role"] || pr["path"] != rm["path"] || len(pr["steps"].([]any)) < 8 {
+			t.Fatalf("probe: %v", pr)
+		}
+	}
+	if st := e.ok(200, "GET", "/api/status", nil)["library"]; st == nil {
+		t.Fatal("no library in status")
+	}
+	again := e.ok(200, "PUT", "/api/storage/roots", e.rootsBody(nil))
+	if len(again["probe_jobs"].([]any)) != 0 {
+		t.Fatalf("probe_jobs of an unchanged PUT: %v", again)
+	}
+	// The probe left nothing behind on the roots.
+	for _, role := range []string{"working", "picked", "backup"} {
+		ents, _ := os.ReadDir(filepath.Join(e.roots[role], ".okphotos"))
+		for _, en := range ents {
+			if en.Name() != "root.json" {
+				t.Fatalf("%s: left in .okphotos: %s", role, en.Name())
+			}
+		}
+	}
+
+	// With assets on the working root, a new path without its marker is root_in_use; the same
+	// root under another mount point (marker included) is accepted.
+	writeJPEGs(t, filepath.Join(e.dir, "src", "a"), 1, 5)
+	e.importDir(filepath.Join(e.dir, "src"), "In")
+	empty := filepath.Join(e.dir, "empty")
+	os.MkdirAll(empty, 0o700)
+	m = e.fails(409, "root_in_use", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"working": empty, "create_markers": true}))
+	if roles, _ := json.Marshal(m["roles"]); string(roles) != `["working"]` {
+		t.Fatalf("roles: %s", roles)
+	}
+	moved := filepath.Join(e.dir, "moved")
+	if err := os.Rename(e.roots["working"], moved); err != nil {
+		t.Fatal(err)
+	}
+	body := e.ok(200, "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"working": moved}))
+	if len(body["probe_jobs"].([]any)) != 1 {
+		t.Fatalf("probe after a move: %v", body)
+	}
+	e.roots["working"] = moved
+	if st := e.ok(200, "GET", "/api/storage/roots", nil)["roots"].([]any)[0].(map[string]any); st["state"] != "online" ||
+		st["assets"].(float64) != 1 || st["path"] != moved {
+		t.Fatalf("moved working root: %v", st)
+	}
+	// The backup root may move to an empty folder (no assets are stored there).
+	nb := filepath.Join(e.dir, "newbackup")
+	os.MkdirAll(nb, 0o700)
+	e.ok(200, "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"backup": nb, "create_markers": true}))
+	if _, err := os.Stat(filepath.Join(nb, ".okphotos", "root.json")); err != nil {
+		t.Fatal(err)
+	}
+	// The catalog carries the paths (STORAGE.md 7.1).
+	cfg, _ := os.ReadFile(filepath.Join(e.state, "config.json"))
+	var f struct{ Roots map[string]string }
+	json.Unmarshal(cfg, &f)
+	if f.Roots["backup"] != nb || f.Roots["working"] != moved {
+		t.Fatalf("config.json roots: %v", f.Roots)
+	}
+}
+
+// The probe: only a configured, online root; the result is the job result and the root's probe.
+func TestProbe(t *testing.T) {
+	e := newEnv(t, envOpt{})
+	e.setRoots()
+	wantParam(t, e.fails(400, "bad_request", "POST", "/api/storage/roots/probe", map[string]any{"role": "nope"}), "role")
+	wantParam(t, e.fails(400, "bad_request", "POST", "/api/storage/roots/probe", map[string]any{}), "role")
+	j := e.ok(202, "POST", "/api/storage/roots/probe", map[string]any{"role": "picked"})
+	res := e.waitDone(j["job_id"].(string))
+	if res["ok"] != true || res["role"] != "picked" {
+		t.Fatalf("probe result: %v", res)
+	}
+	back := hideMarker(t, e.roots["picked"])
+	time.Sleep(30 * time.Millisecond) // the marker cache of the test roots
+	m := e.fails(503, "root_offline", "POST", "/api/storage/roots/probe", map[string]any{"role": "picked"})
+	if m["root"] != "picked" {
+		t.Fatalf("root_offline: %v", m)
+	}
+	e.eventually("a root event saying offline", func() bool {
+		for _, ev := range e.events.named("root") {
+			if ev.data["role"] == "picked" && ev.data["state"] == "offline" && ev.data["error"] == "marker missing" {
+				return true
+			}
+		}
+		return false
+	})
+	back()
+	e.eventually("picked online again", func() bool {
+		r := e.ok(200, "GET", "/api/storage/roots", nil)["roots"].([]any)[1].(map[string]any)
+		return r["state"] == "online"
+	})
+	// The probe result survives a restart (taken from the job history).
+	e.restart()
+	r := e.ok(200, "GET", "/api/storage/roots", nil)["roots"].([]any)[1].(map[string]any)
+	if r["probe"] == nil {
+		t.Fatalf("probe after restart: %v", r)
+	}
+}
