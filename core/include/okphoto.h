@@ -516,7 +516,7 @@ uint8_t *okp_pixels_alloc(size_t bytes);
 void     okp_pixels_free(uint8_t *p); /* NULL is allowed */
 
 /* ------------------------------------------------------------------------------------------ */
-/* Proxies (WP-E3; the .okpx format is docs/PIPELINE.md section 19)                           */
+/* Proxies (WP-E3; the .okpx format is docs/PIPELINE.md section 20)                           */
 /* ------------------------------------------------------------------------------------------ */
 
 /*
