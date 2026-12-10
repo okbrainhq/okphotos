@@ -18,6 +18,7 @@ import (
 type Original struct {
 	Path                            string // file for okp_open_path; "" means the synthetic chart
 	SyntheticWidth, SyntheticHeight int
+	Proxy                           bool // Path is a proxy (.okpx) for okp_open_proxy (WP-E3)
 	Release                         func()
 }
 
@@ -44,6 +45,14 @@ type Source interface {
 type LocalSource interface {
 	Source
 	AcquireLocal(ctx context.Context, a *catalog.Asset) (Original, error)
+}
+
+// AvailableSource is a Source that can tell, without reading the original, whether Acquire
+// would find it: on the SSD (inbox or cache) or on a root that is online. A session opened from
+// a proxy reports it as capabilities.full_res (WP-E3).
+type AvailableSource interface {
+	Source
+	Available(a *catalog.Asset) bool
 }
 
 // RootOfflineError reports that an original is not on the SSD and its root is offline
@@ -101,6 +110,21 @@ type CacheSource struct {
 	Cache *cache.Cache
 	Fetch func(ctx context.Context, a *catalog.Asset, w io.Writer) error
 	Inbox func(a *catalog.Asset) string
+	// Online, when set, reports whether the root holding the asset's original is online, so
+	// that Fetch would find it (Available).
+	Online func(a *catalog.Asset) bool
+}
+
+// Available implements AvailableSource: the inbox copy, the cached original, or Fetch with
+// an online root.
+func (s CacheSource) Available(a *catalog.Asset) bool {
+	if s.Inbox != nil && a.Tier == "" && s.Inbox(a) != "" {
+		return true
+	}
+	if s.Cache.Contains(cache.Originals, originalKey(a)) {
+		return true
+	}
+	return s.Fetch != nil && s.Online != nil && s.Online(a)
 }
 
 // Key implements Source.

@@ -24,6 +24,7 @@ import (
 var (
 	openVolume  func(fsx.Config) (fsx.Volume, error)
 	storageOpts func(*storageapi.Options)
+	developOpts func(*develop.Options)
 )
 
 // registerModules installs the handlers of the API work packages on the server, replacing the
@@ -81,14 +82,19 @@ func registerModules(srv *server.Server) error {
 	}
 
 	user := os.FileMode(startUmask()) & os.ModePerm
-	develop.Register(srv, develop.Options{
+	dopt := develop.Options{
 		Catalog:      lib.Use,
 		EditsChanged: library.PlanChanged,
 		Source:       developSource(ssd, st),
+		Proxies:      developProxies(ssd),
 		// Exports are the user's files outside the library: the permissions of their umask.
 		ExportFileMode: 0o666 &^ user,
 		ExportDirMode:  0o777 &^ user,
-	})
+	}
+	if developOpts != nil {
+		developOpts(&dopt)
+	}
+	develop.Register(srv, dopt)
 	return nil
 }
 
@@ -103,9 +109,18 @@ var startUmask = sync.OnceValue(func() int { return syscall.Umask(0o077) })
 // online); before that, every asset develops as the synthetic chart.
 func developSource(ssd *cache.Cache, st *storageapi.Service) develop.Source {
 	if realBases() {
-		return develop.CacheSource{Cache: ssd, Fetch: st.FetchOriginal, Inbox: st.InboxOriginal}
+		return develop.CacheSource{Cache: ssd, Fetch: st.FetchOriginal, Inbox: st.InboxOriginal, Online: st.OriginalOnline}
 	}
 	return develop.SyntheticSource{}
+}
+
+// developProxies is the cache Develop keeps proxies in (CACHE/proxies, WP-E3): only with real
+// bases, since a proxy is a base of a RAW file.
+func developProxies(ssd *cache.Cache) *cache.Cache {
+	if realBases() {
+		return ssd
+	}
+	return nil
 }
 
 // renderer is the rendered-preview hook of import, add in place and the catalog rebuild

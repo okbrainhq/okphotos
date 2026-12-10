@@ -188,6 +188,12 @@ func (m *Module) handleOpen(w http.ResponseWriter, r *http.Request, _ server.Par
 		out.Capabilities.Lens = &lensJSON{d, v, c}
 		out.Capabilities.WBAsShot = src.wbAsShot
 		out.Capabilities.FullRes = out.Capabilities.FullRes || info.Synthetic()
+		if src.proxy != nil {
+			// Opened from a proxy (WP-E3): 1:1 needs the original, and it may not be at hand.
+			s.mu.Lock()
+			out.Capabilities.FullRes = s.fullRes
+			s.mu.Unlock()
+		}
 	} else {
 		// Still fetching (or the original failed to open): what the catalog knows.
 		info = imaging.ImageInfo{Width: a.Width, Height: a.Height, Orientation: max(a.Orientation, 1)}
@@ -294,7 +300,7 @@ func (m *Module) release(src *sourceEntry, bases ...*baseEntry) {
 // preview's down to 1, whose developed pixel density covers the output size
 // (docs/PIPELINE.md 7), built with p's lens flags. A finer base that does not fit in the cache
 // falls back to a coarser one.
-func (m *Module) pickBase(ctx context.Context, src *sourceEntry, prev *baseEntry, p *imaging.Params, v imaging.View) (*baseEntry, error) {
+func (m *Module) pickBase(ctx context.Context, s *session, src *sourceEntry, prev *baseEntry, p *imaging.Params, v imaging.View) (*baseEntry, error) {
 	lens := p.LensFlags()
 	pscale := prev.key.scale
 	info := src.info
@@ -306,7 +312,33 @@ func (m *Module) pickBase(ctx context.Context, src *sourceEntry, prev *baseEntry
 			break
 		}
 	}
-	return m.baseAt(ctx, src, prev, want, lens)
+	return m.sessionBase(ctx, s, src, prev, want, lens)
+}
+
+// sessionBase returns a referenced base of the session at scale (or coarser) with lens. A
+// session opened from a proxy (WP-E3) uses the proxy's base when it covers the request, else
+// its original; when the original's root is offline, a request for a finer base than the
+// proxy's (but not scale 1) gets the proxy's, and the rest answer root_offline.
+func (m *Module) sessionBase(ctx context.Context, s *session, src *sourceEntry, prev *baseEntry, scale int, lens uint32) (*baseEntry, error) {
+	if src.proxy == nil {
+		return m.baseAt(ctx, src, prev, scale, lens)
+	}
+	lensOK := proxyLensOK(src, lens)
+	if lensOK && scale >= prev.key.scale {
+		m.bases.retain(prev)
+		return prev, nil
+	}
+	full, err := s.original(ctx)
+	if err != nil {
+		var ro *RootOfflineError
+		if errors.As(err, &ro) && lensOK && scale > 1 {
+			m.bases.retain(prev)
+			return prev, nil
+		}
+		return nil, err
+	}
+	defer m.sources.release(full)
+	return m.baseAt(ctx, full, prev, scale, lens)
 }
 
 // baseAt returns a referenced base at scale (or coarser, when the cache is full) with lens.
@@ -563,7 +595,7 @@ func (m *Module) handleRender(w http.ResponseWriter, r *http.Request, _ server.P
 			return
 		}
 	}
-	be, err := m.pickBase(ctx, src, prev, p, view)
+	be, err := m.pickBase(ctx, s, src, prev, p, view)
 	if err != nil {
 		server.WriteError(w, runError(ctx, err))
 		return
@@ -682,7 +714,7 @@ func (m *Module) handleHistogram(w http.ResponseWriter, r *http.Request, _ serve
 		}
 	}
 	// At the preview scale (API.md 6.4), with the lens corrections of these params.
-	be, err := m.baseAt(ctx, src, prev, prev.key.scale, p.LensFlags())
+	be, err := m.sessionBase(ctx, s, src, prev, prev.key.scale, p.LensFlags())
 	if err != nil {
 		server.WriteError(w, runError(ctx, err))
 		return
@@ -786,7 +818,7 @@ func (m *Module) handleWBPick(w http.ResponseWriter, r *http.Request, _ server.P
 	}
 	// The preview base (API.md 6.4), with the lens corrections of these params: the point is
 	// the pixel the user sees.
-	be, err := m.baseAt(ctx, src, prev, prev.key.scale, p.LensFlags())
+	be, err := m.sessionBase(ctx, s, src, prev, prev.key.scale, p.LensFlags())
 	if err != nil {
 		server.WriteError(w, runError(ctx, err))
 		return

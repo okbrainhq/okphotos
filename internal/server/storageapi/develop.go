@@ -46,6 +46,21 @@ func (s *Service) FetchOriginal(ctx context.Context, a *catalog.Asset, w io.Writ
 	return nil
 }
 
+// OriginalOnline is develop.CacheSource.Online: whether the root FetchOriginal would read the
+// asset's original from is online (WP-E3: capabilities.full_res of a session opened from a
+// proxy). It reads nothing but the root's marker, which fsx caches.
+func (s *Service) OriginalOnline(a *catalog.Asset) bool {
+	role := fsx.Role(a.Tier)
+	if role != fsx.RoleWorking && role != fsx.RolePicked || a.StoredPath == "" {
+		return false
+	}
+	sess := s.current()
+	if sess == nil || sess.vols[role] == nil {
+		return false
+	}
+	return sess.vols[role].Online() == nil
+}
+
 // InboxOriginal is develop.CacheSource.Inbox: the inbox copy of an asset that is not stored on
 // a root yet (STATE/inbox/<import_id>/<sha>.<ext>), or "".
 func (s *Service) InboxOriginal(a *catalog.Asset) string {

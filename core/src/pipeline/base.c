@@ -117,6 +117,8 @@ int okp_base_build(okp_image *img, int scale, uint32_t lens, const okp_cancel *c
             return okp__fail(err, OKP_E_NOMEM, "out of memory for a %ux%u base", bw, bh);
         }
         rc = okp__chart_fill(base, cancel, err);
+    } else if (img->kind == OKP__IMAGE_PROXY) {
+        rc = okp__proxy_base_build(img, scale, lens, base, err);
     } else {
         rc = okp__file_base_build(img, scale, lens, cancel, base, err);
     }

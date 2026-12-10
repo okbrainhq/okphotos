@@ -46,8 +46,10 @@ type session struct {
 	state   string
 	err     error // the failure when state is failed
 	closed  bool
-	src     *sourceEntry // referenced while the session lives (pins the original)
+	src     *sourceEntry // referenced while the session lives (pins the original, or the proxy)
 	preview *baseEntry   // referenced while the session lives
+	full    *sourceEntry // the original, once opened, of a session opened from a proxy (WP-E3)
+	fullRes bool         // capabilities.full_res: the original is open or could be had
 
 	render latest
 	hist   latest
@@ -80,7 +82,7 @@ func (m *Module) openSession(a catalog.Asset, params []byte) (*session, error) {
 		m.dropLocked(s)
 		failed = s
 	}
-	s := &session{id: newSessionID(), m: m, asset: a, state: stateFetching,
+	s := &session{id: newSessionID(), m: m, asset: a, state: stateFetching, fullRes: true,
 		opened: make(chan struct{}), ready: make(chan struct{})}
 	s.ctx, s.cancel = context.WithCancelCause(m.ctx)
 	s.touch()
@@ -105,7 +107,7 @@ func (m *Module) openSession(a catalog.Asset, params []byte) (*session, error) {
 	for _, o := range evict {
 		o.shut()
 	}
-	m.pub.Publish(events.Develop(s.id, stateFetching, nil))
+	m.pub.Publish(events.Develop(s.id, stateFetching, nil, true))
 	go s.warm(params)
 	return s, nil
 }
@@ -115,6 +117,19 @@ func (s *session) warm(params []byte) {
 	defer s.m.wg.Done()
 	m := s.m
 	a := s.asset
+	lens := imaging.DefaultParamsValue().LensFlags()
+	if params != nil {
+		if p, err := imaging.ParseParams(params); err == nil {
+			lens = p.LensFlags()
+		}
+	}
+	// A proxy of the preview base (WP-E3): ready without the original.
+	if src := m.openProxy(s.ctx, &a, lens); src != nil {
+		defer m.sources.release(src)
+		if s.warmFromProxy(src, lens) {
+			return
+		}
+	}
 	// warm holds its own reference while it works; the session holds another until it closes.
 	src := m.sources.get(m.opts.Source.Key(&a), func(ctx context.Context) (Original, error) {
 		return m.opts.Source.Acquire(ctx, &a)
@@ -154,9 +169,62 @@ func (s *session) warm(params []byte) {
 	}
 	s.preview = be
 	s.state = stateReady
+	s.fullRes = true
 	s.mu.Unlock()
 	s.markReady()
-	m.pub.Publish(events.Develop(s.id, stateReady, nil))
+	m.pub.Publish(events.Develop(s.id, stateReady, nil, true))
+	// A base that was still cached was not built now: write its proxy if there is none.
+	m.ensureProxy(be)
+}
+
+// warmFromProxy makes the session ready from the proxy src (referenced by the caller). It
+// reports false when the proxy's base cannot be had; the caller then opens the original.
+func (s *session) warmFromProxy(src *sourceEntry, lens uint32) bool {
+	m := s.m
+	if !s.adoptSource(src) {
+		s.markOpened()
+		s.markReady()
+		return true
+	}
+	// full_res is known before the base: open answers once the source is open (markOpened).
+	full := m.available(&s.asset)
+	s.mu.Lock()
+	s.fullRes = full
+	s.mu.Unlock()
+	s.setState(stateDecoding, nil)
+	s.markOpened()
+	be, err := m.previewBase(s.ctx, src, lens)
+	if err != nil {
+		if errors.Is(err, errSessionGone) || errors.Is(err, errModuleClosed) || s.ctx.Err() != nil {
+			s.fail(err)
+			return true
+		}
+		m.opts.Logf("develop: session %s (asset %d): proxy base: %v", s.id, s.asset.ID, err)
+		s.mu.Lock()
+		if s.src == src {
+			s.src = nil
+		}
+		s.mu.Unlock()
+		m.sources.release(src) // the session's reference
+		s.mu.Lock()
+		s.fullRes = true
+		s.mu.Unlock()
+		return false
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		m.bases.release(be)
+		s.markReady()
+		return true
+	}
+	s.preview = be
+	s.state = stateReady
+	s.fullRes = full
+	s.mu.Unlock()
+	s.markReady()
+	m.pub.Publish(events.Develop(s.id, stateReady, nil, full))
+	return true
 }
 
 func (s *session) markOpened() { s.openedOnce.Do(func() { close(s.opened) }) }
@@ -168,13 +236,13 @@ func (s *session) markReady()  { s.readyOnce.Do(func() { close(s.ready) }) }
 // in use by other sessions and renders) it waits for room: sessions close and renders end, and
 // a render waiting for this session gives up after ReadyTimeout with not_ready.
 func (m *Module) previewBase(ctx context.Context, src *sourceEntry, lens uint32) (*baseEntry, error) {
-	first := previewScale(src.info, m.opts.PreviewEdge)
-	for first < 8 && src.img.BaseBytes(first) > m.opts.BaseCacheBytes/int64(m.opts.MaxSessions) {
-		first *= 2
+	first, last := m.firstPreviewScale(src), 8
+	if src.proxy != nil {
+		first, last = src.proxy.Scale, src.proxy.Scale // the one base a proxy holds
 	}
 	for {
 		changed := m.bases.roomChanged()
-		for scale := first; scale <= 8; scale *= 2 {
+		for scale := first; scale <= last; scale *= 2 {
 			be, err := m.bases.get(ctx, src, scale, lens)
 			if !errors.Is(err, errCacheFull) {
 				return be, err
@@ -207,8 +275,9 @@ func (s *session) setState(state string, errText *string) {
 		return
 	}
 	s.state = state
+	full := s.fullRes
 	s.mu.Unlock()
-	s.m.pub.Publish(events.Develop(s.id, state, errText))
+	s.m.pub.Publish(events.Develop(s.id, state, errText, full))
 }
 
 func (s *session) fail(err error) {
@@ -227,7 +296,7 @@ func (s *session) fail(err error) {
 		s.m.opts.Logf("develop: session %s (asset %d): %v", s.id, s.asset.ID, err)
 	}
 	msg := failureText(err)
-	s.m.pub.Publish(events.Develop(s.id, stateFailed, &msg))
+	s.m.pub.Publish(events.Develop(s.id, stateFailed, &msg, false))
 }
 
 // snapshot returns the state and, when open, the source.
@@ -272,11 +341,14 @@ func (s *session) shut() {
 		return
 	}
 	s.closed = true
-	src, prev := s.src, s.preview
-	s.src, s.preview = nil, nil
+	src, prev, full := s.src, s.preview, s.full
+	s.src, s.preview, s.full = nil, nil, nil
 	s.mu.Unlock()
 	if prev != nil {
 		s.m.bases.release(prev)
+	}
+	if full != nil {
+		s.m.sources.release(full)
 	}
 	if src != nil {
 		s.m.sources.release(src)

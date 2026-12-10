@@ -105,7 +105,8 @@ struct okp_ctx {
 
 typedef enum okp__image_kind {
     OKP__IMAGE_SYNTHETIC = 1,
-    OKP__IMAGE_FILE      = 2
+    OKP__IMAGE_FILE      = 2,
+    OKP__IMAGE_PROXY     = 3  /* opened from a .okpx file (container/proxy.c, WP-E3) */
 } okp__image_kind;
 
 struct okp_image {
@@ -152,6 +153,14 @@ int  okp__file_embedded_preview(okp_image *img, const uint8_t **jpeg, size_t *le
  * scales, creates base->tiles for scale 1. */
 int  okp__file_base_build(okp_image *img, int scale, uint32_t lens, const okp_cancel *cancel,
                           okp_base *base, okp_err *err);
+
+/* ---- proxies (container/proxy.c, WP-E3) ---- */
+void okp__proxy_close(okp_image *img);
+int  okp__proxy_meta_json(okp_image *img, okp_buf *out, okp_err *err);
+/* The stored base: scale and masked lens flags must match the proxy's key (OKP_E_NOT_FOUND). */
+int  okp__proxy_base_build(okp_image *img, int scale, uint32_t lens, okp_base *base, okp_err *err);
+/* XXH64 with seed 0 (the proxy checksum). */
+uint64_t okp__xxh64(const void *data, size_t n);
 
 /* ---- synthetic chart (container/synthetic.c, pipeline/chart.c) ---- */
 int  okp__synthetic_meta_json(okp_image *img, okp_buf *out, okp_err *err);

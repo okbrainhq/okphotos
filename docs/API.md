@@ -235,7 +235,7 @@ Events are notifications, not a log: bursts are coalesced and throttled as state
 | `import` | `{"import_id":ID,"job_id":ID,"phase":"copy"\|"store"\|"done","files_done":N,"files_total":N,"bytes_done":N,"bytes_total":N,"stored":N,"inbox_paused":BOOL}` | twice per second during an import; `stored` counts files verified on the working root |
 | `assets` | `{"reason":REASON,"ids":[N…]\|null,"folder_ids":[N…]}` | asset rows changed. `REASON` is `marks`, `edit`, `import`, `storage`, `trash`, `move`, `keywords`, `collections`, `thumbs` or `restore`. `ids` lists up to 500 changed assets; `null` means "many": refetch the folders in `folder_ids` (an empty `folder_ids` with `ids: null` means refetch everything) |
 | `folders` | `{"reason":"create"\|"rename"\|"move"\|"delete"\|"import"\|"counts"\|"restore"}` | the folder tree or its counts changed (at most once per second). `counts`: only the counts changed (assets trashed, restored from the trash, moved between folders, or removed by Empty trash) |
-| `develop` | `{"session":ID,"state":"fetching"\|"decoding"\|"ready"\|"failed","error":TEXT\|null}` | a Develop session's base image changes state (6.2) |
+| `develop` | `{"session":ID,"state":"fetching"\|"decoding"\|"ready"\|"failed","error":TEXT\|null,"full_res":BOOL}` | a Develop session's base image changes state (6.2), or `full_res` changes while it is `ready` (the original of a session opened from a proxy became available, or turned out to be offline) |
 | `settings` | `{}` | settings were changed; refetch `GET /api/settings` |
 
 ### 2.3 Jobs
@@ -871,7 +871,20 @@ and starts warming its preview base image.
 | `capabilities.develop` | `false` with `reason` (`jpeg`, `tiff`, `video`, `other`, `unsupported_raw`, `damaged`) when the asset cannot be developed; then `session`, `defaults`, `size`, `full`, `base` are `null` and `lens`, `wb_as_shot` are `null`, `full_res` is `false`. The response is still `200` |
 | `capabilities.lens` | which corrections this file has data for (PLAN 7.1: files without lens data have all three `false`; per the WP-S0 report a Q2 DNG has distortion and CA but no vignetting data, as in the example); a `lens.*` param set to `true` without data is a no-op |
 | `capabilities.wb_as_shot` | the as-shot white balance as temperature and tint, for the WB controls |
-| `capabilities.full_res` | 1:1 rendering is available (false while only the stub or a proxy is present) |
+| `capabilities.full_res` | 1:1 rendering is available (false while only the stub or a proxy is present). A session opened from a proxy (WP-E3) reports whether its original is on the SSD or on a root that is online; the `develop` event carries changes |
+
+**Proxies** (WP-E3, docs/PIPELINE.md 20). When the asset has a proxy (`CACHE/proxies`) holding
+its preview base for the stored edit's lens switches, `open` uses it: `base.state` becomes
+`ready` without the original being read or its root being touched, and `defaults`, `size`,
+`capabilities.lens` and `wb_as_shot` are the original's. Renders, the histogram and the picker
+give the same bytes as from the original. The original is opened (and fetched) only when a
+request needs it: a view finer than the proxy's scale, or lens switches the proxy was not built
+with. If its root is offline then, a view finer than the proxy's but not 1:1 renders from the
+proxy (`X-OKPhotos-Scale` says so), and a 1:1 view (scale 1), the histogram or the picker with
+other lens switches answer `503 root_offline` at once. Edits are stored as usual. A proxy is
+written in the background after each preview base Develop builds from an original; it never
+delays a frame. Without a proxy, an original that is not on the SSD with its root offline is
+`503 root_offline` as below.
 
 A session is closed by `POST /api/develop/close`, after 10 minutes without a call, or when more
 than 4 sessions are open (least recently used first). Calls on a closed session return
@@ -929,7 +942,8 @@ A render waits while `base.state` is `fetching` or `decoding`. If the base is no
 30 seconds: `503 not_ready`. If the base `failed`: `422 decode_failed` with the core's message.
 
 Errors: `404 session_gone`, `400 bad_params` (`field`), `400 bad_request` (`param`, for example
-`view.out_w`), `409 superseded`, `503 not_ready`, `422 decode_failed`.
+`view.out_w`), `409 superseded`, `503 not_ready`, `422 decode_failed`, `503 root_offline` (extra
+`root`; a session opened from a proxy whose view needs the original, 6.2).
 
 ### 6.4 Histogram and white-balance picker
 

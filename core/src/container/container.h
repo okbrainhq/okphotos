@@ -344,8 +344,12 @@ int  okp__container_parse(okp__container *ct, const uint8_t *p, size_t n,
                           const okp_ctx_opts *limits, okp_err *err);
 void okp__container_free(okp__container *ct);
 
-/* The container of a file-backed image; NULL for synthetic images and NULL. */
+/* The container of a file-backed image; NULL for synthetic images and NULL. For an image
+ * opened from a proxy (proxy.c) a container that holds only what the colour of stage 7, the
+ * white-balance picker and okp_params_default read: model, colour tags, orientation, camera
+ * crop, size and flags (no TIFF structure, raw.ifd = -1). */
 const okp__container *okp__image_container(const okp_image *img);
+const okp__container *okp__proxy_container(const okp_image *img);
 
 /* CFA colour (OKP__CFA_*) of stored raw pixel (x, y); OKP__CFA_OTHER without a pattern. */
 int    okp__raw_cfa_color(const okp__raw *r, uint32_t x, uint32_t y);
