@@ -134,6 +134,7 @@ void okp_base_free(okp_base *base)
 {
     if (!base) return;
     okp__tiles_free(base->tiles);
+    okp__tone_grid_free(base->tone_grid);
     okp__aligned_free(base->px);
     free(base);
 }

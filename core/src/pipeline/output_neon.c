@@ -124,4 +124,5 @@ void okp__k_encode16_neon(const float *restrict r, const float *restrict g, cons
 const okp__kernels okp__kernels_neon = {
     okp__k_resample,            okp__k_matrix_neon, okp__k_tone_neon,       okp__k_curve_neon,   okp__k_clamp01_neon,
     okp__k_channel_curves_neon, okp__k_colour_neon, okp__k_to_display_neon, okp__k_encode8_neon, okp__k_encode16_neon,
+    okp__k_tone_local_neon,
 };

@@ -143,7 +143,11 @@ struct okp_base {
     size_t     stride; /* floats per row */
     float     *px;     /* okp__aligned_alloc; NULL for tile-based bases */
     struct okp__tiles *tiles; /* the scale-1 tile cache of a file-backed image, else NULL */
+    struct okp__tone_grid *tone_grid; /* stage 9's luminance grid of a base held whole, built by the
+                                         first render that needs it (pipeline/tone_local.c) */
 };
+struct okp__tone_grid;
+void okp__tone_grid_free(struct okp__tone_grid *g); /* pipeline/tone_local.c; NULL is fine */
 
 /* ---- file-backed images (container/open.c, WP-A1) ---- */
 void okp__file_close(okp_image *img);

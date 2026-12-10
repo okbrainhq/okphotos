@@ -17,7 +17,8 @@
  *   order  kernel       stage  input -> output of the row
  *   1      resample     12     base (interleaved RGB) -> planar scene-linear Rec.2020
  *   2      matrix       7 + 8  white-balance delta and exposure folded into one 3x3 matrix
- *   3      tone         9      highlights, shadows, whites, blacks: gain and offset by luminance
+ *   3      tone_local   9      highlights, shadows: a gain by the local base of log luminance
+ *          tone         9      whites, blacks: gain and offset by luminance
  *   4      curve        10     look curve, clamp to 0..1, contrast, curve.rgb: one table, applied
  *                              to the smallest and largest channel of each pixel so hue is kept.
  *                              From here on the row is display-referred, linear, 0..1.
@@ -71,6 +72,8 @@
 #define OKP_PIPELINE_STAGES_H
 
 #include "okp_internal.h"
+
+#include <math.h>
 
 #define OKP__TONE_LUT_N  2048
 #define OKP__TONE_Y_MAX  16.0f
@@ -153,6 +156,99 @@ void okp__tone_build(okp__tone *t, double highlights, double shadows, double whi
 double okp__tone_eval(double y, double highlights, double shadows, double whites, double blacks,
                       double *offset);
 
+/* ---- stage 9, locally adaptive part: highlights and shadows (tone_local.c) ----
+ *
+ * docs/PIPELINE.md 16.3. Highlights and shadows act on a BASE/DETAIL split of log2 luminance:
+ *
+ *     L = log2(Y)                 the pixel (Y after stages 7 + 8, clamped to OKP__TONE_Y_LO..16)
+ *     B = a(x) * L + b(x)         its base: an edge-aware local mean of L (below)
+ *     rgb' = rgb * k(B)           k = the gain the highlights and shadows maps of tone.c give a
+ *                                 luminance of 2^B (okp__tone_eval with whites = blacks = 0)
+ *
+ * so the detail L - B keeps its contrast, where the global curve k(L) compressed it. `a` and `b`
+ * are the coefficients of a guided filter (He, Sun and Tang, "Guided image filtering", ECCV
+ * 2010) of L guided by itself, computed on a small grid of the WHOLE base image and applied to
+ * the full-resolution pixel (He and Sun, "Fast guided filter", arXiv:1505.00996): near a strong
+ * edge a -> 1 and the base follows the pixel across the edge (no halo); in flat and textured
+ * areas a -> 0 and the base is the local mean (the texture is detail). With a = 1, b = 0 the
+ * stage is exactly the global curve it replaces; a flat area gets exactly the global curve's
+ * value, so the reach of the sliders (docs/PARAMS.md) is unchanged.
+ *
+ * THE GRID (the scale-consistency rule). One grid per base image, in base coordinates, sensor
+ * orientation, independent of crop, rotation, view and output size: OKP__TONE_GRID cells along
+ * the long edge (fewer for a base smaller than that), each the exact area mean of linear RGB
+ * of the base pixels under it. A tile-based scale-1 base takes it from its scale-8 overview
+ * (okp__base_overview), so a 1:1 view and an export read the same grid a preview reads, up to
+ * the difference between the reductions. The window radius is OKP__TONE_RADIUS cells: a
+ * fraction of the image, never a number of output pixels. The RGB grid is built once per base
+ * and kept with it (okp_base.tone_grid); the coefficients depend on the luminance weights of
+ * stages 7 + 8 only and are kept until those change. One render per base at a time
+ * (okphoto.h) is what makes the cache safe.
+ *
+ * A render samples (a, b) bilinearly at the base position of each output pixel, which the
+ * sampler's affine map gives: any view, tile or strip of the same picture reads the same
+ * coefficients.
+ */
+#define OKP__TONE_GRID      256u   /* grid cells along the long edge of the base                 */
+#define OKP__TONE_RADIUS    10u    /* window radius in cells of a full grid: 3.9 % of the edge   */
+#define OKP__TONE_EPS       0.25   /* guided-filter epsilon, stops^2: edges above ~0.5 stop stay */
+#define OKP__TONE_Y_LO      (0.18 / 256.0) /* 8 stops under middle grey: below it both maps are flat */
+#define OKP__TONE_LOCAL_LUT_N 1024
+#define OKP__TONE_B_LO      (-10.473931188332413) /* log2(OKP__TONE_Y_LO) */
+#define OKP__TONE_B_HI      4.0                   /* log2(OKP__TONE_Y_MAX) */
+
+typedef struct okp__tone_local {
+    const float *ab;      /* (a, b) pairs, rows of `row` floats; one column and one row of padding */
+    size_t       row;     /* floats per grid row: 2 * (gw + 1)                                    */
+    float        gx_max, gy_max; /* gw - 1, gh - 1                                                */
+    double       kx, ky;  /* grid cells per pixel of the render's base                            */
+    const float *log2y;   /* log2(max(Y, Y_LO)) over the index domain of the tone table           */
+    float        lut[OKP__TONE_LOCAL_LUT_N + 2]; /* gain over B in OKP__TONE_B_LO..OKP__TONE_B_HI */
+    float        fallback[8]; /* a 1 x 1 grid with a = 1, b = 0 (the global curve): a base with no
+                                 pixels to build a grid from                                      */
+} okp__tone_local;
+
+/* log2(max(y, OKP__TONE_Y_LO)) over u = sqrt(sqrt(min(y, 16) / 16)), OKP__TONE_LUT_N + 2 entries. */
+const float *okp__tone_log2_table(void);
+/* Fills `t` for a render of `base`: the gain table for the two sliders and the coefficient grid
+ * for the luminance weights of `matrix` (stages 7 + 8), built or taken from the base's cache.
+ * OKP_OK or OKP_E_NOMEM. */
+int okp__tone_local_build(okp__tone_local *t, const okp_base *base, const float matrix[3][3], double highlights,
+                          double shadows, okp_err *err);
+struct okp__tone_grid;
+void okp__tone_grid_free(struct okp__tone_grid *g);
+/* Grid size for a base of w x h pixels, and the window radius in cells. */
+void okp__tone_grid_size(uint32_t w, uint32_t h, uint32_t *gw, uint32_t *gh, uint32_t *radius);
+/* The guided filter itself (the scalar reference; runs when the grid or the weights change):
+ * `lum` holds gw * gh log2 luminances; ab gets (gh + 1) rows of 2 * (gw + 1) floats.
+ * Returns 0 when out of memory. */
+int okp__tone_guided(const float *lum, uint32_t gw, uint32_t gh, uint32_t radius, double eps, float *ab);
+
+/* The gain of one pixel: luminance `lum`, grid position (gx, gy). THE definition of the kernel;
+ * the SIMD versions perform the same operations in the same order. */
+static inline float okp__tone_local_gain(const okp__tone_local *t, float lum, float gx, float gy)
+{
+    lum = lum > 0.0f ? (lum < OKP__TONE_Y_MAX ? lum : OKP__TONE_Y_MAX) : 0.0f;
+    const float u = sqrtf(sqrtf(lum * (1.0f / OKP__TONE_Y_MAX))) * (float)OKP__TONE_LUT_N;
+    const int k = (int)u;
+    const float f = u - (float)k;
+    const float l = t->log2y[k] + f * (t->log2y[k + 1] - t->log2y[k]);
+    gx = gx > 0.0f ? (gx < t->gx_max ? gx : t->gx_max) : 0.0f;
+    gy = gy > 0.0f ? (gy < t->gy_max ? gy : t->gy_max) : 0.0f;
+    const int ix = (int)gx, iy = (int)gy;
+    const float fx = gx - (float)ix, fy = gy - (float)iy;
+    const float *p = t->ab + (size_t)iy * t->row + (size_t)ix * 2, *q = p + t->row;
+    const float a0 = p[0] + fx * (p[2] - p[0]), b0 = p[1] + fx * (p[3] - p[1]);
+    const float a1 = q[0] + fx * (q[2] - q[0]), b1 = q[1] + fx * (q[3] - q[1]);
+    const float a = a0 + fy * (a1 - a0), b = b0 + fy * (b1 - b0);
+    const float base = a * l + b;
+    float v = (base - (float)OKP__TONE_B_LO) * (float)(OKP__TONE_LOCAL_LUT_N / (OKP__TONE_B_HI - OKP__TONE_B_LO));
+    v = v > 0.0f ? (v < (float)OKP__TONE_LOCAL_LUT_N ? v : (float)OKP__TONE_LOCAL_LUT_N) : 0.0f;
+    const int m = (int)v;
+    const float fm = v - (float)m;
+    return t->lut[m] + fm * (t->lut[m + 1] - t->lut[m]);
+}
+
 /* ---- stage 10: look curve, contrast, user curves (curves.c) ---- */
 
 /* The base curve of a look: scene-linear in, display-linear out; 0 -> 0, 0.18 -> 0.18, 1 -> 1.
@@ -232,6 +328,8 @@ double okp__hue_of_index(double i);
 #define OKP__ST_CURVE  0x04u /* stage 10 master curve through the table; clear = clamp01 */
 #define OKP__ST_COLOUR 0x08u /* stage 11     */
 #define OKP__ST_CHANNEL_CURVES 0x10u /* stage 10, curve.r / g / b */
+#define OKP__ST_TONE_LOCAL 0x20u /* stage 9, highlights and shadows (locally adaptive); runs
+                                    before OKP__ST_TONE, which then holds whites and blacks only */
 
 typedef struct okp__plan {
     uint32_t    stages;       /* OKP__ST_* : kernels that are not the identity */
@@ -240,6 +338,7 @@ typedef struct okp__plan {
     okp__curve  curve;
     okp__channel_curves channel_curves;
     okp__colour colour;
+    okp__tone_local tone_local;
 } okp__plan;
 
 /* Fills a plan (about 95 KB: allocate it, do not put it on the stack of a small thread). `base`
@@ -343,6 +442,9 @@ typedef struct okp__kernels {
     void (*encode8)(const float *r, const float *g, const float *b, size_t n, uint32_t ox, uint32_t oy,
                     int channels, uint8_t *dst);
     void (*encode16)(const float *r, const float *g, const float *b, size_t n, int channels, uint8_t *dst);
+    /* Stage 9, highlights and shadows (runs after matrix, before tone). Pixel i of the row sits
+     * at grid position (pos[0] + i * pos[1], pos[2] + i * pos[3]): okp__tone_local_pos. */
+    void (*tone_local)(const okp__tone_local *t, const float pos[4], float *r, float *g, float *b, size_t n);
 } okp__kernels;
 
 extern const okp__kernels okp__kernels_scalar;
@@ -359,6 +461,7 @@ void okp__k_to_display(float *r, float *g, float *b, size_t n);
 void okp__k_encode8(const float *r, const float *g, const float *b, size_t n, uint32_t ox, uint32_t oy,
                     int channels, uint8_t *dst);
 void okp__k_encode16(const float *r, const float *g, const float *b, size_t n, int channels, uint8_t *dst);
+void okp__k_tone_local(const okp__tone_local *t, const float pos[4], float *r, float *g, float *b, size_t n);
 
 /* ---- SIMD kernel sets (WP-A6) ----
  *
@@ -384,6 +487,7 @@ void okp__k_to_display_avx2(float *r, float *g, float *b, size_t n);
 void okp__k_encode8_avx2(const float *r, const float *g, const float *b, size_t n, uint32_t ox, uint32_t oy,
                          int channels, uint8_t *dst);
 void okp__k_encode16_avx2(const float *r, const float *g, const float *b, size_t n, int channels, uint8_t *dst);
+void okp__k_tone_local_avx2(const okp__tone_local *t, const float pos[4], float *r, float *g, float *b, size_t n);
 extern const okp__kernels okp__kernels_avx2;
 #endif
 /* OKP_TEST_NEON_EMUL: make core-neon-emul builds these on another machine (core/core.mk). */
@@ -398,6 +502,7 @@ void okp__k_to_display_neon(float *r, float *g, float *b, size_t n);
 void okp__k_encode8_neon(const float *r, const float *g, const float *b, size_t n, uint32_t ox, uint32_t oy,
                          int channels, uint8_t *dst);
 void okp__k_encode16_neon(const float *r, const float *g, const float *b, size_t n, int channels, uint8_t *dst);
+void okp__k_tone_local_neon(const okp__tone_local *t, const float pos[4], float *r, float *g, float *b, size_t n);
 extern const okp__kernels okp__kernels_neon;
 #endif
 /* The kernel set of an instruction set (an okp__isa of simd/okp_simd.h): the scalar set for
@@ -415,6 +520,17 @@ typedef struct okp__render_job {
     size_t              stride; /* bytes */
     const okp_cancel   *cancel;
 } okp__render_job;
+
+/* The grid position of the pixels of output row oy for the tone_local kernel: pixel ox shows
+ * base point (ox0 + ox dxx + oy dyx, oy0 + ox dxy + oy dyy), and base pixel x is grid cell
+ * x * kx - 0.5 (cell centres). */
+static inline void okp__tone_local_pos(const okp__tone_local *t, const okp__sampler *s, uint32_t oy, float pos[4])
+{
+    pos[0] = (float)((s->ox0 + (double)oy * s->dyx) * t->kx - 0.5);
+    pos[1] = (float)(s->dxx * t->kx);
+    pos[2] = (float)((s->oy0 + (double)oy * s->dyy) * t->ky - 0.5);
+    pos[3] = (float)(s->dxy * t->ky);
+}
 
 /* Floats of scratch one strip needs: three padded planar rows of out_w pixels plus the
  * resampler's own (s->tmp_floats). */
