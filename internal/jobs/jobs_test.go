@@ -312,6 +312,10 @@ func TestPersistenceAcrossRestart(t *testing.T) {
 	}
 	wait(t, m2, n.ID)
 	// The interrupted state is persisted, not only computed.
+	raw, _ := os.ReadFile(filepath.Join(dir, running.ID+".json"))
+	if !strings.Contains(string(raw), `"state":"failed"`) || !strings.Contains(string(raw), `"error":"interrupted"`) {
+		t.Fatalf("record on disk: %s", raw)
+	}
 	m3, _ := New(Options{Dir: dir, Logf: t.Logf})
 	if got, _ := m3.Get(running.ID); got.State != Failed {
 		t.Fatalf("third start: %+v", got)

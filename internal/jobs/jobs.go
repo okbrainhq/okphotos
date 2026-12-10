@@ -277,6 +277,7 @@ func (m *Manager) load() error {
 	}
 	sort.Slice(recs, func(i, j int) bool { return recs[i].Seq < recs[j].Seq })
 	t := now()
+	var interrupted []*entry
 	for _, r := range recs {
 		e := &entry{job: r.Job, seq: r.Seq, logLines: r.LogLines, done: make(chan struct{})}
 		close(e.done)
@@ -288,13 +289,16 @@ func (m *Manager) load() error {
 			e.job.State = Failed
 			e.job.FinishedAt = &t
 			e.job.Error = &ErrorInfo{Code: CodeInterrupted, Message: ErrShutdown.Error()}
-			m.save(e)
+			interrupted = append(interrupted, e)
 		}
 		if r.Seq > m.seq {
 			m.seq = r.Seq
 		}
 		m.jobs[e.job.ID] = e
 		m.order = append(m.order, e)
+	}
+	for _, e := range interrupted {
+		m.save(e)
 	}
 	m.mu.Lock()
 	removed := m.pruneLocked()
