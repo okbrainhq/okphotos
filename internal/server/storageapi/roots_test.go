@@ -195,3 +195,43 @@ func TestProbe(t *testing.T) {
 		t.Fatalf("probe after restart: %v", r)
 	}
 }
+
+// With one tier root configured there is no engine: the plan, its items and apply answer
+// 503 root_offline naming the role that is missing (API.md 8.2). PUT /api/storage/roots always
+// sets both, so the picked root is removed from config.json while the daemon is stopped.
+func TestPlanWithoutBothTierRoots(t *testing.T) {
+	e := newEnv(t, envOpt{})
+	e.setRoots()
+	e.stop()
+	path := filepath.Join(e.state, "config.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	delete(doc["roots"].(map[string]any), "picked")
+	if raw, err = json.Marshal(doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.closed = false
+	e.events = &eventLog{}
+	e.faults = map[fsx.Role]*fsx.Faulty{}
+	e.start()
+	for _, c := range []struct{ method, path string }{
+		{"GET", "/api/storage/plan"}, {"GET", "/api/storage/plan/items?plan_id=p&kind=promote"}, {"POST", "/api/storage/apply"},
+	} {
+		var b any
+		if c.method == "POST" {
+			b = map[string]any{"plan_id": "p"}
+		}
+		if m := e.fails(503, "root_offline", c.method, c.path, b); m["root"] != "picked" {
+			t.Fatalf("%s %s: %v", c.method, c.path, m)
+		}
+	}
+}
