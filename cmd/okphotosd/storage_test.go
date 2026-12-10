@@ -357,10 +357,12 @@ func TestDevelopEditsBecomeSidecars(t *testing.T) {
 	}
 	// Develop's source follows the core's capabilities.
 	st := d.ok(200, "GET", "/api/status", nil)["core"].(map[string]any)
-	caps := fmt.Sprint(st["caps"])
-	want := realBases()
-	if strings.Contains(caps, "base") && strings.Contains(caps, "decode") != want {
-		t.Fatalf("caps %s, realBases %v", caps, want)
+	has := map[string]bool{}
+	for _, c := range st["caps"].([]any) {
+		has[c.(string)] = true
+	}
+	if want := has["decode"] && has["base"]; realBases() != want {
+		t.Fatalf("caps %v, realBases %v", st["caps"], realBases())
 	}
 }
 
