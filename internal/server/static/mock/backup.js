@@ -62,6 +62,37 @@ export function mergeSettings(into, patch) {
   return next;
 }
 
+// The daemon's retention (internal/backup Prune): a snapshot stays when it is the newest of its
+// UTC day for one of the `daily` most recent days that have one, or the newest of its ISO week
+// for one of the `weekly` most recent such weeks, or the newest of its UTC month for one of the
+// `monthly` most recent such months, or when it is the latest. Returns the names to drop.
+export function prune(snaps, {daily = 0, weekly = 0, monthly = 0} = {}, latest = null) {
+  const list = [...snaps].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const kept = new Set(latest ? [latest] : []);
+  const isoWeek = (t) => {
+    const d = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate()));
+    const day = d.getUTCDay() || 7;
+    d.setUTCDate(d.getUTCDate() + 4 - day); // the Thursday of this week names its year
+    const y = d.getUTCFullYear();
+    return `${y}-${Math.ceil(((d - Date.UTC(y, 0, 1)) / 86400000 + 1) / 7)}`;
+  };
+  const bucket = (limit, key) => {
+    if (limit <= 0) return;
+    const got = new Set();
+    for (const x of list) {
+      const k = key(new Date(x.at));
+      if (got.has(k)) continue;
+      if (got.size === limit) return;
+      got.add(k);
+      kept.add(x.name);
+    }
+  };
+  bucket(daily, (t) => t.toISOString().slice(0, 10));
+  bucket(weekly, isoWeek);
+  bucket(monthly, (t) => t.toISOString().slice(0, 7));
+  return list.filter((x) => !kept.has(x.name)).map((x) => x.name);
+}
+
 const snapName = (ms) => `okphotos-${new Date(ms).toISOString().replace(/[-:]/g, "").slice(0, 15)}Z.db.gz`;
 const shaFor = (name) => {
   let s = "";
@@ -97,11 +128,12 @@ export class Backup {
     const now = this.m.now();
     if (s.mode === "off") return null;
     if (s.mode === "interval") return ts((this.lastAttempt ?? now) + s.interval_minutes * 60000);
+    // `at` is local time of the machine (API.md 10); next_at is sent in UTC like every TS.
     const [h, mi] = s.at.split(":").map(Number);
     const d = new Date(now);
-    let t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), h, mi);
-    if (t <= now) t += 86400000;
-    return ts(t);
+    d.setHours(h, mi, 0, 0);
+    if (d.getTime() <= now) d.setDate(d.getDate() + 1);
+    return ts(d.getTime());
   }
 
   body() {
@@ -163,8 +195,7 @@ export class Backup {
         staged.latest = true;
         const snap = staged;
         staged = null;
-        const keep = this.m.settings.backup.retention.daily;
-        const pruned = this.snapshots.slice(keep).filter((x) => x.state === "ok" && !x.latest).map((x) => x.name);
+        const pruned = prune(this.snapshots.filter((x) => x.state === "ok"), this.m.settings.backup.retention, snap.name);
         this.snapshots = this.snapshots.filter((x) => !pruned.includes(x.name));
         this.state = "idle";
         ctx.progress(3, 3, "");

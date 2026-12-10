@@ -89,9 +89,13 @@ function buildState(opts, images) {
     if (!m.catalog.filters.size) m.catalog.seedFilters();
   };
   m.cacheTimer = null;
+  // `cache` events: at most one per 2 seconds (API.md 2). The first change after a quiet spell is
+  // sent at once; later ones are coalesced into one event when the 2 s are up.
+  m.cacheLastAt = -Infinity;
   m.cacheChanged = () => {
     if (m.cacheTimer || !m.libraryId) return;
-    m.cacheTimer = setTimeout(() => { m.timers.delete(m.cacheTimer); m.cacheTimer = null; bus.emit("cache", m.storage.cacheBody()); }, 500);
+    const wait = Math.max(0, m.cacheLastAt + 2000 - Date.now());
+    m.cacheTimer = setTimeout(() => { m.timers.delete(m.cacheTimer); m.cacheTimer = null; m.cacheLastAt = Date.now(); bus.emit("cache", m.storage.cacheBody()); }, wait);
     m.timers.add(m.cacheTimer);
   };
 
@@ -158,11 +162,12 @@ function statusBody(m) {
     let trashed = 0;
     let inboxCount = 0;
     let inboxBytes = 0;
+    // API.md 2: `inbox` counts every asset not yet stored on a root, trashed ones included.
     for (const i of lib.live()) {
+      if (lib.tier[i] === 2) { inboxCount++; inboxBytes += lib.size[i]; }
       if (lib.trashed[i]) { trashed++; continue; }
       assets++;
       if (lib.tier[i] === 1) picked++;
-      if (lib.tier[i] === 2) { inboxCount++; inboxBytes += lib.size[i]; }
     }
     const plan = m.storage.plan();
     const demote = plan.groups.find((g) => g.kind === "demote");

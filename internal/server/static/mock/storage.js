@@ -268,7 +268,7 @@ export class Storage {
   // API.md 8.2: no plan while a tier root is not configured (a library without roots).
   needTierRoots() {
     for (const r of ["working", "picked"]) {
-      if (this.roots[r].state === "unset") throw fail(503, "root_offline", "the working and picked roots are not both configured; set them in Storage", {root: r});
+      if (this.roots[r].state === "unset") throw fail(503, "root_offline", "the working and picked roots are not both configured; set them in Settings", {root: r});
     }
   }
 
@@ -276,10 +276,16 @@ export class Storage {
     this.needTierRoots();
     const planId = query.find(([k]) => k === "plan_id")?.[1];
     if (planId !== undefined) {
-      const rep = this.repair(planId);
-      return this.publicPlan(rep.plan);
+      return this.publicPlan(this.repairView(this.repair(planId)));
     }
     return this.publicPlan(this.plan());
+  }
+  // A repair plan as GET shows it: groups already applied are reported with count 0 (each group
+  // applies once, API.md 8.6; the daemon's reconcile.RepairPlan does the same).
+  repairView(rep) {
+    const applied = rep.applied || new Set();
+    const groups = rep.plan.groups.map((g) => (applied.has(g.kind) ? {...g, count: 0, bytes: 0, blocked: 0} : {...g}));
+    return {...rep.plan, groups, totals: {count: groups.reduce((a, g) => a + g.count, 0), bytes: groups.reduce((a, g) => a + g.bytes, 0)}};
   }
   repair(planId) {
     const rep = this.repairs.get(planId);
@@ -300,7 +306,7 @@ export class Storage {
     if (planId.startsWith("r_")) {
       const rep = this.repair(planId);
       if (!REPAIR_KINDS.includes(kind)) throw badRequest("kind", `kind must be one of ${REPAIR_KINDS.join(", ")}`);
-      items = rep.items.filter((it) => it.kind === kind);
+      items = rep.applied?.has(kind) ? [] : rep.items.filter((it) => it.kind === kind);
     } else {
       if (!SYNC_KINDS.includes(kind)) throw badRequest("kind", `kind must be one of ${SYNC_KINDS.join(", ")}`);
       const p = this.plan();
@@ -640,8 +646,8 @@ export class Storage {
     let items;
     if (repair) {
       const rep = this.repair(body.plan_id);
-      groups = rep.plan.groups;
-      items = (kind) => rep.items.filter((it) => it.kind === kind);
+      groups = this.repairView(rep).groups;
+      items = (kind) => (rep.applied?.has(kind) ? [] : rep.items.filter((it) => it.kind === kind));
     } else {
       const p = this.plan();
       if (p.plan_id !== body.plan_id) throw fail(409, "plan_stale", "the plan changed since it was reviewed", {current_plan_id: p.plan_id});
@@ -657,7 +663,11 @@ export class Storage {
     const batchId = ++this.batchSeq;
     const ops = selected.map((it) => this.newOp(it.kind, it.asset_id, {batch_id: batchId, src: it.src, dst: it.dst,
       bytes: it.size, name: it.name}));
-    if (repair) this.repairs.delete(body.plan_id);
+    if (repair) {
+      const rep = this.repair(body.plan_id);
+      rep.applied ||= new Set();
+      for (const k of kinds) rep.applied.add(k); // a group applies once; again is plan_empty
+    }
     this.inJob = new Set(ops);
     this.runningBatch = batchId;
     this.planChanged();
