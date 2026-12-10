@@ -180,6 +180,10 @@ test-ui: build
 # mount that holds OKPHOTOS_DRIVE is read-only (PLAN 10.1 rule 2); nothing here writes to it.
 # The target is opt-in: OKPHOTOS_DRIVE must be given explicitly. The default that
 # tools/corpus/corpus.mk sets for its own targets does not count.
+# The scratch library goes in a temporary directory below OKPHOTOS_SCRATCH (default ~/data, not
+# /, which has little free space), removed afterwards; the test skips when there is not enough
+# free space there (internal/ingest TestImportDriveSlice).
+test-import-drive: export OKPHOTOS_SCRATCH ?= $(HOME)/data
 test-import-drive: build
 	$(GO_CHECK)
 	@case "$(origin OKPHOTOS_DRIVE)" in \
