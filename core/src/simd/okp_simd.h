@@ -22,9 +22,13 @@ typedef enum okp__isa {
     OKP__ISA_NEON   = 2  /* arm64 (Advanced SIMD is mandatory there)                  */
 } okp__isa;
 
-/* The best instruction set this build and CPU support; detected once, thread-safe. */
+/* The instruction set the library uses: the best one this build and CPU support, detected
+ * once (thread-safe), or OKP__ISA_SCALAR when the environment variable OKPHOTOS_SIMD is
+ * "scalar", "off" or "0" when it is first asked (WP-A6: a process-wide switch to the scalar
+ * reference for tests and comparisons; OKP_CTX_NO_SIMD is the per-context one). */
 okp__isa    okp__simd_isa(void);
-/* 1 when `isa` was compiled into this build and the CPU supports it. Scalar is always 1. */
+/* 1 when `isa` was compiled into this build and the CPU supports it, whatever OKPHOTOS_SIMD
+ * says (tests compare every available set with the scalar one). Scalar is always 1. */
 int         okp__simd_isa_available(okp__isa isa);
 /* "scalar", "avx2", "neon". */
 const char *okp__simd_isa_name(okp__isa isa);

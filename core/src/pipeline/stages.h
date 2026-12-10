@@ -64,6 +64,8 @@
  *  - A SIMD build fills an okp__kernels of its own and returns it from okp__render_kernels
  *    (render.c); every entry it leaves pointing at the scalar function stays correct.
  *    Scalar and SIMD output may differ by at most one 8-bit code value (docs/PIPELINE.md 7).
+ *    WP-A6's AVX2 and NEON sets do better: each kernel is bit-identical to the scalar one
+ *    (see "SIMD kernel sets" below).
  */
 #ifndef OKP_PIPELINE_STAGES_H
 #define OKP_PIPELINE_STAGES_H
@@ -358,6 +360,49 @@ void okp__k_encode8(const float *r, const float *g, const float *b, size_t n, ui
                     int channels, uint8_t *dst);
 void okp__k_encode16(const float *r, const float *g, const float *b, size_t n, int channels, uint8_t *dst);
 
+/* ---- SIMD kernel sets (WP-A6) ----
+ *
+ * Per-ISA versions of the kernels above, in <file>_avx2.c / <file>_neon.c beside the scalar
+ * file of the stage (core/core.mk compiles them with their own flags; the rest of the library
+ * runs on any CPU of the architecture). Each one is BIT-IDENTICAL to its scalar reference: the
+ * same IEEE operations in the same order, no fused multiply-add (simd/okp_avx2.h,
+ * simd/okp_neon.h), the tail of a row done by the scalar function. core/tests/test_simd.c
+ * compares them bit for bit over random and edge inputs, every row width up to several
+ * vectors and unaligned buffers. (On arm64 a compiler may fuse multiply-adds in the scalar
+ * files, which have no fp_exact.h; there the comparison allows the last bit and the documented
+ * tolerance of the whole pipeline, 1 code value in 8-bit output, still holds.)
+ * Not vectorised: resample (stage 12; WP-A7 owns its filter), which the sets take from the
+ * scalar code. */
+#if defined(__x86_64__) || defined(_M_X64)
+void okp__k_matrix_avx2(const float m[3][3], float *r, float *g, float *b, size_t n);
+void okp__k_tone_avx2(const okp__tone *t, float *r, float *g, float *b, size_t n);
+void okp__k_curve_avx2(const okp__curve *c, float *r, float *g, float *b, size_t n);
+void okp__k_clamp01_avx2(float *r, float *g, float *b, size_t n);
+void okp__k_channel_curves_avx2(const okp__channel_curves *c, float *r, float *g, float *b, size_t n);
+void okp__k_colour_avx2(const okp__colour *c, float *r, float *g, float *b, size_t n);
+void okp__k_to_display_avx2(float *r, float *g, float *b, size_t n);
+void okp__k_encode8_avx2(const float *r, const float *g, const float *b, size_t n, uint32_t ox, uint32_t oy,
+                         int channels, uint8_t *dst);
+void okp__k_encode16_avx2(const float *r, const float *g, const float *b, size_t n, int channels, uint8_t *dst);
+extern const okp__kernels okp__kernels_avx2;
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+void okp__k_matrix_neon(const float m[3][3], float *r, float *g, float *b, size_t n);
+void okp__k_tone_neon(const okp__tone *t, float *r, float *g, float *b, size_t n);
+void okp__k_curve_neon(const okp__curve *c, float *r, float *g, float *b, size_t n);
+void okp__k_clamp01_neon(float *r, float *g, float *b, size_t n);
+void okp__k_channel_curves_neon(const okp__channel_curves *c, float *r, float *g, float *b, size_t n);
+void okp__k_colour_neon(const okp__colour *c, float *r, float *g, float *b, size_t n);
+void okp__k_to_display_neon(float *r, float *g, float *b, size_t n);
+void okp__k_encode8_neon(const float *r, const float *g, const float *b, size_t n, uint32_t ox, uint32_t oy,
+                         int channels, uint8_t *dst);
+void okp__k_encode16_neon(const float *r, const float *g, const float *b, size_t n, int channels, uint8_t *dst);
+extern const okp__kernels okp__kernels_neon;
+#endif
+/* The kernel set of an instruction set (an okp__isa of simd/okp_simd.h): the scalar set for
+ * OKP__ISA_SCALAR, NULL when this build or this CPU lacks the ISA. */
+const okp__kernels *okp__render_kernels_isa(int isa);
+
 /* ---- the strip driver (render.c) ---- */
 
 typedef struct okp__render_job {
@@ -376,7 +421,17 @@ size_t okp__render_scratch_floats(const okp__sampler *s);
 /* Renders output rows [y0, y1). `scratch` is 64-byte aligned, okp__render_scratch_floats long
  * and private to the caller. Returns OKP_OK or OKP_E_CANCELLED; checks the flag once per row. */
 int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float *scratch);
-/* The kernel set for a context (scalar until WP-A6 adds dispatch). */
+/*
+ * okp__render_rows over output rows [y0, y1) on the context's worker pool (WP-A6): strips of a
+ * few rows, one scratch block per thread. `scratch0` (okp__render_scratch_floats long, or
+ * NULL) serves the calling thread; the others are allocated here and freed before it returns.
+ * Rows are independent, so the bytes do not depend on the thread count. Returns OKP_OK,
+ * OKP_E_CANCELLED or OKP_E_NOMEM with `err` filled.
+ */
+int okp__render_rows_mt(const okp__render_job *job, uint32_t y0, uint32_t y1, const okp_ctx *ctx, float *scratch0,
+                        okp_err *err);
+/* The kernel set for a context: the best SIMD set of this CPU (simd/okp_simd.h), or the scalar
+ * reference when the context has OKP_CTX_NO_SIMD or the process forces scalar (WP-A6). */
 const okp__kernels *okp__render_kernels(const okp_ctx *ctx);
 /*
  * okp__render_rows for a tile-based base (base/render_tiled.c, WP-A4): for one strip of output

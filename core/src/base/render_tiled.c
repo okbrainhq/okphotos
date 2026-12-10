@@ -10,8 +10,9 @@
  *     develop the tiles under them that are not resident, on    okp__base_prefetch
  *       the context's threads
  *     copy that rectangle out of the tile cache into a window   okp__base_read_rect
- *     point a copy of the sampler at the window and run the      okp__render_rows
- *       unchanged stage 7-13 kernels over the strip
+ *     point a copy of the sampler at the window and run the      okp__render_rows_mt
+ *       unchanged stage 7-13 kernels over the strip (on the
+ *       context's worker pool since WP-A6)
  *
  * The kernels compute exactly what they compute on a base held whole: the same taps, the same
  * weights, the same pixel values, so a render from tiles is bit-identical to a render from the
@@ -149,8 +150,7 @@ int okp__render_tiled(const okp__render_job *job, uint32_t out_h, float *scratch
         }
         if (rc != OKP_OK) break;
         ts.window = window;
-        rc = okp__render_rows(&strip_job, y0, y1, scratch);
-        if (rc == OKP_E_CANCELLED) okp__fail(err, OKP_E_CANCELLED, "cancelled");
+        rc = okp__render_rows_mt(&strip_job, y0, y1, base->img->ctx, scratch, err);
     }
     okp__aligned_free(window);
     free(rects);

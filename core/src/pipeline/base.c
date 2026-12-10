@@ -12,6 +12,7 @@
  */
 #include "base/base.h"
 #include "decode/decode.h"
+#include "util/pool.h"
 
 #include <stdlib.h>
 
@@ -68,7 +69,8 @@ int okp__file_base_build(okp_image *img, int scale, uint32_t lens, const okp_can
         j.err.status = OKP_OK;
         pthread_mutex_init(&j.err_mu, NULL);
         uint32_t grain = BAND_RAW_ROWS / (uint32_t)scale;
-        rc = okp__parallel_ranges(base->height, grain ? grain : 1, dv->threads, preview_band, &j, cancel);
+        rc = okp__pool_ranges(okp__ctx_pool(img->ctx), base->height, grain ? grain : 1, dv->threads, preview_band, &j,
+                              cancel);
         pthread_mutex_destroy(&j.err_mu);
         if (rc != OKP_OK) {
             if (j.err.status == rc && err) *err = j.err;

@@ -13,6 +13,7 @@
 #include "base/base.h"
 
 #include "decode/decode.h"
+#include "util/pool.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -291,7 +292,7 @@ static int run_read(read_job *j, uint32_t n, uint32_t threads, okp_err *err)
     memset(&first, 0, sizeof first);
     j->err = &first;
     j->err_mu = &err_mu;
-    int rc = okp__parallel_ranges(n, 1, threads, read_piece, j, j->cancel);
+    int rc = okp__pool_ranges(okp__ctx_pool(j->t->dv.img->ctx), n, 1, threads, read_piece, j, j->cancel);
     pthread_mutex_destroy(&err_mu);
     if (rc == OKP_OK) return OKP_OK;
     if (first.status == rc && err) {

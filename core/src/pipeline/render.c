@@ -7,6 +7,8 @@
  * of the public functions are part of the contract (core/tests/test_api.c, test_render.c).
  */
 #include "pipeline/stages.h"
+#include "simd/okp_simd.h"
+#include "util/pool.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -21,11 +23,26 @@ const okp__kernels okp__kernels_scalar = {
     okp__k_channel_curves, okp__k_colour, okp__k_to_display, okp__k_encode8, okp__k_encode16,
 };
 
+const okp__kernels *okp__render_kernels_isa(int isa)
+{
+    if (isa == OKP__ISA_SCALAR) return &okp__kernels_scalar;
+    if (!okp__simd_isa_available((okp__isa)isa)) return NULL;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (isa == OKP__ISA_AVX2) return &okp__kernels_avx2;
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (isa == OKP__ISA_NEON) return &okp__kernels_neon;
+#endif
+    return NULL;
+}
+
 const okp__kernels *okp__render_kernels(const okp_ctx *ctx)
 {
-    /* WP-A6: return the AVX2 or NEON set here unless ctx->opts.flags has OKP_CTX_NO_SIMD. */
-    (void)ctx;
-    return &okp__kernels_scalar;
+    /* okp__simd_isa() is the CPU's best set unless OKPHOTOS_SIMD=scalar forces the reference
+     * for the whole process (simd/okp_simd.h); OKP_CTX_NO_SIMD does it for one context. */
+    if (ctx && (ctx->opts.flags & OKP_CTX_NO_SIMD)) return &okp__kernels_scalar;
+    const okp__kernels *k = okp__render_kernels_isa(okp__simd_isa());
+    return k ? k : &okp__kernels_scalar;
 }
 
 static size_t row_floats(uint32_t out_w)
@@ -70,6 +87,59 @@ int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float
         if (sixteen) k->encode16(r, g, b, n, channels, dst);
         else k->encode8(r, g, b, n, 0, oy, channels, dst);
     }
+    return OKP_OK;
+}
+
+/* ---- rows on the worker pool (WP-A6) ---- */
+
+/* Pixels below which a render runs on the calling thread alone: waking workers costs more
+ * than it saves for a thumbnail-sized strip. */
+#define MT_MIN_PIXELS 16384u
+
+typedef struct rows_mt {
+    const okp__render_job *job;
+    uint32_t               y0;      /* piece i covers rows y0 + [begin, end) */
+    float                **scratch; /* per slot; [0] may be the caller's */
+    size_t                 floats;
+} rows_mt;
+
+static int rows_piece(void *arg, uint32_t begin, uint32_t end, uint32_t slot)
+{
+    rows_mt *m = arg;
+    if (!m->scratch[slot]) {
+        /* Each slot is used by one thread at a time, so this needs no lock. */
+        m->scratch[slot] = okp__aligned_alloc(m->floats * sizeof(float));
+        if (!m->scratch[slot]) return OKP_E_NOMEM;
+    }
+    return okp__render_rows(m->job, m->y0 + begin, m->y0 + end, m->scratch[slot]);
+}
+
+int okp__render_rows_mt(const okp__render_job *job, uint32_t y0, uint32_t y1, const okp_ctx *ctx, float *scratch0,
+                        okp_err *err)
+{
+    if (y1 <= y0) return OKP_OK;
+    const uint32_t rows = y1 - y0;
+    uint32_t threads = okp__ctx_threads(ctx);
+    if ((uint64_t)rows * job->sampler->out_w < MT_MIN_PIXELS) threads = 1;
+    /* About four strips per thread, so that slower cores (and other work on the machine) even
+     * out; a strip of a 2048 px frame is then 10-20 rows, well under a millisecond. */
+    uint32_t grain = (uint32_t)(((uint64_t)rows + 4u * threads - 1) / (4u * threads));
+    if (grain < 1) grain = 1;
+    if (grain > 64) grain = 64;
+    okp__pool *pool = okp__ctx_pool(ctx);
+    const uint32_t slots = okp__pool_slots(pool, rows, grain, threads);
+    float *local[64] = {0};
+    float **scratch = slots <= 64 ? local : calloc(slots, sizeof *scratch);
+    if (!scratch) return okp__fail(err, OKP_E_NOMEM, "out of memory");
+    scratch[0] = scratch0;
+    rows_mt m = {job, y0, scratch, okp__render_scratch_floats(job->sampler)};
+    int rc = okp__pool_run(pool, rows, grain, threads, rows_piece, &m, job->cancel);
+    for (uint32_t i = 1; i < slots; i++) okp__aligned_free(scratch[i]);
+    if (!scratch0) okp__aligned_free(scratch[0]);
+    if (scratch != local) free(scratch);
+    if (rc == OKP_E_CANCELLED) return okp__fail(err, rc, "cancelled");
+    if (rc == OKP_E_NOMEM) return okp__fail(err, rc, "out of memory for render scratch");
+    if (rc != OKP_OK) return okp__fail(err, rc, "render failed");
     return OKP_OK;
 }
 
@@ -140,10 +210,9 @@ int okp_render(okp_base *base, const okp_params *params, const okp_view *view, o
         job.dst = dst;
         job.stride = stride;
         job.cancel = cancel;
-        /* WP-A6 splits [0, out_h) into strips here, one scratch block per worker. */
         if (base->px) {
-            rc = okp__render_rows(&job, 0, view->out_h, scratch);
-            if (rc == OKP_E_CANCELLED) okp__fail(err, OKP_E_CANCELLED, "cancelled");
+            /* Strips of rows on the context's worker pool, one scratch block per thread. */
+            rc = okp__render_rows_mt(&job, 0, view->out_h, base->img->ctx, scratch, err);
         } else {
             /* A tile-based base (scale 1 of a file, WP-A4): strip by strip from windows of it. */
             rc = okp__render_tiled(&job, view->out_h, scratch, err);
