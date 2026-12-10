@@ -59,9 +59,10 @@ export function createView({onViewChange, onPick = null}) {
     g.fillStyle = bg;
     g.fillRect(0, 0, C.w, C.h);
     if (frame) {
-      // A frame of another geometry (the crop just changed) stays where it was drawn until the
-      // new one arrives, instead of being stretched into the new layout.
-      const r = frame.geomKey === geomKey ? G.destRect(frame.rect, view, C, D) : frame.dest;
+      // A frame of another geometry (the crop changed since it was asked for) is drawn where it
+      // belongs in its own geometry, instead of being stretched into the new layout, until the
+      // frame of the current geometry arrives.
+      const r = frame.geomKey === geomKey ? G.destRect(frame.rect, view, C, D) : frame.place ? G.destRect(frame.rect, frame.place.view, C, frame.place.D) : frame.dest;
       if (r) {
         g.imageSmoothingEnabled = true;
         g.imageSmoothingQuality = r.w > frame.w * 1.5 ? "low" : "high";

@@ -380,6 +380,8 @@ test("aspect presets: original, portrait and the rotate swap", () => {
   const a = (id) => G.ASPECTS.find((x) => x.id === id);
   assert.equal(G.uprightRatio(a("free"), {W, H, rotate: 0, portrait: false}), null);
   assert.equal(G.uprightRatio(a("original"), {W, H, rotate: 0, portrait: false}), 1.5);
+  assert.equal(G.uprightRatio(a("original"), {W: 4000, H: 6000, rotate: 0, portrait: false}), 4000 / 6000, "a portrait photo keeps its own ratio");
+  assert.equal(G.uprightRatio(a("original"), {W: 4000, H: 6000, rotate: 90, portrait: false}), 4000 / 6000, "the upright ratio does not depend on rotate");
   assert.equal(G.uprightRatio(a("4:5"), {W, H, rotate: 0, portrait: true}), 0.8);
   assert.equal(G.uprightRatio(a("16:9"), {W, H, rotate: 90, portrait: false}), 9 / 16);
 });

@@ -45,6 +45,7 @@ let lastPhoto = null;   // {id, search}: what #develop without an id goes back t
 let aspectId = "free";
 let portrait = false;
 let current = null;     // the mounted instance
+const orphans = new Set(); // savers of photos left with an unsaved edit; they retry until saved
 
 function loadClipboard() {
   try { return JSON.parse(localStorage.getItem(CLIPBOARD_KEY) || "null"); } catch { return null; }
@@ -177,7 +178,7 @@ function createDevelop(root, ctx) {
       if (S.stopped || job.payload.token !== S.loadToken || job.seq <= S.paintedSeq) { bitmap.close?.(); return; }
       S.paintedSeq = job.seq;
       const v = job.payload.body.view;
-      view.present({bitmap, rect: {x: v.x, y: v.y, w: v.w, h: v.h}, w: r.w, h: r.h, seq: job.seq, geomKey: job.payload.geomKey, pixels});
+      view.present({bitmap, rect: {x: v.x, y: v.y, w: v.w, h: v.h}, w: r.w, h: r.h, seq: job.seq, geomKey: job.payload.geomKey, place: job.payload.place, pixels});
       job.tPainted = now();
       view.canvas.dataset.seq = String(job.seq);
       view.canvas.dataset.frames = String(Number(view.canvas.dataset.frames || 0) + 1);
@@ -240,7 +241,10 @@ function createDevelop(root, ctx) {
       if (key === S.lastFinalKey && S.paintedSeq >= 0) return;
       S.lastFinalKey = key;
     }
-    renderLW.request({body, geomKey: view.geomKey, token: S.loadToken}, {interactive, t0, meta: {tHandler: th ?? now()}});
+    // `place`: where the frame belongs under the geometry it was asked for, should the geometry
+    // change before it arrives (straightening outside the crop tool).
+    const place = {view: {...view.view}, D: {...view.D}};
+    renderLW.request({body, geomKey: view.geomKey, place, token: S.loadToken}, {interactive, t0, meta: {tHandler: th ?? now()}});
   }
 
   let histTimer = 0;
@@ -266,7 +270,7 @@ function createDevelop(root, ctx) {
     if (err?.code === "not_ready") {
       baseBadge.hidden = false;
       clearTimeout(notReadyTimer);
-      notReadyTimer = setTimeout(() => requestRender(), 1000);
+      notReadyTimer = setTimeout(() => { requestRender(); requestHistogram(); }, 1000);
       return;
     }
     showStageMessage(err?.code === "decode_failed" ? "This photo could not be decoded." : "The photo could not be rendered.", err);
@@ -363,8 +367,9 @@ function createDevelop(root, ctx) {
     afterChange();
   }
 
-  function afterChange({geometry = false} = {}) {
-    if (geometry) updateGeometry();
+  // Geometry first: the render request takes its size and the frame its placement from it.
+  function afterChange() {
+    updateGeometry();
     panels.sync(S.params, S.caps, {asShot: S.caps?.wb_as_shot});
     paintHistory();
     paintCropInfo();
@@ -374,11 +379,10 @@ function createDevelop(root, ctx) {
 
   function applyState(params, reset, label) {
     if (S.tool === "crop") closeCrop();
-    const geoBefore = JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h]);
     S.params = clone(params);
     S.reset = !!reset;
     S.saver.set(desired(), label);
-    afterChange({geometry: geoBefore !== JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h])});
+    afterChange();
   }
 
   function undo() { if (!S.history) return; const e = S.history.undo(); if (e) applyState(e.params, e.reset, `Undo`); }
@@ -390,7 +394,6 @@ function createDevelop(root, ctx) {
     S.params = item.params ? fullParams(item.params) : clone(S.defaults);
     S.reset = item.params === null;
     commit(`Restore: ${item.label}`.slice(0, 60));
-    updateGeometry();
   }
 
   function paintHistory() {
@@ -405,7 +408,6 @@ function createDevelop(root, ctx) {
     for (const t of tops) S.params[t] = clone(S.defaults[t]);
     S.reset = false;
     commit(`Reset ${title}`);
-    if (panel === "crop") updateGeometry();
   }
 
   function resetAll() {
@@ -414,7 +416,6 @@ function createDevelop(root, ctx) {
     S.params = clone(S.defaults);
     S.reset = true;
     commit("Reset");
-    updateGeometry();
   }
 
   // ---- before / after, clipping ---------------------------------------------------------------------
@@ -607,11 +608,9 @@ function createDevelop(root, ctx) {
   function applyPreset(p) {
     if (S.mode !== "edit") return;
     if (S.tool === "crop") closeCrop();
-    const geo = JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h]);
     S.params = pasteGroups(S.params, p.params, p.groups);
     S.reset = false;
     commit(`Preset: ${p.name}`.slice(0, 60));
-    if (geo !== JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h])) updateGeometry();
   }
   const others = () => S.selection.filter((id) => id !== S.id);
   function presetMenu(p, at) {
@@ -681,11 +680,9 @@ function createDevelop(root, ctx) {
     if (S.mode !== "edit") return;
     if (!clipboard) { ctx.ui.toast({kind: "info", id: "dev-clip", title: "Nothing to paste", message: `Copy settings first (${ctx.keys.format("Mod+Shift+C")}).`}); return; }
     if (S.tool === "crop") closeCrop();
-    const geo = JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h]);
     S.params = pasteGroups(S.params, clipboard.params, clipboard.groups);
     S.reset = false;
     commit("Paste settings");
-    if (geo !== JSON.stringify([S.params.crop, S.params.rotate, S.params.flip_h])) updateGeometry();
     ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings pasted", message: clipboard.groups.map((g) => GROUP_LABELS[g]).join(", ")});
   }
   async function syncSettings() {
@@ -741,20 +738,30 @@ function createDevelop(root, ctx) {
     if (n) goTo(n.id);
   }
 
+  // Leave the open photo: apply an open crop, stop its renders, save its edit. A saver that
+  // cannot finish (daemon away, a slow PUT) is not dropped: it keeps retrying in the background
+  // (`orphans`, module level) and says so, so no edit is lost by moving on.
   async function closePhoto() {
-    const saver = S.saver;
     if (S.tool === "crop") commitCrop();
+    const saver = S.saver;
+    const session = S.session;
+    const name = S.asset?.name || (S.id ? `photo ${S.id}` : "");
+    S.session = null;
+    S.saver = null;
     renderLW.cancel();
     histLW.cancel();
     clearTimeout(notReadyTimer);
     clearTimeout(histTimer);
-    if (saver) {
-      await Promise.race([saver.flush(), new Promise((r) => setTimeout(r, 5000))]);
+    if (session) api.post("/api/develop/close", {session}, {quiet: true}).catch(() => {});
+    if (!saver) return;
+    await Promise.race([saver.flush(), new Promise((r) => setTimeout(r, 5000))]);
+    if (saver.dirty || saver.state === "error") {
+      orphans.add(saver);
+      saver.orphanName = name;
+      ctx.ui.toast({kind: "warn", id: `dev-orphan-${name}`, title: `The last edit of ${name} is not saved yet`, message: "It is retried in the background until the daemon takes it."});
+    } else {
       saver.close();
     }
-    if (S.session) api.post("/api/develop/close", {session: S.session}, {quiet: true}).catch(() => {});
-    S.session = null;
-    S.saver = null;
   }
 
   function setMode(mode) {
@@ -771,6 +778,7 @@ function createDevelop(root, ctx) {
 
   async function openPhoto(id) {
     const token = ++S.loadToken;
+    setMode("loading");
     await closePhoto();
     if (token !== S.loadToken || S.stopped) return;
     Object.assign(S, {id, asset: null, open: null, caps: null, params: null, defaults: null, history: null, saved: [], before: false, paintedSeq: -1, lastFinalKey: null});
@@ -802,7 +810,11 @@ function createDevelop(root, ctx) {
       return;
     }
     const asset = await detailP;
-    if (token !== S.loadToken || S.stopped) return;
+    if (token !== S.loadToken || S.stopped) {
+      // Moved on while it opened (holding Right in the filmstrip): free the session at once.
+      if (open?.session) api.post("/api/develop/close", {session: open.session}, {quiet: true}).catch(() => {});
+      return;
+    }
     if (!asset.error) setAsset(asset);
     S.open = open;
     S.caps = open.capabilities;
@@ -825,7 +837,7 @@ function createDevelop(root, ctx) {
     S.W = up.w;
     S.H = up.h;
     S.history = createHistory({label: "Open", params: clone(S.params), reset: S.reset});
-    S.saver = createSaver({
+    const saver = S.saver = createSaver({
       rev: open.edit_rev, stored: open.params,
       put: async (body) => {
         const t = now();
@@ -833,16 +845,25 @@ function createDevelop(root, ctx) {
         debug.push("saves", {t, dt: now() - t, body, rev: res.edit_rev});
         return res;
       },
-      onState: (st, info) => paintSave(st, info),
+      onState: (st, info) => {
+        if (orphans.has(saver)) { if (st === "saved") { orphans.delete(saver); saver.close(); } return; }
+        if (S.saver === saver) paintSave(st, info);
+      },
       onSaved: (res) => {
         if (S.asset && S.asset.id === res.id) { S.asset.edit_rev = res.edit_rev; strip.update({id: res.id, edit_rev: res.edit_rev}); }
       },
       onConflict: (data) => {
-        ctx.ui.toast({kind: "warn", id: "dev-conflict", title: "This photo was changed elsewhere", message: "Your settings were kept and saved over the other change.",
-          actions: [{label: "Use the other version", run: () => { restoreSaved({params: data.params, label: "Changed elsewhere"}); }}]});
+        const mine = S.loadToken;
+        ctx.ui.toast({kind: "warn", id: "dev-conflict", title: `${S.asset?.name || "This photo"} was changed elsewhere`, message: "Your settings were kept and saved over the other change.",
+          actions: [{label: "Use the other version", run: () => {
+            // Only for the photo it was about, and only while it is still open.
+            if (mine !== S.loadToken || S.stopped || S.mode !== "edit") return;
+            restoreSaved({params: data.params, label: "Changed elsewhere"});
+          }}]});
       },
       onError: (err) => debug.push("errors", {where: "save", code: err?.code, message: err?.message}),
     });
+    saver.assetId = id;
     paintSave("saved");
     S.baseState = open.base?.state || null;
     baseBadge.hidden = S.baseState === "ready" || !S.baseState;
@@ -949,28 +970,33 @@ function createDevelop(root, ctx) {
       S.id = null;
       return showStart();
     }
-    if (id !== S.id || S.mode === "empty") return openPhoto(id);
+    // A photo that failed to open is retried when it is navigated to again.
+    if (id !== S.id || S.mode === "empty" || S.mode === "error") return openPhoto(id);
     loadStrip(S.asset);
   }
 
   // ---- keys ---------------------------------------------------------------------------------------
+  // Keys of PLAN 9 and a few more. Keys that keymap.js reserves for Develop must not use `when`:
+  // a binding whose `when` is false lets the keyboard manager fall back to the reservation (a
+  // "reserved" toast). They return false instead, which passes the key on as unhandled.
   const editing = () => S.mode === "edit";
+  const only = (cond, fn) => () => (cond() ? (fn(), true) : false);
   const keys = [
-    {keys: "\\", label: "Before and after", group: "View", run: () => toggleBefore(), when: editing},
-    {keys: "R", label: "Crop tool", group: "Tools", run: () => toggleCrop(), when: editing},
-    {keys: "W", label: "White-balance picker", group: "Tools", run: () => togglePicker(), when: editing},
+    {keys: "\\", label: "Before and after", group: "View", run: only(editing, () => toggleBefore())},
+    {keys: "R", label: "Crop tool", group: "Tools", run: only(editing, () => toggleCrop())},
+    {keys: "W", label: "White-balance picker", group: "Tools", run: only(editing, () => togglePicker())},
     {keys: "J", label: "Show clipping", group: "View", run: () => toggleClipping()},
-    {keys: "Z", label: "Zoom: fit or 1:1", group: "View", run: () => view.toggleZoom(), when: () => editing() && S.tool !== "crop"},
+    {keys: "Z", label: "Zoom: fit or 1:1", group: "View", run: only(() => editing() && S.tool !== "crop", () => view.toggleZoom())},
     {keys: "Enter", label: "Apply the crop", group: "Tools", run: () => commitCrop(), when: () => S.tool === "crop"},
     {keys: "Esc", label: "Cancel the crop or the picker", group: "Tools", run: () => (S.tool === "crop" ? cancelCrop() : setTool(null)), when: () => !!S.tool},
-    {keys: "Mod+Shift+C", label: "Copy settings", group: "Settings", run: () => copySettings(), when: editing},
-    {keys: "Mod+Shift+V", label: "Paste settings", group: "Settings", run: () => pasteSettings(), when: editing},
-    {keys: "Mod+Shift+S", label: "Sync settings to the selection", group: "Settings", run: () => syncSettings(), when: editing},
-    {keys: "Mod+Shift+N", label: "New preset", group: "Settings", run: () => savePreset(), when: editing},
-    {keys: "Mod+Z", label: "Undo the last edit", group: "Settings", run: () => undo(), when: editing},
-    {keys: ["Mod+Shift+Z", "Mod+Y"], label: "Redo", group: "Settings", run: () => redo(), when: editing},
-    {keys: "Left", label: "Previous photo", group: "Photos", run: () => step(-1), when: () => S.mode !== "empty" && S.tool !== "crop"},
-    {keys: "Right", label: "Next photo", group: "Photos", run: () => step(1), when: () => S.mode !== "empty" && S.tool !== "crop"},
+    {keys: "Mod+Shift+C", label: "Copy settings", group: "Settings", run: only(editing, () => copySettings())},
+    {keys: "Mod+Shift+V", label: "Paste settings", group: "Settings", run: only(editing, () => pasteSettings())},
+    {keys: "Mod+Shift+S", label: "Sync settings to the selection", group: "Settings", run: only(editing, () => syncSettings())},
+    {keys: "Mod+Shift+N", label: "New preset", group: "Settings", run: only(editing, () => savePreset())},
+    {keys: "Mod+Z", label: "Undo the last edit", group: "Settings", run: only(editing, () => undo())},
+    {keys: ["Mod+Shift+Z", "Mod+Y"], label: "Redo", group: "Settings", run: only(editing, () => redo())},
+    {keys: "Left", label: "Previous photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop", () => step(-1))},
+    {keys: "Right", label: "Next photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop", () => step(1))},
   ];
   for (const k of keys) ctx.keys.register(k);
 
@@ -998,7 +1024,6 @@ function createDevelop(root, ctx) {
       S.params = res.params ? fullParams(res.params) : clone(S.defaults);
       S.reset = res.params === null;
       S.history.push("Changed elsewhere", clone(S.params), {reset: S.reset});
-      updateGeometry();
       afterChange();
       paintSave("saved");
     } catch { /* the next event or save will tell */ }
@@ -1007,6 +1032,7 @@ function createDevelop(root, ctx) {
     if (!S.session || data.session !== S.session) return;
     S.baseState = data.state;
     baseBadge.hidden = data.state === "ready";
+    if (data.state === "ready" && S.mode === "edit" && !hist.data) requestHistogram();
     if (data.state === "fetching") baseBadge.lastChild.textContent = "Fetching the original…";
     if (data.state === "decoding") baseBadge.lastChild.textContent = "Decoding…";
     if (data.state === "failed") showStageMessage("The photo could not be decoded.", {code: "decode_failed", message: data.error || ""});
@@ -1015,14 +1041,16 @@ function createDevelop(root, ctx) {
 
   // A reload or a closed tab must not lose the last change: send it with keepalive.
   const onPageHide = () => {
-    const body = S.saver?.pendingBody();
-    if (!body || !S.id) return;
-    if (api.backendMode() === "real") {
-      try {
-        fetch(`/api/assets/${S.id}/edit`, {method: "PUT", keepalive: true, credentials: "omit", headers: {"X-OKPhotos": "1", "Content-Type": "application/json"}, body: JSON.stringify(body)});
-      } catch { /* nothing more can be done at unload */ }
-    } else {
-      S.saver.flush();
+    for (const saver of [S.saver, ...orphans]) {
+      const body = saver?.pendingBody();
+      if (!body) continue;
+      if (api.backendMode() === "real") {
+        try {
+          fetch(`/api/assets/${saver.assetId}/edit`, {method: "PUT", keepalive: true, credentials: "omit", headers: {"X-OKPhotos": "1", "Content-Type": "application/json"}, body: JSON.stringify(body)});
+        } catch { /* nothing more can be done at unload */ }
+      } else {
+        saver.flush();
+      }
     }
   };
   addEventListener("pagehide", onPageHide);
@@ -1037,6 +1065,7 @@ function createDevelop(root, ctx) {
     },
     async stop() {
       S.stopped = true;
+      S.loadToken++;
       chart?.stop();
       clearTimeout(assetsTimer);
       await closePhoto();
@@ -1051,7 +1080,8 @@ function createDevelop(root, ctx) {
       defaults: S.defaults && clone(S.defaults), tool: S.tool, draft: S.draft && clone(S.draft), before: S.before, clipping: S.clipping,
       saveState: S.saver?.state ?? null, rev: S.saver?.rev ?? null, history: S.history ? {index: S.history.index, labels: S.history.list().map((e) => e.label)} : null,
       view: {...view.view, C: view.C, D: view.D}, paintedSeq: S.paintedSeq, selection: S.selection.slice(), W: S.W, H: S.H,
-      render: renderLW.stats(), histogram: histLW.stats(), renderBusy: !renderLW.idle, clipboard: clipboard && clone(clipboard), aspect: aspectId,
+      render: renderLW.stats(), histogram: histLW.stats(), renderBusy: !renderLW.idle,
+      frameCurrent: !!view.frame && view.frame.geomKey === view.geomKey, clipboard: clipboard && clone(clipboard), aspect: aspectId,
     }),
     setParam: (key, value, opts) => onParam(key, value, {final: true, ...opts}),
     flush: () => S.saver?.flush(),

@@ -33,6 +33,7 @@ export function devSlider(row, {index = null, label = row.label, reset, onInput,
 
   let value = Array.isArray(row.def) ? row.def[index ?? 0] : row.def;
   let dragging = false;
+  let repeating = false;
   let disabled = false;
 
   const toPos = (v) => (mired ? Math.round(tempToPos(v) * POS_STEPS) : v);
@@ -86,8 +87,11 @@ export function devSlider(row, {index = null, label = row.label, reset, onInput,
     e.preventDefault();
     v = clampTo(row, Number(v.toFixed(6)));
     range.value = String(toPos(v));
-    emit(v, true, e.timeStamp);
+    // A held key repeats: those steps are interactive (like a drag), the release is final.
+    if (e.repeat) { repeating = true; emit(v, false, e.timeStamp); } else emit(v, true, e.timeStamp);
   });
+  range.addEventListener("keyup", () => { if (repeating) { repeating = false; emit(value, true); } });
+  range.addEventListener("blur", () => { if (repeating) { repeating = false; emit(value, true); } });
   const doReset = () => {
     if (disabled) return;
     const v = reset ? reset() : row.def;

@@ -290,10 +290,12 @@ export const ASPECTS = [
 
 // Upright w / h for an aspect preset, in the orientation (landscape/portrait) asked for. With
 // rotate 90 or 270 the developed picture is the upright one turned, so the ratio is inverted.
+// "Original" is the upright image's own ratio, whatever its orientation; the portrait toggle
+// turns it the other way. The others are landscape unless `portrait`.
 export function uprightRatio(aspect, {W, H, rotate, portrait}) {
   if (!aspect || aspect.ratio === null) return null;
-  let r = aspect.ratio === "original" ? Math.max(W, H) / Math.min(W, H) : aspect.ratio;
-  if (r < 1) r = 1 / r;
-  let display = portrait ? 1 / r : r;
+  if (aspect.ratio === "original") return portrait ? H / W : W / H;
+  const r = aspect.ratio < 1 ? 1 / aspect.ratio : aspect.ratio;
+  const display = portrait ? 1 / r : r;
   return rotate === 90 || rotate === 270 ? 1 / display : display;
 }

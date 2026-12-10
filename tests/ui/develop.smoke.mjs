@@ -249,6 +249,30 @@ try {
       assert(d.client[1] <= 33, `UI-side p95 ${fmt(d.client[1])} ms exceeds the 33 ms budget`);
     });
 
+    await check("slider drag with the CPU slowed down 4× (informational: a slower machine)", async () => {
+      await waitIdle(page);
+      await page.send("Emulation.setCPUThrottlingRate", {rate: 4});
+      try {
+        const r = await rectOf(page, '.dev-slider[data-param="contrast"] input');
+        const y = r.y + r.h / 2;
+        const x0 = r.x + r.w / 2;
+        await mouse(page, "mousePressed", x0, y);
+        const t0 = await page.eval("performance.now()");
+        for (let i = 1; i <= 60; i++) { await mouse(page, "mouseMoved", x0 + r.w * 0.4 * Math.sin((i / 60) * Math.PI), y); await sleep(16); }
+        await mouse(page, "mouseReleased", x0, y);
+        await waitIdle(page, "the release frame");
+        const drag = (await page.eval(`okDevelop.timings.filter((x) => x.t0 >= ${t0} - 1 && x.interactive)`));
+        assert(drag.length >= 3, `only ${drag.length} frames`);
+        const client = drag.map((x) => x.client);
+        const server = drag.map((x) => x.server);
+        report.drag4x = {painted: drag.length, client: [pct(client, 50), pct(client, 95), Math.max(...client)], server: [pct(server, 50), pct(server, 95)]};
+        console.log(`       (4× slower CPU: ${drag.length} frames; UI side p50 ${fmt(report.drag4x.client[0])} p95 ${fmt(report.drag4x.client[1])} max ${fmt(report.drag4x.client[2])} ms; mock render p50 ${fmt(report.drag4x.server[0])} ms)`);
+      } finally {
+        await page.send("Emulation.setCPUThrottlingRate", {rate: 1});
+      }
+      await page.eval("okDevelop.instance.setParam('contrast', 0)");
+    });
+
     await check("latest wins: a slow older frame never replaces a newer one", async () => {
       await waitIdle(page);
       // Make renders with exposure 1.11 slow (700 ms) and deaf to the abort, as a server that
@@ -346,6 +370,11 @@ try {
       await page.waitFor("okDevelop.state.tool === 'crop'");
       await drag("h11", -150, -60);
       await page.waitFor("okDevelop.state.draft.crop.w < 0.95", {what: "the draft shrank"});
+      // Keys that do not apply in the crop tool are passed on, not answered with a "reserved" toast.
+      await page.press("ArrowRight");
+      await page.press("z");
+      await sleep(150);
+      assert((await st(page)).id === 175 && !(await page.eval("[...document.querySelectorAll('.toast')].some((t) => /reserved/i.test(t.textContent))")), "a key fell back to its reservation");
       // straighten inside the tool: the frame turns and stays in the image
       await page.eval("(() => { const i = document.querySelector('.dev-slider[data-param=\"crop.angle\"] input'); i.value = '8'; i.dispatchEvent(new Event('input', {bubbles: true})); })()");
       await page.waitFor("okDevelop.state.draft.crop.angle === 8", {what: "draft angle"});
@@ -365,6 +394,19 @@ try {
       await page.press("z", {mods: [MOD]});
       await page.press("z", {mods: [MOD]});
       await page.waitFor(`JSON.stringify(okDevelop.state.params.crop) === ${JSON.stringify(JSON.stringify(crop0))} && okDevelop.state.params.rotate === 0 && !okDevelop.state.params.flip_h`, {what: "undo crop, rotate, flip"});
+      await waitIdle(page);
+      await page.waitFor("okDevelop.state.frameCurrent", {what: "the canvas shows a frame of the current geometry"});
+      // A reset that changes the geometry repaints (it once left the canvas empty).
+      await page.press("Enter");
+      await page.press("r");
+      await page.waitFor("okDevelop.state.tool === 'crop'");
+      await drag("h11", -200, -100);
+      await page.press("Enter");
+      await page.waitFor("okDevelop.state.tool === null && okDevelop.state.params.crop.w < 0.95", {what: "second crop"});
+      await page.eval("document.querySelector('[data-panel-reset=crop]').click()");
+      await page.waitFor("okDevelop.state.params.crop.w === 1", {what: "crop reset"});
+      await waitIdle(page);
+      await page.waitFor("okDevelop.state.frameCurrent", {what: "a frame after the reset"});
     });
 
     await check("WB picker (W): a neutral point sets a custom white balance; a clipped one is refused", async () => {
@@ -567,6 +609,8 @@ try {
   clearTimeout(watchdog);
 }
 
-if (report.drag) console.log(`develop smoke: drag budget ${JSON.stringify(report.drag, (k, v) => (typeof v === "number" ? Number(v.toFixed(2)) : v))}`);
+const round = (k, v) => (typeof v === "number" ? Number(v.toFixed(2)) : v);
+if (report.drag) console.log(`develop smoke: drag budget ${JSON.stringify(report.drag, round)}`);
+if (report.drag4x) console.log(`develop smoke: drag at 4× CPU throttling ${JSON.stringify(report.drag4x, round)}`);
 console.log(`develop smoke: ${passed} passed, ${failures.length} failed`);
 process.exit(failures.length ? 1 : 0);
