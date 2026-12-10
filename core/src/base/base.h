@@ -14,8 +14,10 @@
  *                  negative (clipping them would bias the mean of the shadows).
  *   3  pre-gain    (slot: DNG GainMap, WP-A7) then okp__k_pregain: as-shot white balance and
  *                  the highlight rule (below).
- *   4  demosaic    scale 1: okp__k_mhc (Malvar-He-Cutler); scales 2, 4, 8: okp__k_bin2
- *                  (2 x 2 binning), then okp__k_box2 once or twice (box reduction).
+ *   4  demosaic    scale 1: the okp__k_rcd_* kernels (ratio-corrected directional, rcd.c;
+ *                  okp__k_mhc, Malvar-He-Cutler, stays as the compare path: OKP__DEMOSAIC_MHC);
+ *                  scales 2, 4, 8: okp__k_bin2 (2 x 2 binning), then okp__k_box2 once or twice
+ *                  (box reduction).
  *   5  lens        (slot: distortion and CA warp, vignetting gain, WP-A7; identity today)
  *   6  colour      okp__k_cam_to_work: white-balanced camera RGB -> linear Rec.2020 (D65).
  *
@@ -29,7 +31,8 @@
  * which the Sony raw IFD carries too), clipped to the active area. Nothing is hard-coded per
  * model. A camera-recorded crop inside it (Leica Q2 crop modes, the Sony in-camera crop of the
  * A7 IV) is a default CROP of the develop params (WP-A7), never a crop of the base.
- * Stages 3 and 4 look up to three photosites past the edge of that rectangle. Inside the valid
+ * Stages 3 and 4 look up to eleven photosites past the edge of that rectangle (three with
+ * Malvar-He-Cutler, one at the preview scales). Inside the valid
  * CFA (the active area) they read the real photosites; past it the CFA is mirrored about its
  * last row or column, which keeps the Bayer phase (okp__mirror_index). The result at a pixel
  * therefore never depends on which rectangle it was computed in: tiles are bit-identical to a
@@ -80,6 +83,15 @@ struct okp__lens;
  * stores this number and is refused by a core with another one, so bump it in every change
  * that alters the bits of a base: a kernel, the highlight rule, a scale, the lens warp, the
  * colour resolution of stage 6. Changing the golden bases (testdata/golden/base) is the sign.
+ *
+ * "A base" here is one a proxy can hold: a PREVIEW base (scale 2, 4 or 8; okp_proxy_write
+ * refuses scale 1 and the reader refuses any other scale in a header). Wave 5 replaced the
+ * scale-1 demosaic (Malvar-He-Cutler -> RCD) and left this number alone on purpose: the
+ * preview scales bin and never run the demosaic, their bases are the same bits as before
+ * (the golden bases did not change; core/tests/test_base.c test_pipeline_reference compares
+ * them under both demosaics), so every existing proxy is still exactly what a new build
+ * gives, and 1:1 tiles are never read from a proxy. Bumping would only have made every
+ * library rebuild its proxies for nothing.
  */
 #define OKP__BASE_REVISION 1u
 
@@ -135,6 +147,69 @@ void okp__k_mhc(const float *restrict m2, const float *restrict m1, const float 
                 int first_is_g, int row_colour);
 
 /*
+ * Stage 4, scale 1, the default since wave 5: a ratio-corrected directional demosaic of the
+ * RCD class. rcd.c describes the method, its provenance and what each kernel computes; the
+ * driver is okp__rcd_rows in develop.c. All planes share one geometry: `s` is the distance in
+ * floats between two rows, c0 / g / x / lpf / dir point at index 0 of the row being computed
+ * and the kernels read the rows and columns around it:
+ *
+ *   kernel   reads                                                  writes (n values)
+ *   hpf      c0: rows -3..3, columns -3..n+2                        v, h, p, q: squared high-pass
+ *   dir      three rows of one hpf plane and three of another       a / (a + b) of their sums
+ *   lpf      c0: rows -1..1, columns -1..n                          the 3 x 3 low-pass
+ *   green    c0: rows -4..4, columns -4..n+3; lpf: +-2; dir: +-1    green at every site
+ *   cross    c0: +-3 diagonally; g: +-2; dir (the P/Q map): +-1     blue at red sites, red at
+ *                                                                   blue sites, 0 at green ones
+ *   rgb      c0, x: +-3; g: +-2; dir (the V/H map): +-1             n interleaved RGB pixels
+ *
+ * An output pixel depends on the CFA up to OKP__RCD_MARGIN sites away.
+ */
+#define OKP__RCD_MARGIN 10
+#define OKP__RCD_EPS    1.0e-5f  /* added to gradients and ratio denominators (1.0 = white level) */
+#define OKP__RCD_EPSSQ  1.0e-10f /* the floor of a direction statistic                            */
+void okp__k_rcd_hpf(const float *restrict c0, ptrdiff_t s, float *restrict v, float *restrict h, float *restrict p,
+                    float *restrict q, size_t n);
+void okp__k_rcd_dir(const float *restrict a0, const float *restrict a1, const float *restrict a2,
+                    const float *restrict b0, const float *restrict b1, const float *restrict b2, float *restrict out,
+                    size_t n);
+void okp__k_rcd_lpf(const float *restrict c0, ptrdiff_t s, float *restrict out, size_t n);
+void okp__k_rcd_green(const float *restrict c0, const float *restrict lpf, const float *restrict dir, ptrdiff_t s,
+                      float *restrict out, size_t n, int first_is_g);
+void okp__k_rcd_cross(const float *restrict c0, const float *restrict g, const float *restrict dir, ptrdiff_t s,
+                      float *restrict out, size_t n, int first_is_g);
+void okp__k_rcd_rgb(const float *restrict c0, const float *restrict g, const float *restrict x,
+                    const float *restrict dir, ptrdiff_t s, float *restrict rgb, size_t n, int first_is_g,
+                    int row_colour);
+
+/*
+ * The driver of those kernels (develop.c): RCD for a rectangle of rw x rh photosites whose
+ * white-balanced CFA `wbd` has OKP__RCD_MARGIN more photosites on every side (rows `vs` floats
+ * apart, vh = rh + 2 OKP__RCD_MARGIN rows; index 0 is raw photosite (vx, vy), whose parity
+ * picks the colour from cfa[4] as in okp__develop.cfa). dst receives rh rows of rw interleaved
+ * RGB pixels. `planes`: OKP__RCD_SCRATCH(vs, vh) floats of scratch. `k` is a struct
+ * okp__base_kernels (base_simd.h). Errors: OKP_E_CANCELLED.
+ */
+#define OKP__RCD_SCRATCH(vs, vh) ((4 * (size_t)(vh) + 12) * (size_t)(vs))
+struct okp__base_kernels;
+int okp__rcd_rows(const uint8_t cfa[4], const struct okp__base_kernels *k, const float *wbd, size_t vs, size_t vh,
+                  int64_t vx, int64_t vy, size_t rw, size_t rh, float *planes, float *dst, size_t dst_stride,
+                  const okp_cancel *cancel, okp_err *err);
+
+/*
+ * Which demosaic scale 1 uses. Not a develop parameter (docs/PARAMS.md is frozen: the better
+ * demosaic sits "behind the same parameters", PLAN 7.3): RCD is what every image gets, and
+ * Malvar-He-Cutler stays in the library as the path to compare it with, for tests and benches
+ * only. An okp__develop takes the process default when it is initialised
+ * (okp__develop.demosaic; a test may set the field before the first rectangle is developed).
+ * The default is RCD unless the environment variable OKPHOTOS_DEMOSAIC is "mhc" when it is
+ * first asked, or okp__demosaic_set_default was called (benches that time both in one process).
+ * Preview scales (binning) are not affected by any of this.
+ */
+enum { OKP__DEMOSAIC_RCD = 0, OKP__DEMOSAIC_MHC = 1 };
+int  okp__demosaic_default(void);
+void okp__demosaic_set_default(int kind);
+
+/*
  * Stage 4, scale 2: one row of Bayer quads. r0 and r1 are two consecutive rows of white
  * balanced CFA values, 2 n sites each; rgb receives n interleaved camera RGB pixels: the red
  * site, 0.5 * (the two green sites), the blue site of each quad. first_is_g and row_colour
@@ -180,6 +255,7 @@ typedef struct okp__develop {
     okp__pregain pregain;    /* stage 3                                                         */
     float     cam[3][2];     /* stage 6, the form okp__k_cam_to_work takes                      */
     uint32_t  lens;          /* OKP_LENS_* asked for                                            */
+    uint8_t   demosaic;      /* OKP__DEMOSAIC_*: what scale 1 uses (the process default)        */
     struct okp__lens *lc;    /* what they amount to for this file: bad pixels, gain maps,
                                 stage 5 (geometry/lens.h, WP-A7)                                */
     uint32_t  threads;       /* the context's thread count                                      */
@@ -203,7 +279,8 @@ void okp__develop_free(okp__develop *dv);
  * that base, into dst: interleaved RGB float32, rows dst_stride floats apart. The rectangle may
  * be any non-empty one inside the base (for a base smaller than one pixel in a direction, the
  * single pixel 0). The caller's thread does the work; nothing is cached; several threads may
- * call it at once. Scratch comes from the pool of `dv` (about 10 bytes per photosite read).
+ * call it at once. Scratch comes from the pool of `dv` (about 10 bytes per photosite read, 26
+ * at scale 1: the four planes of the RCD demosaic).
  * This is the primitive under the preview builder and the tile cache; an export that does not
  * want to disturb the interactive tile cache (WP-A8b, WP-E3) calls it strip by strip.
  * Errors: OKP_E_INVALID, OKP_E_NOMEM, OKP_E_FORMAT (the decoder's), OKP_E_CANCELLED.

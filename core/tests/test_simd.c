@@ -45,7 +45,9 @@
  */
 #ifdef OKP_TEST_NEON_EMUL
 static const okp__base_kernels neon_base = {okp__k_linearize_neon, okp__k_pregain_neon, okp__k_mhc_neon,
-                                            okp__k_bin2_neon,      okp__k_box2_neon,    okp__k_cam_to_work_neon};
+                                            okp__k_bin2_neon,      okp__k_box2_neon,    okp__k_cam_to_work_neon,
+                                            okp__k_rcd_hpf_neon,   okp__k_rcd_dir_neon, okp__k_rcd_lpf_neon,
+                                            okp__k_rcd_green_neon, okp__k_rcd_cross_neon, okp__k_rcd_rgb_neon};
 static const okp__kernels *render_set(int isa)
 {
     return isa == OKP__ISA_NEON ? &okp__kernels_neon : NULL;
@@ -529,6 +531,108 @@ static void test_base_kernels(void)
     free(dh);
 }
 
+/*
+ * The RCD demosaic of scale 1 (base/rcd.c, wave 5): each of its six kernels on planes of
+ * random CFA-like values (clipped, negative, zero and denormal ones among them; every tenth
+ * trial a field that is constant per colour, where every difference is exactly zero and the
+ * direction statistics sit on their floor), every row length from 0 up, every alignment, both
+ * Bayer phases of a row and both row colours. Bits must be equal, and nothing may be written
+ * past the n-th value.
+ */
+#define RROWS 11 /* rows of a plane: the kernels read up to four rows around the middle one */
+static void test_rcd_kernels(void)
+{
+    enum { STRIDE = BMAX + 2 * BPAD + 16, MID = RROWS / 2 };
+    float *pl[5], *outs[2][4], *rgb[2];
+    for (int k = 0; k < 5; k++) pl[k] = okp__aligned_alloc((size_t)STRIDE * RROWS * sizeof(float));
+    for (int a = 0; a < 2; a++) {
+        for (int k = 0; k < 4; k++) outs[a][k] = okp__aligned_alloc((size_t)STRIDE * sizeof(float));
+        rgb[a] = okp__aligned_alloc((size_t)(3 * STRIDE) * sizeof(float));
+    }
+    int sets = 0;
+    for (int isa = 1; isa <= 2; isa++) {
+        const okp__base_kernels *K = base_set(isa), *S = &okp__base_kernels_scalar;
+        if (!K) continue;
+        sets++;
+        int ok[6] = {1, 1, 1, 1, 1, 1};
+        static const char *const names[6] = {"rcd_hpf", "rcd_dir", "rcd_lpf", "rcd_green", "rcd_cross", "rcd_rgb"};
+        for (int trial = 0; trial < 400; trial++) {
+            const size_t n = trial < 70 ? (size_t)trial : 1 + (size_t)(rnd() * (BMAX - 1));
+            const size_t off = BPAD + (size_t)trial % 8;
+            const int first_is_g = (trial >> 1) & 1, colour = (trial >> 2) & 1 ? OKP__CFA_B : OKP__CFA_R;
+            const ptrdiff_t s = STRIDE;
+            /* pl[0] the CFA, pl[1] / pl[2] stand in for the low-pass and the green plane, pl[3]
+             * for a direction map (0 .. 1), pl[4] for the plane of step 5. */
+            for (int k = 0; k < 5; k++) fill_linear(pl[k], (size_t)STRIDE * RROWS);
+            for (size_t i = 0; i < (size_t)STRIDE * RROWS; i++) pl[3][i] = (float)rnd();
+            if (trial % 10 == 0) {
+                const float level[3] = {0.31f, 0.52f, 1.37f};
+                for (int y = 0; y < RROWS; y++)
+                    for (size_t i = 0; i < (size_t)STRIDE; i++) {
+                        const int g = ((int)(i - off) + (y - MID) + (first_is_g ? 0 : 1)) % 2 == 0;
+                        const int row_is_x = (y - MID) % 2 == 0;
+                        pl[0][(size_t)y * STRIDE + i] = g ? level[1] : (row_is_x ? level[0] : level[2]);
+                    }
+            }
+            const float *c0 = pl[0] + (size_t)MID * STRIDE + off, *lp = pl[1] + (size_t)MID * STRIDE + off;
+            const float *gr = pl[2] + (size_t)MID * STRIDE + off, *dr = pl[3] + (size_t)MID * STRIDE + off;
+            const float *xr = pl[4] + (size_t)MID * STRIDE + off;
+            for (int a = 0; a < 2; a++) {
+                for (int k = 0; k < 4; k++)
+                    for (size_t i = 0; i < n + 8; i++) outs[a][k][i] = SENTINEL;
+                for (size_t i = 0; i < 3 * n + 8; i++) rgb[a][i] = SENTINEL;
+            }
+#define RCD_SAME(idx, what, count) \
+    ok[idx] &= same_floats(what, outs[0][0], outs[1][0], (count), 0) && bits(outs[1][0][(count)]) == bits(SENTINEL)
+            S->rcd_hpf(c0, s, outs[0][0], outs[0][1], outs[0][2], outs[0][3], n);
+            K->rcd_hpf(c0, s, outs[1][0], outs[1][1], outs[1][2], outs[1][3], n);
+            for (int k = 0; k < 4; k++)
+                ok[0] &= same_floats("rcd_hpf", outs[0][k], outs[1][k], n, 0) && bits(outs[1][k][n]) == bits(SENTINEL);
+            if (trial % 10 == 0)
+                for (size_t i = 0; i < n; i++) ok[0] &= outs[0][0][i] == 0.0f && outs[0][1][i] == 0.0f && outs[0][2][i] == 0.0f && outs[0][3][i] == 0.0f;
+
+            for (size_t i = 0; i < n + 8; i++) outs[0][0][i] = outs[1][0][i] = SENTINEL;
+            /* Squares as the real inputs are; every third trial tiny ones (the floor). */
+            float *sq = pl[1];
+            if (trial % 3 == 0)
+                for (size_t i = 0; i < (size_t)STRIDE * RROWS; i++) sq[i] = (float)(rnd() * 4e-10);
+            S->rcd_dir(lp - s - 1, lp, lp + s + 1, lp - 1, lp + s, lp + 1, outs[0][0], n);
+            K->rcd_dir(lp - s - 1, lp, lp + s + 1, lp - 1, lp + s, lp + 1, outs[1][0], n);
+            RCD_SAME(1, "rcd_dir", n);
+
+            for (size_t i = 0; i < n + 8; i++) outs[0][0][i] = outs[1][0][i] = SENTINEL;
+            S->rcd_lpf(c0, s, outs[0][0], n);
+            K->rcd_lpf(c0, s, outs[1][0], n);
+            RCD_SAME(2, "rcd_lpf", n);
+
+            for (size_t i = 0; i < n + 8; i++) outs[0][0][i] = outs[1][0][i] = SENTINEL;
+            S->rcd_green(c0, lp, dr, s, outs[0][0], n, first_is_g);
+            K->rcd_green(c0, lp, dr, s, outs[1][0], n, first_is_g);
+            RCD_SAME(3, "rcd_green", n);
+
+            for (size_t i = 0; i < n + 8; i++) outs[0][0][i] = outs[1][0][i] = SENTINEL;
+            S->rcd_cross(c0, gr, dr, s, outs[0][0], n, first_is_g);
+            K->rcd_cross(c0, gr, dr, s, outs[1][0], n, first_is_g);
+            RCD_SAME(4, "rcd_cross", n);
+#undef RCD_SAME
+
+            S->rcd_rgb(c0, gr, xr, dr, s, rgb[0], n, first_is_g, colour);
+            K->rcd_rgb(c0, gr, xr, dr, s, rgb[1], n, first_is_g, colour);
+            ok[5] &= same_floats("rcd_rgb", rgb[0], rgb[1], 3 * n, 0) && bits(rgb[1][3 * n]) == bits(SENTINEL);
+        }
+        for (int k = 0; k < 6; k++) {
+            if (!ok[k]) fprintf(stderr, "  %s: %s differs from the scalar reference\n", set_name(isa), names[k]);
+            CHECK(ok[k]);
+        }
+    }
+    if (!sets) printf("     no SIMD set on this machine: nothing to compare\n");
+    for (int k = 0; k < 5; k++) okp__aligned_free(pl[k]);
+    for (int a = 0; a < 2; a++) {
+        for (int k = 0; k < 4; k++) okp__aligned_free(outs[a][k]);
+        okp__aligned_free(rgb[a]);
+    }
+}
+
 /* ---------------------------------------------------------------------------------------- */
 /* The whole pipeline                                                                        */
 /* ---------------------------------------------------------------------------------------- */
@@ -785,6 +889,7 @@ int main(void)
     RUN(test_tone_local_kernel);
     RUN(test_encoders);
     RUN(test_base_kernels);
+    RUN(test_rcd_kernels);
     /* Built but not run here: they go through the library's own dispatch. */
     (void)test_dispatch, (void)test_pipeline_chart, (void)test_pipeline_raw, (void)test_base_same_bits;
 #else
@@ -794,6 +899,7 @@ int main(void)
     RUN(test_tone_local_kernel);
     RUN(test_encoders);
     RUN(test_base_kernels);
+    RUN(test_rcd_kernels);
     RUN(test_pipeline_chart);
     RUN(test_pipeline_raw);
     RUN(test_base_same_bits);

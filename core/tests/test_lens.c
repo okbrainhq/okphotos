@@ -381,6 +381,8 @@ static const double WARP_KR[3][4] = {
 
 /* ---- tests ---- */
 
+#define RCD_CA_TOL 0.20 /* test_warp_straightens: red / blue against green at scale 1, in pixels */
+
 /* A straight-line target through a known distortion, corrected back: the lines are straight
  * and where the scene has them, at scale 1 (tiles) and at the preview scales; each of the
  * three switches does its own part. */
@@ -429,7 +431,29 @@ static void test_warp_straightens(void)
         free(px);
         CHECK(on.n >= 60);
         CHECK(on.worst <= ideal.worst + 0.05);
-        CHECK(on.worst_ca <= ideal.worst_ca + 0.08);
+        /* Scale 1, wave 5: the demosaic runs BEFORE the warp, on a mosaic whose red and blue
+         * are still up to 1.1 photosites off green. Malvar-He-Cutler is linear and leaves each
+         * plane where it was (within 0.08 of a pixel after the warp); RCD interpolates red and
+         * blue as differences to green along the direction green suggests, which pulls a thin
+         * line's red and blue towards its green before the warp moves them: 0.16 of a pixel
+         * remains on these 0.9-pixel lines (the preview scales carry 0.25 by binning alone).
+         * Both are measured: RCD_CA_TOL is the price of demosaicing before stage 5, written
+         * down so that it cannot grow unseen. */
+        CHECK(on.worst_ca <= ideal.worst_ca + (s == 1 ? RCD_CA_TOL : 0.08));
+        if (s == 1) {
+            okp__demosaic_set_default(OKP__DEMOSAIC_MHC);
+            float *mp = develop_cam(&plain, s, 0, &w, &h);
+            const line_stats mideal = measure_grid(mp, w, h, s);
+            free(mp);
+            mp = develop_cam(&f, s, OKP_LENS_ALL, &w, &h);
+            const line_stats mon = measure_grid(mp, w, h, s);
+            free(mp);
+            okp__demosaic_set_default(OKP__DEMOSAIC_RCD);
+            CHECK(mon.worst <= mideal.worst + 0.05);
+            CHECK(mon.worst_ca <= mideal.worst_ca + 0.08);
+            printf("     scale 1 with Malvar-He-Cutler: lines within %.3f px, planes %.3f px apart (without a lens: %.3f)\n",
+                   mon.worst, mon.worst_ca, mideal.worst_ca);
+        }
 
         /* Nothing on: the lines bend by many pixels. The same measurement sees it, which is
          * what makes the checks above mean something. */
@@ -450,7 +474,7 @@ static void test_warp_straightens(void)
         const line_stats c = measure_grid(px, w, h, s);
         /* (The lines are bent here, and a line of 0.9 pixels' width that crosses the columns
          * at a slant is placed less well at scale 4: 0.15 there, against 0.46 with CA off.) */
-        CHECK(c.worst_ca <= ideal.worst_ca + (s == 4 ? 0.15 : 0.08));
+        CHECK(c.worst_ca <= ideal.worst_ca + (s == 4 ? 0.15 : s == 1 ? RCD_CA_TOL : 0.08));
         int green_same = 1;
         for (size_t i = 0; i < (size_t)w * h; i++) green_same &= px[i * 3 + 1] == none_px[i * 3 + 1];
         CHECK(green_same);
