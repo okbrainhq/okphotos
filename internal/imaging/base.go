@@ -252,6 +252,60 @@ func (b *Base) Histogram(ctx context.Context, p *Params) (*Histogram, error) {
 	return out, nil
 }
 
+// WBPickSize is OKP_WB_PICK_SIZE: the picker samples a WBPickSize x WBPickSize square of base
+// pixels.
+const WBPickSize = C.OKP_WB_PICK_SIZE
+
+// Reasons a white-balance pick has no result (WBPick.Reason).
+const (
+	WBPickClipped = "clipped"  // a channel of a sampled pixel is at the white level
+	WBPickTooDark = "too_dark" // too little light in a channel, or a point outside the base
+)
+
+// WBPick is the result of Base.WBPick (okp_wb_pick). With Reason empty, Temp and Tint are the
+// light that makes the sampled patch neutral, ready for wb mode "custom": float32 values within
+// the docs/PARAMS.md ranges, held exactly in float64. Otherwise Reason is WBPickClipped or
+// WBPickTooDark and Temp and Tint are 0.
+type WBPick struct {
+	Temp, Tint float64
+	Reason     string
+}
+
+// OK reports whether the pick has a result.
+func (w WBPick) OK() bool { return w.Reason == "" }
+
+// WBPick runs the white-balance picker (okp_base_wb_pick, docs/PIPELINE.md 16.10): the mean of
+// the 5 x 5 base pixels under the point (x, y) of the developed image (normalised; p's geometry
+// and noCrop as in a View) turned into temperature and tint with the profile p names. Only p's
+// geometry and profile are used. Bad arguments give an *Error with Code "invalid"; a tile-based
+// scale-1 base gives Code "not_implemented" until WP-A4. It counts as a render: it waits for
+// the base's render slot, and ctx bounds that wait (the call itself takes microseconds).
+func (b *Base) WBPick(ctx context.Context, p *Params, x, y float64, noCrop bool) (WBPick, error) {
+	if err := b.use(ctx); err != nil {
+		return WBPick{}, err
+	}
+	defer b.unuse()
+	var flags C.uint32_t
+	if noCrop {
+		flags = C.OKP_VIEW_NO_CROP
+	}
+	var out C.okp_wb_pick
+	var cerr C.okp_err
+	if rc := C.okp_base_wb_pick(b.ptr, &p.c, C.double(x), C.double(y), flags, &out, &cerr); rc != C.OKP_OK {
+		return WBPick{}, newError(rc, &cerr)
+	}
+	switch out.status {
+	case C.OKP_WB_PICK_OK:
+		return WBPick{Temp: float64(out.temp), Tint: float64(out.tint)}, nil
+	case C.OKP_WB_PICK_CLIPPED:
+		return WBPick{Reason: WBPickClipped}, nil
+	case C.OKP_WB_PICK_TOO_DARK:
+		return WBPick{Reason: WBPickTooDark}, nil
+	}
+	return WBPick{}, &Error{Status: C.OKP_E_INTERNAL, Code: CodeInternal,
+		Msg: fmt.Sprintf("okp_base_wb_pick: unknown status %d", int(out.status))}
+}
+
 // DevelopedSize returns the size of the developed image at this base's scale for the params
 // document (empty means defaults).
 func (b *Base) DevelopedSize(params []byte, noCrop bool) (w, h int, err error) {

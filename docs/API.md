@@ -948,16 +948,23 @@ sampled point neutral.
 | `flags` | as `view.flags` in 6.3 (`"no_crop"` when picking in the crop tool) |
 
 The server averages a 5 × 5 pixel square of the preview base around the point, before any user
-white balance, and converts it to a temperature and tint with the profile's maths (WP-A3).
+white balance, and converts it to a temperature and tint with the profile's maths (WP-A3) for the
+`profile` of `params` (C API `okp_base_wb_pick`, docs/PIPELINE.md section 16.10). The square is
+clipped to the image at its edges. Only the geometry (crop, rotate, flip, with `flags`) and
+`profile` of `params` are used; their white balance, exposure and other sliders play no part.
 Response `200`:
 
 ```json
 {"wb": {"mode": "custom", "temp": 5180, "tint": 7}, "reason": null}
 ```
 
-`wb` is ready to put into `params.wb`; `temp` and `tint` are clamped to the PARAMS.md ranges. When
-the sample cannot be used, `wb` is `null` and `reason` is `clipped` (a channel is at the white
-level) or `too_dark`. Errors as 6.3 except `superseded` (there is no `seq`).
+`wb` is ready to put into `params.wb`; `temp` and `tint` are clamped to the PARAMS.md ranges and
+are not rounded (they are float32 values, so sending them back reproduces the pick exactly). When
+the sample cannot be used, `wb` is `null` and `reason` is `clipped` (a channel of a sampled pixel
+is at the white level) or `too_dark` (a channel of the sample has too little light, or the point
+is outside the image, where a crop angle shows black). Errors as 6.3 except `superseded` (there is
+no `seq`); `x`, `y` outside 0..1 or `flags` other than `"no_crop"` are `400 bad_request` with
+`param`.
 
 ### 6.5 Paste, sync and presets
 

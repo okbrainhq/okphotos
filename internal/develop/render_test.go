@@ -167,10 +167,7 @@ func TestRenderErrors(t *testing.T) {
 	e.apiErr("POST", "/api/develop/render", renderBody("s_nope", 1, nil, v, ""), 404, "session_gone")
 	e.apiErr("POST", "/api/develop/histogram", map[string]any{"session": "s_nope", "seq": 1}, 404, "session_gone")
 	e.apiErr("POST", "/api/develop/histogram", map[string]any{"session": s}, 400, "bad_request")
-	obj = e.apiErr("POST", "/api/develop/wb-pick", map[string]any{"session": s, "x": 0.5, "y": 0.5}, 501, "not_implemented")
-	if obj["owner"] != "A3" {
-		t.Fatalf("wb-pick owner %v", obj["owner"])
-	}
+	e.ok("POST", "/api/develop/wb-pick", map[string]any{"session": s, "x": 0.5, "y": 0.5}, 200, nil)
 	e.apiErr("POST", "/api/develop/wb-pick", map[string]any{"session": s, "x": 2, "y": 0.5}, 400, "bad_request")
 	e.apiErr("POST", "/api/develop/wb-pick", map[string]any{"session": "s_x", "x": 0.5, "y": 0.5}, 404, "session_gone")
 	e.apiErr("POST", "/api/develop/open", map[string]any{"id": 999999}, 404, "asset_not_found")

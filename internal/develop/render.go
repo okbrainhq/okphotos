@@ -704,10 +704,25 @@ func (m *Module) handleHistogram(w http.ResponseWriter, r *http.Request, _ serve
 
 // ---- white-balance picker -----------------------------------------------------------------
 
-// POST /api/develop/wb-pick validates the request and its session. The answer needs a core
-// function the C API does not have yet: sampling the base before white balance and converting
-// the sample to temperature and tint with the profile's maths (WP-A3). Until then it is
-// 501 not_implemented naming A3.
+// wbPickJSON is the answer of wb-pick (API.md 6.4).
+type wbPickJSON struct {
+	WB     *wbPickWB `json:"wb"`
+	Reason *string   `json:"reason"`
+}
+
+// Temp and Tint are the core's float32 values; encoding/json writes a float32 in the shortest
+// form that reads back as the same float32, so sending them back as params is exact.
+type wbPickWB struct {
+	Mode string  `json:"mode"`
+	Temp float32 `json:"temp"`
+	Tint float32 `json:"tint"`
+}
+
+// POST /api/develop/wb-pick {"session", "params", "x", "y", "flags"}: the white balance that
+// makes the point (x, y) of the developed image neutral, from a 5 x 5 sample of the preview
+// base before white balance (okp_base_wb_pick, docs/PIPELINE.md 16.10). params (or the stored
+// edit) fix the geometry and the profile. Waits for the base like render; no seq, so nothing
+// supersedes it, but closing the session or dropping the request ends it.
 func (m *Module) handleWBPick(w http.ResponseWriter, r *http.Request, _ server.Params) {
 	var req struct {
 		Session *string         `json:"session"`
@@ -731,20 +746,68 @@ func (m *Module) handleWBPick(w http.ResponseWriter, r *http.Request, _ server.P
 		server.WriteError(w, server.BadRequest("y", "y must be a number from 0 to 1"))
 		return
 	}
-	if _, herr := parseFlags(req.Flags, "flags"); herr != nil {
+	noCrop, herr := parseFlags(req.Flags, "flags")
+	if herr != nil {
 		server.WriteError(w, herr)
 		return
 	}
-	if _, herr := paramsBody(req.Params); herr != nil {
+	p, herr := paramsBody(req.Params)
+	if herr != nil {
 		server.WriteError(w, herr)
 		return
 	}
-	if m.session(*req.Session) == nil {
+	s := m.session(*req.Session)
+	if s == nil {
 		server.WriteError(w, errSessionGoneHTTP())
 		return
 	}
-	server.WriteError(w, server.NewError(http.StatusNotImplemented, "not_implemented",
-		"the white-balance picker needs the profile white-balance maths of the C core (WP-A3)").With("owner", "A3"))
+	ctx, cancel := context.WithCancelCause(r.Context())
+	stop := context.AfterFunc(s.ctx, func() { cancel(errSessionGone) })
+	defer func() {
+		stop()
+		cancel(context.Canceled)
+	}()
+	src, prev, herr := m.acquire(ctx, s)
+	if herr != nil {
+		server.WriteError(w, herr)
+		return
+	}
+	defer m.release(src, prev)
+	if p == nil {
+		if p, herr = m.storedParams(ctx, s, src); herr != nil {
+			server.WriteError(w, herr)
+			return
+		}
+	}
+	// The preview base (API.md 6.4), with the lens corrections of these params: the point is
+	// the pixel the user sees.
+	be, err := m.baseAt(ctx, src, prev, prev.key.scale, p.LensFlags())
+	if err != nil {
+		server.WriteError(w, runError(ctx, err))
+		return
+	}
+	defer m.release(nil, be)
+	if err := m.pool.acquire(ctx); err != nil {
+		server.WriteError(w, requestEnded(ctx))
+		return
+	}
+	pick, err := be.base.WBPick(ctx, p, *req.X, *req.Y, noCrop)
+	m.pool.release()
+	if err == nil && ctx.Err() != nil {
+		err = context.Cause(ctx)
+	}
+	if err != nil {
+		server.WriteError(w, runError(ctx, err))
+		return
+	}
+	var out wbPickJSON
+	if pick.OK() {
+		out.WB = &wbPickWB{Mode: "custom", Temp: float32(pick.Temp), Tint: float32(pick.Tint)}
+	} else {
+		reason := pick.Reason
+		out.Reason = &reason
+	}
+	server.WriteJSON(w, http.StatusOK, out)
 }
 
 // ---- the synthetic chart ------------------------------------------------------------------
