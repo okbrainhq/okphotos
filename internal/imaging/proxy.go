@@ -38,7 +38,7 @@ func (i ImageInfo) LensMask() uint32 {
 	return m
 }
 
-// ProxyKey is okp_proxy_key: what a proxy holds (docs/PIPELINE.md 18.5 and 19).
+// ProxyKey is okp_proxy_key: what a proxy holds (docs/PIPELINE.md 18.5 and 20).
 type ProxyKey struct {
 	SHA256 [32]byte
 	Scale  int
