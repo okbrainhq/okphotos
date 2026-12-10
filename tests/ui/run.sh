@@ -7,7 +7,16 @@
 # 2. A browser smoke pass (tests/ui/smoke.mjs) through headless Chromium and the DevTools
 #    protocol: the shell on the mock and on the daemon, keyboard reachability, cheat sheet,
 #    dialogs, toasts, and no exceptions, console errors or CSP violations; then every module
-#    pass tests/ui/*.smoke.mjs (library.smoke.mjs: grid scrolling, marks, filters, views).
+#    pass tests/ui/*.smoke.mjs (library.smoke.mjs: grid scrolling, marks, filters, views), and
+#    the WP-E2 passes against the real daemon: journey.smoke.mjs (import → marks → filter →
+#    Develop → export → plan → apply → backup → restore), states.smoke.mjs (no library, no roots,
+#    root offline, failed job, event stream cut, daemon restart), visual.smoke.mjs (every screen
+#    at three sizes with layout, contrast and focus assertions) and perf.smoke.mjs (the track D
+#    budgets on a 100,000-photo library). tests/ui/CHECKLIST.md maps every promise to its test.
+#
+# Every page gets its own browser storage (lib/cdp.mjs), so a daemon pass never sees what a mock
+# pass saved. The E2 passes keep their scratch under $UI_SCRATCH (default ~/data/okphotos-ui-
+# scratch when ~/data exists) and remove it; OKPHOTOS_SAMPLES adds a pass over real sample files.
 #
 # Needs Node 22 or later (built-in test runner, WebSocket) and, for step 2, a Chromium: $CHROME,
 # Playwright's cached headless shell, or chromium/google-chrome in the usual places. No npm

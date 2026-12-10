@@ -66,8 +66,19 @@ export async function launch(executable, {width = 1440, height = 900} = {}) {
     ws.send(JSON.stringify({id, method, params, sessionId}));
   });
 
-  async function newPage() {
-    const {targetId} = await send("Target.createTarget", {url: "about:blank"});
+  // Every page gets a browser context of its own (like an incognito window): its own
+  // localStorage, sessionStorage, cookies and cache. A pass on the mock and a pass on the daemon
+  // are served from the same origin, so with one shared profile the daemon page would read what
+  // the mock page saved (Import's session, Export's job list, Develop's clipboard). Pass
+  // {shared: true} for a page that must see the default context's storage.
+  const contexts = [];
+  async function newPage({shared = false} = {}) {
+    let browserContextId;
+    if (!shared) {
+      ({browserContextId} = await send("Target.createBrowserContext", {disposeOnDetach: false}));
+      contexts.push(browserContextId);
+    }
+    const {targetId} = await send("Target.createTarget", {url: "about:blank", ...(browserContextId ? {browserContextId} : {})});
     const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true});
     const s = (method, params) => send(method, params, sessionId);
     const problems = []; // {kind, text}
@@ -94,6 +105,8 @@ export async function launch(executable, {width = 1440, height = 900} = {}) {
     const page = {
       problems, network,
       send: s, // raw CDP command on this page's session (Input.dispatchMouseEvent, …)
+      // Every CDP event of this page's session (after enabling its domain with send()).
+      onEvent(fn) { const l = (msg) => { if (msg.sessionId === sessionId) fn(msg); }; listeners.add(l); return () => listeners.delete(l); },
       async goto(url) {
         const loaded = new Promise((resolve) => {
           const fn = (msg) => { if (msg.sessionId === sessionId && msg.method === "Page.loadEventFired") { listeners.delete(fn); resolve(); } };
@@ -136,6 +149,11 @@ export async function launch(executable, {width = 1440, height = 900} = {}) {
       },
       async setViewport(width, height) {
         await s("Emulation.setDeviceMetricsOverride", {width, height, deviceScaleFactor: 1, mobile: false});
+      },
+      // Closes the page (and its browser context): its EventSource and timers go with it.
+      async close() {
+        await send("Target.closeTarget", {targetId}).catch(() => {});
+        if (browserContextId) await send("Target.disposeBrowserContext", {browserContextId}).catch(() => {});
       },
     };
     return page;

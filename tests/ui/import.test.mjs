@@ -226,6 +226,14 @@ test("re-attach after a reload picks the right job", () => {
   assert.equal(p.kind, "scan");
   p = M.pickAttach({inPlaceJob: "j_4"}, [job("j_4", "import_in_place", "running")]);
   assert.deepEqual([p.kind, p.own], ["in_place", true]);
+  // A resumed import is a new job with the same refs.import_id (API.md 2.3): ours.
+  p = M.pickAttach({importJob: "j_1", importId: "i_00007"}, [{...job("j_9", "import", "running"), refs: {import_id: "i_00007"}}]);
+  assert.deepEqual([p.kind, p.own], ["import", true]);
+  p = M.pickAttach({importJob: "j_1", importId: "i_00007"}, [{...job("j_9", "import", "running"), refs: {import_id: "i_00008"}}]);
+  assert.equal(p.own, false, "another import_id is not ours");
+  assert.equal(M.sameImport("i_1", {kind: "import", refs: {import_id: "i_1"}}), true);
+  assert.equal(M.sameImport("i_1", {kind: "import_in_place", refs: {import_id: "i_1"}}), false);
+  assert.equal(M.sameImport(null, {kind: "import", refs: {}}), false);
   assert.equal(M.isStale({finished_at: "2026-12-10T07:00:00Z"}, Date.parse("2026-12-10T08:00:01Z")), true);
   assert.equal(M.isStale({finished_at: "2026-12-10T07:30:00Z"}, Date.parse("2026-12-10T08:00:01Z")), false);
   assert.equal(M.isStale({finished_at: null}, Date.now()), false);

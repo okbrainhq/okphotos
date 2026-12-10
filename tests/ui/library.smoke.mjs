@@ -154,14 +154,27 @@ try {
   });
 
   await check("grid scrolls through 100,000 photos with a bounded DOM and no long frames", async () => {
-    const smooth = await lib("T.scroll(300, 60)");
+    // Best of up to 3 runs (docs/GATES.md): the machine is shared, and one frame lost to another
+    // process is not the grid's. A run within budget ends the retries.
+    const bestOf = async (expr, reset = null) => {
+      let best = null;
+      for (let k = 0; k < 3; k++) {
+        if (reset) await lib(reset);
+        const r = await lib(expr);
+        if (!best || r.long < best.long || (r.long === best.long && r.max < best.max)) best = r;
+        if (best.long === 0 && best.max < BUDGET.longFrameMs) break;
+      }
+      return best;
+    };
+    const smooth = await bestOf("T.scroll(300, 60)", "(document.querySelector('.lib-grid').scrollTop = 0, true)");
     const loads0 = await lib("L.grid.stats().loads");
     const fling = await lib("T.scroll(120, 2400)");
     const flingLoads = (await lib("L.grid.stats().loads")) - loads0;
-    const jumps = await lib("T.scroll(60, (i, g) => (i % 2 ? g.scrollHeight * ((i * 37) % 100) / 100 : g.scrollHeight - g.clientHeight))");
-    const back = await lib("T.scroll(40, (i, g) => Math.max(0, g.scrollTop - 9000))");
+    const flingBest = fling.long === 0 && fling.max < BUDGET.longFrameMs ? fling : await bestOf("T.scroll(120, 2400)", "(document.querySelector('.lib-grid').scrollTop = 0, true)");
+    const jumps = await bestOf("T.scroll(60, (i, g) => (i % 2 ? g.scrollHeight * ((i * 37) % 100) / 100 : g.scrollHeight - g.clientHeight))");
+    const back = await bestOf("T.scroll(40, (i, g) => Math.max(0, g.scrollTop - 9000))", "(document.querySelector('.lib-grid').scrollTop = document.querySelector('.lib-grid').scrollHeight, true)");
     const stats = await lib("L.grid.stats()");
-    for (const [name, r] of Object.entries({smooth, fling, jumps, back})) {
+    for (const [name, r] of Object.entries({smooth, fling: flingBest, jumps, back})) {
       note(`${name}: ${r.frames} frames, median ${r.median.toFixed(1)} ms, p95 ${r.p95.toFixed(1)} ms, max ${r.max.toFixed(1)} ms, long tasks ${r.long}${r.long ? ` (max ${r.longMax.toFixed(0)} ms)` : ""}, cells in DOM ${r.cellsMin}–${r.cellsMax}`);
       assert(r.long === 0, `${name}: ${r.long} long tasks (max ${r.longMax} ms)`);
       assert(r.max < BUDGET.longFrameMs, `${name}: a ${r.max.toFixed(0)} ms frame`);
@@ -384,17 +397,27 @@ try {
       ["sort by name", `(() => { const s = document.querySelector('.lib-sort'); s.value = 'name:asc'; s.dispatchEvent(new Event('change')); })()`],
       ["sort by capture time", `(() => { const s = document.querySelector('.lib-sort'); s.value = 'captured_at:asc'; s.dispatchEvent(new Event('change')); })()`],
     ];
+    // The sequence ends where it started (cleared, by capture time), so it can run again: best of
+    // up to 3 runs per change (docs/GATES.md), stopping once every change was within budget.
+    const best = new Map();
+    for (let pass = 0; pass < 3 && (pass === 0 || [...best.values()].some((r) => r.endToEnd >= BUDGET.filterMs)); pass++) {
+      for (const [name, js] of runs) {
+        // The mock computes facet counts on the page's own thread (the daemon does it elsewhere):
+        // let the previous change's facets finish so they are not timed as part of this repaint.
+        await sleep(350);
+        const r = await lib(`T.timeFilter(() => ${js})`);
+        const visible = await lib("(() => { const g = document.querySelector('.lib-grid').getBoundingClientRect(); return [...document.querySelectorAll('.lib-cell:not([hidden])')].filter((c) => { const r = c.getBoundingClientRect(); return r.bottom > g.top && r.top < g.bottom; }).every((c) => !c.classList.contains('pending-data')); })()");
+        assert(visible, `${name}: cells still without data after the repaint`);
+        const key = `${runs.findIndex((x) => x[1] === js)} ${name}`;
+        if (!best.has(key) || r.endToEnd < best.get(key).endToEnd) best.set(key, r);
+      }
+    }
     const times = [];
-    for (const [name, js] of runs) {
-      // The mock computes facet counts on the page's own thread (the daemon does it elsewhere):
-      // let the previous change's facets finish so they are not timed as part of this repaint.
-      await sleep(350);
-      const r = await lib(`T.timeFilter(() => ${js})`);
+    for (const [key, r] of best) {
+      const name = key.slice(key.indexOf(" ") + 1);
       times.push(r.endToEnd);
       note(`${name.padEnd(28)} ${r.endToEnd.toFixed(1).padStart(6)} ms end to end (module ${r.module.toFixed(1)} ms), ${r.matched.toLocaleString("en-US")} shown`);
-      const visible = await lib("(() => { const g = document.querySelector('.lib-grid').getBoundingClientRect(); return [...document.querySelectorAll('.lib-cell:not([hidden])')].filter((c) => { const r = c.getBoundingClientRect(); return r.bottom > g.top && r.top < g.bottom; }).every((c) => !c.classList.contains('pending-data')); })()");
-      assert(visible, `${name}: cells still without data after the repaint`);
-      assert(r.endToEnd < BUDGET.filterMs, `${name}: ${r.endToEnd.toFixed(1)} ms`);
+      assert(r.endToEnd < BUDGET.filterMs, `${name}: ${r.endToEnd.toFixed(1)} ms (best of the runs)`);
     }
     const sorted = [...times].sort((a, b) => a - b);
     note(`filter repaint: median ${sorted[Math.floor(sorted.length / 2)].toFixed(1)} ms, max ${sorted.at(-1).toFixed(1)} ms over ${times.length} changes`);
