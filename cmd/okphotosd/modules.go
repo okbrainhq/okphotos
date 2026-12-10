@@ -24,6 +24,7 @@ import (
 var (
 	openVolume  func(fsx.Config) (fsx.Volume, error)
 	storageOpts func(*storageapi.Options)
+	developOpts func(*develop.Options)
 )
 
 // registerModules installs the handlers of the API work packages on the server, replacing the
@@ -81,7 +82,7 @@ func registerModules(srv *server.Server) error {
 	}
 
 	user := os.FileMode(startUmask()) & os.ModePerm
-	develop.Register(srv, develop.Options{
+	dopt := develop.Options{
 		Catalog:      lib.Use,
 		EditsChanged: library.PlanChanged,
 		Source:       developSource(ssd, st),
@@ -89,7 +90,11 @@ func registerModules(srv *server.Server) error {
 		// Exports are the user's files outside the library: the permissions of their umask.
 		ExportFileMode: 0o666 &^ user,
 		ExportDirMode:  0o777 &^ user,
-	})
+	}
+	if developOpts != nil {
+		developOpts(&dopt)
+	}
+	develop.Register(srv, dopt)
 	return nil
 }
 
