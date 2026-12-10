@@ -536,8 +536,8 @@ Go resize (about 175 ms) are the rest. Meeting 250 ms needs a JPEG decoder that 
 DCT domain (decoding at 1/4 directly), which is new API and new ingest code, not a faster
 kernel; the budget stays `expected-fail` until a package takes it on.
 
-`core/tests/bench_export.c` (WP-A8b) measures the whole export, decode to JPEG: 490 ms for a
-47 MP Q2 file on all threads, 1.55 s on one (section 19.8); the budget is enforced.
+`core/tests/bench_export.c` (WP-A8b) measures the whole export, decode to JPEG: 340–490 ms for a
+47 MP Q2 file on all threads, 0.95–1.2 s on one (section 19.8); the budget is enforced.
 
 ## 14. What is a stub today
 
@@ -1391,18 +1391,19 @@ when an option is invalid.
 
 ### 19.8 Measured
 
-On this machine (24 threads, AVX2; the kernels of stages 1–13 still scalar, WP-A6), shared
-with other work while measured:
+On this machine (24 threads, AVX2; stages 1–13 with WP-A6's SIMD kernels on the context's
+worker pool, which the export's own row splits use too), shared with other work while measured:
 
 | Export | All threads | One thread |
 |---|---|---|
-| 47 MP Q2 DNG (synthetic, `bench_export`) → JPEG q90 4:2:0, default params (sharpening 40) | 490 ms | 1.55 s |
-| the same → 16-bit TIFF | 370 ms | |
-| a real Q2 sample → JPEG, the same settings | 490 ms | 1.72 s |
+| 47 MP Q2 DNG (synthetic, `bench_export`) → JPEG q90 4:2:0, default params (sharpening 40) | 340–490 ms | 0.95–1.2 s |
+| the same → 16-bit TIFF | 240 ms | |
+| real Q2 samples → JPEG, the same settings | 330–500 ms | 1.04–1.54 s |
 
-Breakdown of the 490 ms (all threads): stages 1–13 (tiles developed and the render kernels,
-rows in parallel) 204 ms, RGB16 to float 27, sharpening 38, sharpened rows quantised 65, JPEG
-encoder 153. The PLAN 7.7 target (≤ 1.5 s) is enforced by `make bench-gate`
+Breakdown of 340 ms (all threads): stages 1–13 (tiles developed and the render kernels, rows
+in parallel) 114 ms, RGB16 to float 13, sharpening 20, sharpened rows quantised 43, JPEG
+encoder 149 (A8a's encoder, which runs threads of its own; the larger part on a detailed
+photo). Before WP-A6 (scalar kernels) the same export took 490 ms, 1.55 s on one thread. The PLAN 7.7 target (≤ 1.5 s) is enforced by `make bench-gate`
 (`export.full_47mp`).
 
 Whole `okphotoctl export` processes on the sample set (`TestSamplesExport`, default params of
