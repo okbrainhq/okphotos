@@ -340,43 +340,53 @@ int okp__rcd_rows(const uint8_t cfa[4], const okp__base_kernels *k, const float 
 #define COLOUR(i, j)     (cfa[((vx + (int64_t)(i)) & 1) + 2 * ((vy + (int64_t)(j)) & 1)])
 #define IS_G(i, j)       (COLOUR(i, j) == OKP__CFA_G)
 
-    /* Steps 1 and 2: the energies of row j, then the maps of row j - 1. */
-    for (size_t j = M - 7; j < M + rh + 7; j++) {
-        if (RCD_CANCELLED(j)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
-        k->rcd_hpf(wbd + j * vs + (M - 7), s, RING(0, j) + (M - 7), RING(1, j) + (M - 7), RING(2, j) + (M - 7),
-                   RING(3, j) + (M - 7), rw + 14);
-        if (j < M - 7 + 2) continue;
-        const size_t y = j - 1;
-        k->rcd_dir(RING(0, y - 1) + (M - 6), RING(0, y) + (M - 6), RING(0, y + 1) + (M - 6), RING(1, y) + (M - 6) - 1,
-                   RING(1, y) + (M - 6), RING(1, y) + (M - 6) + 1, vhmap + y * vs + (M - 6), rw + 12);
-        if (y < M - 4 || y >= M + rh + 4) continue;
-        k->rcd_dir(RING(2, y - 1) + (M - 4) - 1, RING(2, y) + (M - 4), RING(2, y + 1) + (M - 4) + 1,
-                   RING(3, y - 1) + (M - 4) + 1, RING(3, y) + (M - 4), RING(3, y + 1) + (M - 4) - 1,
-                   pqmap + y * vs + (M - 4), rw + 8);
-    }
-    /* Step 3. */
-    for (size_t j = M - 7; j < M + rh + 7; j++) {
-        if (RCD_CANCELLED(j)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
-        k->rcd_lpf(wbd + j * vs + (M - 7), s, low + j * vs + (M - 7), rw + 14);
-    }
-    /* Step 4. */
-    for (size_t j = M - 5; j < M + rh + 5; j++) {
-        if (RCD_CANCELLED(j)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
-        const size_t o = j * vs + (M - 5);
-        k->rcd_green(wbd + o, low + o, vhmap + o, s, green + o, rw + 10, IS_G(M - 5, j));
-    }
-    /* Step 5, into the plane the low-pass no longer needs. */
-    for (size_t j = M - 3; j < M + rh + 3; j++) {
-        if (RCD_CANCELLED(j)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
-        const size_t o = j * vs + (M - 3);
-        k->rcd_cross(wbd + o, green + o, pqmap + o, s, cross + o, rw + 6, IS_G(M - 3, j));
-    }
-    /* Step 6. */
-    for (size_t j = 0; j < rh; j++) {
-        if (RCD_CANCELLED(j)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
-        const size_t o = (j + M) * vs + M;
-        k->rcd_rgb(wbd + o, green + o, cross + o, vhmap + o, s, dst + j * dst_stride, rw, IS_G(M, j + M),
-                   IS_G(M, j + M) ? COLOUR(M + 1, j + M) : COLOUR(M, j + M));
+    /*
+     * One sweep down the rectangle. At clock row t each step computes the row for which its
+     * inputs have just become complete, so every step works on rows the one before it wrote a
+     * moment ago (a few rows of five planes: about 50 KB for a tile, inside the first-level
+     * caches) instead of each making its own pass over planes of megabytes:
+     *
+     *   energies t, low-pass t, V/H and P/Q maps t - 1, green t - 2, step 5 t - 4, RGB t - 7
+     *
+     * Step 5 writes row t - 4 of the low-pass plane: green (row t - 2, which reads the low-pass
+     * rows t - 4 .. t) runs before it in the same turn and is the last reader of that row.
+     * The order changes no value: every row is computed from the same inputs as before.
+     */
+    const ptrdiff_t top = M - 7, end = (ptrdiff_t)(M + rh);
+    for (ptrdiff_t t = top; t < end + 7; t++) {
+        if (RCD_CANCELLED(t - top)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
+        /* Steps 1 and 3: rows M - 7 .. M + rh + 6 (every turn). */
+        k->rcd_hpf(wbd + (size_t)t * vs + (M - 7), s, RING(0, t) + (M - 7), RING(1, t) + (M - 7), RING(2, t) + (M - 7),
+                   RING(3, t) + (M - 7), rw + 14);
+        k->rcd_lpf(wbd + (size_t)t * vs + (M - 7), s, low + (size_t)t * vs + (M - 7), rw + 14);
+        /* Step 2: the V/H map on rows M - 6 .. M + rh + 5, the P/Q map on M - 4 .. M + rh + 3. */
+        ptrdiff_t y = t - 1;
+        if (y >= M - 6)
+            k->rcd_dir(RING(0, y - 1) + (M - 6), RING(0, y) + (M - 6), RING(0, y + 1) + (M - 6), RING(1, y) + (M - 6) - 1,
+                       RING(1, y) + (M - 6), RING(1, y) + (M - 6) + 1, vhmap + (size_t)y * vs + (M - 6), rw + 12);
+        if (y >= M - 4 && y < end + 4)
+            k->rcd_dir(RING(2, y - 1) + (M - 4) - 1, RING(2, y) + (M - 4), RING(2, y + 1) + (M - 4) + 1,
+                       RING(3, y - 1) + (M - 4) + 1, RING(3, y) + (M - 4), RING(3, y + 1) + (M - 4) - 1,
+                       pqmap + (size_t)y * vs + (M - 4), rw + 8);
+        /* Step 4: rows M - 5 .. M + rh + 4. */
+        y = t - 2;
+        if (y >= M - 5) {
+            const size_t o = (size_t)y * vs + (M - 5);
+            k->rcd_green(wbd + o, low + o, vhmap + o, s, green + o, rw + 10, IS_G(M - 5, y));
+        }
+        /* Step 5: rows M - 3 .. M + rh + 2, into the plane the low-pass no longer needs there. */
+        y = t - 4;
+        if (y >= M - 3) {
+            const size_t o = (size_t)y * vs + (M - 3);
+            k->rcd_cross(wbd + o, green + o, pqmap + o, s, cross + o, rw + 6, IS_G(M - 3, y));
+        }
+        /* Step 6: rows M .. M + rh - 1. */
+        y = t - 7;
+        if (y >= M) {
+            const size_t o = (size_t)y * vs + M;
+            k->rcd_rgb(wbd + o, green + o, cross + o, vhmap + o, s, dst + (size_t)(y - M) * dst_stride, rw, IS_G(M, y),
+                       IS_G(M, y) ? COLOUR(M + 1, y) : COLOUR(M, y));
+        }
     }
 #undef RCD_CANCELLED
 #undef RING
