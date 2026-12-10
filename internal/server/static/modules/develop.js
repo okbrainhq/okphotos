@@ -145,7 +145,12 @@ function createDevelop(root, ctx) {
   const beforeBadge = el("span.dev-before-badge", {hidden: true}, "Before");
   const baseBadge = el("span.dev-base-badge", {hidden: true}, spinner("Loading"), el("span", "Loading"));
   const toolHint = el("div.dev-tool-hint", {hidden: true});
-  view.node.append(beforeBadge, baseBadge, toolHint, stageMsg);
+  // WP-E3: opened from a proxy while the original's root is offline (capabilities.full_res false).
+  const offlineBadge = el("span.dev-offline-badge", {hidden: true, role: "status",
+    title: "The original is not on this machine and its storage root is offline. Editing and saving work; 1:1 and export need the original."},
+    "Preview only · original offline");
+  view.node.append(beforeBadge, baseBadge, offlineBadge, toolHint, stageMsg);
+  function paintFullRes() { offlineBadge.hidden = !(S.session && S.caps?.develop && S.caps.full_res === false); }
 
   const leftPanel = sidebar(left.node, {side: "left", width: 240, min: 200, max: 420, storageKey: "okphotos.develop.left", label: "Develop: presets and history"});
   const rightScroll = el("div.dev-right", hist.node, panels.node);
@@ -268,6 +273,13 @@ function createDevelop(root, ctx) {
     debug.push("errors", {where: "render", code: err?.code, message: err?.message, seq: job?.seq});
     if (job?.payload.token !== S.loadToken || S.stopped) return;
     if (err?.code === "session_gone") { reopenSession(); return; }
+    if (err?.code === "root_offline") {
+      // This view needs the original (1:1, or lens switches the proxy was not built with): the
+      // last frame stays, the badge says why.
+      S.caps = {...S.caps, full_res: false};
+      paintFullRes();
+      return;
+    }
     if (err?.code === "not_ready") {
       baseBadge.hidden = false;
       clearTimeout(notReadyTimer);
@@ -286,6 +298,7 @@ function createDevelop(root, ctx) {
         const open = await api.post("/api/develop/open", {id: S.id}, {quiet: true});
         if (token !== S.loadToken) return;
         S.session = open.session;
+        if (open.capabilities) { S.caps = open.capabilities; paintFullRes(); }
         S.lastFinalKey = null;
         requestRender();
         requestHistogram();
@@ -749,6 +762,7 @@ function createDevelop(root, ctx) {
     const name = S.asset?.name || (S.id ? `photo ${S.id}` : "");
     S.session = null;
     S.saver = null;
+    paintFullRes();
     renderLW.cancel();
     histLW.cancel();
     clearTimeout(notReadyTimer);
@@ -831,6 +845,7 @@ function createDevelop(root, ctx) {
       return;
     }
     S.session = open.session;
+    paintFullRes();
     S.defaults = fullParams(open.defaults);
     S.reset = open.params === null;
     S.params = open.params ? fullParams(open.params) : clone(S.defaults);
@@ -1042,6 +1057,12 @@ function createDevelop(root, ctx) {
   ctx.events.on("develop", (data) => {
     if (!S.session || data.session !== S.session) return;
     S.baseState = data.state;
+    if (typeof data.full_res === "boolean" && S.caps) {
+      const back = data.full_res && S.caps.full_res === false;
+      S.caps = {...S.caps, full_res: data.full_res};
+      paintFullRes();
+      if (back && S.mode === "edit") { S.lastFinalKey = null; requestRender(); }
+    }
     baseBadge.hidden = data.state === "ready";
     if (data.state === "ready" && S.mode === "edit" && !hist.data) requestHistogram();
     if (data.state === "fetching") baseBadge.lastChild.textContent = "Fetching the original…";

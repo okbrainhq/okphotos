@@ -34,6 +34,7 @@ export class Develop {
   constructor(m) {
     this.m = m;
     this.sessions = new Map();
+    this.proxies = new Set(); // asset ids whose preview base was built once (WP-E3 proxies)
     this.presets = new Map();
     this.presetSeq = 0;
     const t = ts(Date.UTC(2026, 9, 1, 12));
@@ -188,7 +189,8 @@ export class Develop {
         base: null, capabilities: {develop: false, reason: dev.reason, lens: null, wb_as_shot: null, full_res: false}};
     }
     const role = lib.tier[i] === 1 ? "picked" : "working";
-    if (lib.local[i] === 0 && lib.tier[i] !== 2 && !this.m.storage.online(role)) {
+    const away = lib.local[i] === 0 && lib.tier[i] !== 2 && !this.m.storage.online(role);
+    if (away && !this.proxies.has(id)) {
       throw fail(503, "root_offline", `the original is on the ${role} root, which is not online`, {root: role});
     }
     this.expire();
@@ -198,13 +200,19 @@ export class Develop {
       const scale = [1, 2, 4, 8].find((sc) => Math.max(W, H) / sc <= 2560) ?? 8;
       s = {session: `s_${hex8(fnv(`${id}/${this.m.now()}/${this.sessions.size}`)).slice(0, 6)}${hex8(id).slice(4)}`, id, seq: -1, hseq: -1,
         state: lib.local[i] === 0 && lib.tier[i] !== 2 ? "fetching" : "decoding", W, H, scale,
-        baseW: Math.round(W / scale), baseH: Math.round(H / scale), used: Date.now()};
+        baseW: Math.round(W / scale), baseH: Math.round(H / scale), used: Date.now(), role, fullRes: true};
+      if (this.proxies.has(id)) {
+        // Opened from the proxy: ready at once, without the original (full_res while its root is online).
+        s.proxy = true;
+        s.state = "ready";
+        s.fullRes = !away;
+      }
       this.sessions.set(s.session, s);
       while (this.sessions.size > 4) {
         const oldest = [...this.sessions.values()].sort((a, b) => a.used - b.used)[0];
         this.sessions.delete(oldest.session);
       }
-      this.warm(s);
+      if (!s.proxy) this.warm(s);
     }
     s.used = Date.now();
     const e = this.editOf(id);
@@ -216,12 +224,24 @@ export class Develop {
       session: s.session, id, sha, edit_rev: lib.editRev[i], params: e.params ? clone(e.params) : null,
       defaults: this.defaultsFor(id), size: developedSize(p, s.W, s.H), full: developedSize(p, s.W, s.H, {noCrop: true}),
       base: {scale: s.scale, width: s.baseW, height: s.baseH, state: s.state},
-      capabilities: {develop: true, reason: null, lens, wb_as_shot: {...AS_SHOT}, full_res: true},
+      capabilities: {develop: true, reason: null, lens, wb_as_shot: {...AS_SHOT}, full_res: s.proxy ? this.fullRes(s) : true},
     };
   }
 
+  // A session opened from a proxy has its original when it is local or its root is online.
+  fullRes(s) {
+    const i = this.assetOr404(s.id);
+    const lib = this.lib;
+    const v = !(lib.local[i] === 0 && lib.tier[i] !== 2 && !this.m.storage.online(s.role));
+    if (v !== s.fullRes) {
+      s.fullRes = v;
+      this.m.bus.emit("develop", {session: s.session, state: s.state, error: null, full_res: v});
+    }
+    return v;
+  }
+
   async warm(s) {
-    const emit = () => this.m.bus.emit("develop", {session: s.session, state: s.state, error: null});
+    const emit = () => this.m.bus.emit("develop", {session: s.session, state: s.state, error: null, full_res: true});
     if (s.state === "fetching") {
       emit();
       await this.m.wait(300);
@@ -231,6 +251,7 @@ export class Develop {
     await this.m.wait(400);
     this.base(s);
     s.state = "ready";
+    this.proxies.add(s.id);
     emit();
   }
 
@@ -308,6 +329,10 @@ export class Develop {
     };
     await this.ready(s, check);
     check();
+    // 1:1 from a proxy needs the original (API.md 6.2).
+    if (s.proxy && !this.fullRes(s) && v.w * developedSize(p, s.W, s.H).width / 2 < v.out_w) {
+      throw fail(503, "root_offline", `the original is on the ${s.role} root, which is not online`, {root: s.role});
+    }
     const pixels = renderFrame(p, {W: s.W, H: s.H, variant: s.id % 8, view: {...v, flags}, base: this.base(s)});
     const headers = {
       "X-OKPhotos-Width": String(v.out_w), "X-OKPhotos-Height": String(v.out_h), "X-OKPhotos-Seq": String(body.seq),
