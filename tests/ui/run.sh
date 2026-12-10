@@ -1,0 +1,38 @@
+#!/bin/sh
+# tests/ui/run.sh - the `make test-ui` hook (opt-in; PLAN.md 10, WP-D1).
+#
+# 1. Unit tests of the UI's pure logic and the mock API under Node's built-in test runner
+#    (tests/ui/*.test.mjs): keyboard registry, store, routing, filter grammar, marks rules,
+#    and a walk over every endpoint of the docs/API.md index against the mock.
+# 2. A browser smoke pass (tests/ui/smoke.mjs) through headless Chromium and the DevTools
+#    protocol: the shell on the mock and on the daemon, keyboard reachability, cheat sheet,
+#    dialogs, toasts, and no exceptions, console errors or CSP violations.
+#
+# Needs Node 22 or later (built-in test runner, WebSocket) and, for step 2, a Chromium: $CHROME,
+# Playwright's cached headless shell, or chromium/google-chrome in the usual places. No npm
+# packages. Missing tools make a step SKIPPED (a failure with STRICT=1).
+# Environment: OKPHOTOS_DAEMON (default build/okphotosd), UI_SHOTS=dir to keep screenshots.
+set -eu
+cd "$(dirname "$0")/../.."
+strict="${STRICT:-0}"
+
+skip() {
+  echo "test-ui: SKIPPED: $1"
+  if [ "$strict" = 1 ]; then echo "test-ui: FAILED: nothing was tested (STRICT=1)" >&2; exit 1; fi
+}
+
+if ! command -v node >/dev/null 2>&1; then skip "node not found"; exit 0; fi
+major=$(node -p 'process.versions.node.split(".")[0]')
+if [ "$major" -lt 22 ]; then skip "Node $major is too old (22 or later)"; exit 0; fi
+
+echo "test-ui: unit tests (node --test)"
+node --test --test-reporter=dot "tests/ui/*.test.mjs"
+
+daemon="${OKPHOTOS_DAEMON:-build/okphotosd}"
+if [ ! -x "$daemon" ]; then echo "test-ui: daemon $daemon not built (run make build)" >&2; exit 1; fi
+echo "test-ui: browser smoke pass"
+if [ -n "${UI_SHOTS:-}" ]; then
+  node tests/ui/smoke.mjs --daemon "$daemon" --shots "$UI_SHOTS"
+else
+  node tests/ui/smoke.mjs --daemon "$daemon"
+fi

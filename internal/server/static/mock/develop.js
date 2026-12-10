@@ -1,0 +1,433 @@
+// mock/develop.js - stored edits, history, Develop sessions, render/histogram/WB picker, paste,
+// presets and export of the mock (API.md section 6). Frames come from mock/render.js.
+import {fail, badRequest, ts, isInt, isCleanAbs, isInside, hex8, fnv, reqIds} from "./util.js";
+import {DEFAULTS, GROUPS, parseParams, canonicalParams, normalise, pasteGroups, checkGroups, clone, f32} from "./params.js";
+import {renderFrame, buildBase, histogram, wbPick, developedSize, AS_SHOT} from "./render.js";
+import {parseFilterString, select} from "./filter.js";
+
+const LENS_CAPS = {
+  "LEICA Q2": {distortion: true, vignette: false, ca: true},
+  "ILCE-7M4": {distortion: true, vignette: true, ca: true},
+  "DSC-RX100M7": {distortion: true, vignette: true, ca: true},
+};
+
+export class Develop {
+  constructor(m) {
+    this.m = m;
+    this.sessions = new Map();
+    this.presets = new Map();
+    this.presetSeq = 0;
+    const t = ts(Date.UTC(2026, 9, 1, 12));
+    this.addPreset({name: "Warm contrast", groups: ["wb", "tone"], params: {v: 1, wb: {mode: "custom", temp: 6200, tint: 8}, contrast: 25, highlights: -20}}, t);
+    this.addPreset({name: "Mono soft", groups: ["color", "tone"], params: {v: 1, saturation: -100, contrast: -10, shadows: 15}}, t);
+  }
+
+  get lib() { return this.m.lib; }
+
+  assetOr404(id) {
+    if (!this.lib.has(id)) throw fail(404, "asset_not_found", `no asset ${id}`);
+    return id - 1;
+  }
+
+  // The stored edit of an asset: {params (canonical) | null, updated_at, history}.
+  editOf(id) {
+    const lib = this.lib;
+    let e = lib.edits.get(id);
+    if (!e) {
+      const i = id - 1;
+      if (lib.edited[i]) {
+        const exposure = f32(((id * 37) % 200 - 100) / 100);
+        const params = canonicalParams(parseParams({v: 1, exposure, contrast: (id * 13) % 40}));
+        const at = lib.imported[i] + 86400000;
+        e = {params, updated_at: at, history: [{rev: lib.editRev[i], at: ts(at), label: "Exposure", params}]};
+      } else {
+        e = {params: null, updated_at: null, history: []};
+      }
+      lib.edits.set(id, e);
+    }
+    return e;
+  }
+
+  editBody(id) {
+    const i = id - 1;
+    const e = this.editOf(id);
+    return {id, edit_rev: this.lib.editRev[i], meta_rev: this.lib.metaRev[i], params: e.params ? clone(e.params) : null,
+      updated_at: e.updated_at ? ts(e.updated_at) : null};
+  }
+
+  getEdit(id) { this.assetOr404(id); return this.editBody(id); }
+
+  store(id, params, label) {
+    const lib = this.lib;
+    const i = id - 1;
+    const e = this.editOf(id);
+    if (JSON.stringify(e.params) === JSON.stringify(params)) return false;
+    e.params = params;
+    e.updated_at = this.m.now();
+    lib.editRev[i]++;
+    lib.metaRev[i]++;
+    lib.edited[i] = params ? 1 : 0;
+    e.history.unshift({rev: lib.editRev[i], at: ts(e.updated_at), label, params: params ? clone(params) : null});
+    lib.version++;
+    return true;
+  }
+
+  putEdit(id, body) {
+    const i = this.assetOr404(id);
+    for (const k of Object.keys(body)) if (!["params", "base_rev", "label"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
+    if (body.params === undefined) throw badRequest("params", "params is required (null removes the stored edit)");
+    if (body.base_rev !== undefined && (!isInt(body.base_rev) || body.base_rev < 0)) throw badRequest("base_rev", "base_rev must be a non-negative integer");
+    if (body.label !== undefined && (typeof body.label !== "string" || [...body.label].length > 60)) throw badRequest("label", "label is at most 60 characters");
+    const dev = this.lib.developOf(i);
+    if (!dev.ok) throw fail(409, "unsupported_file", "this file cannot be developed", {reason: dev.reason});
+    const params = body.params === null ? null : normalise(body.params);
+    if (body.base_rev !== undefined && body.base_rev !== this.lib.editRev[i]) {
+      const cur = this.editOf(id);
+      throw fail(409, "edit_conflict", "the edit changed since it was loaded", {edit_rev: this.lib.editRev[i], params: cur.params});
+    }
+    if (this.store(id, params, body.label ?? "Edit")) {
+      this.m.bus.emit("assets", {reason: "edit", ids: [id], folder_ids: [this.lib.folder[i]]});
+      this.m.storage.planChanged();
+    }
+    return this.editBody(id);
+  }
+
+  history(id, query) {
+    this.assetOr404(id);
+    for (const [k] of query) if (k !== "limit") throw badRequest(k, `unknown query parameter "${k}"`);
+    const raw = query.find(([k]) => k === "limit")?.[1] ?? "100";
+    if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > 500) throw badRequest("limit", "limit must be between 1 and 500");
+    return {items: this.editOf(id).history.slice(0, Number(raw)).map((h) => clone(h))};
+  }
+
+  // ---- sessions (6.2) ------------------------------------------------------------------------
+
+  upright(i) {
+    const lib = this.lib;
+    const o = lib.orient[i];
+    return o >= 5 ? {W: lib.height[i], H: lib.width[i]} : {W: lib.width[i], H: lib.height[i]};
+  }
+  defaultsFor() { return clone(DEFAULTS); }
+  effective(s, params) {
+    if (params) return parseParams(params);
+    const e = this.editOf(s.id);
+    return e.params ? parseParams(e.params) : this.defaultsFor(s.id);
+  }
+
+  open(body) {
+    for (const k of Object.keys(body)) if (k !== "id") throw badRequest(k, `unknown field "${k}"`);
+    if (!isInt(body.id)) throw badRequest("id", "id must be an asset id");
+    const id = body.id;
+    const i = this.assetOr404(id);
+    const lib = this.lib;
+    const dev = lib.developOf(i);
+    const sha = this.m.shaOf(id);
+    if (!dev.ok) {
+      return {session: null, id, sha, edit_rev: lib.editRev[i], params: this.editOf(id).params, defaults: null, size: null, full: null,
+        base: null, capabilities: {develop: false, reason: dev.reason, lens: null, wb_as_shot: null, full_res: false}};
+    }
+    const role = lib.tier[i] === 1 ? "picked" : "working";
+    if (lib.local[i] === 0 && lib.tier[i] !== 2 && !this.m.storage.online(role)) {
+      throw fail(503, "root_offline", `the original is on the ${role} root, which is not online`, {root: role});
+    }
+    this.expire();
+    let s = [...this.sessions.values()].find((x) => x.id === id);
+    if (!s) {
+      const {W, H} = this.upright(i);
+      const scale = [1, 2, 4, 8].find((sc) => Math.max(W, H) / sc <= 2560) ?? 8;
+      s = {session: `s_${hex8(fnv(`${id}/${this.m.now()}/${this.sessions.size}`)).slice(0, 6)}${hex8(id).slice(4)}`, id, seq: -1, hseq: -1,
+        state: lib.local[i] === 0 && lib.tier[i] !== 2 ? "fetching" : "decoding", W, H, scale,
+        baseW: Math.round(W / scale), baseH: Math.round(H / scale), used: Date.now()};
+      this.sessions.set(s.session, s);
+      while (this.sessions.size > 4) {
+        const oldest = [...this.sessions.values()].sort((a, b) => a.used - b.used)[0];
+        this.sessions.delete(oldest.session);
+      }
+      this.warm(s);
+    }
+    s.used = Date.now();
+    const e = this.editOf(id);
+    const p = e.params ? parseParams(e.params) : this.defaultsFor(id);
+    const model = lib.models[lib.cam[i]];
+    const lensName = lib.lenses[lib.lens[i]];
+    const lens = lensName && LENS_CAPS[model] ? {...LENS_CAPS[model]} : {distortion: false, vignette: false, ca: false};
+    return {
+      session: s.session, id, sha, edit_rev: lib.editRev[i], params: e.params ? clone(e.params) : null,
+      defaults: this.defaultsFor(id), size: developedSize(p, s.W, s.H), full: developedSize(p, s.W, s.H, {noCrop: true}),
+      base: {scale: s.scale, width: s.baseW, height: s.baseH, state: s.state},
+      capabilities: {develop: true, reason: null, lens, wb_as_shot: {...AS_SHOT}, full_res: true},
+    };
+  }
+
+  async warm(s) {
+    const emit = () => this.m.bus.emit("develop", {session: s.session, state: s.state, error: null});
+    if (s.state === "fetching") {
+      emit();
+      await this.m.wait(300);
+      s.state = "decoding";
+    }
+    emit();
+    await this.m.wait(400);
+    this.base(s);
+    s.state = "ready";
+    emit();
+  }
+
+  base(s) {
+    if (!s.base) s.base = buildBase(s.W, s.H, s.id % 8);
+    return s.base;
+  }
+
+  expire() {
+    const now = Date.now();
+    for (const [k, s] of this.sessions) if (now - s.used > 600000) this.sessions.delete(k);
+  }
+
+  session(id) {
+    this.expire();
+    const s = typeof id === "string" ? this.sessions.get(id) : null;
+    if (!s) throw fail(404, "session_gone", "the Develop session is closed; open it again");
+    if (!this.lib.has(s.id)) { this.sessions.delete(id); throw fail(404, "session_gone", "the asset is gone"); }
+    s.used = Date.now();
+    return s;
+  }
+
+  close(body) {
+    for (const k of Object.keys(body)) if (k !== "session") throw badRequest(k, `unknown field "${k}"`);
+    if (typeof body.session !== "string") throw badRequest("session", "session is required");
+    this.sessions.delete(body.session);
+    return {closed: true};
+  }
+
+  async ready(s, check) {
+    const deadline = Date.now() + 30000 / Math.max(1, this.m.speed);
+    while (s.state !== "ready") {
+      if (s.state === "failed") throw fail(422, "decode_failed", "the core could not decode this file");
+      if (Date.now() > deadline) throw fail(503, "not_ready", "the base image is not ready yet");
+      await new Promise((r) => setTimeout(r, 15));
+      check();
+    }
+  }
+
+  checkParams(body) {
+    if (body.params === undefined || body.params === null) return null;
+    return body.params;
+  }
+
+  async render(body, signal) {
+    for (const k of Object.keys(body)) if (!["session", "seq", "params", "view", "fmt", "quality"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
+    if (typeof body.session !== "string") throw badRequest("session", "session is required");
+    const s = this.session(body.session);
+    if (!isInt(body.seq) || body.seq < 0) throw badRequest("seq", "seq must be a non-negative integer");
+    const params = this.checkParams(body);
+    const p = this.effective(s, params);
+    const v = body.view;
+    if (!v || typeof v !== "object" || Array.isArray(v)) throw badRequest("view", "view is required");
+    for (const k of Object.keys(v)) if (!["x", "y", "w", "h", "out_w", "out_h", "flags"].includes(k)) throw badRequest(`view.${k}`, `unknown field view.${k}`);
+    for (const k of ["x", "y", "w", "h"]) {
+      if (typeof v[k] !== "number" || v[k] < 0 || v[k] > 1) throw badRequest(`view.${k}`, `view.${k} must be a number from 0 to 1`);
+    }
+    if (v.w <= 0) throw badRequest("view.w", "view.w must be above 0");
+    if (v.h <= 0) throw badRequest("view.h", "view.h must be above 0");
+    if (v.x + v.w > 1 + 1e-9) throw badRequest("view.w", "view.x + view.w must be at most 1");
+    if (v.y + v.h > 1 + 1e-9) throw badRequest("view.h", "view.y + view.h must be at most 1");
+    for (const k of ["out_w", "out_h"]) if (!isInt(v[k]) || v[k] < 1 || v[k] > 8192) throw badRequest(`view.${k}`, `view.${k} must be an integer from 1 to 8192`);
+    const flags = v.flags ?? [];
+    if (!Array.isArray(flags) || !flags.every((f) => f === "no_crop")) throw badRequest("view.flags", "view.flags may only contain no_crop");
+    const fmt = body.fmt ?? "rgba8";
+    if (fmt !== "rgba8" && fmt !== "jpeg") throw badRequest("fmt", "fmt must be rgba8 or jpeg");
+    if (body.quality !== undefined && (fmt !== "jpeg" || !isInt(body.quality) || body.quality < 1 || body.quality > 100)) {
+      throw badRequest("quality", "quality is an integer 1 to 100, with fmt jpeg only");
+    }
+    if (body.seq < s.seq) throw fail(409, "superseded", "a newer render replaced this one");
+    s.seq = body.seq;
+    const check = () => {
+      if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+      if (s.seq > body.seq) throw fail(409, "superseded", "a newer render replaced this one");
+    };
+    await this.ready(s, check);
+    check();
+    const pixels = renderFrame(p, {W: s.W, H: s.H, variant: s.id % 8, view: {...v, flags}, base: this.base(s)});
+    const headers = {
+      "X-OKPhotos-Width": String(v.out_w), "X-OKPhotos-Height": String(v.out_h), "X-OKPhotos-Seq": String(body.seq),
+      "X-OKPhotos-Scale": String(s.scale), "X-OKPhotos-Format": "rgba8",
+    };
+    if (fmt === "jpeg" && typeof OffscreenCanvas === "function") {
+      const c = new OffscreenCanvas(v.out_w, v.out_h);
+      c.getContext("2d").putImageData(new ImageData(pixels, v.out_w, v.out_h), 0, 0);
+      const blob = await c.convertToBlob({type: "image/jpeg", quality: (body.quality ?? 85) / 100});
+      return {body: blob, type: "image/jpeg", headers: {...headers, "X-OKPhotos-Format": "jpeg"}};
+    }
+    // Without OffscreenCanvas (Node) a jpeg request gets the raw frame (mock simplification).
+    return {body: pixels, type: "application/octet-stream", headers};
+  }
+
+  async histogram(body) {
+    for (const k of Object.keys(body)) if (!["session", "seq", "params"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
+    if (typeof body.session !== "string") throw badRequest("session", "session is required");
+    const s = this.session(body.session);
+    if (!isInt(body.seq) || body.seq < 0) throw badRequest("seq", "seq must be a non-negative integer");
+    const p = this.effective(s, this.checkParams(body));
+    if (body.seq < s.hseq) throw fail(409, "superseded", "a newer histogram request replaced this one");
+    s.hseq = body.seq;
+    await this.ready(s, () => { if (s.hseq > body.seq) throw fail(409, "superseded", "a newer histogram request replaced this one"); });
+    const dev = developedSize(p, s.baseW, s.baseH);
+    const w = Math.min(256, dev.width);
+    const h = Math.max(1, Math.round((w * dev.height) / dev.width));
+    const px = renderFrame(p, {W: s.W, H: s.H, variant: s.id % 8, view: {x: 0, y: 0, w: 1, h: 1, out_w: w, out_h: h, flags: []}, base: this.base(s)});
+    return {seq: body.seq, ...histogram(px, dev.width * dev.height)};
+  }
+
+  wbPick(body) {
+    for (const k of Object.keys(body)) if (!["session", "params", "x", "y", "flags"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
+    if (typeof body.session !== "string") throw badRequest("session", "session is required");
+    const s = this.session(body.session);
+    const p = this.effective(s, this.checkParams(body));
+    for (const k of ["x", "y"]) if (typeof body[k] !== "number" || body[k] < 0 || body[k] > 1) throw badRequest(k, `${k} must be a number from 0 to 1`);
+    const flags = body.flags ?? [];
+    if (!Array.isArray(flags) || !flags.every((f) => f === "no_crop")) throw badRequest("flags", "flags may only contain no_crop");
+    if (s.state !== "ready") throw fail(503, "not_ready", "the base image is not ready yet");
+    return wbPick(p, {W: s.W, H: s.H, variant: s.id % 8}, body.x, body.y, flags.includes("no_crop"));
+  }
+
+  // ---- paste and presets (6.5) ---------------------------------------------------------------
+
+  paste(body) {
+    for (const k of Object.keys(body)) if (!["from", "params", "to", "groups"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
+    if ((body.from === undefined) === (body.params === undefined)) throw badRequest("from", "exactly one of from and params is required");
+    const to = reqIds(body, "to", 10000);
+    const groups = checkGroups(body.groups);
+    let source;
+    if (body.from !== undefined) {
+      if (!isInt(body.from)) throw badRequest("from", "from must be an asset id");
+      if (!this.lib.has(body.from)) throw fail(404, "asset_not_found", "unknown asset ids", {ids: [body.from]});
+      const e = this.editOf(body.from);
+      source = e.params ? parseParams(e.params) : this.defaultsFor(body.from);
+    } else {
+      source = parseParams(body.params);
+    }
+    const unknown = to.filter((id) => !this.lib.has(id));
+    if (unknown.length) throw fail(404, "asset_not_found", "unknown asset ids", {ids: unknown});
+    const updated = [];
+    const skipped = [];
+    for (const id of to) {
+      const i = id - 1;
+      if (!this.lib.developOf(i).ok) { skipped.push({id, reason: "unsupported_file"}); continue; }
+      const e = this.editOf(id);
+      const base = e.params ? parseParams(e.params) : this.defaultsFor(id);
+      const next = canonicalParams(pasteGroups(base, source, groups));
+      if (e.params && JSON.stringify(next) === JSON.stringify(e.params)) { skipped.push({id, reason: "unchanged"}); continue; }
+      this.store(id, next, "Paste");
+      updated.push({id, edit_rev: this.lib.editRev[i], meta_rev: this.lib.metaRev[i]});
+    }
+    if (updated.length) {
+      const ids = updated.map((u) => u.id);
+      this.m.bus.emit("assets", {reason: "edit", ids: ids.length <= 500 ? ids : null, folder_ids: [...new Set(ids.map((x) => this.lib.folder[x - 1]))]});
+      this.m.storage.planChanged();
+    }
+    return {updated, skipped};
+  }
+
+  addPreset({id, name, groups, params}, at) {
+    const full = parseParams(params);
+    const kept = {v: 1};
+    for (const g of groups) for (const k of GROUPS[g]) kept[k] = clone(full[k]);
+    const preset = {id: id ?? ++this.presetSeq, name, groups, params: kept, created_at: at};
+    this.presets.set(preset.id, preset);
+    return preset;
+  }
+
+  listPresets() {
+    return {presets: [...this.presets.values()].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())).map((p) => clone(p))};
+  }
+
+  savePreset(body) {
+    for (const k of Object.keys(body)) if (!["id", "name", "groups", "params"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
+    if (body.id !== undefined && (!isInt(body.id) || !this.presets.has(body.id))) throw fail(404, "preset_not_found", `no preset ${body.id}`);
+    if (typeof body.name !== "string" || [...body.name].length < 1 || [...body.name].length > 100) throw badRequest("name", "name is 1 to 100 characters");
+    const groups = checkGroups(body.groups);
+    if (!body.params || typeof body.params !== "object") throw badRequest("params", "params is required");
+    parseParams(body.params);
+    for (const p of this.presets.values()) {
+      if (p.id !== body.id && p.name.toLowerCase() === body.name.toLowerCase()) throw fail(409, "conflict", "a preset with this name exists");
+    }
+    const created = body.id ? this.presets.get(body.id).created_at : ts(this.m.now());
+    return {preset: clone(this.addPreset({id: body.id, name: body.name, groups, params: body.params}, created))};
+  }
+
+  deletePreset(id) {
+    if (!this.presets.has(id)) throw fail(404, "preset_not_found", `no preset ${id}`);
+    this.presets.delete(id);
+    return {deleted: id};
+  }
+
+  // ---- export (6.6) --------------------------------------------------------------------------
+
+  export(body) {
+    const allowed = ["ids", "filter", "dest", "format", "quality", "subsampling", "long_edge", "colorspace", "sharpen", "metadata", "on_conflict"];
+    for (const k of Object.keys(body)) if (!allowed.includes(k)) throw badRequest(k, `unknown field "${k}"`);
+    if ((body.ids === undefined) === (body.filter === undefined)) throw badRequest("ids", "exactly one of ids and filter is required");
+    const opt = (k, values, dflt) => {
+      if (body[k] === undefined) return dflt;
+      if (!values.includes(body[k])) throw badRequest(k, `${k} must be one of ${values.join(", ")}`);
+      return body[k];
+    };
+    const format = opt("format", ["jpeg", "tiff8", "tiff16"], "jpeg");
+    if (body.quality !== undefined && (!isInt(body.quality) || body.quality < 1 || body.quality > 100)) throw badRequest("quality", "quality must be 1 to 100");
+    opt("subsampling", ["444", "420"], "420");
+    if (body.long_edge !== undefined && (!isInt(body.long_edge) || (body.long_edge !== 0 && (body.long_edge < 16 || body.long_edge > 65535)))) {
+      throw badRequest("long_edge", "long_edge must be 0 or 16 to 65535");
+    }
+    opt("colorspace", ["srgb"], "srgb");
+    opt("sharpen", ["none", "screen", "print"], "screen");
+    opt("metadata", ["all", "no_gps", "none"], "all");
+    const onConflict = opt("on_conflict", ["suffix", "skip", "replace"], "suffix");
+    if (typeof body.dest !== "string" || !isCleanAbs(body.dest)) throw badRequest("dest", "dest must be an absolute, clean path");
+    const roots = ["working", "picked", "backup"].map((r) => this.m.storage.roots[r].path).filter(Boolean);
+    if ([...roots, this.m.stateDir, this.m.cacheDir].some((r) => isInside(body.dest, r))) {
+      throw badRequest("dest", "dest must not be inside a storage root, the state or the cache directory");
+    }
+    if (isInside(body.dest, "/root") || isInside(body.dest, "/media/mock/ARCHIVE")) throw fail(403, "fs_denied", `${body.dest} is not writable`);
+    const st = this.m.fs.stat(body.dest);
+    if (st && !st.dir) throw fail(400, "fs_not_dir", `${body.dest} is not a directory`);
+    let ids;
+    if (body.ids !== undefined) {
+      ids = reqIds(body, "ids", 50000);
+      const unknown = ids.filter((id) => !this.lib.has(id));
+      if (unknown.length) throw fail(404, "asset_not_found", "unknown asset ids", {ids: unknown});
+    } else {
+      const f = parseFilterString(body.filter, this.lib);
+      ids = select(this.lib, f).ids;
+    }
+    const ext = format === "jpeg" ? ".jpg" : ".tif";
+    const job = this.m.jobs.start("export", {total: ids.length, unit: "files", run: async (ctx) => {
+      const result = {dest: body.dest, exported: 0, skipped: [], failed: [], files: []};
+      ctx.partial = result;
+      const used = new Set();
+      for (let k = 0; k < ids.length; k++) {
+        const id = ids[k];
+        const i = id - 1;
+        await ctx.sleep(30);
+        if (!this.lib.developOf(i).ok) { result.skipped.push({id, reason: "unsupported_file"}); ctx.progress(k + 1); continue; }
+        const role = this.lib.tier[i] === 1 ? "picked" : "working";
+        if (this.lib.local[i] === 0 && this.lib.tier[i] !== 2 && !this.m.storage.online(role)) {
+          result.failed.push({id, error: "root_offline", message: `the ${role} root is not online`});
+          ctx.progress(k + 1);
+          continue;
+        }
+        const stem = this.lib.names[i].replace(/\.[^.]+$/, "");
+        let name = stem + ext;
+        if (used.has(name.toLowerCase())) {
+          if (onConflict === "skip") { result.skipped.push({id, reason: "exists"}); ctx.progress(k + 1); continue; }
+          if (onConflict === "suffix") { let n = 2; while (used.has(`${stem}-${n}${ext}`.toLowerCase())) n++; name = `${stem}-${n}${ext}`; }
+        }
+        used.add(name.toLowerCase());
+        result.exported++;
+        if (result.files.length < 1000) result.files.push(name);
+        ctx.progress(k + 1, undefined, name);
+      }
+      return result;
+    }});
+    return {job_id: job.id};
+  }
+}

@@ -1,12 +1,97 @@
-/* shell.css - OKPhotos shell layout on top of theme.css. Uses the theme tokens; defines none. */
-.card-grid + .card { margin-top: 16px; }
-.metric { min-height: 128px; }
-.metric strong.path { font-size: .95rem; letter-spacing: 0; }
-.dot.good { background: var(--green); }
-.dot.error { background: var(--red); }
+/* shell.css - OKPhotos application shell on top of theme.css and components.css: a full-height
+   app with a compact top bar (brand, module switcher, status area) and one module view. */
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; overflow: hidden; }
+
+.app-topbar { min-height: var(--topbar-h); height: var(--topbar-h); padding: 0 12px 0 14px; gap: 18px; flex: none; }
+.app-topbar .brand { font-size: 1rem; }
+.app-topbar .logo { width: 26px; height: 26px; }
+.app-topbar .logo svg { width: 16px; height: 16px; }
+
+.module-tabs { display: flex; align-self: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.module-tab {
+  display: inline-flex; align-items: center; gap: 8px; padding: 0 14px; color: var(--muted);
+  font-size: 13px; font-weight: 600; white-space: nowrap; border-bottom: 2px solid transparent; border-top: 2px solid transparent;
+}
+.module-tab svg { width: 15px; height: 15px; color: var(--dim); }
+.module-tab:hover { color: var(--bright); background: var(--hover); text-decoration: none; }
+.module-tab:hover svg { color: var(--muted); }
+.module-tab[aria-current] { color: var(--bright); border-bottom-color: var(--bright); background: var(--bg); }
+.module-tab[aria-current] svg { color: var(--bright); }
+.module-tab:focus-visible { outline-offset: -2px; }
+
+.status-area { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
+.status-chip {
+  display: inline-flex; align-items: center; gap: 7px; min-height: 30px; padding: 3px 9px;
+  border: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap;
+}
+.status-chip svg { width: 14px; height: 14px; }
+a.status-chip:hover, button.status-chip:hover { color: var(--bright); border-color: var(--border-hi); background: var(--hover); text-decoration: none; }
+button.status-chip { font-weight: 500; }
+.status-chip.tone-attention { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 45%, var(--border)); }
+.status-roots { display: inline-flex; gap: 0; border: 1px solid var(--border); }
+.status-roots:hover { text-decoration: none; border-color: var(--border-hi); }
+.root-pip { display: inline-grid; place-items: center; width: 24px; height: 28px; font-size: 11px; font-weight: 700; color: var(--field); background: var(--dim); }
+.root-pip + .root-pip { border-left: 1px solid var(--field); }
+.root-pip.tone-good { background: var(--green); }
+.root-pip.tone-error { background: var(--red); }
+.root-pip.tone-attention { background: var(--amber); }
+.root-pip.tone-dim { background: var(--panel); color: var(--dim); }
+.status-conn .dot.attention-dot { background: var(--amber); }
+.mode-badge { text-transform: uppercase; letter-spacing: .08em; }
+.status-area .icon-button { width: 32px; min-height: 30px; }
+
+/* the module view */
+.module-host { flex: 1; min-height: 0; max-width: none; margin: 0; padding: 0; overflow: hidden; display: flex; }
+.module { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+.module-loading { margin: auto; display: flex; gap: 10px; align-items: center; }
+
+/* a scrolling document page inside a module (placeholders, Storage, Settings, …) */
+.page { width: 100%; max-width: 1220px; margin-inline: auto; padding: 28px 36px 60px; }
+.page > .card + .card, .page > .card-grid + .card, .page > .card + .card-grid { margin-top: 16px; }
+.page .tabset { margin-bottom: 18px; }
+.placeholder-note { margin-top: 16px; }
+.kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; font-size: 13px; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; color: var(--bright); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+
+/* WP-00 chart in the Develop placeholder */
 .chart-wrap { background: var(--bg); border-bottom: 1px solid var(--border); display: grid; justify-items: center; }
-#chart { display: block; width: 100%; max-width: 960px; height: auto; border: 1px solid var(--border); background: #000; image-rendering: auto; }
+#chart { display: block; width: 100%; max-width: 960px; height: auto; border: 1px solid var(--border); background: #000; }
 .chart-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px 16px; }
-.chart-controls label { flex: 1 1 280px; max-width: 520px; }
-.chart-controls output { color: var(--bright); font-variant-numeric: tabular-nums; margin-left: 8px; }
-input[type=range] { padding: 0; min-height: 28px; accent-color: var(--text); background: transparent; border: 0; }
+.chart-controls .slider { flex: 1 1 280px; max-width: 520px; }
+
+/* UI kit (Settings → UI kit) */
+.kit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+.kit-grid .card .inset { display: grid; gap: 10px; }
+.kit-demo-split { height: 180px; border: 1px solid var(--border); }
+.kit-demo-split .split-pane-part { padding: 10px; font-size: 12px; color: var(--muted); }
+.kit-demo-side { display: flex; height: 180px; border: 1px solid var(--border); }
+.kit-demo-side .kit-demo-main { flex: 1; padding: 10px; font-size: 12px; color: var(--muted); }
+.kit-icons { display: grid; grid-template-columns: repeat(auto-fill, minmax(36px, 1fr)); gap: 4px; }
+.kit-icons span { display: grid; place-items: center; height: 36px; border: 1px solid var(--soft-line); color: var(--text); }
+.kit-labels { display: flex; gap: 6px; }
+.kit-labels span { width: 18px; height: 18px; border: 1px solid var(--border-hi); }
+.kit-labels .l-red { background: var(--label-red); }
+.kit-labels .l-yellow { background: var(--label-yellow); }
+.kit-labels .l-green { background: var(--label-green); }
+.kit-labels .l-blue { background: var(--label-blue); }
+.kit-labels .l-purple { background: var(--label-purple); }
+
+/* Activity */
+.activity-job { display: grid; gap: 6px; padding: 12px 20px; border-top: 1px solid var(--soft-line); }
+.activity-job:first-child { border-top: 0; }
+.activity-job-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.activity-job-head strong { font-size: 13.5px; }
+.activity-job-head .muted { font-size: 12px; }
+.activity-job-head .actions { margin-left: auto; }
+
+@media (max-width: 1100px) {
+  .module-tab span { display: none; }
+  .module-tab { padding: 0 12px; }
+}
+@media (max-width: 760px) {
+  .app-topbar .brand strong { display: none; }
+  .status-chip span:not(.dot):not(.spinner) { display: none; }
+  .page { padding: 18px 14px 40px; }
+}
