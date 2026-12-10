@@ -26,7 +26,7 @@ import {icon} from "../lib/icons.js";
 import {button, segmented, sidebar, setTip, kbd} from "../lib/components.js";
 import {bytes, count, plural, jobProgressText} from "../lib/format.js";
 import * as M from "./import/model.js";
-import {ScanItems, loadSession, saveSession} from "./import/data.js";
+import {ScanItems, loadSession, saveSession, sessionOwner} from "./import/data.js";
 import {createSource, fsErrorText} from "./import/source.js";
 import {createDest} from "./import/dest.js";
 import {createGrid} from "./import/grid.js";
@@ -82,7 +82,8 @@ function createImport(root, ctx) {
   let disposed = false;
   let pollTimer = 0;
   let pollBusy = false;
-  let session = loadSession() || {};
+  let owner = null;         // whose session this is (backend and library, import/data.js)
+  let session = {};         // loaded in start() once the owner is known
   const rate = new M.RateMeter();
   const sel = new M.ScanSelection([]);
   let viewPositions = [];
@@ -153,7 +154,17 @@ function createImport(root, ctx) {
   const activeLine = el("p.imp-active", {"aria-live": "off"});
   const scanPane = el("div.imp-pane.imp-scan-pane", topBox, gridBar, grid.node, activeLine);
   const main = el("div.imp-main", el("div.imp-main-head", viewSwitch), browsePane, scanPane);
-  const node = el("div.imp", head, el("div.imp-body", side, main));
+  // First run: there is no library to import into yet (the daemon answers 409 no_library).
+  const noLibrary = el("div.notice.imp-nolib", {hidden: true, role: "status"},
+    el("strong", "No library yet. "), "Imports need the three storage folders: set them in Settings, or restore a catalog backup. You can browse sources meanwhile.",
+    el("span.imp-nolib-actions",
+      el("button.small.primary", {type: "button", onclick: () => ctx.navigate("#settings")}, "Set storage folders"),
+      el("button.small", {type: "button", onclick: () => ctx.navigate("#backup/restore")}, "Restore a backup")));
+  let startStatus = null; // GET /api/status at start, until the store has one
+  const hasNoLibrary = () => { const s = ctx.store.get().status || startStatus; return !!s && s.library == null; };
+  const paintNoLibrary = () => { noLibrary.hidden = !hasNoLibrary(); };
+  ctx.onCleanup(ctx.store.subscribe(paintNoLibrary));
+  const node = el("div.imp", head, noLibrary, el("div.imp-body", side, main));
 
   // ---- source and destination ------------------------------------------------------------------------
   function sourceChosen(path, listing) {
@@ -210,6 +221,7 @@ function createImport(root, ctx) {
 
   // ---- scan ------------------------------------------------------------------------------------------------
   async function startScan() {
+    if (hasNoLibrary()) { paintNoLibrary(); noLibrary.querySelector("button")?.focus(); return; }
     let source = src.chosen;
     if (!source) {
       if (src.input.value.trim()) { const r = await src.submitField(); source = r?.path || null; }
@@ -512,7 +524,10 @@ function createImport(root, ctx) {
     }
     // An import we do not follow yet: resumed after a restart, or started in another tab.
     if ((job.kind === "import" || job.kind === "import_in_place") && M.isActive(job) && (phase === "setup" || phase === "done")) {
-      const resumed = phase === "done" && importJob?.error?.error === "interrupted" && job.kind === "import";
+      // Ours if it carries the import_id we follow (a resumed import, API.md 2.3), or if the
+      // import we showed was interrupted and this one does not say otherwise.
+      const knownId = importId || session.importId || null;
+      const resumed = M.sameImport(knownId, job) || (phase === "done" && importJob?.error?.error === "interrupted" && job.kind === "import" && !job.refs?.import_id);
       attachJob(job, {own: resumed});
     }
   }
@@ -654,7 +669,7 @@ function createImport(root, ctx) {
       if (err?.name === "AbortError") return;
       if (!quietGone) scanNote = "The last scan is gone (scans are kept for an hour): scan again.";
       session = {...session, scanId: null, scanJob: null, exclude: null};
-      saveSession(session);
+      saveSession(session, owner);
     }
   }
 
@@ -676,7 +691,7 @@ function createImport(root, ctx) {
       totalFiles: importCtx?.totalFiles ?? null, totalBytes: importCtx?.totalBytes ?? null,
       inPlaceFolder: importCtx?.inPlaceFolder ?? null,
     };
-    saveSession(session);
+    saveSession(session, owner);
   }
 
   // ---- painting ----------------------------------------------------------------------------------------------
@@ -875,7 +890,9 @@ function createImport(root, ctx) {
       title: inPlace ? "Adding in place" : importOwn ? `Importing ${filesTotal ? plural(filesTotal, "file") : ""}` : "An import is running",
       subtitle: [importCtx?.source, where && `→ ${where}`, importId && !inPlace ? importId : null, `job ${j.id}`].filter(Boolean).join(" "),
       filesDone, filesTotal, bytesDone, bytesTotal, rate: e && !e.inbox_paused ? r : null,
-      stored: e ? e.stored : null, message: j.progress?.message || "",
+      stored: e ? e.stored : null,
+      // phase "store" (API.md 2): every file is copied; the import waits for them on the working root.
+      message: e?.phase === "store" ? `All files copied; storing them on the working root (${count(e.stored)} of ${count(e.files_done)} stored)` : j.progress?.message || "",
       paused: e?.inbox_paused ? M.pauseReason({cache, working}) : null,
       cancelling, queued: j.state === "queued", inPlace,
     });
@@ -1009,6 +1026,14 @@ function createImport(root, ctx) {
     await cssReady(CSS);
     root.append(node);
     ctx.setTitle("Import");
+    // The saved session counts only for the backend and library it was made against.
+    let status = ctx.store.get().status;
+    if (!status) { try { status = await api.get("/api/status", {quiet: true, signal: ctx.signal}); } catch { status = null; } }
+    if (disposed) return;
+    owner = sessionOwner(api.backendMode(), status);
+    startStatus = status;
+    paintNoLibrary();
+    session = loadSession(owner) || {};
     setView("browse");
     paint();
     await Promise.all([src.loadShortcuts(), loadFolders(), reattach()]);

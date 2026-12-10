@@ -426,10 +426,10 @@ export function pickAttach(saved, jobs) {
   const list = jobs || [];
   const byId = new Map(list.map((j) => [j.id, j]));
   const running = (kind) => list.find((j) => j.kind === kind && isActive(j)) || null;
-  // An import runs: it is ours if the ids match (a resumed import is a new job with the same
-  // import_id; the caller learns that from `import` events and passes own via saved.importJob).
+  // An import runs: it is ours if the job ids match, or if it carries our import_id in its refs
+  // (API.md 2.3: an import resumed after a restart is a new job with the same refs.import_id).
   const imp = running("import");
-  if (imp) return {kind: "import", job: imp, own: !!saved && saved.importJob === imp.id};
+  if (imp) return {kind: "import", job: imp, own: !!saved && (saved.importJob === imp.id || sameImport(saved.importId, imp))};
   const inPlace = running("import_in_place");
   if (inPlace) return {kind: "in_place", job: inPlace, own: !!saved && saved.inPlaceJob === inPlace.id};
   // A saved id names our job only if the kind matches (ids of another daemon state are reused).
@@ -439,6 +439,9 @@ export function pickAttach(saved, jobs) {
   if (saved_(saved?.scanJob, "import_scan")) return {kind: "scan", job: saved_(saved.scanJob, "import_scan"), own: true};
   return {kind: null, job: null, own: false};
 }
+
+// The job works on the import `importId` (its refs.import_id, API.md 2.3).
+export const sameImport = (importId, job) => !!importId && job?.kind === "import" && job.refs?.import_id === importId;
 
 // A finished job older than `maxAgeMs` (default 1 hour, as long as the daemon keeps a scan).
 export function isStale(job, now, maxAgeMs = 3600000) {

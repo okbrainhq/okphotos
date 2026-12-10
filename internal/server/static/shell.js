@@ -91,11 +91,15 @@ export function startShell({mode = "real"} = {}) {
       tip.push(`${r.role}: ${r.state}${r.path ? ` (${r.path})` : ""}`);
     }
     setTip(rootsNode, lib ? tip.join(" · ") : "No library yet: set up the storage folders");
-    // pending ops
-    const pending = lib?.pending_ops ?? 0;
-    pendingNode.replaceChildren(icon("pending"), el("span", lib ? `${count(pending)} pending` : "no library"));
+    // pending ops. Without a working or picked root there is no plan to show (API.md 8.2 answers
+    // 503 root_offline), so the chip does not promise one, whatever pending_ops estimates.
+    const unsetRoot = lib?.roots?.find((r) => (r.role === "working" || r.role === "picked") && r.state === "unset");
+    const pending = lib && !unsetRoot ? lib.pending_ops ?? 0 : 0;
+    pendingNode.replaceChildren(icon("pending"), el("span", !lib ? "no library" : unsetRoot ? "no roots" : `${count(pending)} pending`));
     pendingNode.className = `status-chip ${pending ? "tone-attention" : ""}`;
-    setTip(pendingNode, lib ? `${count(pending)} storage operations pending${lib.held_demotions ? `, ${count(lib.held_demotions)} demotions held for approval` : ""}` : "Storage is not set up yet");
+    pendingNode.dataset.pending = String(pending);
+    pendingNode.href = unsetRoot ? "#settings" : "#storage";
+    setTip(pendingNode, !lib ? "Storage is not set up yet" : unsetRoot ? `The ${unsetRoot.role} folder is not set: set the storage folders in Settings to plan and apply` : `${count(pending)} storage operations pending${lib.held_demotions ? `, ${count(lib.held_demotions)} demotions held for approval` : ""}`);
     // jobs
     const active = [...jobs.values()].filter((j) => j.state === "queued" || j.state === "running");
     jobsBtn.replaceChildren(active.length ? el("span.spinner") : icon("activity"), el("span", active.length ? `${active.length} ${active.length === 1 ? "job" : "jobs"}` : "idle"));

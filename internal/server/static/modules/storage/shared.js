@@ -27,7 +27,14 @@ export function linkButton(label, href, {glyph = null, kind = ""} = {}) {
 
 // The state shown instead of a module's content when its data cannot be loaded. The first-run
 // case (409 no_library) points at Settings, where the roots are set, and at restore.
-export function unavailableState(err, {what, retry = null} = {}) {
+export function unavailableState(err, {what, retry = null, unset = null} = {}) {
+  // A library whose working or picked folder is not set (restored before its roots were set):
+  // there is no plan to show until they are (API.md 8.2, 503 root_offline).
+  if (err?.code === "root_offline" && unset) {
+    return el("div.st-unavailable", {dataset: {reason: "roots_unset"}}, emptyState("storage", "The storage folders are not set",
+      `This library has no ${unset} folder yet, so there is no plan to review or apply. Set the working, picked and backup folders in Settings; the library's photos stay as they are.`,
+      linkButton("Set storage folders", "#settings", {glyph: "settings", kind: "primary"})));
+  }
   if (err?.code === "no_library") {
     return el("div.st-unavailable", {dataset: {reason: "no_library"}}, emptyState("storage", "No library yet",
       "OKPhotos has no catalog yet. Set the three storage folders (working, picked, backup) in Settings to create the library, or restore a catalog backup.",

@@ -41,9 +41,13 @@ export function buildFilmstrip({thumbURL, onSelect, onStep}) {
       const frag = document.createDocumentFragment();
       for (const a of items) {
         const img = el("img", {alt: "", loading: "lazy", decoding: "async", draggable: "false"});
+        // No thumbnail (404 no_preview, 503 while the root is offline): the file's kind instead
+        // of the browser's broken-image glyph.
+        img.addEventListener("error", () => { img.hidden = true; cell.classList.add("noimg"); });
+        img.addEventListener("load", () => { img.hidden = false; cell.classList.remove("noimg"); });
         const url = thumbURL(a);
         if (url) img.src = url;
-        const cell = el("button.filmstrip-cell", {type: "button", role: "option", dataset: {id: String(a.id)}, class: a.develop && !a.develop.ok ? "no-develop" : null}, img);
+        const cell = el("button.filmstrip-cell", {type: "button", role: "option", dataset: {id: String(a.id), kind: String(a.kind || "").toUpperCase()}, class: a.develop && !a.develop.ok ? "no-develop" : null}, img);
         setTip(cell, `${a.name}${a.develop && !a.develop.ok ? ` · cannot be developed (${a.develop.reason})` : ""}`);
         cell.addEventListener("click", () => onSelect(a.id));
         cells.set(a.id, cell);

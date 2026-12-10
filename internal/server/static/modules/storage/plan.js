@@ -142,7 +142,7 @@ export function createPlanView({ctx, roots, planId = null, onApplied = null, key
     render(p.badges, ...(s.fullyBlocked ? [badge("blocked", "error", {title: s.reason})] : s.partlyBlocked ? [badge(`${count(g.blocked)} blocked`, "attention", {title: s.reason})] : []));
     setText(p.reason, s.reason ? ` ${s.fullyBlocked ? "Not applied now: " : ""}${s.reason}.` : "");
     paintToggle(p.toggle, g, s.empty);
-    sh.classList.toggle("empty", s.empty);
+    sh.classList.toggle("is-empty", s.empty);
     Object.assign(sh.dataset, {count: String(g.count), blocked: s.fullyBlocked ? "all" : s.partlyBlocked ? "some" : "none", selected: String(p.box.checked)});
     attachList(g.kind, p.items);
     return sh;

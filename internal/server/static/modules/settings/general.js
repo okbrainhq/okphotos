@@ -33,7 +33,7 @@ export function createGeneralForm(ctx, {keys = {}} = {}) {
 
   const f = {
     policy: formField("Apply policy", policy, {param: "apply.policy", hint: "Manual: review and click Apply. Copies of new imports always start at once."}),
-    at: formField("Apply at (local)", applyAt, {param: "apply.at", hint: "HH:MM, 24-hour"}),
+    at: formField("Apply at (local)", applyAt, {param: "apply.at", hint: "Local time of this machine"}),
     idle: formField("After idle (minutes)", idle, {param: "apply.idle_minutes", hint: "1 to 1440 minutes without input"}),
     autoDemote: formField("Demotions", autoDemote, {param: "auto_demote", hint: "Off: demotions always wait for your approval in Storage."}),
     verify: formField("Verify stored copies by", verify, {param: "verify"}),

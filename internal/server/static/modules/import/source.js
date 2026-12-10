@@ -109,7 +109,7 @@ export function createSource({api, signal, onChoose, onListing, onSubmitted, onL
       const last = i === all.length - 1;
       const b = el("button.imp-crumb", {type: "button", tabindex: "-1", "aria-current": last ? "location" : null}, c.name);
       b.addEventListener("click", () => open(c.path, {choose: true, focusList: true}));
-      return i > 1 ? [el("span.imp-crumb-sep", "/"), b] : [b];
+      return i > 1 ? [el("span.imp-crumb-sep", {"aria-hidden": "true"}, "/"), b] : [b];
     }));
     const dirs = r.entries.filter((e) => e.dir);
     const files = r.entries.filter((e) => !e.dir);

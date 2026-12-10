@@ -201,8 +201,9 @@ export function createRestore(ctx, {roots, keys = {}}) {
     render(body, 
       notice("good", el("strong", "Catalog restored: "), `${r.snapshot?.name || "snapshot"} · ${count(r.assets)} photos · library ${r.library_id}.`),
       el("div.st-reconcile", {dataset: {verify: r.verify_job_id || ""}}, r.verify_job_id
-        ? notice("attention", el("strong", "Reconcile needed. "), "The restored catalog may not match the roots (photos imported, moved or trashed after the snapshot). A quick verify started (", el("code", r.verify_job_id), "): review its findings and the repair plan in Storage → Verify.", " ", linkButton("Open Verify", "#storage/verify", {glyph: "shield"}))
-        : notice("attention", el("strong", "Reconcile needed. "), "A tier root is not online, so no verify started. When both tier roots are online, run Verify from Storage to reconcile the catalog with the roots.", " ", linkButton("Open Verify", "#storage/verify", {glyph: "shield"}))),
+        ? notice("attention", el("strong", "Reconcile needed. "), "The restored catalog may not match the roots (photos imported, moved or trashed after the snapshot). A quick verify started (", el("code", r.verify_job_id), "): review its findings and the repair plan in Storage → Verify.")
+        : notice("attention", el("strong", "Reconcile needed. "), "A tier root is not online, so no verify started. When both tier roots are online, run Verify from Storage to reconcile the catalog with the roots."),
+        el("div.actions", linkButton("Open Verify", "#storage/verify", {glyph: "shield"}))),
       el("div.actions", linkButton("Go to Library", "#library", {glyph: "library"}), button("Restore another", () => { listing = null; go(0); }, {kind: "quiet"})));
   }
 

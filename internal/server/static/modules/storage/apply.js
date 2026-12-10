@@ -33,6 +33,10 @@ export function createApplyTracker(ctx, {keys = {}, onFinished = null, onDismiss
     if (current.batch_id == null && b.job_id && b.job_id === current.job_id) current.batch_id = b.batch_id;
     if (b.batch_id !== current.batch_id) return;
     current.batch = b;
+    // The batch event counts failed, retrying and blocked operations (API.md 2): the list of
+    // problems is fetched again only when one of those counts changed.
+    const key = `${b.failed}/${b.retrying ?? 0}/${b.blocked ?? 0}`;
+    if (current.finished && key !== current.problemKey) loadProblemsSoon();
     paint();
   });
   ctx.events.on("op", ({op}) => {
@@ -41,7 +45,13 @@ export function createApplyTracker(ctx, {keys = {}, onFinished = null, onDismiss
     current.ops.set(op.id, op);
     if (current.ops.size > 400) current.ops.delete(current.ops.keys().next().value);
     paintFeed();
-    if (current.finished && (op.state === "done" || op.state === "failed" || op.state === "retrying" || op.state === "blocked")) loadProblemsSoon();
+    // After the job: blocked and retrying operations go on outside it, and batch events may stop.
+    // Refetch only when this op leaves or joins the list of problems shown.
+    if (current.finished) {
+      const shown = (current.problems || []).find((o) => o.id === op.id);
+      const problem = op.state === "failed" || op.state === "retrying" || op.state === "blocked";
+      if (shown ? shown.state !== op.state : problem) loadProblemsSoon();
+    }
   });
   ctx.events.on("reconnect", () => { if (current) loadProblemsSoon(); });
 
@@ -119,8 +129,9 @@ export function createApplyTracker(ctx, {keys = {}, onFinished = null, onDismiss
     const r = job?.result;
     const live = batch ? [
       ["done", batch.done, "good"], ["failed", batch.failed, "error"], ["running", batch.running, "info"],
-      ["left", Math.max(0, batch.total - batch.done - batch.failed - batch.running), ""],
-    ] : [];
+      ["retrying", batch.retrying ?? 0, "attention"], ["blocked", batch.blocked ?? 0, "attention"],
+      ["left", Math.max(0, batch.total - batch.done - batch.failed - batch.running - (batch.retrying ?? 0) - (batch.blocked ?? 0)), ""],
+    ].filter(([l, n]) => n > 0 || l === "done" || l === "left") : [];
     render(counts, ...(r && !running ? M.applyResultRows(r).map((x) => badge(`${count(x.n)} ${x.label}`, x.tone)) : live.map(([l, n, t]) => badge(`${count(n)} ${l}`, t))));
     counts.dataset.result = r && !running ? JSON.stringify({done: r.done, failed: r.failed, retrying: r.retrying, blocked: r.blocked, skipped: r.skipped}) : "";
     setText(bytesLine, batch ? `${bytes(batch.bytes_done)} of ${bytes(batch.bytes_total)}${running && job?.progress?.message ? ` · ${job.progress.message}` : ""}` : running ? (job?.progress?.message || "Starting…") : r ? `${bytes(r.bytes)} moved` : "");
@@ -146,6 +157,8 @@ export function createApplyTracker(ctx, {keys = {}, onFinished = null, onDismiss
   async function loadProblems() {
     if (!current?.batch_id) return;
     const c = current;
+    const b = c.batch;
+    if (b) c.problemKey = `${b.failed}/${b.retrying ?? 0}/${b.blocked ?? 0}`;
     try {
       const r = await ctx.api.get(`/api/storage/ops${ctx.api.query({batch: c.batch_id, state: ["failed", "retrying", "blocked"], limit: 50})}`, {quiet: true, signal: ctx.signal});
       if (current !== c) return;

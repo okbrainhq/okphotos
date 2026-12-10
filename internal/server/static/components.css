@@ -67,7 +67,7 @@ button[aria-pressed="true"]:hover:not(:disabled) { background: var(--bright); co
 
 /* ---- forms ---------------------------------------------------------------------------------- */
 .field-label { color: var(--muted); }
-.field-hint { color: var(--dim); font-weight: 400; }
+.field-hint { color: var(--muted); font-weight: 400; }
 select { appearance: none; padding-right: 28px; cursor: pointer;
   background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
   background-position: calc(100% - 15px) 50%, calc(100% - 10px) 50%; background-size: 5px 5px; background-repeat: no-repeat; }
@@ -113,6 +113,10 @@ select { appearance: none; padding-right: 28px; cursor: pointer;
 .side-panel[data-side=left] { border-right: 1px solid var(--border); }
 .side-panel[data-side=right] { border-left: 1px solid var(--border); }
 .side-panel-scroll { flex: 1; min-width: 0; overflow: auto; }
+/* Date and time fields focus an inner part (hour, minute): show the ring on the whole field. */
+input:is([type=time], [type=date], [type=datetime-local]):focus-within { outline: 2px solid var(--bright); outline-offset: -2px; }
+/* A narrow window keeps room for the workspace between two side panels. */
+@media (max-width: 1100px) { .side-panel { max-width: 28vw; } }
 .resizer { flex: none; width: 5px; margin: 0 -3px; cursor: col-resize; position: relative; z-index: 5; background: transparent; touch-action: none; }
 .resizer[aria-orientation=horizontal] { width: auto; height: 5px; margin: -3px 0; cursor: row-resize; }
 .resizer:hover, .resizer.dragging, .resizer:focus-visible { background: var(--border-hi); outline: none; }
@@ -156,7 +160,7 @@ select { appearance: none; padding-right: 28px; cursor: pointer;
 .context-menu [role^=menuitem].danger:focus, .context-menu [role^=menuitem].danger:hover { background: var(--red); color: var(--field); }
 .menu-icon svg { width: 15px; height: 15px; }
 .menu-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.menu-keys { color: var(--dim); font-size: 11.5px; }
+.menu-keys { color: var(--muted); font-size: 11.5px; }
 .context-menu [role^=menuitem]:focus .menu-keys { color: var(--field); }
 .menu-separator { height: 1px; margin: 4px 0; background: var(--border); }
 

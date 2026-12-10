@@ -72,9 +72,13 @@ export function createRootsForm(ctx, {roots, keys = {}}) {
     try {
       const l = await ctx.api.get(`/api/fs/list${ctx.api.query({path: p})}`, {quiet: true, signal: ctx.signal});
       if (r.input.value.trim() !== p) return;
-      const marker = l.entries?.some((e) => e.name === ".okphotos");
-      setText(r.precheck, `Folder found${l.entries ? ` (${plural(l.entries.length, "entry", "entries")}${marker ? ", has an .okphotos marker folder" : ""})` : ""}. The server checks it is writable and its marker when you save.`);
-      r.precheck.className = "st-precheck good";
+      // fs/list omits dot names (API.md 7), so the marker folder is not visible here; the server
+      // checks it on save. `in_root` says when the path is, or is inside, a configured root.
+      const inRoot = l.in_root;
+      const where = !inRoot ? "" : inRoot.folder === "" ? ` It is the library's ${inRoot.role} folder now.` : ` It is inside the library's ${inRoot.role} folder (${inRoot.folder}).`;
+      const nested = !!inRoot && !(inRoot.folder === "" && inRoot.role === role);
+      setText(r.precheck, `Folder found${l.entries ? ` (${plural(l.entries.length, "entry", "entries")})` : ""}.${where} The server checks it is writable and its marker when you save.`);
+      r.precheck.className = `st-precheck ${nested ? "attention" : "good"}`;
     } catch (err) {
       if (err?.name === "AbortError" || r.input.value.trim() !== p) return;
       const why = {fs_not_found: "This folder does not exist.", fs_not_dir: "This is not a folder.", fs_denied: "This folder cannot be read."}[err.code];

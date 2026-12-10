@@ -223,17 +223,25 @@ function createLibrary(root, ctx) {
   // ---- loading -------------------------------------------------------------------------------------
 
   let readyWait = null; // {t0, query, keep}: a list change waiting for its cells to be painted
+  let loading = null;   // the reload in flight: {keep, t0, keepActive}
   async function reload({keep = true, t0 = performance.now(), keepActive = true} = {}) {
+    // A refresh (an `assets` event) that lands while a filter change loads replaces its request
+    // (latest wins), but must not turn it into a refresh: the new list still starts at the top
+    // (or at the active photo) and counts as the filter change's repaint.
+    if (keep && loading && !loading.keep) ({keep, t0, keepActive} = loading);
+    const me = loading = {keep, t0, keepActive};
     const query = M.apiQuery(state);
     let r;
     try {
       r = await source.fetchIds(query, {quiet: true});
     } catch (err) {
+      if (loading === me && err?.name !== "AbortError") loading = null;
       if (err?.name === "AbortError" || disposed) return;
       facetsAfterReady = false;
       showError(err);
       return;
     }
+    if (loading === me) loading = null;
     if (disposed) return;
     // Where the view is now (the user may have scrolled while the list was loading).
     const anchor = keep ? grid.anchor() : null;
@@ -283,9 +291,18 @@ function createLibrary(root, ctx) {
     errorNode.hidden = !err;
     if (!err) return;
     const notYet = err.code === "not_implemented";
-    errorNode.replaceChildren(emptyState(notYet ? "pending" : "error",
-      notYet ? "The Library endpoints are not available yet" : err.code === "no_library" ? "No library yet" : "The photo list could not be loaded",
-      notYet ? `The daemon answers 501 for the library (work package ${err.data?.owner || "C2"}). Use ?mock=1 to work with the mock catalog.` : err.message));
+    if (err.code === "no_library") {
+      // First run: not an error. Say what to do and offer both ways to get a library.
+      errorNode.replaceChildren(emptyState("library", "No library yet",
+        "Set the three storage folders in Settings to start a new library, or restore a catalog backup.",
+        el("button.primary", {type: "button", onclick: () => ctx.navigate("#settings")}, "Set storage folders"),
+        el("button", {type: "button", onclick: () => ctx.navigate("#backup/restore")}, "Restore a backup")));
+    } else {
+      errorNode.replaceChildren(emptyState(notYet ? "pending" : "error",
+        notYet ? "The Library endpoints are not available yet" : "The photo list could not be loaded",
+        notYet ? `The daemon answers 501 for the library (work package ${err.data?.owner || "C2"}). Use ?mock=1 to work with the mock catalog.` : err.message,
+        ...(notYet ? [] : [el("button", {type: "button", onclick: () => location.reload()}, "Reload")])));
+    }
     grid.node.hidden = true;
     countNode.textContent = "–";
   }
@@ -429,7 +446,13 @@ function createLibrary(root, ctx) {
     viewer.node.hidden = v === "grid";
     film.node.hidden = v === "grid";
     if (v === "grid") { grid.update(); return; }
-    if (selection.active == null && source.count) selection.single(source.ids[0]);
+    if (selection.active == null && source.count) {
+      // The view shows the first photo: make it the active one everywhere (metadata, filmstrip).
+      selection.single(source.ids[0]);
+      film.repaint();
+      paintStatus();
+      loadDetailSoon();
+    }
     if (v === "loupe") viewer.show("loupe", [selection.active], selection.active);
     else if (v === "compare") viewer.show("compare", compareIds(), selection.active);
     else viewer.show("survey", surveyIds(), selection.active);
@@ -586,7 +609,7 @@ function createLibrary(root, ctx) {
     const e = undoStack.pop();
     if (!e) { ctx.ui.toast({kind: "info", id: "lib-undo", title: "Nothing to undo", timeout: 1800}); return; }
     const ok = await mark(e.items, {undo: true, ids: e.items.map((it) => it.id)});
-    if (ok) ctx.ui.toast({kind: "info", id: "lib-undo", title: `Undid the last mark on ${count(e.items.length)} ${plural(e.items.length, "photo")}`, timeout: 2200});
+    if (ok) ctx.ui.toast({kind: "info", id: "lib-undo", title: `Undid the last mark on ${plural(e.items.length, "photo")}`, timeout: 2200});
   }
 
   function cellAct(id, act, n) {
