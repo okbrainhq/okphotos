@@ -16,6 +16,7 @@
 #include <string.h>
 
 #define LOOK 10 /* lookahead bits of the Huffman tables */
+#define SKIP 12 /* lookahead bits of the two-symbol skip tables */
 
 #if defined(__GNUC__) || defined(__clang__)
 #define JD_UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -36,9 +37,18 @@ static const uint8_t zigzag[64] = {0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 2
  *     bits 12-15  size of the value (the symbol's low nibble), or 0 when the value is in the entry
  *     bits 16-31  the value itself (int16), when code and value fit in LOOK bits (AC tables)
  * and 0 when the code is longer than LOOK bits (then maxcode / valoff decode it, T.81 F.2.2.3).
+ *
+ * skip[] (AC tables) is indexed by the next SKIP bits and serves the coefficients a reduced
+ * IDCT does not need, which are only stepped over: an entry covers one symbol or two whose
+ * codes lie inside the window (the value bits may reach beyond it):
+ *     bits 0-4    bits to consume
+ *     bits 5-10   zigzag positions to advance
+ *     bit  11     the (last) symbol is the end of block
+ * and 0 when not even one code fits (then fast[] and the long codes decode it).
  */
 typedef struct jd_huff {
     uint32_t fast[1 << LOOK];
+    uint16_t skip[1 << SKIP];
     int32_t  maxcode[17]; /* largest code of each length, -1 when there is none */
     int32_t  valoff[17];  /* index of a length's first value minus its first code */
     uint8_t  vals[256];
@@ -99,6 +109,25 @@ static int huff_build(jd_huff *h, const uint8_t *counts /* [0..15] = lengths 1..
         }
         h->maxcode[l] = cnt ? (int32_t)code - 1 : -1;
         code <<= 1;
+    }
+    for (uint32_t idx = 0; !is_dc && idx < (1u << SKIP); idx++) {
+        uint32_t tot = 0, adv = 0, eob = 0;
+        for (int sym = 0; sym < 2 && !eob && tot < SKIP; sym++) {
+            /* The window after `tot` consumed bits, zero padded. A symbol counts when its code
+             * lies inside the window: its value bits are only stepped over, so they need not. */
+            const uint32_t e = h->fast[((idx << tot) & ((1u << SKIP) - 1)) >> (SKIP - LOOK)];
+            if (!e) break;
+            const uint32_t all = e & 0xFF, codelen = all - ((e >> 12) & 15);
+            if (tot + codelen > SKIP || tot + all > 28) break;
+            tot += all;
+            if (e >> 12)
+                adv += ((e >> 8) & 15) + 1;
+            else if (((e >> 8) & 15) == 15)
+                adv += 16;
+            else
+                eob = 1;
+        }
+        h->skip[idx] = (uint16_t)(tot | (adv << 5) | (eob << 11));
     }
     h->set = 1;
     return 0;
@@ -289,7 +318,7 @@ typedef struct jd_bits {
 
 static void refill_slow(jd_bits *b)
 {
-    while (b->nbits <= 56) {
+    while (b->nbits <= 55) {
         uint32_t byte = 0;
         if (b->p >= b->end) {
             b->fake += 8;
@@ -307,16 +336,23 @@ static void refill_slow(jd_bits *b)
     }
 }
 
-/* Called with nbits < 32; afterwards nbits >= 32. Four bytes at once when none is 0xFF. */
+/*
+ * Afterwards 56 <= nbits <= 63. When the next eight bytes hold no 0xFF they are all laid
+ * under the valid bits and the whole bytes among them are counted; the bits of the part
+ * byte below are the stream's own next bits, so loading them again later changes nothing.
+ */
 static inline void refill(jd_bits *b)
 {
-    if (b->end - b->p >= 4) {
-        const uint32_t v = ((uint32_t)b->p[0] << 24) | ((uint32_t)b->p[1] << 16) | ((uint32_t)b->p[2] << 8) | b->p[3];
-        const uint32_t x = ~v;
-        if (!((x - 0x01010101u) & ~x & 0x80808080u)) { /* no byte of v is 0xFF */
-            b->buf |= (uint64_t)v << (32 - b->nbits);
-            b->nbits += 32;
-            b->p += 4;
+    if (b->end - b->p >= 8) {
+        const uint8_t *p = b->p;
+        const uint64_t w = ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40) |
+                           ((uint64_t)p[3] << 32) | ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) |
+                           ((uint64_t)p[6] << 8) | p[7];
+        const uint64_t x = ~w;
+        if (!((x - 0x0101010101010101ull) & ~x & 0x8080808080808080ull)) { /* no byte of w is 0xFF */
+            b->buf |= w >> b->nbits;
+            b->p += (63 - b->nbits) >> 3;
+            b->nbits |= 56;
             return;
         }
     }
@@ -394,20 +430,40 @@ static inline int decode_block(jd_bits *b, const jd_huff *dc, const jd_huff *ac,
         any |= at ^ 64;
         i++;
     }
-    /* The coefficients the reduced IDCT does not use: codes and value bits are only consumed. */
+    /* The coefficients the reduced IDCT does not use: codes and value bits are only consumed,
+     * two table entries (up to four symbols, at most 28 bits each) per refill. */
     while (i < 64) {
-        if (b->nbits < 32) refill(b);
-        e = ac->fast[b->buf >> (64 - LOOK)];
-        if (JD_UNLIKELY(!e) && !(e = huff_long(ac, b->buf))) return -1;
-        tot = (int)(e & 0xFF);
-        b->buf <<= tot;
-        b->nbits -= tot;
-        if (e >> 12) {
-            i += (int)((e >> 8) & 15) + 1;
-        } else {
-            if (((e >> 8) & 15) != 15) break;
-            i += 16;
+        refill(b);
+        uint32_t two = ac->skip[b->buf >> (64 - SKIP)];
+        int      adv = (int)((two >> 5) & 63);
+        /* An entry is used only while it stays inside the block: a symbol that completes the
+         * block (no end of block follows position 63) must not take the next block's first
+         * code with it. */
+        if (JD_UNLIKELY(!two || i + adv >= 64)) {
+            e = ac->fast[b->buf >> (64 - LOOK)];
+            if (JD_UNLIKELY(!e) && !(e = huff_long(ac, b->buf))) return -1;
+            tot = (int)(e & 0xFF);
+            b->buf <<= tot;
+            b->nbits -= tot;
+            if (e >> 12) {
+                i += (int)((e >> 8) & 15) + 1;
+            } else {
+                if (((e >> 8) & 15) != 15) break;
+                i += 16;
+            }
+            continue;
         }
+        b->buf <<= two & 31;
+        b->nbits -= (int)(two & 31);
+        i += adv;
+        if (two & 0x800) break;
+        two = ac->skip[b->buf >> (64 - SKIP)];
+        adv = (int)((two >> 5) & 63);
+        if (JD_UNLIKELY(!two || i + adv >= 64)) continue;
+        b->buf <<= two & 31;
+        b->nbits -= (int)(two & 31);
+        i += adv;
+        if (two & 0x800) break;
     }
     return any;
 }

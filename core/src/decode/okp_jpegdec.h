@@ -32,7 +32,7 @@
  * returned: on any error the output is unspecified.
  *
  * Speed (the point of it: PLAN 7.7, 250 ms per photo for thumbnail and preview at import):
- * a 64-bit bit buffer refilled four bytes at a time, 10-bit lookahead tables that give run,
+ * a 64-bit bit buffer refilled eight bytes at a time, 10-bit lookahead tables that give run,
  * size and (for short codes) the value in one load, a skip loop for the coefficients beyond
  * the reduced IDCT, DC-only blocks filled directly, SIMD IDCT and colour rows. One thread: the
  * import renders several photos in parallel on its own workers, and camera previews carry no
