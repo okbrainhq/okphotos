@@ -9,7 +9,7 @@
  * 3 x 3 highlight rule on top of the demosaic's: ten for RCD at scale 1, two for the 5 x 5
  * Malvar-He-Cutler filter, none at the preview scales) and the white-balanced CFA with the
  * demosaic margin; at scale 1 the RCD demosaic adds four planes of that size (okp__rcd_rows).
- * About 10 bytes per photosite read, 26 at scale 1: 2.0 MB for a tile of 256 x 256 (276 x 276
+ * About 10 bytes per photosite read, 26 at scale 1: 2.0 MB for a tile of 256 x 256 (278 x 278
  * photosites read), 1.5 MB for a band of the preview builder. Scratch blocks are
  * kept in a small pool on the okp__develop and reused, so developing costs no allocation per
  * tile or band once every thread has had one.
