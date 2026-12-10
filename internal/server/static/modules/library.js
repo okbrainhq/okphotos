@@ -172,8 +172,9 @@ function createLibrary(root, ctx) {
   filterBtn.append(filterBadge);
   const leftBtn = iconButton("menu", "Left panel", () => togglePanel("left"), {cls: "small", keys: "F7", pressed: prefs.left});
   const rightBtn = iconButton("info", "Right panel", () => togglePanel("right"), {cls: "small", keys: "F8", pressed: prefs.right});
+  const exportBtn = iconButton("upload", "Export the selection (or the view)", () => openExport(), {cls: "small lib-export", keys: "Mod+Shift+E"});
   const toolbar = el("div.lib-toolbar", leftBtn, viewSeg, el("span.lib-tsep"), sortSel, el("span.lib-size-wrap", icon("grid"), sizeRange),
-    el("span.lib-spacer"), selNode, countNode, filterBtn, rightBtn);
+    el("span.lib-spacer"), selNode, countNode, exportBtn, filterBtn, rightBtn);
 
   const stage = el("div.lib-stage", grid.node, viewer.node);
   const errorNode = el("div.lib-error", {hidden: true});
@@ -735,6 +736,12 @@ function createLibrary(root, ctx) {
     ], {label: "Photo"});
   }
 
+  // Export (WP-D6): the photos marks apply to, or everything the view shows (sent as a filter).
+  function openExport() {
+    const filter = M.apiQuery(state).replace(/^\?/, "");
+    import("./export/dialog.js").then((x) => x.openExport(ctx, {from: "library", ids: markTargets(), filter, filterCount: source.count}));
+  }
+
   function openDevelop() {
     const id = selection.active;
     if (id == null) return;
@@ -781,6 +788,7 @@ function createLibrary(root, ctx) {
   reg("-", "Smaller thumbnails", "View", () => setThumbSize(grid.size - 30));
   reg("F7", "Show or hide the left panel", "View", () => togglePanel("left"));
   reg("F8", "Show or hide the right panel", "View", () => togglePanel("right"));
+  reg("Mod+Shift+E", "Export the selection (or the view)…", "Export", () => openExport());
 
   // ---- events ----------------------------------------------------------------------------------------
 
