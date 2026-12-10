@@ -537,7 +537,9 @@ DCT domain (decoding at 1/4 directly), which is new API and new ingest code, not
 kernel; the budget stays `expected-fail` until a package takes it on.
 
 `core/tests/bench_export.c` (WP-A8b) measures the whole export, decode to JPEG: 340–490 ms for a
-47 MP Q2 file on all threads, 0.95–1.2 s on one (section 19.8); the budget is enforced.
+47 MP Q2 file on all threads, 0.95–1.2 s on one; with the lens warp every real Q2 file carries
+(WP-A7, stage 5 a scalar kernel) 1.08 s on all threads, 5.6–5.8 s on one (section 19.8). Both
+budgets (`export.full_47mp`, `export.full_47mp_lens`) are enforced on all threads.
 
 ## 14. What is a stub today
 
@@ -1397,21 +1399,29 @@ worker pool, which the export's own row splits use too), shared with other work 
 | Export | All threads | One thread |
 |---|---|---|
 | 47 MP Q2 DNG (synthetic, `bench_export`) → JPEG q90 4:2:0, default params (sharpening 40) | 340–490 ms | 0.95–1.2 s |
-| the same → 16-bit TIFF | 240 ms | |
-| real Q2 samples → JPEG, the same settings | 330–500 ms | 1.04–1.54 s |
+| the same → 16-bit TIFF | 240–260 ms | |
+| the same file with a Q2's WarpRectilinear (lens corrections on, WP-A7) → JPEG | 1.08 s | 5.6–5.8 s |
+| a real Q2 sample (its own warp) → JPEG, the same settings | 1.04 s | 5.8 s |
 
 Breakdown of 340 ms (all threads): stages 1–13 (tiles developed and the render kernels, rows
 in parallel) 114 ms, RGB16 to float 13, sharpening 20, sharpened rows quantised 43, JPEG
 encoder 149 (A8a's encoder, which runs threads of its own; the larger part on a detailed
-photo). Before WP-A6 (scalar kernels) the same export took 490 ms, 1.55 s on one thread. The PLAN 7.7 target (≤ 1.5 s) is enforced by `make bench-gate`
-(`export.full_47mp`).
+photo). Before WP-A6 (scalar kernels) the same export took 490 ms, 1.55 s on one thread. With
+the warp, stages 1–13 take 870 ms of 1.08 s (5.25 s of 5.8 s on one thread): stage 5 is the
+scalar reference kernel of section 18.4 run on every pixel; a SIMD version of it is what would
+bring a Q2 export back to about 0.4 s. The PLAN 7.7 target (≤ 1.5 s) is enforced by
+`make bench-gate` for both (`export.full_47mp`, `export.full_47mp_lens`); the one-thread
+figures are reported only.
 
 Whole `okphotoctl export` processes on the sample set (`TestSamplesExport`, default params of
-each file, JPEG q90 4:2:0; process start, the mapped file and the write included): median
-890 ms for a Q2 file, 560 ms A7C II, 450 ms A7 IV, 330 ms RX100 VII. Peak resident memory
-(the whole process, the mapped RAW file included): 300–430 MiB for the Q2 files (47 MP; their
-float image alone would be 535 MiB), 225–280 MiB A7C II, 236–245 MiB A7 IV, 176–212 MiB
-RX100 VII; the test bounds it at 700 MiB. The JPEG and the 16-bit TIFF of a file differ by
-0.4–0.5 codes on average over 8 × 8 blocks (JPEG coding). The two scans export at full size
-in 48 and 93 ms with every sample equal to the file's, and their 2048 px previews take 87 and
-122 ms.
+each file, so the lens corrections of section 18 on; JPEG q90 4:2:0; process start, the mapped
+file and the write included), measured with WP-A7 merged on a machine at load 18–20: median
+1.46 s for a Q2 file (1.13–2.36 s), 0.70 s A7C II, 1.2 s A7 IV, 1.46 s RX100 VII (stage 5
+runs for every file with lens data, section 18.1); before WP-A7, on a quieter machine, 890,
+560, 450 and 330 ms. Peak resident memory (the whole process, the mapped RAW file included):
+298–444 MiB for the Q2 files (47 MP; their float image alone would be 535 MiB), 227–290 MiB
+A7C II, 243–269 MiB A7 IV, 198–235 MiB RX100 VII; the test bounds it at 700 MiB. One Q2 file
+through `bench_export --rss`: 230 MiB on one thread, 283 MiB on 24. The JPEG and the 16-bit
+TIFF of a file differ by 0.4–0.5 codes on average over 8 × 8 blocks (JPEG coding). The two
+scans export at full size in 40 and 74 ms with every sample equal to the file's, and their
+2048 px previews take 63 and 103 ms.
