@@ -20,6 +20,7 @@ export function createActivity(ctx, {keys = {}} = {}) {
   let known = [];
   let filter = "all";
   const open = new Map(); // job id -> {node, next, timer}
+  const importPaused = new Map(); // import job id -> inbox_paused from the latest `import` event
   const list = el("div.st-joblist");
   const filterNode = segmented(FILTERS, {label: "Show jobs", value: filter, onChange: (v) => { filter = v; paint(); }});
   const refreshBtn = button("Refresh", () => load(), {kind: "small", glyph: "refresh", keys: keys.refresh || null});
@@ -69,9 +70,13 @@ export function createActivity(ctx, {keys = {}} = {}) {
     setText(r.meta, `${j.id} · ${ago(j.created_at)}${j.finished_at ? ` · ended ${ago(j.finished_at)}` : ""}`);
     r.meta.title = `created ${stamp(j.created_at)}`;
     r.cancel.hidden = !running;
-    if (running) r.bar.set({done: j.progress?.done, total: j.progress?.total});
+    // An import waits while its inbox is full (`import` event, API.md 2), as the Import view shows.
+    const paused = running && j.kind === "import" && importPaused.get(j.id);
+    if (paused) { r.state.textContent = "paused"; r.state.className = "badge attention"; }
+    r.node.dataset.paused = String(!!paused);
+    if (running) r.bar.set({done: j.progress?.done, total: j.progress?.total, tone: paused ? "attention" : ""});
     else r.bar.set({done: 1, total: 1, tone: j.state === "done" ? "good" : j.state === "failed" ? "error" : ""});
-    setText(r.text, j.error ? `${j.error.error}: ${j.error.message}` : jobProgressText(j) || (running ? j.state : "–"));
+    setText(r.text, j.error ? `${j.error.error}: ${j.error.message}` : paused ? `Paused: the inbox is full. ${jobProgressText(j) || ""}`.trim() : jobProgressText(j) || (running ? j.state : "–"));
     r.text.classList.toggle("error", !!j.error);
     r.node.dataset.state = j.state;
     return r.node;
@@ -141,5 +146,10 @@ export function createActivity(ctx, {keys = {}} = {}) {
 
   ctx.onCleanup(ctx.store.select((s) => s.jobs, () => paint()));
   ctx.events.on("reconnect", () => load());
+  ctx.events.on("import", (e) => {
+    if (!e?.job_id || !!importPaused.get(e.job_id) === !!e.inbox_paused) return;
+    importPaused.set(e.job_id, !!e.inbox_paused);
+    paint();
+  });
   return {node, load, cancelNewest: () => { const j = jobs().find((x) => x.state === "running" || x.state === "queued"); if (j) cancel_(j.id); return !!j; }};
 }

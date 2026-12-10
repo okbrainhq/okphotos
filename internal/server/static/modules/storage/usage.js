@@ -22,6 +22,13 @@ export function createUsage(ctx, {roots}) {
     el("div.card", el("div.card-head", el("h2", "Tier usage"), el("p", "What the catalog stores on each root. Free space is what the filesystem reports and may mean little on a network mount.")), el("div.inset", tiers)),
     el("div.card", el("div.card-head", el("h2", "SSD cache and inbox"), el("p", "Caches regenerate and can be evicted. The inbox holds imported originals not yet verified on a root: it is never evicted.")), el("div.inset", messages, cacheBody)));
   let cache = null;
+  // The same rule as the Import view (import/model.js pauseReason): a full inbox drains only
+  // while the working root is online.
+  const workingState = () => roots.roots.find((r) => r.role === "working")?.state || null;
+  const inboxPausedText = () => {
+    const w = workingState();
+    return w && w !== "online" ? `import paused: inbox full, working root ${w}` : "import paused: inbox full";
+  };
 
   function paintTiers() {
     const status = ctx.store.get().status?.library;
@@ -37,7 +44,7 @@ export function createUsage(ctx, {roots}) {
     });
     if (status) {
       rows.push(el("div.st-tier", {dataset: {role: "inbox"}},
-        el("div.st-tier-head", el("strong", "Inbox"), status.inbox.count ? badge("waiting for the working root", "attention") : badge("empty", "good"), el("span.muted", "under STATE")),
+        el("div.st-tier-head", el("strong", "Inbox"), status.inbox.count ? badge(workingState() === "online" ? "waiting for the working root" : `not draining: working root ${workingState() || "not set"}`, "attention") : badge("empty", "good"), el("span.muted", "under STATE")),
         el("div.st-tier-nums", el("span", `${count(status.inbox.count)} photos`), el("span", bytes(status.inbox.bytes)), el("span.muted", `${count(status.picked)} of ${count(status.assets)} photos are on the picked root`))));
     }
     render(tiers, ...rows);
@@ -60,7 +67,7 @@ export function createUsage(ctx, {roots}) {
     const disk = (name, d) => el("div.st-disk", el("strong", name), el("span.muted", d.path), el("span", `${bytes(d.free_bytes)} free of ${bytes(d.total_bytes)}`));
     render(cacheBody, ...rows,
       el("div.st-cache-row", {dataset: {kind: "inbox"}},
-        el("div.st-cache-head", el("strong", "inbox"), el("span.muted", "Imported originals not yet verified on the working root"), el("span.st-spacer"), inbox.paused ? badge("import paused at the high-water mark", "attention") : null),
+        el("div.st-cache-head", el("strong", "inbox"), el("span.muted", "Imported originals not yet verified on the working root"), el("span.st-spacer"), inbox.paused ? badge(inboxPausedText(), "attention") : null),
         el("div.st-tier-nums", el("span", `${bytes(inbox.bytes)} · ${plural(inbox.count, "file")}`), el("span.muted", `import pauses below ${bytes(inbox.min_free_bytes)} free on the STATE disk`))),
       el("div.st-disks", disk("STATE", cache.disks.state), disk("CACHE", cache.disks.cache)));
   }
@@ -87,7 +94,7 @@ export function createUsage(ctx, {roots}) {
   }
 
   ctx.events.on("cache", (body) => { cache = body; paintCache(); });
-  roots.on(paintTiers);
+  roots.on(() => { paintTiers(); paintCache(); });
   ctx.onCleanup(ctx.store.select((s) => s.status, paintTiers));
   return {node, load: () => { paintTiers(); return load(); }};
 }

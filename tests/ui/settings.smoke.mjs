@@ -155,6 +155,22 @@ try {
     await h.shot(page, "settings-activity.png");
   });
 
+  await h.check("Activity: an import held by a full inbox reads as paused, as in the Import view", async () => {
+    const id = await apage.eval(`(async () => {
+      const api = async (method, path, body) => (await okphotosMock.fetch(path, {method, headers: {'X-OKPhotos': '1', 'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined})).json();
+      const sc = await api('POST', '/api/import/scan', {source: '/media/mock/ARCHIVE', dest_folder: 'Archive'});
+      for (let i = 0; i < 400; i++) { if ((await api('GET', '/api/import/scan/' + sc.scan_id)).state === 'done') break; await new Promise((r) => setTimeout(r, 25)); }
+      okphotosMock.control.state.importer.holdInbox(true);
+      return (await api('POST', '/api/import', {scan_id: sc.scan_id, exclude: []})).job_id;
+    })()`);
+    const row = `document.querySelector('.activity-job[data-job="${id}"]')`;
+    await apage.waitFor(`${row}?.dataset.paused === 'true' && ${row}.querySelector('.badge').textContent === 'paused'`, {timeout: 10000, what: "paused import"});
+    assert(/Paused: the inbox is full/.test(await apage.q(`${row}.querySelector('.st-job-line').textContent`)), "pause reason in the row");
+    await apage.eval("(okphotosMock.control.state.importer.holdInbox(false), true)");
+    await apage.waitFor(`${row}.dataset.paused === 'false'`, {timeout: 10000, what: "resumes"});
+    await apage.eval(`document.querySelector('.activity-job[data-job="${id}"] .st-job-cancel')?.click(); true`);
+  });
+
   await h.noProblems(apage, "activity pass");
 
   // ---- the daemon ----------------------------------------------------------------------------
