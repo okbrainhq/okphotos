@@ -1,0 +1,313 @@
+package catalog_test
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"okphotos/internal/catalog"
+	"okphotos/internal/sqlite"
+)
+
+// pinnedMigrations are the SHA-256 of every released migration file. Migrations are
+// append-only: an edit of a released file fails this test; add a new numbered file instead and
+// pin it here.
+var pinnedMigrations = map[int]string{
+	1: "473a57f498e1e901c01c6f37903c84c3b705690c6288442005edec117c7448c2",
+}
+
+func TestMigrationsArePinned(t *testing.T) {
+	ms, err := catalog.Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) == 0 || catalog.SchemaVersion() != len(ms) {
+		t.Fatalf("%d migrations, schema version %d", len(ms), catalog.SchemaVersion())
+	}
+	for _, m := range ms {
+		want, ok := pinnedMigrations[m.Version]
+		if !ok {
+			t.Errorf("migration %s is not pinned: add %d: %q to pinnedMigrations", m.Name, m.Version, m.SHA256)
+			continue
+		}
+		if want != m.SHA256 {
+			t.Errorf("migration %s changed (sha256 %s, pinned %s): migrations are append-only, add a new file", m.Name, m.SHA256, want)
+		}
+	}
+}
+
+func TestMigrateFreshAndRerun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.db")
+	c, err := catalog.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	v, err := catalog.AppliedVersion(ctx, c.DB())
+	if err != nil || v != catalog.SchemaVersion() {
+		t.Fatalf("applied %d, %v", v, err)
+	}
+	schema := dumpSchema(t, c.DB())
+	if err := catalog.Migrate(ctx, c.DB()); err != nil {
+		t.Fatal(err)
+	}
+	if again := dumpSchema(t, c.DB()); again != schema {
+		t.Fatal("re-running the migrations changed the schema")
+	}
+	var rows int64
+	c.View(ctx, func(conn *sqlite.Conn) error {
+		rows, err = conn.QueryInt64("SELECT count(*) FROM schema_migrations")
+		return err
+	})
+	if rows != int64(catalog.SchemaVersion()) {
+		t.Fatalf("schema_migrations has %d rows", rows)
+	}
+	if err := c.DB().IntegrityCheck(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	// reopening is a no-op too
+	c2, err := catalog.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again := dumpSchema(t, c2.DB()); again != schema {
+		t.Fatal("reopening changed the schema")
+	}
+	c2.Close()
+}
+
+func TestMigrateRefusesChangedOrNewerSchema(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "c.db")
+	c, err := catalog.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DB().Write(ctx, func(conn *sqlite.Conn) error {
+		return conn.Exec("UPDATE schema_migrations SET sha256 = 'edited' WHERE version = 1")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.Migrate(ctx, c.DB()); err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("edited migration: %v", err)
+	}
+	if err := c.DB().Write(ctx, func(conn *sqlite.Conn) error {
+		ms, _ := catalog.Migrations()
+		if err := conn.Exec("UPDATE schema_migrations SET sha256 = ? WHERE version = 1", ms[0].SHA256); err != nil {
+			return err
+		}
+		return conn.Exec("INSERT INTO schema_migrations VALUES(999, '0999_future.sql', 'x', '2030-01-01T00:00:00Z')")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	_, err = catalog.Open(path, nil)
+	var tooNew *catalog.ErrSchemaTooNew
+	if !errors.As(err, &tooNew) || tooNew.Have != 999 {
+		t.Fatalf("newer schema: %v", err)
+	}
+}
+
+func dumpSchema(t testing.TB, db *sqlite.DB) string {
+	t.Helper()
+	var b strings.Builder
+	err := db.Read(context.Background(), func(c *sqlite.Conn) error {
+		rows := c.Query("SELECT type, name, ifnull(sql, '') FROM sqlite_schema WHERE name NOT LIKE 'sqlite_stat%' ORDER BY type, name")
+		for rows.Next() {
+			b.WriteString(rows.Text(0) + " " + rows.Text(1) + " " + rows.Text(2) + "\n")
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// The schema has every table and column of the contract (STORAGE.md 7.1, PLAN 6.3) and the
+// indexes PLAN 6.3 names.
+func TestSchemaMatchesContract(t *testing.T) {
+	c := newCatalog(t)
+	contract := map[string]string{
+		"folders": "id parent_id name path",
+		"assets": `id sha256 size kind folder_id name stack_id captured_at imported_at make model lens iso shutter
+			aperture focal width height orientation rating flag label damaged source_path import_id edit_rev
+			edit_json meta_rev tier stored_path stored_verified_at sidecar_rev_stored local_state want_tier
+			want_path trashed_at`,
+		"keywords":          "id name",
+		"asset_keywords":    "asset_id keyword_id",
+		"collections":       "id name",
+		"collection_assets": "collection_id asset_id",
+		"presets":           "id name groups params",
+		"edit_history":      "asset_id rev at label params",
+		"saved_filters":     "id name query",
+		"ops":               "id batch_id kind asset_id src dst step state attempts next_try_at last_error",
+		"batches":           "id created_at applied_at summary",
+		"backups":           "id at path sha256 size state",
+		"cache_entries":     "kind key bytes last_used pins",
+		"settings":          "key value",
+	}
+	err := c.View(context.Background(), func(conn *sqlite.Conn) error {
+		for table, cols := range contract {
+			have := map[string]bool{}
+			rows := conn.Query("SELECT name FROM pragma_table_xinfo(?)", table)
+			for rows.Next() {
+				have[rows.Text(0)] = true
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if len(have) == 0 {
+				t.Errorf("table %s missing", table)
+			}
+			for _, col := range strings.Fields(cols) {
+				if !have[col] {
+					t.Errorf("column %s.%s missing", table, col)
+				}
+			}
+		}
+		// unique constraints of the sketch
+		for _, u := range []struct{ table, cols string }{{"folders", "path"}, {"assets", "sha256"}, {"assets", "folder_id name_fold"}} {
+			found := false
+			rows := conn.Query("SELECT name FROM pragma_index_list(?) WHERE \"unique\" = 1", u.table)
+			var names []string
+			for rows.Next() {
+				names = append(names, rows.Text(0))
+			}
+			for _, n := range names {
+				if indexCols(t, conn, n) == u.cols {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("no unique index on %s(%s)", u.table, u.cols)
+			}
+		}
+		// PLAN 6.3 filter indexes: (folder_id, captured_at, id), (folder_id, name), partial on
+		// rating > 0 and flag != 'none', plus tier, model, lens, label.
+		prefix := map[string]string{
+			"assets_folder_captured": "folder_id captured_at id",
+			"assets_folder_name":     "folder_id name id",
+			"assets_rated":           "rating",
+			"assets_flagged":         "flag",
+			"assets_tier":            "tier",
+			"assets_model":           "model",
+			"assets_lens":            "lens",
+			"assets_label":           "label",
+		}
+		for idx, want := range prefix {
+			if got := indexCols(t, conn, idx); !strings.HasPrefix(got, want) {
+				t.Errorf("index %s is (%s), want it to start with (%s)", idx, got, want)
+			}
+		}
+		for idx, where := range map[string]string{"assets_rated": "WHERE rating > 0", "assets_flagged": "WHERE flag <> 'none'"} {
+			sql, err := conn.QueryText("SELECT sql FROM sqlite_schema WHERE name = ?", idx)
+			if err != nil || !strings.Contains(sql, where) {
+				t.Errorf("index %s is not partial %q: %s %v", idx, where, sql, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func indexCols(t testing.TB, conn *sqlite.Conn, index string) string {
+	rows := conn.Query("SELECT ifnull(name, '<expr>') FROM pragma_index_info(?) ORDER BY seqno", index)
+	var cols []string
+	for rows.Next() {
+		cols = append(cols, rows.Text(0))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(cols, " ")
+}
+
+// The CHECK constraints keep the enumerations and the storage invariants of the contract.
+func TestSchemaConstraints(t *testing.T) {
+	c := newCatalog(t)
+	ctx := context.Background()
+	f := folder(t, c, "x")
+	id := insertAsset(t, c, f.ID, "a.jpg")
+	for _, stmt := range []string{
+		"UPDATE assets SET rating = 6 WHERE id = ?",
+		"UPDATE assets SET flag = 'maybe' WHERE id = ?",
+		"UPDATE assets SET label = 'orange' WHERE id = ?",
+		"UPDATE assets SET kind = 'tiff' WHERE id = ?",
+		"UPDATE assets SET tier = 'backup' WHERE id = ?",
+		"UPDATE assets SET tier = '' WHERE id = ?",            // stored_path set while tier is empty
+		"UPDATE assets SET want_tier = 'picked' WHERE id = ?", // R4
+		"UPDATE assets SET local_state = 'gone' WHERE id = ?",
+		"UPDATE assets SET sha256 = x'00' WHERE id = ?",
+		"UPDATE assets SET folder_id = 9999 WHERE id = ?",
+		"INSERT INTO ops(kind, asset_id, step, state, created_at, updated_at) VALUES('copy', ?, 'x', 'queued', '', '')",
+		"INSERT INTO ops(kind, asset_id, step, state, created_at, updated_at) VALUES('store', ?, 'x', 'waiting', '', '')",
+	} {
+		err := c.Update(ctx, func(tx *catalog.Tx) error { return tx.Conn().Exec(stmt, id) })
+		if !sqlite.IsConstraint(err) {
+			t.Errorf("%s: %v, want a constraint error", stmt, err)
+		}
+	}
+}
+
+// assets.live_ops and the pending column follow ops through the triggers.
+func TestLiveOpsTriggers(t *testing.T) {
+	c := newCatalog(t)
+	ctx := context.Background()
+	f := folder(t, c, "x")
+	id := insertAsset(t, c, f.ID, "a.jpg", func(n *catalog.NewAsset) { n.SidecarRevStored = 0 })
+	other := insertAsset(t, c, f.ID, "b.jpg")
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if err := c.Update(ctx, func(tx *catalog.Tx) error { return tx.Conn().Exec(sql, args...) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pending := func(id int64) (int64, int64) {
+		var live, p int64
+		c.View(ctx, func(conn *sqlite.Conn) error {
+			return conn.QueryRow("SELECT live_ops, pending FROM assets WHERE id = ?", id).Scan(&live, &p)
+		})
+		return live, p
+	}
+	if l, p := pending(id); l != 0 || p != 0 {
+		t.Fatalf("fresh: %d %d", l, p)
+	}
+	exec("INSERT INTO ops(kind, asset_id, step, state, created_at, updated_at) VALUES('sidecar_put', ?, 'build', 'queued', '', '')", id)
+	opID := int64(0)
+	c.View(ctx, func(conn *sqlite.Conn) error { opID, _ = conn.QueryInt64("SELECT max(id) FROM ops"); return nil })
+	if l, p := pending(id); l != 1 || p != 1 {
+		t.Fatalf("queued: %d %d", l, p)
+	}
+	if a := asset(t, c, id); a.Pending == nil || a.Pending.Kind != "sidecar_put" || a.Pending.State != "queued" || a.Pending.OpID != opID {
+		t.Fatalf("pending object %+v", a.Pending)
+	}
+	exec("UPDATE ops SET state = 'running' WHERE id = ?", opID)
+	exec("INSERT INTO ops(kind, asset_id, step, state, created_at, updated_at) VALUES('move', ?, 'mkdir', 'blocked', '', '')", id)
+	if l, _ := pending(id); l != 2 {
+		t.Fatalf("two live: %d", l)
+	}
+	exec("UPDATE ops SET state = 'done' WHERE asset_id = ?", id)
+	if l, p := pending(id); l != 0 || p != 0 {
+		t.Fatalf("done: %d %d", l, p)
+	}
+	exec("UPDATE ops SET state = 'retrying', asset_id = ? WHERE id = ?", other, opID)
+	if l, _ := pending(other); l != 1 {
+		t.Fatalf("moved op: %d", l)
+	}
+	exec("DELETE FROM ops WHERE id = ?", opID)
+	if l, p := pending(other); l != 0 || p != 0 {
+		t.Fatalf("deleted op: %d %d", l, p)
+	}
+	// a failed op is not live, but the asset still differs from its desired state
+	exec("UPDATE assets SET stored_path = 'elsewhere/a.jpg' WHERE id = ?", id)
+	exec("INSERT INTO ops(kind, asset_id, step, state, created_at, updated_at) VALUES('move', ?, 'rename', 'failed', '', '')", id)
+	if a := asset(t, c, id); a.Pending == nil || a.Pending.Kind != "move" || a.Pending.State != "failed" {
+		t.Fatalf("failed op: %+v", a.Pending)
+	}
+}
