@@ -83,6 +83,15 @@ struct okp__lens;
  * stores this number and is refused by a core with another one, so bump it in every change
  * that alters the bits of a base: a kernel, the highlight rule, a scale, the lens warp, the
  * colour resolution of stage 6. Changing the golden bases (testdata/golden/base) is the sign.
+ *
+ * "A base" here is one a proxy can hold: a PREVIEW base (scale 2, 4 or 8; okp_proxy_write
+ * refuses scale 1 and the reader refuses any other scale in a header). Wave 5 replaced the
+ * scale-1 demosaic (Malvar-He-Cutler -> RCD) and left this number alone on purpose: the
+ * preview scales bin and never run the demosaic, their bases are the same bits as before
+ * (the golden bases did not change; core/tests/test_base.c test_pipeline_reference compares
+ * them under both demosaics), so every existing proxy is still exactly what a new build
+ * gives, and 1:1 tiles are never read from a proxy. Bumping would only have made every
+ * library rebuild its proxies for nothing.
  */
 #define OKP__BASE_REVISION 1u
 

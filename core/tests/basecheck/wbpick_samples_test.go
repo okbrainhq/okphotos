@@ -46,8 +46,13 @@ const (
 	// chroma is about 3 mired and 2 units of tint around daylight).
 	pickAsShotMired = 20.0
 	pickAsShotTint  = 15.0
-	// Scale 1 against scale 8 at the same flat patch: 25 photosites against 1600.
-	pickScaleMired = 40.0
+	// Scale 1 against scale 8 at the same flat patch: 25 photosites against 1600. The worst
+	// patch of each body (q2, a7c2, rx100m7, a7m4) is 46.6, 20.8, 23.0 and 2.4 mired apart
+	// with the RCD demosaic of wave 5 and was 34.1, 38.9, 21.2 and 2.2 with Malvar-He-Cutler:
+	// the noise of 25 photosites of a high-ISO frame, on patches so blue (25,000 K) that a
+	// mired is a small step; neither demosaic moves the mean of a flat noisy patch
+	// (core/tests/test_demosaic.c test_dark_noise_is_unbiased).
+	pickScaleMired = 50.0
 )
 
 func hasRole(s samples.Sample, role string) bool {

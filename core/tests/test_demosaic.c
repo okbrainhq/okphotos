@@ -10,7 +10,8 @@
  *   diagonal lines  grey lines 1.2 photosites wide at four angles: false colour on fine detail
  *   colour chart    saturated patches with soft borders: real colour edges (no grey guide)
  *   noise           a smooth colourful scene plus Gaussian noise of sigma 0.5 %, 2 % and 5 %
- *                   of white, compared with the scene WITHOUT the noise
+ *                   of white, compared with the scene WITHOUT the noise; and a dark flat
+ *                   field under noise as large as itself (is the mean kept?)
  *
  * and each is run in all four Bayer phases. Numbers per picture (the mean over the phases):
  *
@@ -361,6 +362,48 @@ static void test_noise(void)
     }
 }
 
+/* Deep shadows of a high-ISO frame: a flat, dark, coloured field whose noise is as large as
+ * the signal and larger (so that many photosites are below zero after the black subtraction).
+ * The ratio correction is not linear, and a demosaic that is not linear could move the MEAN of
+ * such a field, which would tint the shadows and mislead the white-balance picker. It does
+ * not: the mean of each channel stays where the linear filter leaves it, within the sampling
+ * error of the mean, and the noise that comes out is not larger. */
+static void test_dark_noise_is_unbiased(void)
+{
+    const okp__base_kernels *k = okp__base_kernels_for(NULL);
+    static const double level[3] = {0.004, 0.006, 0.003}, gain[3] = {2.0, 1.0, 1.5}; /* noise after white balance */
+    static const double sigma[4] = {0.0005, 0.002, 0.004, 0.01};
+    for (int t = 0; t < 4; t++) {
+        const uint8_t *cfa = PHASES[t];
+        for (int y = 0; y < PH; y++)
+            for (int x = 0; x < PW; x++) {
+                const int c = cfa[(x & 1) + 2 * (y & 1)];
+                g_p.cfa[(size_t)y * PS + x] = (float)(level[c] + gain[c] * sigma[t] * gauss());
+            }
+        double mean[2][3], sd[2][3];
+        for (int kind = 0; kind < 2; kind++) {
+            demosaic_rect(&g_p, k, kind, cfa, 0, 0, W, H, g_p.out[kind]);
+            for (int c = 0; c < 3; c++) {
+                double sum = 0, sq = 0;
+                for (size_t i = 0; i < (size_t)W * H; i++) sum += g_p.out[kind][3 * i + c];
+                mean[kind][c] = sum / ((double)W * H);
+                for (size_t i = 0; i < (size_t)W * H; i++) sq += (g_p.out[kind][3 * i + c] - mean[kind][c]) * (g_p.out[kind][3 * i + c] - mean[kind][c]);
+                sd[kind][c] = sqrt(sq / ((double)W * H));
+            }
+        }
+        for (int c = 0; c < 3; c++) {
+            /* A quarter (green: half) of the W x H pixels are independent measurements. */
+            const double se = gain[c] * sigma[t] / sqrt((double)W * H / 4);
+            CHECK(fabs(mean[0][c] - level[c]) <= 5 * se);
+            CHECK(fabs(mean[1][c] - level[c]) <= 5 * se);
+            CHECK(sd[0][c] <= sd[1][c] * 1.02);
+        }
+        printf("     dark field, sigma %.4f: RCD mean %.5f %.5f %.5f sd %.5f %.5f %.5f | MHC mean %.5f %.5f %.5f sd %.5f %.5f %.5f\n",
+               sigma[t], mean[0][0], mean[0][1], mean[0][2], sd[0][0], sd[0][1], sd[0][2], mean[1][0], mean[1][1], mean[1][2],
+               sd[1][0], sd[1][1], sd[1][2]);
+    }
+}
+
 /* Values the published method would have clamped away: a mosaic of noise around zero (deep
  * shadows after the black subtraction) and one with highlight headroom above 1.0 come out
  * finite and bounded by a small multiple of what went in. */
@@ -402,6 +445,7 @@ int main(void)
     RUN(test_aliasing);
     RUN(test_colour_edges);
     RUN(test_noise);
+    RUN(test_dark_noise_is_unbiased);
     RUN(test_out_of_range);
     free(g_p.truth);
     okp__aligned_free(g_p.cfa);
