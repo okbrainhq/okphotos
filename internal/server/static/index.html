@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#191919">
+  <meta name="color-scheme" content="dark">
+  <title>OKPhotos</title>
+  <link rel="stylesheet" href="./static/theme.css">
+  <link rel="stylesheet" href="./static/shell.css">
+  <script type="module" src="./static/app.js"></script>
+</head>
+<body>
+  <a class="skip button" href="#main">Skip to content</a>
+  <header class="topbar">
+    <a class="brand" href="#system">
+      <span class="logo" data-icon="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="6" width="18" height="13"/><circle cx="12" cy="12.5" r="3.5"/><path d="M8 6l1.5-2.5h5L16 6"/></svg></span>
+      <strong>OKPhotos</strong>
+    </a>
+    <span class="top-divider"></span><span class="top-label">Local photo library</span>
+    <span class="local"><span class="dot" id="status-dot"></span> <span id="status-text">Connecting</span></span>
+  </header>
+  <div class="layout">
+    <aside class="sidebar">
+      <p class="eyebrow nav-label">Modules</p>
+      <nav class="navigation" aria-label="Modules">
+        <a href="#library" data-nav="library">Library</a>
+        <a href="#develop" data-nav="develop">Develop</a>
+        <a href="#import" data-nav="import">Import</a>
+        <a href="#storage" data-nav="storage">Storage</a>
+        <a href="#backup" data-nav="backup">Backup</a>
+        <a href="#settings" data-nav="settings">Settings</a>
+        <a href="#system" data-nav="system" aria-current="page">System</a>
+      </nav>
+    </aside>
+    <main id="main" tabindex="-1">
+      <div id="flash" class="notice" role="status" hidden></div>
+
+      <section data-panel="system" aria-labelledby="system-title">
+        <header class="page-head">
+          <div><p class="eyebrow">Foundation</p><h1 id="system-title" tabindex="-1">System</h1><p>Daemon status and the imaging core's synthetic test chart.</p></div>
+          <button id="refresh-status">Refresh</button>
+        </header>
+        <div class="card-grid" id="status-cards" aria-busy="true">
+          <div class="card inset metric"><div class="metric-label">Daemon</div><strong id="m-version">…</strong><small id="m-daemon">Loading status…</small></div>
+          <div class="card inset metric"><div class="metric-label">Imaging core</div><strong id="m-core">…</strong><small id="m-core-detail"></small></div>
+          <div class="card inset metric"><div class="metric-label">State directory</div><strong id="m-state" class="path">…</strong><small id="m-cache"></small></div>
+          <div class="card inset metric"><div class="metric-label">Library</div><strong id="m-library">…</strong><small id="m-library-detail"></small></div>
+        </div>
+        <div class="card">
+          <div class="card-head split">
+            <div><h2>Synthetic chart</h2><p>Rendered by <code>libokphoto</code> through cgo and painted as raw RGBA8: the browser → API → cgo → C path.</p></div>
+            <span id="chart-badge" class="badge">waiting</span>
+          </div>
+          <div class="inset chart-wrap">
+            <canvas id="chart" width="960" height="640" aria-label="Synthetic test chart"></canvas>
+          </div>
+          <div class="inset chart-controls">
+            <label for="chart-exposure">Exposure <output id="chart-exposure-value" for="chart-exposure">0.00 EV</output>
+              <input id="chart-exposure" type="range" min="-5" max="5" step="0.05" value="0">
+            </label>
+            <button id="chart-reset">Reset</button>
+            <span class="muted" id="chart-timing"></span>
+          </div>
+        </div>
+      </section>
+
+      <section data-panel="library" aria-labelledby="library-title" hidden>
+        <header class="page-head"><div><p class="eyebrow">Module</p><h1 id="library-title" tabindex="-1">Library</h1><p>Folders, grid, loupe, stars, flags and filters.</p></div></header>
+        <div class="card empty"><p>Not built yet. The Library module arrives with work packages D2 and C2.</p></div>
+      </section>
+      <section data-panel="develop" aria-labelledby="develop-title" hidden>
+        <header class="page-head"><div><p class="eyebrow">Module</p><h1 id="develop-title" tabindex="-1">Develop</h1><p>Non-destructive RAW colour correction.</p></div></header>
+        <div class="card empty"><p>Not built yet. The Develop module arrives with work packages D3 and C3.</p></div>
+      </section>
+      <section data-panel="import" aria-labelledby="import-title" hidden>
+        <header class="page-head"><div><p class="eyebrow">Module</p><h1 id="import-title" tabindex="-1">Import</h1><p>Import from any directory: card, drive or folder.</p></div></header>
+        <div class="card empty"><p>Not built yet. The Import module arrives with work packages D4 and C4.</p></div>
+      </section>
+      <section data-panel="storage" aria-labelledby="storage-title" hidden>
+        <header class="page-head"><div><p class="eyebrow">Module</p><h1 id="storage-title" tabindex="-1">Storage</h1><p>Plan and apply, tiers, cache and verification.</p></div></header>
+        <div class="card empty"><p>Not built yet. The Storage module arrives with work packages D5 and C4.</p></div>
+      </section>
+      <section data-panel="backup" aria-labelledby="backup-title" hidden>
+        <header class="page-head"><div><p class="eyebrow">Module</p><h1 id="backup-title" tabindex="-1">Backup</h1><p>Catalog snapshots and restore.</p></div></header>
+        <div class="card empty"><p>Not built yet. The Backup module arrives with work packages D5 and C4.</p></div>
+      </section>
+      <section data-panel="settings" aria-labelledby="settings-title" hidden>
+        <header class="page-head"><div><p class="eyebrow">Module</p><h1 id="settings-title" tabindex="-1">Settings</h1><p>Storage folders, apply policy, cache sizes and activity.</p></div></header>
+        <div class="card empty"><p>Not built yet. Settings arrive with work packages D5 and C4.</p></div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
