@@ -455,6 +455,46 @@ int okp_render(okp_base *base, const okp_params *params, const okp_view *view, o
  */
 int okp_histogram(okp_base *base, const okp_params *params, uint32_t hist[4][256], okp_err *err);
 
+/* Outcome of the white-balance picker (okp_wb_pick.status). */
+typedef enum okp_wb_pick_status {
+    OKP_WB_PICK_OK       = 0, /* temp and tint are valid                                       */
+    OKP_WB_PICK_CLIPPED  = 1, /* a channel of a sampled pixel is at the white level            */
+    OKP_WB_PICK_TOO_DARK = 2  /* too little light in some channel to measure (or outside the
+                                 base: a point the crop angle shows as black)                  */
+} okp_wb_pick_status;
+
+#define OKP_WB_PICK_SIZE 5 /* the sample is OKP_WB_PICK_SIZE x OKP_WB_PICK_SIZE base pixels    */
+
+typedef struct okp_wb_pick {
+    uint32_t status; /* okp_wb_pick_status                                                     */
+    float    temp;   /* OKP_WB_PICK_OK: the light, Kelvin, clamped to 2000..50000; 0 otherwise */
+    float    tint;   /* OKP_WB_PICK_OK: clamped to -150..150; 0 otherwise                       */
+} okp_wb_pick;
+
+/*
+ * The white-balance picker: the light (temp, tint) that makes the picture neutral at the point
+ * (x, y) of the developed image, i.e. the values that, sent back as wb mode "custom", render
+ * the sampled patch with R = G = B (docs/PIPELINE.md section 16.10).
+ *
+ * (x, y) are normalised coordinates of the developed image, as okp_view: 0..1 each (a tolerance
+ * of 1e-6 is clamped), mapped to the base with the geometry of `params` (orientation, crop,
+ * rotate, flip_h) and `view_flags` (OKP_VIEW_NO_CROP), exactly as okp_render maps them. The
+ * sample is the mean of the OKP_WB_PICK_SIZE x OKP_WB_PICK_SIZE base pixels centred on the base
+ * pixel under the point, clipped to the base at its edges; it is read before stage 7, so the
+ * params' own white balance, exposure and every later stage play no part. Of the params only
+ * the geometry and `profile` are used: the light is expressed with the profile maths that
+ * stage 7 would apply for that `profile` (an id that names no profile counts as "auto").
+ *
+ * Status: OKP_OK with out->status OKP_WB_PICK_OK, _CLIPPED or _TOO_DARK. The returned temp and
+ * tint are float32 values within the docs/PARAMS.md ranges (a sample whose light lies outside
+ * them comes back clamped, and is then only as neutral as the clamped light makes it).
+ * Errors: OKP_E_INVALID (NULL, x or y not finite or outside 0..1, unknown view flag, geometry
+ * out of range), OKP_E_NOT_IMPLEMENTED (a tile-based scale-1 base, until WP-A4 lands).
+ * Counts as a render for the one-render-per-base rule.
+ */
+int okp_base_wb_pick(okp_base *base, const okp_params *params, double x, double y,
+                     uint32_t view_flags, okp_wb_pick *out, okp_err *err);
+
 /* 64-byte aligned pixel storage for render targets. NULL on failure. Free with okp_pixels_free. */
 uint8_t *okp_pixels_alloc(size_t bytes);
 void     okp_pixels_free(uint8_t *p); /* NULL is allowed */

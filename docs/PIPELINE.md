@@ -13,6 +13,7 @@ Contents: 1 camera support · 2 camera profiles · 3 stages · 4 colour and numb
 5 the base image · 6 geometry · 7 render, views and histogram · 8 metadata JSON · 9 synthetic
 chart · 10 `okphotoctl` · 11 source layout and build · 12 C rules · 13 performance targets ·
 14 what is a stub today · 15 decisions beyond PLAN.md · 16 stages 7–13 in detail
+(16.10 the white-balance picker)
 
 ---
 
@@ -114,6 +115,7 @@ Float32, linear, scene-referred until the output transform. Working space: linea
 |---|---|---|---|
 | 1–6 | `okp_base_build` | A2 (1), A4 (2–4, 6), A7 (5), A3 (6 maths) | once per opened photo and scale; cancellable |
 | 7–13 | `okp_render`, `okp_histogram` | A5 (scalar reference), A6 (SIMD), A7 (stage 12 resampling) | on every slider change |
+| 7 inverted | `okp_base_wb_pick` | A3 maths, C3 (section 16.10) | per WB-picker click |
 | 1–14 | `okp_export` | A8b | per export, tile based |
 
 Design points:
@@ -468,6 +470,7 @@ prints each kernel in ns per pixel.
 | `okp_base_build`, `okp_base_free`, `okp_base_get_info` | real for synthetic images at all four scales; `not_implemented` for files (A4) |
 | `okp_render_size` | real |
 | `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8): stages 7–13, scalar and single-threaded (section 16). Still open: tile-based scale-1 bases give `not_implemented` (A4); `sharpen` is not applied (A8b, stage 14); `OKP_CTX_NO_SIMD` and `threads` have nothing to switch yet (A6) |
+| `okp_base_wb_pick` | real for bases held whole (section 16.10); tile-based scale-1 bases give `not_implemented` (A4) |
 | `okp_open_path`, `okp_open_mem`, `okp_embedded_preview` | `not_implemented` (A1) |
 | `okp_jpeg_encode` | `not_implemented` (A8a) |
 | `okp_export` | `not_implemented` (A8b) |
@@ -521,6 +524,9 @@ prints each kernel in ns per pixel.
 23. **HSL hue shifts can cross** when two neighbouring bands are pushed hard towards each other
     (±30° each, centres as little as 24° apart). The result stays continuous; keeping hue order
     would have meant a much weaker slider.
+24. **`okp_base_wb_pick`** (added after WP-A5, for `POST /api/develop/wb-pick`): the inverse of
+    stage 7 on a 5 × 5 base-pixel sample, so the WB picker needs no render and its answer is
+    exact for the profile maths (section 16.10).
 
 ## 16. Stages 7–13 in detail (WP-A5)
 
@@ -687,3 +693,38 @@ Any float in the base is accepted: negative values, values above 1, infinities a
 as ordinary pixels (stage 10 is where everything is forced into 0..1). `okp_render` checks the
 cancel flag once per output row. `core/tests/fuzz_render.c` drives the whole path with fuzzed
 params, views and planted float values under ASan and UBSan.
+
+### 16.10 The white-balance picker (`okp_base_wb_pick`)
+
+The light (`temp`, `tint`) under which a patch of the base is neutral: sent back as
+`wb: {"mode": "custom", "temp", "tint"}`, it renders that patch with R = G = B. Code:
+`core/src/pipeline/wbpick.c`; tests: `core/tests/test_wbpick.c`.
+
+- **Where.** The point `(x, y)` (normalised, developed image, as a view; `OKP_VIEW_NO_CROP`
+  allowed) is mapped to the base with the mapping of section 6, built from the params'
+  geometry exactly as `okp_render` builds it. The sample is the mean of the 5 × 5 base pixels
+  centred on the pixel under the point, clipped to the base at its edges (a corner gives
+  3 × 3). A point that maps outside the base (a crop angle shows black there) is `too_dark`.
+- **What.** Base values, before stage 7: nothing else of the params plays a part, except
+  `profile`, which chooses the maths. Stage 7 for a light is
+  `cam_to_work(light) · diag(g / n(light)) · W` (section 16.1; `W` undoes the base's stage 6,
+  `g` is its reference neutral), and `cam_to_work` keeps white, so the patch is neutral exactly
+  when its camera RGB `g ⊙ (W · b)` is the camera neutral `n` of the light. The neutral gives the
+  white by the DNG fixed point (`okp__cam_neutral_to_xy`) and the white gives `temp` and `tint`
+  by the exact inverse of the scale (`okp__cct_from_xy`). A named profile is the one stage 7
+  would use (an unknown id counts as `auto`). Without a camera (the synthetic chart) the
+  light is the white `Bradford(D65 → as-shot) · XYZ(b)`, the inverse of the adaptation of
+  section 16.1, so the chart's greys give 5500 K, tint 0.
+- **Result.** `temp` and `tint` as float32, clamped to the ranges of PARAMS.md. Inside the
+  ranges the round trip is exact up to float32 rounding (tested to 2 × 10⁻⁴ relative through
+  `okp_render`); a light outside them (a strongly coloured patch) comes back clamped.
+- **`clipped`**: some pixel of the window has a channel of its camera RGB (the base undone
+  through stage 6 and the as-shot multipliers of stage 3, in units of the white level) at or
+  above 0.98 × the clip level `(linear_max − black) / (white − black)` of the profile's levels
+  (the largest of the four blacks). The green multiplier is 1, so a highlight that stage 3
+  clipped to white is caught by its green channel. Without a camera the base itself is
+  compared with 0.98. `+Inf` counts as clipped.
+- **`too_dark`**: a channel of the sample's mean camera RGB is below 1/1024 of the white level
+  (ten stops down), or not a number, or the colour names no light (a channel without light).
+- Counts as a render for the one-call-per-base rule. Tile-based scale-1 bases give
+  `not_implemented` until WP-A4 (the API samples the preview base anyway).
