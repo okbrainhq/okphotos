@@ -332,6 +332,11 @@ typedef struct okp__container {
                                           "unsupported_compression", "unsupported_camera",
                                           "unsupported_opcode", "not_raw"                */
     uint32_t         tiff_width, tiff_height; /* plain TIFF: IFD0 image size             */
+    /* Lossless JPEG raw data (DNG Compression 7, Sony lossless; WP-A2b): the validated decode
+       job and the decoded strips or tiles, filled on demand by the decoders (decode/decode.h,
+       internally locked: the one part of a container that changes after the parse). NULL for
+       every other codec. */
+    struct okp__chunk_cache *chunk_cache;
 } okp__container;
 
 /*

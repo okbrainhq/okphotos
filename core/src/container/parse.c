@@ -25,6 +25,7 @@
  *                     0x74C8 SonyCropSize (public tag documentation; ExifTool names).
  */
 #include "container/container.h"
+#include "decode/decode.h"
 #include "geometry/lens.h"
 #include "profile/profile.h"
 
@@ -737,6 +738,25 @@ static void read_previews(okp__container *ct)
 
 /* ---- derived values ---- */
 
+/*
+ * Whether a decoder reads the raw data. The two v1 codecs are accepted on the codec alone, as
+ * before WP-A2b. For the codecs of WP-A2b the decoder's own check decides (cheap: the lossless
+ * JPEG ones were validated once when their chunk cache was made), so a variant they do not read
+ * (Sony M / S sizes, a lossless JPEG process or layout lj92.c refuses, a corrupt stream header)
+ * is reported as unsupported_compression at open instead of failing in Develop.
+ */
+static int codec_readable(const okp__container *ct)
+{
+    switch (ct->raw.codec) {
+    case OKP__CODEC_DNG_PACKED:
+    case OKP__CODEC_ARW2: return 1;
+    case OKP__CODEC_DNG_LJPEG:
+    case OKP__CODEC_ARW_UNCOMPRESSED:
+    case OKP__CODEC_ARW_LOSSLESS: return okp__decode_check(ct, NULL) == OKP_OK;
+    default: return 0;
+    }
+}
+
 static void derive(okp__container *ct)
 {
     okp__raw *r = &ct->raw;
@@ -798,8 +818,7 @@ static void derive(okp__container *ct)
     for (int i = 0; rgb_bayer && i < 4; i++) rgb_bayer = r->cfa[i] <= OKP__CFA_B;
     if (!r->present) ct->reason = "not_raw";
     else if (r->truncated) ct->reason = "truncated";
-    else if ((r->codec != OKP__CODEC_DNG_PACKED && r->codec != OKP__CODEC_ARW2) || !rgb_bayer || !r->nchunks
-             || r->samples_per_pixel != 1 || r->photometric != 32803)
+    else if (!codec_readable(ct) || !rgb_bayer || !r->nchunks || r->samples_per_pixel != 1 || r->photometric != 32803)
         ct->reason = "unsupported_compression";
     else if (!okp__profile_for_container(ct)) ct->reason = "unsupported_camera"; /* no profile (WP-A3) */
     else if (opcode_missing) ct->reason = "unsupported_opcode"; /* a mandatory DNG opcode (WP-A7) */
@@ -861,6 +880,8 @@ int okp__container_parse(okp__container *ct, const uint8_t *p, size_t n, const o
     read_sony_lens(ct);
     read_exif(ct);
     read_previews(ct);
+    /* Lossless JPEG raw data: validate it once and make the decoders' chunk cache (WP-A2b). */
+    if ((rc = okp__chunk_cache_new(ct, &ct->chunk_cache, err)) != OKP_OK) goto fail;
     derive(ct);
     return OKP_OK;
 fail:
@@ -878,6 +899,8 @@ void okp__container_free(okp__container *ct)
     ct->raw.chunk_off = ct->raw.chunk_len = NULL;
     ct->raw.black_delta_h = ct->raw.black_delta_v = NULL;
     ct->raw.linearization = NULL;
+    okp__chunk_cache_free(ct->chunk_cache);
+    ct->chunk_cache = NULL;
     okp__tiff_free(&ct->tiff);
 }
 
