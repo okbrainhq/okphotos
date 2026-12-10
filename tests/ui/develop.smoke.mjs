@@ -529,8 +529,10 @@ try {
       await page.waitFor("location.hash.startsWith('#library') && okphotos.keyboard.module === 'library'", {what: "Library"});
       const e = await page.eval("okphotosMock.fetch('/api/assets/175/edit').then((r) => r.json())");
       assert(e.params?.shadows === 33, `stored after the switch: ${JSON.stringify(e.params)}; saves ${JSON.stringify(await page.eval("okDevelop.saves.slice(-3).map((s) => s.body)"))}; errors ${JSON.stringify(await page.eval("okDevelop.errors.slice(-3)"))}`);
-      await page.press("d");
-      await page.waitFor("okDevelop.state?.id === 175 && okDevelop.state.mode === 'edit' && okDevelop.state.params.shadows === 33", {what: "D returns to the photo with the edit"});
+      // Back to Develop by its tab key (in the Library, D opens the Library's own selection):
+      // #develop without an id returns to the photo developed last.
+      await page.press("2", {mods: [MOD, "Alt"]});
+      await page.waitFor("okDevelop.state?.id === 175 && okDevelop.state.mode === 'edit' && okDevelop.state.params.shadows === 33", {what: "Develop returns to the photo with the edit"});
       await page.eval("okDevelop.instance.setParam('highlights', -44)");
       await waitSaved(page);
       await reload(page);
@@ -540,6 +542,21 @@ try {
       await page.waitFor("document.querySelectorAll('.history-saved .dev-item').length >= 3", {what: "saved history listed"});
       const v = await page.eval("document.querySelector('.dev-slider[data-param=highlights]').get()");
       assert(v === -44, `slider shows ${v}`);
+    });
+
+    await check("Library → D opens the Library's photo in Develop (WP-D2 integration)", async () => {
+      await page.press("1", {mods: [MOD, "Alt"]});
+      await page.waitFor("okphotos.keyboard.module === 'library'", {what: "Library"});
+      const has = await page.waitFor("okphotos.keyboard.list().some((b) => b.scope === 'module:library' && !b.reserved) ? (okphotos.keyboard.list().some((b) => b.scope === 'module:library' && !b.reserved && b.combos.includes('d')) ? 'yes' : 'no') : false", {what: "Library keys"});
+      if (has !== "yes") { console.log("       (the Library has no D binding yet: skipped)"); await page.press("2", {mods: [MOD, "Alt"]}); return; }
+      await page.press("e");
+      await page.waitFor("location.hash.startsWith('#library/loupe')", {what: "loupe"});
+      await sleep(300);
+      await page.press("d");
+      await page.waitFor("/^#develop\\?id=\\d+/.test(location.hash) && okDevelop.state?.mode === 'edit' && okDevelop.state.id === Number(new URLSearchParams(location.hash.split('?')[1]).get('id'))", {timeout: 15000, what: "Develop opened the Library's photo"});
+      await page.waitFor("Number(document.querySelector('.dev-canvas')?.dataset.frames) >= 1", {what: "a frame"});
+      const s = await st(page);
+      console.log(`       (opened asset ${s.id}; filmstrip: ${await page.eval("document.querySelectorAll('.filmstrip-cell').length")} photos of its folder)`);
     });
 
     await check("the cheat sheet lists the Develop keys as implemented", async () => {
