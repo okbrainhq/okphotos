@@ -565,6 +565,10 @@ stages 1–6, decode included, in ms:
 | Q2, scale 1, every tile (cache bound 512 MiB) | 393–438 | 74–82 | 300 | 50 |
 | A7C II, scale 1, every tile | 362–413 | 54–63 | 309 | 50 |
 
+(The three scale-1 rows are WP-A6's, with Malvar-He-Cutler. With the RCD demosaic of wave 5
+every tile of the Q2 file takes 113 ms on the pool and 481 ms on one thread, the view 7.4 ms:
+section 21.6.)
+
 The preview base of a 47 MP photo is therefore about 13 ms against the 300 ms target; decoding
 (`bench_decode`: 53 ms on one thread, 9 ms on the pool for the Q2 file) is now the larger part
 of it. Every full-resolution tile of a 47 MP file develops in about 50 ms, the develop share of
@@ -580,7 +584,8 @@ kernel; the budget stays `expected-fail` until a package takes it on.
 `core/tests/bench_export.c` (WP-A8b) measures the whole export, decode to JPEG: 340–490 ms for a
 47 MP Q2 file on all threads, 0.95–1.2 s on one; with the lens warp every real Q2 file carries
 (WP-A7, stage 5 a scalar kernel) 1.08 s on all threads, 5.6–5.8 s on one (section 19.8). Both
-budgets (`export.full_47mp`, `export.full_47mp_lens`) are enforced on all threads.
+budgets (`export.full_47mp`, `export.full_47mp_lens`) are enforced on all threads. With RCD
+(wave 5): 430–500 ms and, with the warp, 1.14–1.26 s (section 21.6).
 
 ## 14. What is a stub today
 
@@ -1542,7 +1547,8 @@ the warp, stages 1–13 take 870 ms of 1.08 s (5.25 s of 5.8 s on one thread): s
 scalar reference kernel of section 18.4 run on every pixel; a SIMD version of it is what would
 bring a Q2 export back to about 0.4 s. The PLAN 7.7 target (≤ 1.5 s) is enforced by
 `make bench-gate` for both (`export.full_47mp`, `export.full_47mp_lens`); the one-thread
-figures are reported only.
+figures are reported only. These are the figures of WP-A8b, with Malvar-He-Cutler; section 21.6
+has both demosaics measured side by side (wave 5).
 
 Whole `okphotoctl export` processes on the sample set (`TestSamplesExport`, default params of
 each file, so the lens corrections of section 18 on; JPEG q90 4:2:0; process start, the mapped
@@ -1834,3 +1840,45 @@ part of the whole (`test_demosaic.c`), tiles equal the whole image and the tile 
 whole build through the public API (`test_base.c`), for all four Bayer phases and with the
 base against the mirrored border; flat fields exactly flat to the border; the highlight tests
 of WP-A4 unchanged (`test_overexposed_renders_white`, `TestSamplesBaseHighlights`).
+
+### 21.6 Speed, measured
+
+Same machine as section 13 (24 threads, AVX2), shared with other work: load average 10–15
+while measured, so each figure is the best of two runs taken alternately with
+`OKPHOTOS_DEMOSAIC=mhc` and without (`build/core-tests/bench_base`, `bench_export`; the
+synthetic 47 MP Q2 DNG, 8368 × 5584). In ms.
+
+| Every scale-1 tile, stages 1–6, decode included | MHC | RCD |
+|---|---|---|
+| scalar kernels, 1 thread | 399 | 982 |
+| scalar kernels, pool | 75 | 200 |
+| AVX2, 1 thread | 281 | 481 |
+| AVX2, pool | 50 | 113 |
+| AVX2, pool, with the Q2 lens warp (stage 5) | 739 | 813 |
+| AVX2, 1 thread, with the warp | 4574 | 4852 |
+| 33 MP A7C II, AVX2, pool / 1 thread | 50 / 299 | 94 / 422 |
+| The tiles under a 2048 × 1366 view, cold, AVX2, pool / 1 thread | 3.0 / 11.8 | 7.4 / 25.3 |
+| the same with the warp, pool | 48 | 55 |
+
+RCD costs about 200 ms of one core for 47 MP with AVX2 (4.3 ns per pixel; 580 ms with the
+scalar kernels) and about 63 ms on the pool. The driver sweeps a tile once, each step a few
+rows behind the one before, so that its working set stays in the first-level caches; as
+separate passes over the planes it took 792 ms instead of 630 ms on one thread and 165 instead
+of 136 ms on the pool at the load of that moment.
+
+| Whole export to JPEG q90 4:2:0 (`bench_export`) | MHC | RCD | Budget |
+|---|---|---|---|
+| all threads (`export.full_47mp`) | 352–419 | 430–437 | 1500 |
+| one thread | 1166–1243 | 1171–1213 | – |
+| 16-bit TIFF, all threads | 272–288 | 324–327 | – |
+| with the lens warp, all threads (`export.full_47mp_lens`) | 1119–1181 | 1140–1149 | 1500 |
+| with the lens warp, one thread | 5703–6389 | 5628–5781 | – |
+
+Both budgets hold without touching the warp: `make bench-gate` measured 502 ms and 1262 ms
+(best of three, at load 13–15; the warp row spread 1.43 × between repetitions, as it did with
+Malvar-He-Cutler, because 870 ms of it is the scalar stage-5 kernel on a loaded machine). The
+JPEG of an RCD picture is 12 % smaller (0.45 against 0.51 bits per pixel on this file: less
+zipper and less chroma noise to code), which gives back in the encoder part of what the
+demosaic costs: on one thread the export is as fast as before. The warp row has about 240 ms
+of room under its budget at this load; a SIMD stage 5 (section 19.8) is still what a Q2
+export needs most, and it was not needed to keep this budget.
