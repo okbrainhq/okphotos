@@ -1,0 +1,73 @@
+# Performance budgets: the one place they are recorded (WP-E1). Read by `make bench-gate`
+# (tests/harness, okharness bench-gate); see docs/GATES.md for how they are measured.
+#
+# Columns: metric, target, unit, status, then what it is and where the target comes from.
+#   target  the PLAN number ("-" when the PLAN sets none: the metric is recorded for trends)
+#   status  enforced            the gate fails when the measurement is over the target
+#           expected-fail:<WP>  the target is the PLAN's, the code cannot meet it yet; reported,
+#                               not failed, until that work package lands. When it starts to
+#                               meet the target the gate says so: change the status to enforced.
+#           report              measured and printed only
+#
+# Measurement (noise-aware): each probe runs BENCH_REPS times (default 3); every repetition
+# is itself a median (Go tests) or a best-of (C benches); the gate compares the BEST of the
+# repetitions with the target. Load on a shared machine only ever adds time, so the best is
+# the estimate least disturbed by it, while a real regression raises every repetition, the
+# best included. An enforced metric over its target is measured BENCH_RETRY more times
+# (default 2) before it counts as a regression. Do not loosen a target to make it pass: mark
+# it expected-fail with the work package that will meet it.
+#
+# metric                     target  unit  status               what / source of the target
+
+# Catalog (WP-B1 "done when": 100,000-asset fixture, page under 10 ms, facets under 50 ms).
+# internal/catalog TestCatalogPerf100k: worst query of 69 filters and sorts.
+catalog.page_p50             10      ms    enforced             first page (items, matched, total), worst query, median of 7
+catalog.page2_p50            10      ms    enforced             second page (keyset cursor), worst query, median of 7
+catalog.facets_p50           50      ms    enforced             all facet counts, worst query, median of 7
+
+# Library API through HTTP (internal/server/libraryapi BenchmarkLatency100k, 100k fixture).
+# WP-D2 "done when": a filter change repaints the grid under 100 ms, so each request of it
+# must fit; starring shows the pick flag within one frame (16 ms).
+api.page_p50                 100     ms    enforced             GET /api/assets first page, p50 of 30
+api.facets_p50               100     ms    enforced             GET /api/assets/facets (all 12), p50 of 20
+api.marks_p50                16      ms    enforced             POST /api/assets/marks, one asset, p50 of 50
+api.deep_page_p50            -       ms    report               GET /api/assets after the 50,000th asset
+api.ids_p50                  -       ms    report               GET /api/assets/ids, whole library
+api.marks_1000_p50           -       ms    report               POST /api/assets/marks on 1,000 assets
+api.status_p50               -       ms    report               GET /api/status (HTTP and guard overhead)
+
+# PLAN 7.7 "grid thumbnail served from SSD <= 5 ms" (tests/bench BenchmarkThumbFromCache:
+# cache Get + open + read of a 28 KB thumbnail among 2,000; HTTP adds about api.status_p50).
+thumb.read_p95               5       ms    enforced             cache read of one grid thumbnail, p95 of 8,000
+thumb.read_p50               5       ms    enforced             the same, p50
+
+# PLAN 7.7 "thumbnail + 2048 px preview during import <= 250 ms per photo"
+# (internal/ingest BenchmarkRenditionsQ2: Go decode of a 47 MP embedded JPEG, resize, encode).
+import.renditions_q2         250     ms    expected-fail:WP-A6  thumbnail + preview from a 47 MP JPEG (Go decode dominates)
+
+# PLAN 7.7 "slider change to new frame, 2048 px preview: <= 33 ms end to end, <= 16 ms in C".
+# core/tests/bench_render.c (scalar, one thread until WP-A6) and internal/develop
+# TestLatency2048 (HTTP, synthetic 47 MP base).
+render.c.preview_defaults    16      ms    expected-fail:WP-A6  okp_render 2048 px frame, default params
+render.c.preview_everything  16      ms    expected-fail:WP-A6  okp_render 2048 px frame, every stage active
+develop.slider_render        16      ms    expected-fail:WP-A6  render share of a slider change through the daemon
+develop.slider_http          33      ms    expected-fail:WP-A6  slider change, JPEG frame, HTTP round trip (end to end)
+
+# PLAN 7.7 "open a cached 47 MP photo in Develop (preview base) <= 300 ms".
+develop.open_first_frame     300     ms    enforced             open to the first 2048 px frame (synthetic preview base until WP-A4)
+decode.q2_dng_mt             300     ms    enforced             decode of a synthetic Q2 DNG, all threads (part of the open)
+decode.a7c2_arw2_mt          300     ms    enforced             decode of a synthetic A7C II ARW2, all threads (part of the open)
+decode.q2_dng_1t             -       ms    report               the same, one thread
+decode.a7c2_arw2_1t          -       ms    report               the same, one thread
+
+# PLAN 7.7 "full-resolution 47 MP export to JPEG <= 1.5 s". The whole export has no bench
+# until WP-A8b; its encode share is measured (core/tests/bench_jpeg.c).
+export.full_47mp             1500    ms    expected-fail:WP-A8b no export benchmark yet (okp_export)
+jpeg.encode_47mp_444         1500    ms    enforced             JPEG encode share of the export: 47 MP q90 4:4:4, all threads
+jpeg.encode_47mp_420         1500    ms    enforced             the same, 4:2:0
+jpeg.resize_47mp_preview     -       ms    report               resize 47 MP to the 2048 px preview
+jpeg.encode_preview          -       ms    report               encode of a 2048 px preview, one thread
+
+# Catalog backup (WP-B6 has no time target; internal/backup TestBackupPerf100k).
+backup.run_100k              -       ms    report               whole backup of the 100,000-asset catalog (snapshot, check, gzip, put, verify)
+backup.restore_100k          -       ms    report               whole restore of it on a new install
