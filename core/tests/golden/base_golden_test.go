@@ -18,7 +18,7 @@ package rendergolden
 //	rows  32- 63  a neutral ramp from black to 4 x white: its right three quarters are clipped
 //	              in one, two or all three colours and must stay neutral (the highlight rule)
 //	rows  64- 95  a skin-coloured ramp to 3 x white: a coloured highlight going into clipping
-//	rows  96-127  fine detail: rings down to the photosite pitch (Malvar-He-Cutler, binning)
+//	rows  96-127  fine detail: rings down to the photosite pitch (the demosaic, binning)
 //	rows 128-143  sixteen grey steps
 //
 // Refreshing after an intended change:
