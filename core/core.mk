@@ -7,6 +7,7 @@
 #   make -f core/core.mk core-fuzz    -> build and run every core/tests/fuzz_*.c (needs clang)
 #   make -f core/core.mk core-tsan    -> the C tests under ThreadSanitizer (build/tsan)
 #   make -f core/core.mk core-neon-check -> compile every *_neon.c for aarch64 (clang --target)
+#   make -f core/core.mk core-neon-emul  -> run the NEON kernel tests through a C model of NEON
 #
 # Sources are found by wildcard, so adding a file needs no edit here:
 #   core/src/<dir>/*.c        library sources (core/src/cli/ is the CLI, not the library)
@@ -66,7 +67,7 @@ CORE_TEST_HDR  := $(wildcard core/tests/*.h)
 FUZZ_CC      ?= clang
 FUZZ_SECONDS ?= 30
 
-.PHONY: core core-test core-asan core-tsan core-neon-check core-bench core-fuzz core-clean
+.PHONY: core core-test core-asan core-tsan core-neon-check core-neon-emul core-bench core-fuzz core-clean
 
 core: $(CORE_LIB) $(CORE_CLI)
 
@@ -134,6 +135,20 @@ core-neon-check:
 	      -o $(BUILD)/neon-check/$$(basename $$f .c).o || rc=1; \
 	done; exit $$rc
 
+# The NEON kernels EXECUTED on a machine that is not arm64: each *_neon.c is compiled against
+# core/tests/neon_emul/arm_neon.h, a C model of the intrinsics written from the Arm
+# specification, and core/tests/test_simd.c compares them with the scalar kernels bit for bit.
+# This checks the kernels' logic (lanes, blends, interleaving, tails, the order of
+# operations), not an arm64 compiler or CPU. The forward DCT of WP-A8a (fdct_neon.c) uses
+# intrinsics the model does not have and is left out.
+CORE_NEON_EMUL_SRC := $(filter-out %/fdct_neon.c,$(filter %_neon.c,$(CORE_ALL_SRC)))
+core-neon-emul: $(CORE_LIB)
+	@mkdir -p $(BUILD)/neon-emul
+	$(CC) $(CPPFLAGS_CORE) -Icore/tests/neon_emul -Icore/tests $(CFLAGS_CORE) $(CORE_NEON_FLAGS) $(EXTRA_CFLAGS) \
+	    -DOKP_TEST_NEON_EMUL core/tests/test_simd.c $(CORE_NEON_EMUL_SRC) $(CORE_LIB) $(LDLIBS_CORE) \
+	    -o $(BUILD)/neon-emul/test_simd
+	$(BUILD)/neon-emul/test_simd
+
 core-bench: $(CORE_BENCH_BIN)
 	@if [ -z "$(CORE_BENCH_BIN)" ]; then echo "core-bench: no core/tests/bench_*.c yet"; fi
 	@rc=0; for t in $(CORE_BENCH_BIN); do echo "=== $$t"; "$$t" || rc=1; done; exit $$rc
@@ -167,7 +182,7 @@ core-fuzz:
 
 core-clean:
 	rm -rf "$(CORE_OBJDIR)" "$(CORE_LIB)" "$(CORE_CLI)" "$(BUILD)/core-tests" "$(BUILD)/fuzz" "$(BUILD)/asan" \
-	    "$(BUILD)/tsan" "$(BUILD)/neon-check"
+	    "$(BUILD)/tsan" "$(BUILD)/neon-check" "$(BUILD)/neon-emul"
 
 # Camera profiles (WP-A3): the generated table core/src/profile/profile_table.c, its stale check
 # and the profile tools.

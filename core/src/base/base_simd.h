@@ -41,7 +41,8 @@ void okp__k_bin2_avx2(const float *r0, const float *r1, float *rgb, size_t n, in
 void okp__k_box2_avx2(const float *a, const float *b, float *out, size_t n);
 void okp__k_cam_to_work_avx2(float *rgb, size_t n, const float m[3][2]);
 #endif
-#if defined(__aarch64__) || defined(_M_ARM64)
+/* OKP_TEST_NEON_EMUL: make core-neon-emul builds these on another machine (core/core.mk). */
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(OKP_TEST_NEON_EMUL)
 void okp__k_linearize_neon(const uint16_t *raw, float *out, size_t n, const okp__lin_row *row);
 void okp__k_pregain_neon(const float *up, const float *mid, const float *down, float *out, size_t n, int first_is_g,
                          int row_colour, const okp__pregain *pg);

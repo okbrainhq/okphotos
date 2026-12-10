@@ -386,7 +386,8 @@ void okp__k_encode8_avx2(const float *r, const float *g, const float *b, size_t 
 void okp__k_encode16_avx2(const float *r, const float *g, const float *b, size_t n, int channels, uint8_t *dst);
 extern const okp__kernels okp__kernels_avx2;
 #endif
-#if defined(__aarch64__) || defined(_M_ARM64)
+/* OKP_TEST_NEON_EMUL: make core-neon-emul builds these on another machine (core/core.mk). */
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(OKP_TEST_NEON_EMUL)
 void okp__k_matrix_neon(const float m[3][3], float *r, float *g, float *b, size_t n);
 void okp__k_tone_neon(const okp__tone *t, float *r, float *g, float *b, size_t n);
 void okp__k_curve_neon(const okp__curve *c, float *r, float *g, float *b, size_t n);

@@ -37,6 +37,42 @@
 #define PIPE_ULPS 4
 #endif
 
+/*
+ * OKP_TEST_NEON_EMUL (make core-neon-emul): this file is built on a machine that is not arm64
+ * together with the *_neon.c kernels compiled against core/tests/neon_emul/arm_neon.h, a C
+ * model of the intrinsics, and the kernel tests compare those NEON kernels with the scalar
+ * ones. The tests that go through the library's own dispatch are left out there.
+ */
+#ifdef OKP_TEST_NEON_EMUL
+static const okp__base_kernels neon_base = {okp__k_linearize_neon, okp__k_pregain_neon, okp__k_mhc_neon,
+                                            okp__k_bin2_neon,      okp__k_box2_neon,    okp__k_cam_to_work_neon};
+static const okp__kernels *render_set(int isa)
+{
+    return isa == OKP__ISA_NEON ? &okp__kernels_neon : NULL;
+}
+static const okp__base_kernels *base_set(int isa)
+{
+    return isa == OKP__ISA_NEON ? &neon_base : NULL;
+}
+static const char *set_name(int isa)
+{
+    return isa == OKP__ISA_NEON ? "neon (emulated: core/tests/neon_emul)" : "?";
+}
+#else
+static const okp__kernels *render_set(int isa)
+{
+    return okp__render_kernels_isa(isa);
+}
+static const okp__base_kernels *base_set(int isa)
+{
+    return okp__base_kernels_isa(isa);
+}
+static const char *set_name(int isa)
+{
+    return okp__simd_isa_name((okp__isa)isa);
+}
+#endif
+
 static unsigned seed = 20261210u;
 static double rnd(void)
 {
@@ -238,10 +274,10 @@ static void test_planar_kernels(void)
 {
     int sets = 0;
     for (int isa = 1; isa <= 2; isa++) {
-        const okp__kernels *k = okp__render_kernels_isa(isa);
+        const okp__kernels *k = render_set(isa);
         if (!k) continue;
         sets++;
-        printf("     %s\n", okp__simd_isa_name((okp__isa)isa));
+        printf("     %s\n", set_name(isa));
         tables *t = okp__aligned_alloc(sizeof *t);
         rows3 in, ref, got;
         rows_alloc(&in, 0);
@@ -266,7 +302,7 @@ static void test_planar_kernels(void)
                 ok &= guards_intact(&got, n);
                 okp__aligned_free(got.mem);
             }
-            if (!ok) fprintf(stderr, "  %s: %s differs from the scalar reference\n", okp__simd_isa_name((okp__isa)isa), KNAME[id]);
+            if (!ok) fprintf(stderr, "  %s: %s differs from the scalar reference\n", set_name(isa), KNAME[id]);
             CHECK(ok);
         }
         okp__aligned_free(in.mem);
@@ -281,7 +317,7 @@ static void test_planar_kernels(void)
 static void test_encoders(void)
 {
     for (int isa = 1; isa <= 2; isa++) {
-        const okp__kernels *k = okp__render_kernels_isa(isa);
+        const okp__kernels *k = render_set(isa);
         if (!k) continue;
         rows3 in;
         rows_alloc(&in, 3);
@@ -320,8 +356,8 @@ static void test_encoders(void)
                 ok16 = 0;
             }
         }
-        if (!ok8) fprintf(stderr, "  %s: encode8 differs from the scalar reference\n", okp__simd_isa_name((okp__isa)isa));
-        if (!ok16) fprintf(stderr, "  %s: encode16 differs from the scalar reference\n", okp__simd_isa_name((okp__isa)isa));
+        if (!ok8) fprintf(stderr, "  %s: encode8 differs from the scalar reference\n", set_name(isa));
+        if (!ok16) fprintf(stderr, "  %s: encode16 differs from the scalar reference\n", set_name(isa));
         CHECK(ok8);
         CHECK(ok16);
         free(want);
@@ -397,7 +433,7 @@ static void test_base_kernels(void)
     for (int i = 0; i < 300; i++) table[i] = (uint16_t)(i * i / 6);
     int sets = 0;
     for (int isa = 1; isa <= 2; isa++) {
-        const okp__base_kernels *K = okp__base_kernels_isa(isa), *S = &okp__base_kernels_scalar;
+        const okp__base_kernels *K = base_set(isa), *S = &okp__base_kernels_scalar;
         if (!K) continue;
         sets++;
         int ok[6] = {1, 1, 1, 1, 1, 1};
@@ -482,7 +518,7 @@ static void test_base_kernels(void)
             ok[5] &= same_floats("cam_to_work", ref, out, 3 * px, 0) && bits(out[3 * px]) == bits(SENTINEL);
         }
         for (int k = 0; k < 6; k++) {
-            if (!ok[k]) fprintf(stderr, "  %s: %s differs from the scalar reference\n", okp__simd_isa_name((okp__isa)isa), names[k]);
+            if (!ok[k]) fprintf(stderr, "  %s: %s differs from the scalar reference\n", set_name(isa), names[k]);
             CHECK(ok[k]);
         }
     }
@@ -704,6 +740,14 @@ static void test_base_same_bits(void)
 
 int main(void)
 {
+#ifdef OKP_TEST_NEON_EMUL
+    printf("     NEON kernels through the C model of the intrinsics (not an arm64 CPU)\n");
+    RUN(test_planar_kernels);
+    RUN(test_encoders);
+    RUN(test_base_kernels);
+    /* Built but not run here: they go through the library's own dispatch. */
+    (void)test_dispatch, (void)test_pipeline_chart, (void)test_pipeline_raw, (void)test_base_same_bits;
+#else
     printf("     instruction set in use: %s\n", okp__simd_isa_name(okp__simd_isa()));
     RUN(test_dispatch);
     RUN(test_planar_kernels);
@@ -712,5 +756,6 @@ int main(void)
     RUN(test_pipeline_chart);
     RUN(test_pipeline_raw);
     RUN(test_base_same_bits);
+#endif
     return okp_test_finish();
 }
