@@ -186,6 +186,11 @@ func (s *session) warmFromProxy(src *sourceEntry, lens uint32) bool {
 		s.markReady()
 		return true
 	}
+	// full_res is known before the base: open answers once the source is open (markOpened).
+	full := m.available(&s.asset)
+	s.mu.Lock()
+	s.fullRes = full
+	s.mu.Unlock()
 	s.setState(stateDecoding, nil)
 	s.markOpened()
 	be, err := m.previewBase(s.ctx, src, lens)
@@ -201,9 +206,11 @@ func (s *session) warmFromProxy(src *sourceEntry, lens uint32) bool {
 		}
 		s.mu.Unlock()
 		m.sources.release(src) // the session's reference
+		s.mu.Lock()
+		s.fullRes = true
+		s.mu.Unlock()
 		return false
 	}
-	full := m.available(&s.asset)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
