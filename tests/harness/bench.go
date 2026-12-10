@@ -212,6 +212,10 @@ func probes() []probe {
 								m["base.q2_lens_tiles_all_mt"] = v
 							case r[2] == "scale 1 (lens, 1:1)" && mt:
 								m["base.q2_lens_viewport_mt"] = v
+							case r[2] == "scale 4 (proxy open)" && mt:
+								m["base.q2_proxy_open_mt"] = v
+							case r[2] == "scale 4 (proxy write)" && mt:
+								m["base.q2_proxy_write_mt"] = v
 							}
 						}
 						if body != "" {

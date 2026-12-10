@@ -33,6 +33,7 @@
 
 #include <stdio.h>
 #include <time.h>
+#include <unistd.h>
 
 static double now(void)
 {
@@ -62,6 +63,55 @@ static void line(const char *label, const char *what, uint32_t w, uint32_t h, ui
  * WarpRectilinear (WP-A7). Its lines say "lens" where the others say "whole" / "viewport", so
  * they are not taken for the lines of the budgets. */
 static uint32_t g_lens;
+
+static int proxy_write_fd(void *user, const uint8_t *data, size_t len)
+{
+    return fwrite(data, 1, len, (FILE *)user) == len ? 0 : 1;
+}
+
+static int bench_proxy(const char *label, okp_image *img, uint32_t nt)
+{
+    okp_err err;
+    okp_base *base = NULL;
+    int rc = okp_base_build(img, 4, g_lens, NULL, &base, &err);
+    if (rc != OKP_OK) return rc;
+    const char *tmp = getenv("TMPDIR");
+    char path[4096];
+    snprintf(path, sizeof path, "%s/okp-bench-proxy-%d.okpx", tmp && *tmp ? tmp : "/tmp", (int)getpid());
+    static const uint8_t sha[32] = {1, 2, 3};
+    double best_w = 1e30, best_o = 1e30;
+    uint32_t w = base->width, h = base->height;
+    for (int r = 0; r < 3 && rc == OKP_OK; r++) {
+        FILE *f = fopen(path, "wb");
+        if (!f) return OKP_E_IO;
+        double t0 = now();
+        rc = okp_proxy_write(base, sha, proxy_write_fd, f, NULL, &err);
+        if (fclose(f) != 0 && rc == OKP_OK) rc = OKP_E_IO;
+        double t = now() - t0;
+        if (t < best_w) best_w = t;
+    }
+    for (int r = 0; r < 5 && rc == OKP_OK; r++) {
+        double t0 = now();
+        okp_image *pimg = NULL;
+        okp_base *pb = NULL;
+        rc = okp_open_proxy(img->ctx, path, NULL, &pimg, &err);
+        if (rc == OKP_OK) rc = okp_base_build(pimg, 4, g_lens, NULL, &pb, &err);
+        double t = now() - t0;
+        okp_base_free(pb);
+        okp_close(pimg);
+        if (t < best_o) best_o = t;
+    }
+    remove(path);
+    okp_base_free(base);
+    if (rc == OKP_OK) {
+        const double mp = (double)img->width * img->height / 1e6;
+        line(label, "scale 4 (proxy write)", w, h, nt, best_w, mp);
+        line(label, "scale 4 (proxy open)", w, h, nt, best_o, mp);
+    } else {
+        printf("%s: proxy: %s: %s\n", label, okp_status_name(rc), err.msg);
+    }
+    return rc;
+}
 
 static int bench_image(const char *label, okp_image *img, uint32_t threads, uint32_t flags)
 {
@@ -98,6 +148,11 @@ static int bench_image(const char *label, okp_image *img, uint32_t threads, uint
             line(label, what, w, h, nt, best, full_mp);
         }
     }
+
+    /* WP-E3: the proxy of the scale-4 base, written to a file and opened again (open, check
+     * the whole file, copy the base): what a Develop open from a proxy costs on a warm page
+     * cache. Only for the warped Q2 file (the default preview of a Q2 photo), with the pool. */
+    if (rc == OKP_OK && g_lens && nt > 1) rc = bench_proxy(label, img, nt);
 
     /* Scale 1: a first 1:1 viewport, then the whole image through the bounded cache. */
     for (int whole = 0; whole < 2 && rc == OKP_OK; whole++) {

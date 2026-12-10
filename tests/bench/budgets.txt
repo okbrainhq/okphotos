@@ -80,6 +80,8 @@ base.a7c2_viewport_mt        -       ms    report               the same, A7C II
 base.q2_lens_preview_mt      300     ms    enforced             scale-4 base of the 47 MP Q2 DNG with its lens warp, all threads
 base.q2_lens_preview_1t      -       ms    report               the same, one thread
 base.q2_lens_viewport_mt     -       ms    report               scale-1 tiles under a 2048 x 1366 view with the lens warp, cold cache
+base.q2_proxy_open_mt        100     ms    enforced             open the .okpx proxy of that scale-4 base and copy it (WP-E3: open from a proxy to ready <= 100 ms; warm page cache)
+base.q2_proxy_write_mt       -       ms    report               write that proxy (35 MB) to a file, in the background after the first build
 base.q2_tiles_all_mt         -       ms    report               every scale-1 tile of a 47 MP Q2 DNG (stages 1-6 at full resolution), all threads
 base.a7c2_tiles_all_mt       -       ms    report               the same, 33 MP A7C II ARW2
 base.q2_lens_tiles_all_mt    -       ms    report               every scale-1 tile of the 47 MP Q2 DNG with its lens warp (what an export of a Q2 file reads)
