@@ -50,8 +50,8 @@ Numbers may be integers or decimals unless the table says "integer". Ranges are 
 | `wb.tint` | −150 to 150 | 0 | Green (−) to magenta (+), used only with `mode: "custom"`. |
 | `exposure` | −5 to 5 | 0 | Exposure compensation in EV: a linear gain of 2^exposure on scene-referred data (stage 8). |
 | `contrast` | −100 to 100 | 0 | Global contrast around middle grey (stage 10). |
-| `highlights` | −100 to 100 | 0 | Negative values recover bright areas, positive values lift them (stage 9). |
-| `shadows` | −100 to 100 | 0 | Positive values open dark areas, negative values deepen them (stage 9). |
+| `highlights` | −100 to 100 | 0 | Negative values recover bright areas, positive values lift them (stage 9). Locally adaptive: an area is moved as a whole and the detail inside it keeps its contrast. |
+| `shadows` | −100 to 100 | 0 | Positive values open dark areas, negative values deepen them (stage 9). Locally adaptive, as `highlights`. |
 | `whites` | −100 to 100 | 0 | Moves the white point (stage 9). |
 | `blacks` | −100 to 100 | 0 | Moves the black point (stage 9). |
 | `curve.rgb` | curve (below) | identity | Tone curve on all channels, after the base curve and contrast (stage 10). |
@@ -102,7 +102,10 @@ a UI on top:
   three looks. `linear` with every other key at its default is the identity up to the output
   transform; the default look `standard` is not.
 - `highlights` and `whites` at −100 recover one stop above sensor white each (two together);
-  `blacks` +100 lifts black to 2 % linear; no combination of tone sliders can invert tones.
+  `blacks` +100 lifts black to 2 % linear; every tone slider is monotonic for every pixel.
+  `highlights` and `shadows` act on the local brightness of an area (`docs/PIPELINE.md` 16.3):
+  a flat area moves exactly as the numbers above say, detail inside it keeps its contrast, and
+  the result is the same at every zoom and in the export. At 0 they do nothing at all.
 - `contrast` and the curves work on sRGB-encoded values, the axis of the histogram. `contrast`
   pivots on middle grey. `curve.rgb` keeps hue; `curve.r/g/b` act on the red, green and blue the
   histogram shows.
