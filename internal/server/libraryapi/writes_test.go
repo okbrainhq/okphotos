@@ -404,3 +404,26 @@ func TestCollections(t *testing.T) {
 	}
 	wantErr(t, e.get(fmt.Sprintf("/api/assets/ids?collection=%d", id)), 400, "bad_filter", "collection")
 }
+
+// TestFolderCountsIncludeStackMembers pins API.md 5.1 ("counts are of assets, not stacks"): a
+// RAW+JPEG pair counts twice in /api/folders although the default list (stacks=collapse) shows
+// only its top. The Library UI's shown/total differ by exactly the hidden members.
+func TestFolderCountsIncludeStackMembers(t *testing.T) {
+	e := newEnv(t, envOpt{blank: true})
+	ids := e.insertAssets(assetSpec{name: "P1.DNG"}, assetSpec{name: "P1.JPG", kind: "jpeg"}, assetSpec{})
+	e.catalog(func(c *catalogT) error { return stack(c, ids[0], ids[1]) })
+	f := e.ok("GET", "/api/folders", nil)
+	var folder map[string]any
+	for _, fo := range objs(f["folders"]) {
+		if fo["path"] == "Marks" {
+			folder = fo
+		}
+	}
+	if folder == nil || num(folder["count"]) != 3 || num(folder["count_recursive"]) != 3 || num(f["total"]) != 3 {
+		t.Fatalf("folders: %v", f)
+	}
+	q := fmt.Sprintf("/api/assets/ids?folder=%d", num(folder["id"]))
+	if c, x := num(e.ok("GET", q, nil)["matched"]), num(e.ok("GET", q+"&stacks=expand", nil)["matched"]); c != 2 || x != 3 {
+		t.Fatalf("collapse matched %d, expand matched %d; want 2 and 3", c, x)
+	}
+}

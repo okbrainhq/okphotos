@@ -536,10 +536,13 @@ try {
   console.log(`library smoke: daemon pass (${base}/?mock=0#library)`);
   const dpage = await browser.newPage();
   await dpage.goto(`${base}/?mock=0#library`);
-  await check("on the daemon (before WP-C2) the Library mounts and explains the missing endpoints", async () => {
+  await check("on the daemon the Library mounts and explains a missing library or missing endpoints", async () => {
     await dpage.waitFor("document.documentElement.dataset.backend === 'real' && !!document.querySelector('.lib')", {timeout: 15000});
     const folders = await fetch(`${base}/api/folders`).then((r) => r.status);
+    // 501: before WP-C2. 409 no_library: WP-C2 on a fresh STATE (a library is created by the
+    // first PUT /api/storage/roots, WP-C4), which is what this scratch daemon starts with.
     if (folders === 501) await dpage.waitFor("!document.querySelector('.lib-error').hidden && /not available yet/.test(document.querySelector('.lib-error').textContent)", {what: "the 501 explanation"});
+    else if (folders === 409) await dpage.waitFor("!document.querySelector('.lib-error').hidden && /No library yet/.test(document.querySelector('.lib-error').textContent)", {what: "the no_library explanation"});
     else await dpage.waitFor("!!document.querySelector('.lib')?.dataset.ready", {what: "library ready on the daemon"});
     await dpage.press("e");
     await dpage.press("g");
