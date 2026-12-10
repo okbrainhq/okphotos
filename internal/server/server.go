@@ -30,6 +30,7 @@
 //   - Jobs: srv.StartJob(kind, fn) then WriteJobStarted(w, job, extra); the job function
 //     reports with jobs.Task and returns its result.
 //   - Catalog: srv.SetLibrary(l) once a catalog exists (status, no_library gate).
+//   - Resources to release at exit: srv.OnShutdown(fn).
 //   - Settings and root paths: srv.Settings().Get / Update (STATE/config.json).
 package server
 
@@ -92,10 +93,11 @@ type Server struct {
 	serving  atomic.Bool
 	stopping atomic.Bool
 
-	mu   sync.Mutex
-	ln   net.Listener
-	port int
-	http *http.Server
+	mu        sync.Mutex
+	ln        net.Listener
+	port      int
+	http      *http.Server
+	onStopped []func()
 }
 
 // New prepares a server: the C core context, config.json, the event hub and the job manager
@@ -222,8 +224,28 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 		return err
 	}
+	s.mu.Lock()
+	hooks := s.onStopped
+	s.onStopped = nil
+	s.mu.Unlock()
+	if err == nil {
+		// Only when every request finished: a handler cut off by the deadline may still run.
+		for i := len(hooks) - 1; i >= 0; i-- {
+			hooks[i]()
+		}
+	}
 	s.core.Close()
 	return err
+}
+
+// OnShutdown registers fn to run during Shutdown once no request and no job can be running any
+// more (for example closing the catalog). Hooks run in reverse order of registration. They are
+// skipped when requests or jobs did not stop in time: one may still be using what they would
+// close, and the process exit cleans up instead.
+func (s *Server) OnShutdown(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onStopped = append(s.onStopped, fn)
 }
 
 // readTimeout bounds reading a request (headers and body); it must not end event streams.
