@@ -326,6 +326,31 @@ func runFaultCase(tmpl storagetest.Layout, dir string, c faultCase) (bad []strin
 	mu.Lock()
 	bad = append(bad, stepBad...)
 	mu.Unlock()
+	// A one-shot fault on a marker check takes its root away for a moment only: the engine's
+	// root poll brings it back and resumes what was blocked. The files are compared with the
+	// catalog once that has happened, not in the middle of it. (A hang and a missing marker
+	// stay until they are lifted below: there the blocked operations stand still.)
+	if c.Class != "hang" && c.Class != "marker" {
+		for {
+			if ctx.Err() != nil {
+				fail("the roots did not come back after a one-shot fault: states seen %v", oplog.Codes())
+				return bad
+			}
+			if lib.Working.Online() != nil || lib.Picked.Online() != nil {
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
+			if err := lib.Quiesce(ctx); err != nil {
+				fail("settling under the fault: %v", err)
+				return bad
+			}
+			n, _ := lib.Eng.OpCounts(ctx)
+			if n[storage.StateBlocked]+n[storage.StateRunning]+n[storage.StateRetrying] == 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 	for _, v := range lib.CheckAll(ctx, storagetest.FileRules{Before: before, AllowBad: true}) {
 		fail("with the fault in place: %s", v)
 	}

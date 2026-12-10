@@ -173,6 +173,10 @@ type Options struct {
 	Backoff func(attempt int) time.Duration
 	// RootPoll is storage.Config.RootPoll (default here: 20 ms).
 	RootPoll time.Duration
+	// PolicyTick is storage.Config.PolicyTick (0: the engine default of 30 s). Tests that
+	// drive a fake clock and call Engine.PolicyTick themselves set it far beyond what they
+	// advance, so that the scheduler goroutine does not tick in between.
+	PolicyTick time.Duration
 	// Settings, StepHook, Clock, Events, Jobs, Logf go to storage.Config unchanged.
 	Settings func() storage.Settings
 	StepHook func(storage.StepEvent)
@@ -259,7 +263,7 @@ func (l Layout) Open(o Options) (*Lib, error) {
 	lib.Eng, err = storage.New(storage.Config{
 		Catalog: lib.Cat, Cache: lib.Cache, Working: lib.Working, Picked: lib.Picked, StateDir: l.StateDir(),
 		Events: o.Events, Jobs: o.Jobs, Settings: o.Settings, Workers: o.Workers, Clock: o.Clock, Backoff: o.Backoff,
-		RootPoll: o.RootPoll, StepHook: o.StepHook, Logf: o.Logf,
+		RootPoll: o.RootPoll, StepHook: o.StepHook, Logf: o.Logf, PolicyTick: o.PolicyTick,
 	})
 	if err != nil {
 		lib.Cat.Close()

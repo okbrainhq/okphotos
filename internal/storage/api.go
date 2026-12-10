@@ -302,6 +302,11 @@ func (e *Engine) ApplyJob(ctx context.Context, planID string, kinds []string) (A
 		return ApplyResult{}, err
 	}
 	res := ApplyResult{BatchID: b.ID}
+	// The batch is "the batch being applied" from this moment, not from the moment its job
+	// goroutine gets to run: a plan read right after this call reports it in in_flight.
+	e.mu.Lock()
+	e.current = b.ID
+	e.mu.Unlock()
 	if e.cfg.Jobs == nil {
 		e.wg.Add(1)
 		go func() {
@@ -317,6 +322,11 @@ func (e *Engine) ApplyJob(ctx context.Context, planID string, kinds []string) (A
 	})
 	if err != nil {
 		// The batch exists and runs anyway; only the job could not be created.
+		e.mu.Lock()
+		if e.current == b.ID {
+			e.current = 0
+		}
+		e.mu.Unlock()
 		return res, err
 	}
 	res.JobID = j.ID
