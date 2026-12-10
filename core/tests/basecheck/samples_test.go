@@ -271,12 +271,19 @@ func TestSamplesBaseRender(t *testing.T) {
 			// agree with scale 8 to a fraction of an 8-bit code on average (the three bases
 			// are box reductions of one another in linear light; what differs is rounding and
 			// the resampling to 640 pixels).
+			//
+			// All three are rendered 640 pixels wide for this (WP-A7): the cells of a
+			// 684-pixel and a 640-pixel picture do not cover the same ground, and that alone
+			// was worth 0.93 codes on the most detailed sample, against 0.3 for what the
+			// check is about. With a lens correction each base is also warped at its own
+			// scale, which the measurement has to be able to see.
+			g8w := grid(render(t, s.Path, filepath.Join(tmp, "s.ppm"), "--scale", "8", "--width", "640"), 40, 26)
 			for _, scale := range []string{"4", "2"} {
 				img := render(t, s.Path, filepath.Join(tmp, "s.ppm"), "--scale", scale, "--width", "640")
 				if img.Width != 640 {
 					t.Fatalf("scale %s render is %d wide", scale, img.Width)
 				}
-				d := gridDiff(g8, grid(img, 40, 26))
+				d := gridDiff(g8w, grid(img, 40, 26))
 				worstScales = math.Max(worstScales, d)
 				if d > 1.0 {
 					t.Errorf("scale %s differs from scale 8 by %.2f codes on average (40 x 26 cells)", scale, d)
