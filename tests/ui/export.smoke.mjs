@@ -150,7 +150,12 @@ async function openDialog(page) {
   await pressMod(page, "E", ["Shift"]);
   // Generous: after a reload the dialog asks the daemon about the remembered jobs while that
   // daemon renders full-size exports on a shared machine.
-  await page.waitFor("!!window.__x.dlg() && window.__x.phase() !== 'loading'", {what: "export dialog", timeout: 30000});
+  try {
+    await page.waitFor("!!window.__x.dlg() && window.__x.phase() !== 'loading'", {what: "export dialog", timeout: 30000});
+  } catch (err) {
+    const why = await page.q("JSON.stringify({hash: location.hash, phase: document.querySelector('dialog.exp-dialog')?.dataset.phase ?? null, open: [...document.querySelectorAll('dialog[open]')].map((d) => d.className), active: document.activeElement?.tagName + '.' + document.activeElement?.className, focus: document.hasFocus(), ready: !!document.querySelector('.lib[data-ready]')})").catch((e) => e.message);
+    throw new Error(`${err.message}; ${why}`);
+  }
   return page.q("window.__x.phase()");
 }
 async function closeDialog(page) {
