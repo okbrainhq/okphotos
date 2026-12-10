@@ -67,7 +67,22 @@ generator (WP-A3).
   LibRaw at development time and dumps them from a sample file; the profile JSON records that
   provenance. LibRaw is a development-time oracle only and is never linked into the product.
 - Profile ids are lower-case `a-z 0-9 _ - .`, at most 31 characters (they are the values of the
-  `profile` parameter), for example `leica_q2` or `sony_ilce-7cm2`. WP-A3 fixes the four ids.
+  `profile` parameter). The four ids of v1: `leica_q2` (model string `LEICA Q2`),
+  `sony_ilce-7cm2` (`ILCE-7CM2`), `sony_ilce-7m4` (`ILCE-7M4`), `sony_dsc-rx100m7`
+  (`DSC-RX100M7`). A profile matches the EXIF Model string exactly; a RAW file whose model is
+  in no profile is not developable (`reason: "unsupported_camera"`).
+- The profile format (`okphotos-profile/1`), the provenance record every number carries, the
+  generator and the stale check are specified in `profiles/README.md`; the internal API
+  (lookup, stage 3 multipliers, stage 6 matrix, stage 7 matrix, levels) in
+  `core/src/profile/profile.h`.
+- **Temperature and tint** (PARAMS.md section 3) are defined by the profile maths: Robertson's
+  isotemperature lines in CIE 1960 uv pick the white for `temp`; `tint` moves along the
+  isotherm, 3000 units per unit of uv, positive towards green (so a higher tint renders more
+  magenta). The camera multipliers of that white follow from the profile's matrices, which for
+  two calibration illuminants are interpolated linearly in 1 / temperature (DNG 1.4,
+  chapter 6). A few corners of the parameter range are no real light (low temperatures with a
+  strongly green tint: above tint +25 at 2000 K, +98 at 3240 K); there the tint in effect stops
+  at the last usable value, so the sliders saturate.
 - Lens corrections are required for v1 (WP-A7): the Q2 and RX100 VII rely on software distortion
   correction.
 - The Q2 crop modes (35/50/75 mm) and Sony in-camera aspect crops become the image's default crop
@@ -286,8 +301,8 @@ files; the synthetic image already returns this shape.
 | `width`, `height` | the scale-1 base size: the active area after demosaicing, sensor orientation (equals `okp_image_info`) |
 | `raw` | `null` for non-RAW. `compression`: `dng_packed`, `arw2`, `dng_ljpeg`, `arw_uncompressed`, `arw_lossless`, `other`. `cfa`: the 2 × 2 pattern at the active area's origin, row-major (`RGGB`, `BGGR`, `GRBG`, `GBRG`). `active_area`: `[x, y, w, h]` in stored raw pixels. `black`: per CFA position in `cfa` order. `white`: the saturation level |
 | `default_crop` | the camera-recorded crop as a fraction of the upright image (`{0,0,1,1}` when none); the image-default `crop` of PARAMS.md section 7 |
-| `profile` | id of the matching camera profile, or `null` |
-| `wb_as_shot` | the as-shot white balance as `{temp, tint}` on the scales of PARAMS.md, or `null` (WP-A3) |
+| `profile` | id of the camera profile that matches the model of a RAW file, or `null` (no profile lists the model; not a RAW file) |
+| `wb_as_shot` | the as-shot white balance as `{temp, tint}` on the scales of PARAMS.md, or `null` (no profile, or the file records no white balance). The numbers are not rounded to whole kelvin: they are the 32-bit float values a params document holds, clamped to the ranges of PARAMS.md, so that `wb: {mode: "custom", temp, tint}` with exactly these values renders the same as `as_shot`. A UI rounds them for display |
 | `preview` | the largest embedded JPEG: pixel size and byte length, or `null` |
 | `lens_data` | which corrections the file carries data for |
 | `gps` | `{"lat": deg, "lon": deg, "alt": metres or null}` or `null` |
