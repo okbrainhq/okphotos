@@ -100,10 +100,36 @@ func TestBackPressureHoldsInboxUnderMark(t *testing.T) {
 		mu.Unlock()
 		return n
 	}
+	// used is what the fake file system reports as used. A plain walk of inbox/<id> reads the
+	// directory before descending into tmp/, so a tmp file the finisher renames into
+	// inbox/<id>/ mid-walk is missed and the walk under-reports by a file (statfs is atomic).
+	// Walking every tmp/ first can only over-report a renamed file, never miss it.
+	used := func() int64 {
+		var n int64
+		tmps, _ := filepath.Glob(filepath.Join(e.state, "inbox", "*", "tmp"))
+		for _, d := range tmps {
+			b, err := dirBytes(d)
+			if err != nil {
+				t.Error(err)
+			}
+			n += b
+		}
+		ids, _ := filepath.Glob(filepath.Join(e.state, "inbox", "*"))
+		for _, d := range ids {
+			ents, _ := os.ReadDir(d)
+			for _, de := range ents {
+				if info, err := de.Info(); err == nil && info.Mode().IsRegular() {
+					n += info.Size()
+				}
+			}
+		}
+		measure()
+		return n
+	}
 	e = newEnv(t, func(c *Config) {
 		c.InboxMinFree = mark
 		c.PollInterval = 5 * time.Millisecond
-		c.FreeBytes = func(string) (int64, error) { return capacity - measure(), nil }
+		c.FreeBytes = func(string) (int64, error) { return capacity - used(), nil }
 		c.Events = publisherFunc(func(name string, data any) {
 			if d, ok := data.(events.ImportData); ok && d.InboxPaused {
 				mu.Lock()

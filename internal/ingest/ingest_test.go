@@ -231,7 +231,9 @@ func TestImportEndToEnd(t *testing.T) {
 		if !strings.HasPrefix(d.Folder, "Trip/card/10") {
 			t.Errorf("%s in folder %q", a.Name, d.Folder)
 		}
-		hasThumb := e.cache.Contains(cache.Thumbs, cache.Key{SHA: a.SHA()})
+		// The key GET /img/thumb/{sha}/{rev} reads (libraryapi.getRendition): the asset's edit_rev.
+		hasThumb := e.cache.Contains(cache.Thumbs, cache.Key{SHA: a.SHA(), Rev: a.EditRev}) &&
+			e.cache.Contains(cache.Previews, cache.Key{SHA: a.SHA(), Rev: a.EditRev})
 		wantThumb := a.Kind == "raw" || a.Kind == "jpeg"
 		if hasThumb != wantThumb {
 			t.Errorf("%s: thumbnail %v, want %v", a.Name, hasThumb, wantThumb)

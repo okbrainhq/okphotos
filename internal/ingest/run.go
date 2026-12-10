@@ -740,12 +740,16 @@ func (r *runner) catalogue(ctx context.Context, f *fileRow) (inserted bool, err 
 		}
 	}
 	key := shaHex(f.sha)
+	// Renditions are keyed by (sha, edit_rev). A new asset starts at edit_rev 0 (catalog
+	// default), so these are exactly the entries GET /img/thumb|preview/{sha}/0 and
+	// /img/embedded/{sha} read (internal/server/libraryapi/images.go).
+	const newAssetRev = 0
 	orientation := 1
 	if meta != nil {
 		orientation = meta.Orientation
 	}
 	c := cfg.Cache
-	haveRend := c.Contains(cache.Thumbs, cache.Key{SHA: key}) && c.Contains(cache.Previews, cache.Key{SHA: key})
+	haveRend := c.Contains(cache.Thumbs, cache.Key{SHA: key, Rev: newAssetRev}) && c.Contains(cache.Previews, cache.Key{SHA: key, Rev: newAssetRev})
 	if !haveRend {
 		var rend *Renditions
 		// WP-A4 HOOK: rendered previews for RAWs whose embedded JPEG is missing or small.
@@ -780,10 +784,10 @@ func (r *runner) catalogue(ctx context.Context, f *fileRow) (inserted bool, err 
 			}
 		}
 		if rend != nil {
-			if _, err := c.Put(cache.Thumbs, cache.Key{SHA: key}, bytes.NewReader(rend.Thumb)); err != nil {
+			if _, err := c.Put(cache.Thumbs, cache.Key{SHA: key, Rev: newAssetRev}, bytes.NewReader(rend.Thumb)); err != nil {
 				r.p.Warnf("%s: thumbnail not cached: %v", f.rel, err)
 			}
-			if _, err := c.Put(cache.Previews, cache.Key{SHA: key}, bytes.NewReader(rend.Preview)); err != nil {
+			if _, err := c.Put(cache.Previews, cache.Key{SHA: key, Rev: newAssetRev}, bytes.NewReader(rend.Preview)); err != nil {
 				r.p.Warnf("%s: preview not cached: %v", f.rel, err)
 			}
 		}
