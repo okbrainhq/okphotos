@@ -7,6 +7,7 @@ void okp_close(okp_image *img)
 {
     if (!img) return;
     if (img->kind == OKP__IMAGE_FILE) okp__file_close(img);
+    if (img->kind == OKP__IMAGE_PROXY) okp__proxy_close(img);
     free(img);
 }
 
@@ -27,6 +28,7 @@ int okp_meta_json(okp_image *img, okp_buf *out, okp_err *err)
     if (!img || !out) return okp__fail(err, OKP_E_INVALID, "okp_meta_json: NULL argument");
     okp__buf_reset(out);
     if (img->kind == OKP__IMAGE_SYNTHETIC) return okp__synthetic_meta_json(img, out, err);
+    if (img->kind == OKP__IMAGE_PROXY) return okp__proxy_meta_json(img, out, err);
     return okp__file_meta_json(img, out, err);
 }
 

@@ -25,6 +25,7 @@ typedef struct okp__file_image {
 
 const okp__container *okp__image_container(const okp_image *img)
 {
+    if (img && img->kind == OKP__IMAGE_PROXY) return okp__proxy_container(img);
     if (!img || img->kind != OKP__IMAGE_FILE) return NULL;
     return &((const okp__file_image *)img)->ct;
 }

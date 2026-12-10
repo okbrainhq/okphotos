@@ -75,6 +75,14 @@
 
 struct okp__lens;
 
+/*
+ * The revision of what stages 1-6 compute. A proxy (container/proxy.c, docs/PIPELINE.md 19)
+ * stores this number and is refused by a core with another one, so bump it in every change
+ * that alters the bits of a base: a kernel, the highlight rule, a scale, the lens warp, the
+ * colour resolution of stage 6. Changing the golden bases (testdata/golden/base) is the sign.
+ */
+#define OKP__BASE_REVISION 1u
+
 /* ---------------------------------------------------------------------------------------- */
 /* Stage kernels (scalar reference)                                                          */
 /* ---------------------------------------------------------------------------------------- */
