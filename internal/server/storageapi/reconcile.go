@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"okphotos/internal/backup"
 	"okphotos/internal/cache"
 	"okphotos/internal/catalog"
 	"okphotos/internal/fsx"
@@ -26,6 +27,12 @@ type Reconcile struct {
 	// Repairs serves the stored repair plans a verify makes (docs/API.md 8.6) to
 	// GET /api/storage/plan?plan_id=, GET /api/storage/plan/items and POST /api/storage/apply.
 	Repairs RepairPlans
+	// Attach, when set, is called when a library session with an engine opens (at start, after
+	// a change of roots and after a restore), before any request of that session is served;
+	// the detach it returns (may be nil) is called when the session closes, before the engine
+	// closes. B7 creates its reconciler there (the adopter of the engine's adopt repairs) and
+	// runs its nightly deep verify between the two.
+	Attach func(env Env) (detach func())
 }
 
 // Env is the open library a reconcile job works on, as it is when the job starts. Roots holds
@@ -40,6 +47,9 @@ type Env struct {
 	Engine    *storage.Engine
 	StateDir  string
 	Events    events.Publisher
+	// Describe is the import's first decode of a file found on a root (ingest.Ingester.Describe
+	// of the session): metadata, renditions, kind.
+	Describe func(ctx context.Context, localPath, name string, sha [32]byte, size int64) (catalog.NewAsset, error)
 }
 
 // VerifyRequest is the body of POST /api/storage/verify, checked: Depth is "quick" or "deep",
@@ -97,5 +107,35 @@ func (s *Service) env(ss *session) Env {
 			roots[role] = v
 		}
 	}
-	return Env{LibraryID: ss.id, Catalog: ss.cat, Cache: s.cache, Roots: roots, Engine: ss.eng, StateDir: s.state, Events: s.pub}
+	describe := func(ctx context.Context, p, name string, sha [32]byte, size int64) (catalog.NewAsset, error) {
+		d, err := ss.ing.Describe(ctx, p, name, sha, size, nil)
+		return d.Asset, err
+	}
+	return Env{LibraryID: ss.id, Catalog: ss.cat, Cache: s.cache, Roots: roots, Engine: ss.eng, StateDir: s.state,
+		Events: s.pub, Describe: describe}
+}
+
+// reconcileAtStart starts the quick verify of a restore whose reconcile has not completed (the
+// daemon stopped before it did, or a tier root was offline then): backup.ReconcileNeeded is
+// still set in the catalog. Nothing happens while a tier root is offline; the next start, or a
+// verify of both roots from Storage, does it.
+func (s *Service) reconcileAtStart() {
+	sess := s.current()
+	if sess == nil || sess.eng == nil || s.opt.Reconcile.Verify == nil {
+		return
+	}
+	need, _, err := backup.ReconcileNeeded(s.ctx, sess.cat)
+	if err != nil {
+		s.logf("reading the reconcile flag of a restore: %v", err)
+		return
+	}
+	if !need {
+		return
+	}
+	job, herr := s.startVerify(sess, VerifyRequest{Depth: "quick", Roles: []fsx.Role{fsx.RoleWorking, fsx.RolePicked}, AfterRestore: true})
+	if herr != nil {
+		s.logf("the restored library needs a verify of both tier roots; not now (%s)", herr.Message)
+		return
+	}
+	s.logf("the restored library needs a verify of both tier roots: job %s", job.ID)
 }

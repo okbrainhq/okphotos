@@ -35,8 +35,10 @@ var (
 //  3. C2: the catalog (STATE/catalog/okphotos.db, opened and migrated when it exists) and the
 //     library endpoints;
 //  4. C4: the storage side (roots, engine with its recovery, import with the resume of
-//     interrupted imports, backup with its scheduler) and the storage, import, backup and
-//     settings endpoints; the plan source and the status hook of C2;
+//     interrupted imports, backup with its scheduler, B7's reconciler per library session with
+//     its nightly deep verify, the quick verify of a restore whose reconcile did not complete)
+//     and the storage, import, backup and settings endpoints; the plan source and the status
+//     hook of C2;
 //  5. C3: Develop, with the originals from the SSD cache (fetched from their root through C4)
 //     once the core builds real bases, the synthetic chart before.
 func registerModules(srv *server.Server) error {
@@ -67,7 +69,8 @@ func registerModules(srv *server.Server) error {
 	if ctl == "" {
 		srv.Logger().Printf("okphotoctl not found (set OKPHOTOS_CTL): imported RAW and TIFF files get no metadata or preview")
 	}
-	opt := storageapi.Options{Library: lib, API: library, Cache: ssd, Ctl: ctl, OpenVolume: openVolume}
+	opt := storageapi.Options{Library: lib, API: library, Cache: ssd, Ctl: ctl, OpenVolume: openVolume,
+		Reconcile: newReconcileSeam(srv)}
 	if storageOpts != nil {
 		storageOpts(&opt)
 	}

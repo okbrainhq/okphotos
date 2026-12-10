@@ -37,13 +37,16 @@
 // answering); Attach lets Replace open the installed catalog. Then the Service writes the backup
 // root the restore came from into config.json, copies the paths and settings into the catalog,
 // opens a new session (root events) and starts the quick verify when WP-B7's Verifier is plugged
-// in and both tier roots are online.
+// in and both tier roots are online. Otherwise the restored catalog keeps backup.ReconcileNeeded
+// and the next start runs that verify (reconcileAtStart).
 //
 // # WP-B7
 //
 // Verify, add in place and repair plans are WP-B7's (internal/reconcile). Options.Reconcile
-// takes them through the small interfaces of reconcile.go; until something is plugged in,
-// POST /api/storage/verify and POST /api/import/in-place answer 501 not_implemented with owner B7.
+// takes them through the small interfaces of reconcile.go, and its Attach hook follows the
+// library sessions; cmd/okphotosd plugs internal/reconcile in (cmd/okphotosd/reconcile.go).
+// Without it, POST /api/storage/verify and POST /api/import/in-place answer 501 not_implemented
+// with owner B7 and repair plan ids are stale.
 package storageapi
 
 import (
@@ -198,6 +201,7 @@ func Register(srv *server.Server, opt Options) (*Service, error) {
 		return nil, err
 	}
 	bk.Start()
+	s.reconcileAtStart()
 
 	s.api.SetPlanSource(s.planEvent)
 	s.lib.SetStatusHook(s.statusHook)

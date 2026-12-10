@@ -132,12 +132,7 @@ func (s *Service) getPlanItems(w http.ResponseWriter, r *http.Request, _ server.
 	}
 	items, next, err := rp.Items(r.Context(), s.env(sess), planID, kind, after, limit)
 	if errors.Is(err, ErrUnknownPlan) {
-		cur, perr := sess.eng.Plan(r.Context())
-		if perr != nil {
-			s.fail(w, r, perr)
-			return
-		}
-		server.WriteError(w, planStale(cur.ID))
+		server.WriteError(w, planStale(nil)) // API.md 8.6: a stale repair plan has no successor
 		return
 	}
 	if err != nil {

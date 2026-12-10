@@ -3,6 +3,7 @@ package storageapi_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -389,4 +390,43 @@ func (f *fakeReconcile) Verify(ctx context.Context, env storageapi.Env, req stor
 func (f *fakeReconcile) AddInPlace(ctx context.Context, env storageapi.Env, req storageapi.InPlaceRequest, t *jobs.Task) (any, error) {
 	f.inPlace = req
 	return map[string]any{"added": 0, "known": 0, "damaged": []any{}, "failed": []any{}}, nil
+}
+
+// Reconcile.Attach follows the library sessions: called when a session with an engine opens
+// (the first PUT of roots, a change of a root path), with that session's engine and both tier
+// roots, and its detach is called before the session's engine closes (the next session, the
+// shutdown). A library without an engine gets no attach.
+func TestReconcileAttachFollowsSessions(t *testing.T) {
+	var attached, detached atomic.Int32
+	var lastEngine atomic.Pointer[any]
+	attach := func(env storageapi.Env) func() {
+		attached.Add(1)
+		if env.Engine == nil || env.Roots[fsx.RoleWorking] == nil || env.Roots[fsx.RolePicked] == nil || env.Describe == nil {
+			t.Errorf("attach env: %+v", env)
+		}
+		var eng any = env.Engine
+		lastEngine.Store(&eng)
+		return func() { detached.Add(1) }
+	}
+	e := newEnv(t, envOpt{reconcile: storageapi.Reconcile{Attach: attach}})
+	if attached.Load() != 0 {
+		t.Fatal("attached without a library")
+	}
+	e.setRoots()
+	if attached.Load() != 1 || detached.Load() != 0 {
+		t.Fatalf("after the first roots: attached %d detached %d", attached.Load(), detached.Load())
+	}
+	first := *lastEngine.Load()
+	moved := filepath.Join(e.dir, "roots", "picked2")
+	if err := os.MkdirAll(moved, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.ok(200, "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"picked": moved, "create_markers": true}))
+	if attached.Load() != 2 || detached.Load() != 1 || *lastEngine.Load() == first {
+		t.Fatalf("after a root change: attached %d detached %d", attached.Load(), detached.Load())
+	}
+	e.stop()
+	if detached.Load() != 2 {
+		t.Fatalf("after the shutdown: detached %d", detached.Load())
+	}
 }

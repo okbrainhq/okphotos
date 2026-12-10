@@ -25,8 +25,9 @@ type session struct {
 	eng   *storage.Engine // nil unless both tier roots are configured
 	ing   *ingest.Ingester
 
-	stop chan struct{}
-	wg   sync.WaitGroup
+	stop   chan struct{}
+	wg     sync.WaitGroup
+	detach func() // Options.Reconcile.Attach's
 }
 
 // rootPaths are the configured roots as fsx paths (ingest refuses or reports sources by them).
@@ -136,6 +137,9 @@ func (s *Service) openSession(resume bool) error {
 		return err
 	}
 	ss.ing = ing
+	if ss.eng != nil && s.opt.Reconcile.Attach != nil {
+		ss.detach = s.opt.Reconcile.Attach(s.env(ss))
+	}
 	for role, v := range ss.vols {
 		ss.wg.Add(1)
 		go s.monitor(ss, role, v)
@@ -172,6 +176,9 @@ func (s *Service) closeSession() {
 	}
 	close(ss.stop)
 	ss.wg.Wait()
+	if ss.detach != nil {
+		ss.detach()
+	}
 	if ss.eng != nil {
 		if err := ss.eng.Close(); err != nil {
 			s.logf("closing the engine: %v", err)
