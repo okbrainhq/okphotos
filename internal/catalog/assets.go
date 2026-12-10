@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"okphotos/internal/fsx"
 	"okphotos/internal/sqlite"
 )
 
@@ -185,7 +186,7 @@ func (a *Asset) PlanKind() string {
 }
 
 // TrashPrefix starts the stored_path of a trashed file (STORAGE.md 8.4).
-const TrashPrefix = ".okphotos/trash/"
+const TrashPrefix = fsx.TrashDir + "/"
 
 func pendingOf(a *Asset, syncPending bool, op string, autoDemote bool) *Pending {
 	var opID int64
