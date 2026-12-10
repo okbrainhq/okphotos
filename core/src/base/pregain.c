@@ -30,14 +30,15 @@
  *   aA  = smoothstep(LA; knee[A], clip[A])       how clipped that colour is here
  *   MA  = LA wb[A]                               its white-balanced level: the truth when A is
  *                                                not clipped, a lower bound when it is
- *   E   = max((MA + MB) / 2, aB MA, aA MB)       what the site should be at least
- *   E   = lerp(E, white_out, aA aB)              nothing measures any more: white
+ *   m   = (MA + MB) / 2
+ *   E   = max(m, lerp(m, MA, aB), lerp(m, MB, aA))   what the site should be at least
+ *   E   = lerp(E, white_out, aA aB)                  nothing measures any more: white
  *   out = min(lerp(V, max(V, E), a), white_out)
  *
  * E in words: the mean of the two other colours; but when one of them is clipped its level
- * only says "at least this much", so the mean may not fall below what the other one says
- * (aB MA: A counts in full once B is clipped). That second term is what keeps neutrals
- * neutral; the mean is what keeps colours plausible.
+ * only says "at least this much", so the estimate moves from the mean to what the other one
+ * says, if that is more (lerp(m, MA, aB): A counts in full once B is clipped). That term is
+ * what keeps neutrals neutral; the mean is what keeps colours plausible.
  *
  * What follows from it:
  *  - A site below its knee is returned as V, untouched: no colour that the sensor measured is
@@ -99,9 +100,10 @@ static inline float rebuild(float v, float a, float la, int ca, float lb, int cb
     const float aa = smooth(la, pg->knee[ca], pg->knee_inv[ca]);
     const float ab = smooth(lb, pg->knee[cb], pg->knee_inv[cb]);
     const float ma = la * pg->wb[ca], mb = lb * pg->wb[cb];
-    float e = 0.5f * (ma + mb);
-    const float fa = ab * ma, fb = aa * mb; /* a colour counts in full once the other one is clipped */
-    e = e > fa ? e : fa;
+    const float mean = 0.5f * (ma + mb);
+    /* A colour counts in full once the other one is clipped: from the mean towards it. */
+    const float fa = mix(mean, ma, ab), fb = mix(mean, mb, aa);
+    float e = mean > fa ? mean : fa;
     e = e > fb ? e : fb;
     e = mix(e, pg->white_out, aa * ab);
     const float out = mix(v, v > e ? v : e, a);
