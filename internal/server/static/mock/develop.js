@@ -1,9 +1,28 @@
 // mock/develop.js - stored edits, history, Develop sessions, render/histogram/WB picker, paste,
 // presets and export of the mock (API.md section 6). Frames come from mock/render.js.
+//
+// Persistence (opt-in, added by WP-D3): with createMock({persist: true}) or "mock_persist=1" in
+// the page's query string, stored edits, their history and the presets are kept in the tab's
+// sessionStorage, so a reload of the page finds them again (as it would on the daemon). Off by
+// default: every other mock user keeps the deterministic state of the seed.
 import {fail, badRequest, ts, isInt, isCleanAbs, isInside, hex8, fnv, reqIds} from "./util.js";
 import {DEFAULTS, GROUPS, parseParams, canonicalParams, normalise, pasteGroups, checkGroups, clone, f32} from "./params.js";
 import {renderFrame, buildBase, histogram, wbPick, developedSize, AS_SHOT} from "./render.js";
 import {parseFilterString, select} from "./filter.js";
+
+const PERSIST_KEY = "okphotos-mock-develop";
+
+function persistStore(m) {
+  const want = m.opts?.persist ?? /[?&]mock_persist=1(&|$)/.test(globalThis.location?.search || "");
+  if (!want) return null;
+  try {
+    const st = globalThis.sessionStorage;
+    st.getItem(PERSIST_KEY);
+    return st;
+  } catch {
+    return null;
+  }
+}
 
 const LENS_CAPS = {
   "LEICA Q2": {distortion: true, vignette: false, ca: true},
@@ -20,6 +39,44 @@ export class Develop {
     const t = ts(Date.UTC(2026, 9, 1, 12));
     this.addPreset({name: "Warm contrast", groups: ["wb", "tone"], params: {v: 1, wb: {mode: "custom", temp: 6200, tint: 8}, contrast: 25, highlights: -20}}, t);
     this.addPreset({name: "Mono soft", groups: ["color", "tone"], params: {v: 1, saturation: -100, contrast: -10, shadows: 15}}, t);
+    this.persist = persistStore(m);
+    this.touched = new Set();
+    this.restore();
+  }
+
+  // ---- persistence (opt-in, see the header) ----------------------------------------------------
+
+  persistKey() { return `${PERSIST_KEY}:${this.m.opts.seed}:${this.lib.n}`; }
+
+  restore() {
+    if (!this.persist || !this.lib?.n) return;
+    let data;
+    try { data = JSON.parse(this.persist.getItem(this.persistKey()) || "null"); } catch { data = null; }
+    if (!data) return;
+    for (const [id, e] of data.edits || []) {
+      if (!this.lib.has(id)) continue;
+      const i = id - 1;
+      this.lib.edits.set(id, {params: e.params, updated_at: e.updated_at, history: e.history});
+      this.lib.editRev[i] = e.editRev;
+      this.lib.metaRev[i] = e.metaRev;
+      this.lib.edited[i] = e.params ? 1 : 0;
+      this.touched.add(id);
+    }
+    if (Array.isArray(data.presets)) {
+      this.presets = new Map(data.presets.map((p) => [p.id, p]));
+      this.presetSeq = data.presetSeq || 0;
+    }
+  }
+
+  save() {
+    if (!this.persist) return;
+    const edits = [...this.touched].map((id) => {
+      const e = this.lib.edits.get(id);
+      return [id, {params: e.params, updated_at: e.updated_at, history: e.history.slice(0, 100), editRev: this.lib.editRev[id - 1], metaRev: this.lib.metaRev[id - 1]}];
+    });
+    try {
+      this.persist.setItem(this.persistKey(), JSON.stringify({edits, presets: [...this.presets.values()], presetSeq: this.presetSeq}));
+    } catch { /* quota: persistence is best effort */ }
   }
 
   get lib() { return this.m.lib; }
@@ -69,6 +126,8 @@ export class Develop {
     lib.edited[i] = params ? 1 : 0;
     e.history.unshift({rev: lib.editRev[i], at: ts(e.updated_at), label, params: params ? clone(params) : null});
     lib.version++;
+    this.touched.add(id);
+    this.save();
     return true;
   }
 
@@ -352,12 +411,15 @@ export class Develop {
       if (p.id !== body.id && p.name.toLowerCase() === body.name.toLowerCase()) throw fail(409, "conflict", "a preset with this name exists");
     }
     const created = body.id ? this.presets.get(body.id).created_at : ts(this.m.now());
-    return {preset: clone(this.addPreset({id: body.id, name: body.name, groups, params: body.params}, created))};
+    const preset = clone(this.addPreset({id: body.id, name: body.name, groups, params: body.params}, created));
+    this.save();
+    return {preset};
   }
 
   deletePreset(id) {
     if (!this.presets.has(id)) throw fail(404, "preset_not_found", `no preset ${id}`);
     this.presets.delete(id);
+    this.save();
     return {deleted: id};
   }
 
