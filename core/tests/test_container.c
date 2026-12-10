@@ -523,7 +523,8 @@ static void test_jpeg_size(void)
 
 static int write_seeds(const char *dir)
 {
-    static const char *names[] = {"dng-le.dng", "dng-be.dng", "arw-lens.arw", "arw-nolens.arw", "scan.tif"};
+    /* Not .dng / .arw: .gitignore keeps real RAW files out of git, and these are synthetic. */
+    static const char *names[] = {"dng-le.bin", "dng-be.bin", "arw-lens.bin", "arw-nolens.bin", "tiff-rgb.bin"};
     for (int i = 0; i < 5; i++) {
         size_t n;
         uint8_t *p = make(i, &n, NULL);
