@@ -125,7 +125,7 @@ CACHE  (--cache; default Linux ~/.cache/okphotos, macOS ~/Library/Caches/OKPhoto
   previews/ab/cd/<sha>-<rev>.jpg     2048 px rendered. LRU.
   embedded/ab/cd/<sha>.jpg           camera-embedded preview. LRU.
   originals/ab/cd/<sha>.<ext>        LRU, capped (default 100 GB).
-  proxies/ab/cd/<sha>.okpx           demosaiced linear proxy for Develop. LRU. (M4)
+  proxies/ab/cd/<sha>.okpx           demosaiced linear proxy for Develop. LRU. (WP-E3)
   tmp/
 ```
 
@@ -137,6 +137,11 @@ Path derivation, used by every package that touches CACHE or the inbox:
 - `<rev>` is the asset's `edit_rev` in decimal. `0` means unedited.
 - `<ext>` is the original's extension, lowercased, without the dot (`dng`, `arw`, `jpg`). A file
   with no extension uses `bin`.
+- A proxy (`proxies/`, WP-E3) is one per asset: the preview base of the latest base Develop
+  built for it at its preview scale. Its scale, lens flags, the core version and a checksum are
+  in the file (docs/PIPELINE.md 20); a proxy whose key does not match what a session needs is
+  not used, and is replaced when the new base's proxy is written. An open Develop session pins
+  the proxy it renders from.
 - `<import-id>` is the `import_id` of the import that brought the file in (API.md 7, for example
   `i_00007`; also stored in `assets.import_id`). It is not the job id: an import interrupted by a
   restart resumes as a new job with the same `import_id`, and finds its inbox files again.

@@ -14,7 +14,7 @@ Contents: 1 camera support · 2 camera profiles · 3 stages · 4 colour and numb
 chart · 10 `okphotoctl` · 11 source layout and build · 12 C rules · 13 performance targets ·
 14 what is a stub today · 15 decisions beyond PLAN.md · 16 stages 7–13 in detail
 (16.10 the white-balance picker) · 17 stages 1–6 in detail · 18 lens corrections · 19 export,
-stage 14 and the TIFF reader
+stage 14 and the TIFF reader · 20 proxies
 
 ---
 
@@ -1425,3 +1425,117 @@ through `bench_export --rss`: 230 MiB on one thread, 283 MiB on 24. The JPEG and
 TIFF of a file differ by 0.4–0.5 codes on average over 8 × 8 blocks (JPEG coding). The two
 scans export at full size in 40 and 74 ms with every sample equal to the file's, and their
 2048 px previews take 63 and 103 ms.
+
+## 20. Proxies (WP-E3)
+
+A proxy (`.okpx`) is one preview base (scale 2, 4 or 8) of a RAW file saved with everything a
+render needs except the RAW. Develop keeps one per asset in `CACHE/proxies/ab/cd/<sha>.okpx`
+(STORAGE.md 4) to open a photo again at once, and when its original is not on the SSD and its
+root is offline. Code: `core/src/container/proxy.c`; API in `okphoto.h` (`okp_proxy_write`,
+`okp_open_proxy`, `okp_open_proxy_mem`, `okp_proxy_get_key`, `OKP_IMG_PROXY`). Tests:
+`core/tests/test_proxy.c`, `core/tests/fuzz_proxy.c`, `internal/imaging/proxy_samples_test.go`.
+
+### 20.1 What an image opened from a proxy is
+
+An `okp_image` with `OKP_IMG_PROXY` and `OKP_IMG_DEVELOPABLE`, the original's size,
+orientation and `OKP_IMG_LENS_*` flags, and no embedded preview. `okp_base_build` on it succeeds
+for the stored scale and lens flags that mask to the stored ones (18.5), copying the stored
+pixels, and answers `OKP_E_NOT_FOUND` for anything else. `okp_meta_json` returns the original's
+metadata JSON as it was written; `okp_params_default` the original's defaults.
+
+**Renders are the same bytes as from the live base** (tested on the synthetic RAW chart at every
+scale and lens setting, and on two files of each body at scales 2, 4 and 8, with params that use
+every stage, a named profile, a custom white balance, rotate, flip and an angled crop; histogram
+and white-balance picker too). That is by construction, not by tolerance: the pixels are the
+base's float32 values, and stage 7 and the picker resolve the image's colour (profile by camera
+model; the file's colour matrices, calibration, analog balance, as-shot neutral or white,
+baseline exposure; the camera crop) from a container that the proxy rebuilds with exactly those
+fields of the original's (`okp__proxy_container`).
+
+### 20.2 The format, version 1
+
+All integers little-endian. Pixels are float32 in little-endian byte order (the format is only
+written and read on little-endian machines: x86-64, arm64).
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | magic `89 4F 4B 50 58 0D 0A 1A` (`\x89OKPX\r\n\x1a`) |
+| 8 | 4 | format version, 1 |
+| 12 | 4 | header size, 256 |
+| 16 | 8 | checksum: XXH64 (seed 0) of bytes 24 to the end of the file |
+| 24 | 8 | file size |
+| 32 | 24 | core version (`OKP_VERSION_STRING`, NUL padded) |
+| 56 | 4 | base revision (`OKP__BASE_REVISION`, `core/src/base/base.h`) |
+| 64 | 32 | key: SHA-256 of the original |
+| 96 | 4 | key: scale, 2, 4 or 8 |
+| 100 | 4 | key: lens flags (`OKP_LENS_*`) masked with the file's lens data |
+| 104 | 4 | the original's `OKP_IMG_DEVELOPABLE` and `OKP_IMG_LENS_*` flags |
+| 108 | 12 | full width, full height (the scale-1 base), orientation 1–8 |
+| 120 | 8 | base width, base height (`full / scale` rounded down, at least 1) |
+| 128 | 8 | colour block offset (256) and size |
+| 136 | 8 | metadata JSON offset (right after the colour block) and size (1 B to 1 MiB) |
+| 144 | 16 | pixel offset (a multiple of 64, at most 63 zero bytes after the JSON) and size (`width × height × 12`) |
+| 60, 160–255 | | zero |
+
+The colour block holds, in a fixed order: EXIF make and model (64 bytes each, NUL padded),
+the container format, `raw.present`, and every field of the container's `okp__color` (colour
+planes, ColorMatrix, ForwardMatrix, CameraCalibration 1 and 2 with their illuminants,
+AnalogBalance, AsShotNeutral, AsShotWhiteXY, BaselineExposure, the Sony WB levels, the as-shot
+multipliers), then the camera crop and whether there is one. Booleans are 32-bit 0 or 1,
+numbers float64. The pixels are rows of `width × 3` floats, no padding; nothing follows them.
+
+**Opening checks the whole file before it returns**: magic, version, header fields and
+section bounds (`OKP_E_FORMAT`, `OKP_E_TRUNCATED` when the file is shorter than its size field,
+`OKP_E_UNSUPPORTED` for another format version, core version or base revision), the key against
+the one asked for (`OKP_E_NOT_FOUND`, before reading the pixels), the checksum over everything,
+every pixel finite, the colour block (printable names, booleans, a crop inside the picture) and
+the metadata being one JSON object. A file that opens renders what was saved; one that does not
+is never half used. Fuzzed by `fuzz_proxy` (inputs as they are, and with size and checksum
+fixed up so the checks behind the checksum see hostile values).
+
+**Why the core version and the base revision**: a change to stages 1–6 changes the pixels of a
+base (18.5), and a proxy must equal the base the core would build. `OKP__BASE_REVISION` is bumped
+in every change that alters the bits of a base (the golden bases of `testdata/golden/base`
+changing is the sign); the version string changes with releases.
+
+### 20.3 Why uncompressed float32
+
+The goal was a proxy whose renders are the renders of the live base, and an open well under
+100 ms. Measured on the sample set (2026-12-10, `internal/imaging` `TestSamplesProxyRoundTrip`,
+24 threads, warm page cache):
+
+| Body | Default preview scale | Proxy at it | Open + base | Scale 4 | Scale 8 |
+|---|---|---|---|---|---|
+| Leica Q2, 47 MP | 4 (2092 × 1396) | 35.0 MB | 14 ms | 35.0 MB, 14 ms | 8.8 MB, 3 ms |
+| Sony A7C II, 33 MP | 2 (3504 × 2336) | 98.2 MB | 39 ms | 24.6 MB, 11 ms | 6.1 MB, 2 ms |
+| Sony A7 IV, 33 MP | 2 | 98.2 MB | 40 ms | 24.6 MB, 8 ms | 6.1 MB, 2 ms |
+| Sony RX100 VII, 20 MP | 2 (2736 × 1824) | 59.9 MB | 21 ms | 15.0 MB, 4 ms | 3.7 MB, 1 ms |
+
+(The default preview scale is the coarsest whose long edge reaches 2048 pixels.) The load is a
+memory copy and a checksum: about 2.5 GB/s, so reading the file from the SSD dominates when it
+is not cached. Against the alternatives:
+
+- **Half floats** would halve the files and cost about 0.05 % of a value (11-bit mantissa),
+  under one 8-bit code in most renders but not always; renders would no longer be bit-identical
+  and every test of 19.1 would turn into a tolerance. Not worth a 2× size on an SSD cache.
+- **16-bit integers** cannot hold the negative values and the highlight headroom above 1.0
+  without a scale chosen per file, with the same loss.
+- **Lossless compression** (byte planes and an entropy coder) would save perhaps a third to a
+  half at tens of milliseconds per open, and needs an entropy coder the core does not have
+  (no dependencies, PLAN 4). It is the obvious step if the cap holds too few proxies.
+
+With the default 20 GB cap (`proxies_cap_bytes`) that is about 570 Q2 proxies, 200 of the 33 MP
+Sony bodies and 330 RX100 VII ones: the photos of the last several Develop sessions, which is
+what a proxy is for.
+
+
+### 20.4 When proxies are written
+
+After every preview base Develop builds from an original at the asset's preview scale (the
+first open, and again when the lens switches change), in the background (`internal/develop`
+`proxy.go`): one second later, one write at a time, without the base's render slot, cancelled
+with the daemon; a failure is logged and the proxy is simply missing. **Not at import**: the
+import builds its rendered preview in an `okphotoctl` child (WP-B5) within 250 ms per photo,
+and a proxy there would add the write of 35 to 98 MB per photo and, worse, fill the 20 GB cap
+with every card imported (500 A7C II files are 49 GB of proxies), evicting the proxies of the
+photos actually being developed. Libraries are never proxied in the background.
