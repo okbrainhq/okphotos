@@ -95,7 +95,10 @@ responses are the image renditions of section 5.
 - Before a library exists (`"library": null` in status), endpoints that need the catalog return
   `409 no_library`. Exceptions: `/api/status`, `/api/events`, `/api/jobs*`, `/api/dev/chart`,
   `/api/fs/list`, `/api/import/sources`, `/api/settings`, `GET` and `PUT /api/storage/roots`,
-  `/api/storage/roots/probe`, `GET /api/backup/snapshots`, `POST /api/backup/restore`.
+  `GET /api/storage/cache` (the first-run screen shows free space, PLAN 6.2; every kind then
+  reports 0), `GET /api/backup/snapshots`, `POST /api/backup/restore`. The probe needs a
+  configured root and therefore a library (8.1).
+- The `not_implemented` error carries `owner`: the work package that will implement the endpoint.
 
 ### 1.6 Types
 
@@ -126,11 +129,13 @@ List endpoints that page use keyset pagination:
 
 ### 1.8 Jobs
 
-Long work runs as a job (import, apply, verify, probe, backup, restore, export, scan). The starting
-endpoint returns `202 {"job_id": "…", …}`. Progress arrives over SSE (`job` events) and can be
-polled with `GET /api/jobs/{id}`. At most one job of each of these kinds runs at a time:
-`storage_apply`, `storage_verify`, `backup`, `restore`, `import`; a second request returns
-`409 job_running` with `job_id` of the running one.
+Long work runs as a job (import scan, import, add in place, apply, verify, probe, empty trash,
+backup, restore, export; the kinds are listed in 2.3). The starting endpoint returns
+`202 {"job_id": "…", …}`. Progress arrives over SSE (`job` events) and can be polled with
+`GET /api/jobs/{id}`. At most one job of each of these kinds runs at a time:
+`storage_apply`, `storage_verify`, `backup`, `restore`, `import`, `import_in_place`,
+`trash_empty`; a second request returns `409 job_running` with `job_id` of the running one.
+Other kinds (`import_scan`, `storage_probe`, `export`) may run several at once.
 
 ---
 
@@ -213,11 +218,11 @@ Events are notifications, not a log: bursts are coalesced and throttled as state
 | `batch` | `{"batch_id":N,"job_id":ID\|null,"total":N,"done":N,"failed":N,"running":N,"bytes_done":N,"bytes_total":N,"phase":"copy"\|"release"\|"done"}` | once per second while a batch runs, and when it ends |
 | `plan` | `{"plan_id":ID,"counts":{"promote":N,"demote":N,"move":N,"sidecar_put":N,"trash":N},"held_demotions":N,"bytes":N}` | the diff of desired and actual state changed (at most once per second) |
 | `root` | `{"role":ROLE,"path":PATH,"state":STATE,"since":TS,"error":TEXT\|null}` | a root changes state (8.1) |
-| `cache` | `{"kinds":{"thumbs":{"bytes":N,"count":N},"previews":{…},"embedded":{…},"originals":{…},"proxies":{…}},"inbox":{"bytes":N,"count":N,"paused":BOOL}}` | cache or inbox usage changed (at most once per 2 seconds) |
-| `backup` | `{"state":"idle"\|"running"\|"failed","last":Snapshot\|null,"next_at":TS\|null,"error":TEXT\|null}` (9) | a backup starts, ends or is rescheduled |
+| `cache` | the body of `GET /api/storage/cache` (8.5), same shape | cache or inbox usage changed (at most once per 2 seconds) |
+| `backup` | `{"state":"idle"\|"running"\|"failed","last":Snapshot\|null,"next_at":TS\|null,"error":{"error":CODE,"message":TEXT}\|null}`: the members of `GET /api/backup` (9) with the same names and types | a backup starts, ends or is rescheduled |
 | `import` | `{"import_id":ID,"job_id":ID,"phase":"copy"\|"store"\|"done","files_done":N,"files_total":N,"bytes_done":N,"bytes_total":N,"stored":N,"inbox_paused":BOOL}` | twice per second during an import; `stored` counts files verified on the working root |
-| `assets` | `{"reason":REASON,"ids":[N…]\|null,"folder_ids":[N…]}` | asset rows changed. `REASON` is `marks`, `edit`, `import`, `storage`, `trash`, `move`, `keywords`, `collections` or `thumbs`. `ids` lists up to 500 changed assets; `null` means "many": refetch the folders in `folder_ids` (an empty `folder_ids` with `ids: null` means refetch everything) |
-| `folders` | `{"reason":"create"\|"rename"\|"move"\|"delete"\|"import"}` | the folder tree or its counts changed (at most once per second) |
+| `assets` | `{"reason":REASON,"ids":[N…]\|null,"folder_ids":[N…]}` | asset rows changed. `REASON` is `marks`, `edit`, `import`, `storage`, `trash`, `move`, `keywords`, `collections`, `thumbs` or `restore`. `ids` lists up to 500 changed assets; `null` means "many": refetch the folders in `folder_ids` (an empty `folder_ids` with `ids: null` means refetch everything) |
+| `folders` | `{"reason":"create"\|"rename"\|"move"\|"delete"\|"import"\|"counts"\|"restore"}` | the folder tree or its counts changed (at most once per second). `counts`: only the counts changed (assets trashed, restored from the trash, moved between folders, or removed by Empty trash) |
 | `develop` | `{"session":ID,"state":"fetching"\|"decoding"\|"ready"\|"failed","error":TEXT\|null}` | a Develop session's base image changes state (6.2) |
 | `settings` | `{}` | settings were changed; refetch `GET /api/settings` |
 
@@ -317,7 +322,7 @@ what the server stores in a saved filter and echoes as `query` in list responses
 | `camera` | list | model strings, exact and case-sensitive | `assets.model`. An empty element matches assets with no model |
 | `lens` | list | lens strings, exact and case-sensitive | `assets.lens`. An empty element matches assets with no lens data |
 | `kind` | list | `raw`, `jpeg`, `video`, `other` | the asset kind (TIFF and HEIC are `other`) |
-| `edited` | single | `1` \| `0` | `1`: stored develop params differ from the defaults |
+| `edited` | single | `1` \| `0` | `1`: the asset has a stored edit (`params` not `null`, 6.1), even one equal to the defaults; `0`: it has none. Same as the asset's `edited` field |
 | `damaged` | single | `1` \| `0` | the damaged mark (PLAN 6.7) |
 | `from` | single | `YYYY-MM-DD` | capture date ≥ this day |
 | `to` | single | `YYYY-MM-DD` | capture date ≤ this day (inclusive: the whole day) |
@@ -426,7 +431,7 @@ Detail-only fields:
 |---|---|
 | `kind` | `raw`, `jpeg`, `video`, `other` |
 | `captured_at` | camera wall clock (1.6) or `null` |
-| `model`, `lens` | strings as recorded; `""` when unknown. These are the values `camera=` and `lens=` match |
+| `model`, `lens` | strings as recorded, trimmed; `""` when unknown. A placeholder a camera writes for "no lens" (Sony's `----` on adapted manual lenses, WP-S0 report) is stored as `""`. These are the values `camera=` and `lens=` match |
 | `iso`, `shutter` (seconds), `aperture` (f-number), `focal` (mm) | numbers; `0` when unknown |
 | `width`, `height` | pixel size of the image as stored, before `orientation` is applied; `0` when unknown |
 | `orientation` | EXIF orientation 1 to 8 |
@@ -434,10 +439,10 @@ Detail-only fields:
 | `flag` | `pick`, `none`, `reject` |
 | `label` | `none`, `red`, `yellow`, `green`, `blue`, `purple` |
 | `damaged` | `null` or `"truncated"`. (Empty files are never imported.) |
-| `tier` | actual: `working`, `picked`, `inbox` |
+| `tier` | actual: `working`, `picked`, `inbox` (not yet stored on a root). A trashed asset keeps the tier of the root whose `.okphotos/trash/` holds it |
 | `want_tier` | desired: `working`, `picked`. Derived from `flag` by the server only (4.5) |
 | `local` | where an SSD copy of the original is: `inbox`, `cached`, `none` |
-| `pending` | `null`, or the storage operation the asset is waiting for. `kind`: `store`, `promote`, `demote`, `move`, `sidecar_put`, `trash`. `state`: `planned` (in the plan, not applied), `held` (a demotion waiting for approval), or an op state of 8.4 (`queued`, `running`, `retrying`, `blocked`, `failed`). `op_id` is set once a row exists in `ops`. When several apply, the first of `store`, `promote`, `demote`, `trash`, `move`, `sidecar_put` is reported |
+| `pending` | `null`, or the storage operation the asset is waiting for. `kind`: `store`, `promote`, `demote`, `move`, `sidecar_put`, `trash`. `state`: `planned` (in the plan, not applied), `held` (a demotion waiting for approval), or an op state of 8.4 (`queued`, `running`, `retrying`, `blocked`, `failed`). `op_id` is set once a row exists in `ops`. When several apply, the first of `store`, `trash`, `promote`, `demote`, `move`, `sidecar_put` is reported (the precedence of STORAGE.md 7.3) |
 | `edited` | the asset has a stored edit (6.1). This is what the `edited` filter tests |
 | `edit_rev` | bumps on every develop params change; the `rev` of image URLs |
 | `meta_rev` | bumps on any mark, keyword or edit change |
@@ -589,10 +594,10 @@ Per-asset form: used by undo, which restores different values per asset.
 | `rating_delta` | `1` or `-1` | raise or lower each asset's stars by one, clamped to 0..5 (`]` and `[`). Not together with `rating` |
 | `flag` | `pick`, `none`, `reject` | set the flag |
 | `label` | `none`, `red`, `yellow`, `green`, `blue`, `purple` | set the colour label |
-| `with_stack` | boolean, default `true` | also apply to every other member of each asset's stack, so a RAW+JPEG pair keeps the same marks and tier |
+| `with_stack` | boolean, default `true` | uniform form only: also apply to every other member of each asset's stack, so a RAW+JPEG pair keeps the same marks and tier. A member reached twice (named in `ids` and added through its stack) is changed once. Not accepted in the `items` form (`400 bad_request`): there each item names exactly the asset it changes, as the `assets` list of a response does |
 
 At least one of `rating`, `rating_delta`, `flag`, `label` is required (per item in the per-asset
-form). A duplicate id is `400 bad_request`. An unknown id is `404 asset_not_found` with `ids`
+form). A duplicate id is `400 bad_request` (`param: "ids"` or `"items"`). An unknown id is `404 asset_not_found` with `ids`
 listing the unknown ones; nothing is applied.
 
 Rules applied by the server, per asset:
@@ -602,8 +607,10 @@ Rules applied by the server, per asset:
   write, the flag becomes `pick`. This holds for a rejected photo, and also when the rating value
   stays the same (pressing `3` on a 3-star photo).
 - **R2 Pick is sticky.** A rating write that lowers the stars or clears them to 0 never changes
-  the flag, whatever the flag is (invariant I7). So lowering 4 → 3 on a photo that was unpicked on
-  purpose leaves it unpicked, and lowering never turns a reject into a pick.
+  the flag, whatever the flag is (invariant I7), **even on an unpicked photo**. So lowering 4 → 3
+  on a photo that was unpicked on purpose leaves it unpicked, and lowering never turns a reject
+  into a pick. This is a deliberate reading of PLAN R1 versus I7 (section 13, item 7; STORAGE.md
+  12.1): raising or setting stars with no flag picks, lowering or clearing never touches the flag.
 - **R3 Only an explicit flag unpicks.** `flag: "none"` or `flag: "reject"` clears the pick and
   leaves the stars alone.
 - **R4 The tier follows the flag.** After the write, `want_tier` is `picked` exactly when `flag`
@@ -623,6 +630,9 @@ Rules applied by the server, per asset:
 | Press `4` on a rejected photo | `{"rating":4}` | 4 | pick | picked | promote |
 | Press `3`, then `U`, before any apply | `{"rating":3}`, `{"flag":"none"}` | 3 | none | working | nothing |
 | Undo of the first row | `{"rating":0,"flag":"none"}` | 0 | none | working | nothing |
+| Press `[` on an unpicked 4-star photo | `{"rating_delta":-1}` | 3 | none | working | nothing (R2) |
+| Press `]` on an unpicked 3-star photo | `{"rating_delta":1}` | 4 | pick | picked | promote (R1) |
+| Press `2` on an unpicked 4-star photo | `{"rating":2}` | 2 | none | working | nothing (R2) |
 
 Response `200`:
 
@@ -652,7 +662,8 @@ Response: `{"assets": [{"id": N, "trashed_at": TS|null, "meta_rev": N, "pending"
 
 Trashed assets leave every list unless `trashed=1` is given. The file moves to
 `.okphotos/trash/` on its root when the `trash` operation is applied (8.3). Clearing `trashed`
-before that cancels the operation; after it, a `move` operation brings the file back. Files are
+before that cancels the operation; after it, a `move` operation (from the trash path back to
+`want_path`, STORAGE.md 8.4) brings the file back. Files are
 removed only by "Empty trash" (8.7). `404 asset_not_found` as in 4.5.
 
 **POST /api/assets/move** `{"ids": [N…], "folder_id": N, "with_stack": true}` → sets `want_path`
@@ -687,8 +698,9 @@ need them.
 | `POST /api/collections/{id}/assets` | `{"add": [N…], "remove": [N…]}` | `{"collection": {…}, "added": N, "removed": N}` |
 | `DELETE /api/collections/{id}` | | `{"deleted": 2}` (assets are untouched) |
 
-`add` in `/api/assets/keywords` takes names (created when new; 1 to 100 characters, matched
-case-insensitively); `remove` takes ids. A keyword with no assets left is deleted. Keyword changes
+`ids` in `/api/assets/keywords` and `add`/`remove` in `/api/collections/{id}/assets` take 1 to
+50,000 asset ids in total. `add` in `/api/assets/keywords` takes names (created when new; 1 to 100
+characters, matched case-insensitively); `remove` takes ids. A keyword with no assets left is deleted. Keyword changes
 bump `meta_rev` (they are written to the sidecar); collection membership does not. Errors:
 `404 keyword_not_found`, `404 collection_not_found`, `404 asset_not_found`, `409 conflict` for a
 duplicate collection name.
@@ -787,13 +799,13 @@ and starts warming its preview base image.
   "edit_rev": 3,
   "params": {"v": 1, "exposure": 0.35},
   "defaults": { /* every PARAMS.md field with this image's default value */ },
-  "size": {"width": 7200, "height": 4800},
+  "size": {"width": 8368, "height": 5584},
   "full": {"width": 8368, "height": 5584},
   "base": {"scale": 4, "width": 2092, "height": 1396, "state": "decoding"},
   "capabilities": {
     "develop": true,
     "reason": null,
-    "lens": {"distortion": true, "vignette": true, "ca": false},
+    "lens": {"distortion": true, "vignette": false, "ca": true},
     "wb_as_shot": {"temp": 5150, "tint": 6},
     "full_res": true
   }
@@ -811,7 +823,7 @@ and starts warming its preview base image.
 | `base.width`, `base.height` | pixel size of the preview base (uncropped, upright) |
 | `base.state` | `fetching` (the original is being copied from its root into the cache), `decoding`, `ready`, `failed`. Changes arrive as `develop` events |
 | `capabilities.develop` | `false` with `reason` (`jpeg`, `tiff`, `video`, `other`, `unsupported_raw`, `damaged`) when the asset cannot be developed; then `session`, `defaults`, `size`, `full`, `base` are `null` and `lens`, `wb_as_shot` are `null`, `full_res` is `false`. The response is still `200` |
-| `capabilities.lens` | which corrections this file has data for (PLAN 7.1: files without lens data have all three `false`); a `lens.*` param set to `true` without data is a no-op |
+| `capabilities.lens` | which corrections this file has data for (PLAN 7.1: files without lens data have all three `false`; per the WP-S0 report a Q2 DNG has distortion and CA but no vignetting data, as in the example); a `lens.*` param set to `true` without data is a no-op |
 | `capabilities.wb_as_shot` | the as-shot white balance as temperature and tint, for the WB controls |
 | `capabilities.full_res` | 1:1 rendering is available (false while only the stub or a proxy is present) |
 
@@ -873,7 +885,7 @@ A render waits while `base.state` is `fetching` or `decoding`. If the base is no
 Errors: `404 session_gone`, `400 bad_params` (`field`), `400 bad_request` (`param`, for example
 `view.out_w`), `409 superseded`, `503 not_ready`, `422 decode_failed`.
 
-### 6.4 Histogram
+### 6.4 Histogram and white-balance picker
 
 **POST /api/develop/histogram** `{"session": "s_7f3a", "seq": 42, "params": {…}|null}` →
 
@@ -884,6 +896,31 @@ Errors: `404 session_gone`, `400 bad_params` (`field`), `400 bad_request` (`para
 The histogram is of the whole developed image (after crop) at the preview base scale, in output
 (sRGB-encoded) values; it does not depend on a view. Bin 0 and bin 255 are the clipped counts.
 `seq` follows the same latest-wins rule as render, on a separate counter. Errors as 6.3.
+
+**POST /api/develop/wb-pick** — the WB picker (`W`, PLAN 9): the white balance that makes the
+sampled point neutral.
+
+```json
+{"session": "s_7f3a", "params": {"v": 1, "exposure": 0.5}, "x": 0.42, "y": 0.61, "flags": []}
+```
+
+| Field | Meaning |
+|---|---|
+| `params` | object or `null`, as in render; it fixes the geometry the point refers to |
+| `x`, `y` | numbers 0 to 1: the point in normalised coordinates of the developed image, as `view` in 6.3 |
+| `flags` | as `view.flags` in 6.3 (`"no_crop"` when picking in the crop tool) |
+
+The server averages a 5 × 5 pixel square of the preview base around the point, before any user
+white balance, and converts it to a temperature and tint with the profile's maths (WP-A3).
+Response `200`:
+
+```json
+{"wb": {"mode": "custom", "temp": 5180, "tint": 7}, "reason": null}
+```
+
+`wb` is ready to put into `params.wb`; `temp` and `tint` are clamped to the PARAMS.md ranges. When
+the sample cannot be used, `wb` is `null` and `reason` is `clipped` (a channel is at the white
+level) or `too_dark`. Errors as 6.3 except `superseded` (there is no `seq`).
 
 ### 6.5 Paste, sync and presets
 
@@ -912,7 +949,10 @@ Parameter groups, used by paste, sync and presets. Each PARAMS.md field belongs 
 | `from` | asset id whose stored edit is the source. Exactly one of `from`, `params` |
 | `params` | a params object as the source (applying a preset, or the UI's unsaved state) |
 | `to` | 1 to 10,000 target asset ids |
-| `groups` | non-empty list of group names, or `["all"]`. The fields of these groups are copied over the target's edit; the target's other fields are kept |
+| `groups` | non-empty list of group names, or `["all"]`. Every field of these groups is copied over the target's edit (a field the source omits counts as its generic default, so a group is always copied whole); the target's other fields are kept |
+
+A `from` asset with no stored edit is pasted from its image defaults (6.2 `defaults`). A target
+with no stored edit starts from its image defaults; the result is stored as its edit.
 
 Response: `{"updated": [{"id": 4212, "edit_rev": 2, "meta_rev": 7}], "skipped": [{"id": 4215, "reason": "unsupported_file"}]}`.
 `skipped` reasons: `unsupported_file` (the target's `develop.ok` is false), `unchanged`. One history
@@ -923,8 +963,9 @@ entry per updated asset, labelled `"Paste"`. Errors: `404 asset_not_found` (extr
 ordered by name. `params` holds only fields of the listed groups.
 
 **POST /api/presets** `{"name": TEXT, "groups": […], "params": {…}}` creates; with `"id"` it
-replaces. Fields of `params` outside `groups` are dropped. Name: 1 to 100 characters, unique
-case-insensitively (`409 conflict`). Response `{"preset": {…}}`.
+replaces (`404 preset_not_found` for an unknown `id`). Fields of `params` outside `groups` are
+dropped. Name: 1 to 100 characters, unique case-insensitively (`409 conflict`). `400 bad_params`,
+`400 bad_request` (`param: "groups"`). Response `{"preset": {…}}`.
 
 **DELETE /api/presets/{id}** → `{"deleted": 1}`. `404 preset_not_found`.
 
@@ -964,7 +1005,9 @@ Applying a preset is `POST /api/edits/paste` with the preset's `params` and `gro
 | `on_conflict` | `suffix` (default), `skip`, `replace` | when the output file name exists: add `-2`, `-3`, …; skip; or replace |
 
 Output names are the asset name with the extension replaced (`.jpg`, `.tif`). Assets whose
-`develop.ok` is false are skipped and reported. Job result:
+`develop.ok` is false are skipped and reported. Errors: `400 bad_request` (`param`),
+`400 bad_filter` (in `filter`), `404 asset_not_found` (extra `ids`), `403 fs_denied` and
+`400 fs_not_dir` for `dest`. Job result:
 
 ```json
 {"dest": "/home/me/Pictures/export/kyoto", "exported": 2, "skipped": [{"id": 4215, "reason": "unsupported_file"}], "failed": [{"id": 4230, "error": "root_offline", "message": "…"}], "files": ["L1000123.jpg"]}
@@ -978,6 +1021,16 @@ Output names are the asset name with the extension replaced (`.jpg`, `.tif`). As
 
 One flow (PLAN 6.14): choose a source directory and a destination folder, scan, review, import.
 The source is opened read-only and never changed.
+
+**Ignored names.** The scan, the import and add in place skip every file and directory whose name
+starts with `.`. This covers the macOS AppleDouble companions `._*` (4 KB metadata files beside
+real photos; the sample drive has 478 of them, among them `._*.jpg` and `._*.arw`, which would
+otherwise show up as broken JPEGs and RAWs: WP-S0 report), `.DS_Store`, `.Trashes`,
+`.Spotlight-V100`, and on a tier root `.okphotos/` and `.part-` files. Ignored files are not
+listed, not counted in `counts` and never read; the scan reports how many there were
+(`ignored`). The scan also skips any directory below `source` that is a storage root, STATE or
+CACHE. Add in place additionally skips sidecars (`*.okp`): they are read as the sidecar of the
+file beside them, never catalogued as assets.
 
 ### GET /api/fs/list
 
@@ -1003,8 +1056,9 @@ choosing root paths.
 
 Entries are ordered directories first, then by name (ASCII case-insensitive). Names starting with
 `.` are omitted. At most 5000 entries are returned (`truncated: true` beyond that). `parent` is
-`null` at `/`. `in_root` is `null`, or the role (`working`, `picked`, `backup`) of the storage
-root that contains `path`. Symlinks are listed by what they point to and are not resolved in
+`null` at `/`. `in_root` is `null`, or `{"role": ROLE, "folder": PATH}` when `path` is a storage
+root or inside one: `role` is `working`, `picked` or `backup`, `folder` is `path` relative to that
+root (`""` at the root itself). The scan object uses the same shape. Symlinks are listed by what they point to and are not resolved in
 `path`. Errors: `400 bad_request` (`param: "path"`, not absolute or not clean);
 `404 fs_not_found`; `403 fs_denied`; `400 fs_not_dir`.
 
@@ -1038,7 +1092,8 @@ volume), `home`, `recent` (source of one of the last 5 imports). Storage roots a
 
 → `202 {"scan_id": "sc_0009", "job_id": "j_00041"}` (job kind `import_scan`; its result is the
 scan object below). Errors: `400 bad_request` (`param`), `404 fs_not_found`, `403 fs_denied`,
-`400 fs_not_dir`, `409 source_in_state` when `source` is inside STATE or CACHE.
+`400 fs_not_dir`, `409 source_in_state` when `source` is inside STATE or CACHE or the backup
+root.
 
 If `source` is inside a tier root the scan still runs, and the scan object's `in_root` tells the
 UI to offer "add in place" (`POST /api/import/in-place`) instead of copying.
@@ -1053,6 +1108,7 @@ UI to offer "add in place" (`POST /api/import/in-place`) instead of copying.
   "dest_folder": "2026/2026-12 Kyoto",
   "in_root": null,
   "counts": {"total": 870, "new": 850, "duplicate": 12, "damaged": 5, "collision": 3},
+  "ignored": 14,
   "bytes": {"total": 72000000000, "to_import": 70500000000},
   "space": {"inbox_free": 103000000000, "inbox_min_free": 20000000000, "fits": true},
   "folders": [
@@ -1065,8 +1121,9 @@ UI to offer "add in place" (`POST /api/import/in-place`) instead of copying.
 | Field | Meaning |
 |---|---|
 | `state` | `running`, `done`, `failed`, `cancelled`. While `running`, counts grow |
-| `in_root` | `null`, or `{"role": "working", "folder": "2026/2026-12 Kyoto"}` when the source is inside a tier root |
-| `counts` | every file found has exactly one status (below); `total` is their sum |
+| `in_root` | `null`, or `{"role": "working", "folder": "2026/2026-12 Kyoto"}` when the source is inside a tier root (same shape as in `GET /api/fs/list`; a source inside the backup root is refused at `POST /api/import/scan`) |
+| `counts` | every file found has exactly one status (below); `total` is their sum. Ignored names (above) are not files found |
+| `ignored` | number of files skipped by name (`._*` and other names starting with `.`) |
 | `bytes.to_import` | bytes of the files that would be copied |
 | `space.fits` | `false` when `to_import` exceeds what the inbox can hold at once; the import still works, paced by the inbox high-water mark (PLAN 6.5), and the UI says so |
 | `folders` | one entry per source directory that contains files, `rel` relative to `source` |
@@ -1096,9 +1153,12 @@ A scan is kept for 1 hour after it finishes, or until it is imported. Unknown or
 | `import` | whether the file will be copied if not excluded: `false` for `duplicate` and for `damaged: "empty"` |
 | `preview` | whether `GET /img/scan/{scan_id}/{index}` can return a thumbnail |
 
-Status precedence when several apply: empty → `damaged`; else same bytes in the library →
-`duplicate`; else truncated → `damaged`; else name clash → `collision`; else `new`. A truncated
-file whose name clashes is `damaged` and still gets a suffixed `dest_name`.
+Status precedence when several apply: empty → `damaged`; else same bytes in the library, or in a
+file earlier in this scan (files are taken in `rel` order) → `duplicate`; else truncated →
+`damaged`; else name clash (with an asset in the destination folder, or with a file earlier in
+this scan that lands in the same folder, compared case-insensitively) → `collision`; else `new`.
+A truncated file whose name clashes is `damaged` and still gets a suffixed `dest_name`. The same
+rules are in STORAGE.md 13.
 `status` (query) is a comma list of statuses; `folder` is a `rel` directory (exact, not recursive).
 
 The scan may decide `duplicate` without reading whole files (for example from the recorded
@@ -1152,10 +1212,12 @@ An import interrupted by a daemon restart resumes as a new job with the same `im
 Catalogues files that are already under a tier root, put there outside the app (PLAN 6.10).
 `folder` is a library folder path (`""` for the whole root); `tier` is `working`, `picked` or
 `null` for both. Nothing is copied to a root or moved; each new file is read once into the cache.
+Names are ignored as stated at the top of this section. After a scan whose `in_root` is set, the
+UI sends `folder` and `role` from it as `folder` and `tier`.
 
 → `202 {"job_id": "j_00043"}` (job kind `import_in_place`). Job result:
 `{"added": 40, "known": 810, "damaged": […as above…], "failed": […]}`. Errors: `503 root_offline`
-(extra `root`), `409 job_running`.
+(extra `root`), `409 job_running`, `400 bad_request` (`param`).
 
 ---
 
@@ -1191,7 +1253,9 @@ Root object:
 
 `assets` and `bytes` come from the catalog (assets whose actual tier is this root; `0` for
 `backup`). `free_bytes_hint` is what the filesystem reports and may be meaningless on a network
-mount; `null` when unknown. `probe` is the last probe result (below) or `null`.
+mount; `null` when unknown. `probe` is the last probe result (below) or `null`. `since` is when
+`state` last changed; `error` is `null` or a short text saying why the root is not `online`
+(`"marker missing"`, `"stalled in Put for 30 s"`); the `root` event (2) carries the same members.
 
 **GET /api/storage/roots** → `{"library_id": ID|null, "roots": [Root, Root, Root]}`, always the
 three roles in the order `working`, `picked`, `backup`.
@@ -1225,12 +1289,17 @@ Markers:
   (the mount point moved), or, for a path without a marker, only if no asset is stored on that
   tier; otherwise `409 root_in_use`.
 
-Response: as `GET`. A `root` event follows for each changed root.
+Response: as `GET`, plus `"probe_jobs": [{"role": "working", "job_id": "j_00045"}]`. A `root`
+event follows for each changed root. For every root whose path was set or changed and that is
+`online` afterwards, the server starts a probe (PLAN 6.4: "when a root is added"), listed in
+`probe_jobs` (`[]` when nothing changed).
 
-**POST /api/storage/roots/probe** `{"role": "working"}` or `{"path": "/mnt/okdisk/photos"}`
-(exactly one) → `202 {"job_id": "…"}` (job kind `storage_probe`). The probe works inside
-`.okphotos/probe-<id>/` under the path and removes it afterwards. Job result, also stored as the
-root's `probe`:
+**POST /api/storage/roots/probe** `{"role": "working"}` → `202 {"job_id": "…"}` (job kind
+`storage_probe`). Only a configured root is probed: the probe writes files, and `fsx` writes
+nothing under a path without this library's marker (STORAGE.md 3.1, I8). The probe works inside
+`.okphotos/probe-<id>/` under the root and removes it afterwards. Errors: `503 root_offline`
+(extra `root`) when the root is not `online`, `400 bad_request` (`param: "role"`). Job result,
+also stored as the root's `probe`:
 
 ```json
 {
@@ -1256,7 +1325,9 @@ and `free_space` are informational. A step after a failed required step is omitt
 ### 8.2 Plan
 
 **GET /api/storage/plan** → the diff of desired and actual state (PLAN 6.6), computed now.
-`?id=<plan_id>` returns a stored **repair** plan made by verify (8.6) instead.
+`?plan_id=<plan_id>` returns a stored **repair** plan made by verify (8.6) instead; an unknown or
+expired one is `409 plan_stale` with `current_plan_id: null`. The query parameter has the same
+name as in `…/plan/items` and in the apply body.
 
 ```json
 {
@@ -1273,7 +1344,7 @@ and `free_space` are informational. A step after a failed required step is omitt
   ],
   "totals": {"count": 55, "bytes": 1275307200},
   "roots": [{"role": "working", "state": "online"}, {"role": "picked", "state": "online"}],
-  "in_flight": {"store": 3, "batch_id": null}
+  "in_flight": {"store": 3, "ops": 0, "batch_id": null}
 }
 ```
 
@@ -1282,13 +1353,19 @@ and `free_space` are informational. A step after a failed required step is omitt
 - A `sync` plan always lists the five groups in this order. `bytes` is the size of the originals
   involved (sidecar sizes for `sidecar_put`). `blocked` counts operations that cannot run now
   (their root is not `online`).
-- `held` is `true` for `demote` unless the apply request names it (8.3).
+- `held` is `true` for the `demote` group unless the setting `auto_demote` is on, and always
+  `true` for `forget` in a repair plan. A held group is applied only when the apply request names
+  it in `kinds` (8.3); that is the manual approval of PLAN 6.6. Every other group is `false`.
 - A promote or demote includes the sidecar write for that asset; `sidecar_put` counts only assets
   whose sidecar is out of date and that are not moving between tiers.
 - Picking and unpicking before an apply, or many edits to one photo, leave at most one operation
   per asset and kind.
-- `in_flight` reports work that is not part of the plan: `store` operations of running imports
-  (never batched), and the batch currently being applied, if any.
+- `in_flight` reports work that is not part of the plan: `store`, the non-terminal `store`
+  operations of imports (never batched); `ops`, every other non-terminal operation (`queued`,
+  `running`, `retrying`, `blocked`), whether of the batch being applied or left from an earlier
+  one; and `batch_id`, the batch currently being applied, if any. An asset with a non-terminal
+  operation gets no new operation in the plan until that one ends (STORAGE.md 7.4), so nothing
+  is counted twice: `pending_ops` in status is `totals.count + in_flight.store + in_flight.ops`.
 - A `repair` plan has groups of kinds `restore`, `adopt`, `forget`, `remove_part`,
   `release_duplicate` (8.6), with the same fields.
 
@@ -1323,7 +1400,7 @@ items for unknown files have `asset_id: null` and `sha: null`). `blocked` is `nu
 | Field | Meaning |
 |---|---|
 | `plan_id` | required; the plan the owner reviewed |
-| `kinds` | optional list of group kinds to apply. Default: every kind of the plan **except** the held ones: `demote`, and `forget` in a repair plan (8.6). Naming `demote` is the manual approval of the held demotions (PLAN 6.6) |
+| `kinds` | optional list of group kinds to apply. Default: every group of the plan whose `held` is `false` (8.2). Naming a held group (`demote`, or `forget` in a repair plan, 8.6) is its manual approval (PLAN 6.6) |
 
 The server recomputes the plan. If its id differs from `plan_id`: `409 plan_stale` with
 `current_plan_id`, and nothing starts; the UI shows the new plan. Otherwise the selected
@@ -1338,16 +1415,17 @@ Errors: `409 plan_stale`, `409 job_running`, `409 plan_empty` (nothing selected)
 Job result:
 
 ```json
-{"batch_id": 31, "ops": 54, "done": 52, "failed": 1, "blocked": 1, "bytes": 1190295680,
+{"batch_id": 31, "ops": 54, "done": 52, "failed": 1, "blocked": 1, "skipped": 0, "retrying": 0, "bytes": 1190295680,
  "by_kind": {"promote": {"done": 12, "failed": 0}, "sidecar_put": {"done": 39, "failed": 1}, "trash": {"done": 1, "failed": 0}}}
 ```
 
-The job is `done` when no operation of the batch can make progress any more (all `done`,
-`failed`, `cancelled` or `blocked`). Blocked and retrying operations continue outside the job and
-are visible in 8.4.
+The job is `done` when no operation of the batch can make progress now: each one is `done`,
+`failed`, `skipped`, `cancelled`, `blocked` or `retrying`. Blocked and retrying operations
+continue outside the job (including the release phase of their batch) and are visible in 8.4 and
+in the plan's `in_flight.ops`.
 
 Under the `scheduled` and `idle` policies (section 10) the daemon applies by itself with the
-default `kinds`; demotions are included only when `auto_demote` is on.
+default `kinds`; demotions are included only when `auto_demote` is on (then `demote` is not held).
 
 ### 8.4 Operations
 
@@ -1368,7 +1446,7 @@ Op object:
 |---|---|
 | `kind` | `store`, `promote`, `demote`, `move`, `sidecar_put`, `trash`, and the repair kinds of 8.6 |
 | `state` | `queued`; `running`; `retrying` (failed with a retryable error, waiting for `next_try_at`); `blocked` (its root is offline or stalled); `done`; `failed` (needs attention; `last_error` says why); `skipped` (no longer wanted when its turn came, for example the photo was unpicked again); `cancelled` (the batch was cancelled before the op started). These are the values of `ops.state` (STORAGE.md section 8) |
-| `step` | the next step of the op's state machine, with the names of STORAGE.md section 8. `store`: `mkdir`, `put`, `verify`, `commit`, `unpin`. `promote`/`demote`: `local`, `mkdir`, `put`, `verify`, `commit`, `sidecar`, `recheck`, `release`, `done`. `sidecar_put`: `build`, `remove`, `put`, `commit`. `move` and `trash`: `mkdir`, `rename`, `rename_sidecar`, `commit` |
+| `step` | the next step of the op's state machine, with the names of STORAGE.md section 8. `store`: `mkdir`, `put`, `verify`, `commit`, `unpin`. `promote`/`demote`: `local`, `mkdir`, `put`, `verify`, `commit`, `sidecar`, `recheck`, `release`, `done`. `sidecar_put`: `build`, `remove`, `put`, `commit`. `move` and `trash`: `mkdir`, `rename`, `rename_sidecar`, `commit`. Repair kinds (8.6): step names not fixed yet; WP-B7 adds them here and in STORAGE.md 8 in a `contract:` commit, and until then the UI shows `step` as an opaque string |
 | `last_error` | `null`, or `{"error": CODE, "message": TEXT}` with codes such as `io_error`, `no_space`, `timeout`, `hash_mismatch`, `rename_refused`, `dest_exists`, `source_missing` |
 | `batch_id` | `null` for `store` operations |
 
@@ -1379,7 +1457,8 @@ state. `counts` covers all non-terminal and failed operations regardless of the 
 operations are kept for 30 days.
 
 **POST /api/storage/ops/retry** `{"ids": [9120]}` or `{"all_failed": true}` → `{"retried": 1}`.
-Puts `failed` operations back to `queued`. `404 op_not_found`.
+Puts `failed` operations back to `queued`. `404 op_not_found`; an id whose operation is not
+`failed`: `409 conflict` with `ids`. Nothing is changed on any error.
 
 ### 8.5 Cache
 
@@ -1417,7 +1496,8 @@ Evicts least recently used, unpinned entries of each listed kind until the kind'
 `202 {"job_id": "…"}` (job kind `storage_verify`). `depth` is `quick` (names and sizes) or `deep`
 (also re-hashes originals; long, throttled, resumable: a cancelled deep verify continues from
 where it stopped the next time). `roles` defaults to both tiers. `503 root_offline` when a listed
-root is not online. Nothing on a root is changed by verify.
+root is not online; `409 job_running`. Nothing on a root is changed by verify. Assets in the trash
+(their file is under `.okphotos/trash/`, which verify does not walk) are not checked.
 
 Job result:
 
@@ -1431,7 +1511,7 @@ Job result:
 ```
 
 `plan_id` is `null` when there are no findings. Otherwise it names a stored **repair plan**, read
-with `GET /api/storage/plan?id=` and `…/plan/items`, and applied with `POST /api/storage/apply`
+with `GET /api/storage/plan?plan_id=` and `…/plan/items`, and applied with `POST /api/storage/apply`
 like any plan. Its groups:
 
 | Kind | For finding | Effect when applied |
@@ -1450,8 +1530,9 @@ roots finished or 24 hours passed.
 
 **POST /api/storage/trash/empty** `{"confirm": true}` → `202 {"job_id": "…"}` (job kind
 `trash_empty`). Removes every file under `.okphotos/trash/` on both tier roots and deletes the
-catalog rows of trashed assets whose `trash` operation has completed. Without `"confirm": true`:
-`400 bad_request`. Job result: `{"files": 2, "assets": 2, "bytes": 170024960}`. Because the
+catalog rows of trashed assets whose `trash` operation has completed. A tier root that is not
+online is skipped, and its trashed assets stay until a later run. Without `"confirm": true`:
+`400 bad_request`. `409 job_running`. Job result: `{"files": 2, "assets": 2, "bytes": 170024960}`. Because the
 server behind the folder may keep its own recycle bin, the UI never says the space was freed.
 
 Listing the trash is `GET /api/assets?trashed=1`; restoring is `POST /api/assets/trash` with
@@ -1460,7 +1541,8 @@ Listing the trash is `GET /api/assets?trashed=1`; restoring is `POST /api/assets
 ### Reserved
 
 `/api/storage/rebuild*` is reserved for the catalog rebuild of PLAN 6.10 (WP-B7). It has no v1
-contract yet and returns `501 not_implemented`.
+contract and no route yet (a request gets `404 not_found`); WP-B7 adds the shape, the section 12
+entry and the route in one `contract:` commit.
 
 ---
 
@@ -1475,8 +1557,12 @@ Snapshot object:
 
 `state`: `ok` (listed in the backup root and verified when written), `local` (staged under STATE,
 not yet on the backup root), `missing` (recorded in the catalog but not found on the root),
-`unverified` (found on the root without a catalog record). `latest` marks the one
-`catalog/latest.json` points at.
+`unverified` (found on the root without a catalog record). `GET /api/backup` reads only the
+catalog and reports `ok`, `local` and `missing` (`missing` once a listing of the root found the
+file gone; these are the values of `backups.state`, STORAGE.md 10). `GET /api/backup/snapshots`
+reads the root and reports `ok`, `missing` and `unverified`; with no library every snapshot it
+finds is `unverified`, and restore checks it. `latest` marks the one `catalog/latest.json` points
+at. `schema` and `assets` are the manifest's `schema_version` and `asset_count`.
 
 **GET /api/backup**
 
@@ -1507,7 +1593,9 @@ root is not online the snapshot is still taken and staged (`state: "local"`), th
 read from the backup root itself (its `latest.json` and directory listing). `root` is an absolute
 path and is required when there is no library (a new install choosing "Restore from backup");
 with a library it defaults to the configured backup root. `404 fs_not_found`,
-`409 marker_missing` when the path is not a backup root.
+`409 marker_missing` when the path has no marker, `409 root_foreign` when its marker is not a
+`backup` marker (or, with a library, belongs to another library), `503 root_offline` when the
+configured backup root is offline.
 
 **POST /api/backup/restore**
 
@@ -1523,11 +1611,16 @@ with a library it defaults to the configured backup root. `404 fs_not_found`,
 
 → `202 {"job_id": "…"}` (job kind `restore`). The job fetches and verifies the snapshot, installs
 it as the catalog (the previous catalog file is kept beside it as `okphotos.db.replaced-<time>`),
-reads the tier root paths from it, and starts a quick verify. Job result:
-`{"snapshot": Snapshot, "library_id": ID, "assets": 33634, "verify_job_id": "…"}`. While the job
+takes the root paths and settings recorded in it (STORAGE.md 7.1, `settings` table) into
+`config.json`, and starts a quick verify. Job result:
+`{"snapshot": Snapshot, "library_id": ID, "assets": 33634, "verify_job_id": "…"}`;
+`verify_job_id` is `null` when a tier root is not online (verify it later from Storage). While the job
 runs, catalog endpoints return `503 unavailable`. After it, clients get a new `hello`-equivalent
-state by refetching; the daemon sends `assets` with `ids: null, folder_ids: []` and `folders`.
-Errors: `404 snapshot_not_found`, `422 snapshot_invalid`, `409 job_running`.
+state by refetching; the daemon sends `assets` with `reason: "restore"`, `ids: null,
+folder_ids: []`, a `folders` event with `reason: "restore"`, a `settings` event and a `root`
+event per root. Errors: `404 snapshot_not_found`, `422 snapshot_invalid` (also for a snapshot
+whose `library_id` differs from the backup root's marker), `409 library_exists`,
+`409 job_running`, and the errors of `GET /api/backup/snapshots` for `root`.
 
 ---
 
@@ -1572,12 +1665,18 @@ emits a `settings` event. An unknown key or invalid value: `400 bad_request` wit
 | `cache.*_cap_bytes` | ≥ 1 GiB | originals: min(100 GB, a quarter of the free space at library creation); others as shown |
 | `cache.inbox_min_free_bytes` | ≥ 1 GiB: import pauses when the STATE disk has less free | 20 GB |
 | `backup.schedule.mode` | `daily` (at `at`), `interval` (every `interval_minutes`, 15 to 10080), `off` | `daily` |
+| `backup.schedule.at` | `HH:MM`, local time; used by `daily` | `03:00` |
+| `backup.schedule.interval_minutes` | 15 to 10080, or `null`; required (not `null`) with `interval` | `null` |
 | `backup.schedule.after_apply` | boolean: also back up after each applied batch | `false` |
 | `backup.retention.daily/weekly/monthly` | 1 to 365 / 0 to 520 / 0 to 1200 | 7 / 4 / 12 |
-| `deep_verify.mode` | `off`, `nightly` (one slice of `slice_minutes`, 5 to 600, at `at`) | `off` |
+| `deep_verify.mode` | `off`, `nightly` (one slice of `slice_minutes` at `at`, PLAN 6.10) | `off` |
+| `deep_verify.at` | `HH:MM`, local time | `01:00` |
+| `deep_verify.slice_minutes` | 5 to 600 | 60 |
 
 Root paths are not settings; they are set through `PUT /api/storage/roots`. Settings exist before
-a library does (they live in `config.json`).
+a library does (they live in `config.json`). Once a library exists, every change is also copied
+into the catalog (STORAGE.md 7.1), so a backup snapshot carries the settings and root paths and
+restore brings them back.
 
 ---
 
@@ -1600,7 +1699,7 @@ a library does (they live in `config.json`).
 | `bad_filter` | 400 | `param` | invalid filter (section 3); `param` is the filter parameter name |
 | `bad_params` | 400 | `field` | develop params rejected (PARAMS.md); `field` is the dotted key |
 | `conflict` | 409 | varies | a uniqueness or state conflict with no more specific code |
-| `not_implemented` | 501 | | the endpoint's package has not landed |
+| `not_implemented` | 501 | `owner` | the endpoint's package has not landed; `owner` names it (section 12) |
 | `unavailable` | 503 | `root`? | temporarily impossible: shutting down, restore in progress, too many event streams, a rendition that needs an offline root |
 | `internal_error` | 500 | | a bug or an unexpected failure; details are in the daemon log |
 | `no_library` | 409 | | no catalog yet (1.5) |
@@ -1624,7 +1723,7 @@ a library does (they live in `config.json`).
 | `fs_not_found` | 404 | | filesystem path does not exist |
 | `fs_denied` | 403 | | filesystem path is not readable |
 | `fs_not_dir` | 400 | | filesystem path is not a directory |
-| `source_in_state` | 409 | | import source inside STATE or CACHE |
+| `source_in_state` | 409 | | import source inside STATE, CACHE or the backup root |
 | `scan_not_found` | 404 | | unknown or expired scan |
 | `scan_not_ready` | 409 | | import of a scan that is not `done` |
 | `root_invalid` | 400 | `param`, `reason` | a root path breaks a rule of 8.1 |
@@ -1671,6 +1770,7 @@ that are not in the PLAN section 8 list (section 13).
 | `POST /api/develop/open`, `POST /api/develop/close` + | 6.2 | C3 |
 | `POST /api/develop/render` | 6.3 | C3 |
 | `POST /api/develop/histogram` | 6.4 | C3 |
+| `POST /api/develop/wb-pick` + | 6.4 | C3 |
 | `POST /api/edits/paste` | 6.5 | C3 |
 | `GET /api/presets`, `POST /api/presets`, `DELETE /api/presets/{id}` + | 6.5 | C3 |
 | `POST /api/export` | 6.6 | C3 |
@@ -1715,14 +1815,17 @@ Shapes the plan left open and what was chosen. Each can be revisited in a `contr
    `after`.
 7. **Marks**: `rating_delta` for `[` and `]`; a per-asset `items` form so undo can restore mixed
    values in one transaction; the response carries `prev` for undo; `with_stack` defaults to
-   `true` so a RAW+JPEG pair shares marks and tier. PLAN R1 ("a write that sets rating ≥ 1
-   picks") and I7 ("no write that lowers a rating changes the flag") overlap for a lowering write
-   that still leaves stars; I7 wins: R1 fires only when the resulting rating is ≥ 1 and not lower
-   than before (an unchanged value counts).
+   `true` in the uniform form (not accepted in `items`) so a RAW+JPEG pair shares marks and tier.
+   **R1 versus I7, deliberately:** PLAN R1 ("a write that sets rating ≥ 1 picks") and I7 ("no
+   write that lowers a rating changes the flag") overlap for a lowering write that still leaves
+   stars. I7 wins. Raising or setting stars on a write with no flag picks (an unchanged value
+   counts as setting); **lowering or clearing stars never changes the flag, even on an unpicked
+   photo** (`[` on an unpicked 4-star photo leaves it unpicked at 3). STORAGE.md 12 says the same.
 8. **Trash, move, keywords, collections, settings, edit history, preset delete, develop close,
-   job detail, ops retry, plan items, scan result, scan thumbnails, backup snapshot listing** are
-   endpoints the plan's list does not have but its features (6.3, 6.6, 6.10, 6.14, section 9)
-   need. They are marked `+` in section 12.
+   WB picker, job detail, ops retry, plan items, scan result, scan thumbnails, backup snapshot
+   listing** are endpoints the plan's list does not have but its features (6.3, 6.6, 6.10, 6.14,
+   section 9) need. They are marked `+` in section 12. `POST /api/folders` also has a `delete`
+   op (empty folders only) beside the plan's create, rename and move.
 9. **Image `rev` mismatch** serves the current rendition with `no-store` instead of failing, and
    a stale rendition is served (flagged) when the current one cannot be produced offline.
    `thumb` and `preview` are upright; `embedded` is the camera's bytes and the client applies
@@ -1739,11 +1842,6 @@ Shapes the plan left open and what was chosen. Each can be revisited in a `contr
     `create_markers: true`; the first successful `PUT` creates the library.
 14. **Op states and step names** (8.4) are those of STORAGE.md section 8, which is where they
     are defined. WP-B4 may refine the step names in a contract commit to both files.
-21. **Stored edit or none.** `params: null` means "no stored edit"; the asset is then rendered
-    with its image defaults. `PUT` with `params: null` is Reset. Stored params are absolute
-    (relative to the generic defaults), so a later change to how image defaults are computed
-    never changes the meaning of an existing edit or sidecar.
-22. **`core.caps`** in `GET /api/status` lists the real parts of the C core.
 15. **SSE has no replay**: every connection starts with `hello`, and clients refetch after a
     reconnect. Job changes use one `job` event carrying the whole job object instead of one event
     name per transition.
@@ -1751,8 +1849,30 @@ Shapes the plan left open and what was chosen. Each can be revisited in a `contr
     `GET /api/backup/snapshots?root=` lists what is there before any library exists.
 17. **Export** takes `ids` or a `filter` string, writes to a local directory outside the storage
     roots, and offers only `srgb` in v1.
-18. **Catalog rebuild** (`/api/storage/rebuild*`) is reserved without a v1 shape.
+18. **Catalog rebuild** (`/api/storage/rebuild*`) is reserved without a v1 shape or route.
 19. **Unknown body fields and query parameters are rejected** (`bad_request` with `param`), to
     catch client mistakes early.
 20. **Develop render waits for the base** up to 30 s (`not_ready` after that) and reports the base
     scale used in `X-OKPhotos-Scale`.
+21. **Stored edit or none.** `params: null` means "no stored edit"; the asset is then rendered
+    with its image defaults. `PUT` with `params: null` is Reset. Stored params are absolute
+    (relative to the generic defaults), so a later change to how image defaults are computed
+    never changes the meaning of an existing edit or sidecar.
+22. **`core.caps`** in `GET /api/status` lists the real parts of the C core.
+23. **Import ignores names starting with `.`** (section 7), above all the macOS AppleDouble
+    `._*` files the WP-S0 census found beside real photos. The scan reports their number as
+    `ignored`. Directories below the source that are a storage root, STATE or CACHE are skipped,
+    and a source inside the backup root is refused.
+24. **The probe runs only on a configured root.** Probing an arbitrary path would write into a
+    directory without this library's marker (STORAGE.md 3.1, I8), possibly an empty mount
+    point. `PUT /api/storage/roots` starts a probe for each root it adds or changes.
+25. **`held` follows `auto_demote`**: the `demote` group is held unless `auto_demote` is on;
+    `forget` is always held. Apply's default `kinds` are the groups that are not held, under every
+    policy.
+26. **An asset with a live operation gets nothing new in the plan** until that operation ends,
+    so operations left `blocked` or `retrying` after an apply job are never duplicated; they are
+    counted in `in_flight.ops`.
+27. **`edited` means "has a stored edit"** (`params` not `null`), in the asset object and in the
+    filter alike, so a stored `{"v": 1}` is edited.
+28. **Settings and root paths are copied into the catalog** so that restore brings them back
+    from a snapshot (PLAN 6.2 keeps them in `config.json`, which stays authoritative).

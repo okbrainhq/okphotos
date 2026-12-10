@@ -135,7 +135,9 @@ Path derivation, used by every package that touches CACHE or the inbox:
 - `<rev>` is the asset's `edit_rev` in decimal. `0` means unedited.
 - `<ext>` is the original's extension, lowercased, without the dot (`dng`, `arw`, `jpg`). A file
   with no extension uses `bin`.
-- `<import-id>` is the id of the import job that brought the file in.
+- `<import-id>` is the `import_id` of the import that brought the file in (API.md 7, for example
+  `i_00007`; also stored in `assets.import_id`). It is not the job id: an import interrupted by a
+  restart resumes as a new job with the same `import_id`, and finds its inbox files again.
 
 Rules:
 
@@ -345,15 +347,29 @@ settings(key, value)
 Indexes on the filter columns: `(folder_id, captured_at, id)`, `(folder_id, name)`, partial indexes
 on `rating > 0` and `flag != 'none'`, plus `tier`, `model`, `lens`, `label`.
 
+**`settings(key, value)`** in the catalog holds what a restore needs besides the assets. Keys:
+`library_id`; `root.working`, `root.picked`, `root.backup` (the root paths); `config` (the
+settings object of API.md section 10, as JSON). `STATE/config.json` (section 4) stays the
+authoritative copy while the daemon runs and exists before any library does; every change is
+written to `config.json` first and then copied into the catalog in one transaction, so each
+backup snapshot carries the current paths and settings. Restore (section 10) writes them back to
+`config.json`. WP-B1 may add keys in a migration.
+
+**`ops.kind`** is one of `store`, `promote`, `demote`, `move`, `sidecar_put`, `trash` (section 8)
+or a repair kind of a verify plan (section 11): `restore`, `adopt`, `forget`, `remove_part`,
+`release_duplicate`. **`ops.state`** values are listed in section 8. **`backups.state`** is
+`local` (staged in `STATE/snapshots/`, not yet on the backup root), `ok` (on the backup root and
+verified) or `missing` (a later listing of the backup root did not find it); API.md 9 shows them.
+
 ### 7.2 The columns that drive storage
 
 | Column | Kind | Meaning |
 |---|---|---|
 | `tier` | actual | `working` or `picked` once a verified copy is on that root; empty before the store operation commits. The filter value `tier=inbox` selects the assets where it is empty. |
-| `stored_path` | actual | The `rel` of the original on its tier root. Empty while `tier` is empty. |
+| `stored_path` | actual | The `rel` of the original on its tier root. Empty while `tier` is empty. Once a `trash` operation commits it is the path under `.okphotos/trash/` (8.4), and `tier` is kept. |
 | `stored_verified_at` | actual | When the copy at `stored_path` was last verified. |
 | `sidecar_rev_stored` | actual | The `meta_rev` whose metadata is reflected on the root: a sidecar with that revision, or no sidecar when the metadata at that revision was all default. `0` at import. |
-| `local_state` | actual | `inbox` (the only verified copy may be in the inbox), `cached` (a copy is in `CACHE/originals`), `none`. |
+| `local_state` | actual | `inbox` (the only verified copy may be in the inbox), `cached` (a copy is in `CACHE/originals`), `none`. API.md calls it `local`. |
 | `want_tier` | desired | `working` or `picked`. **Never set by the UI.** `catalog.SetMarks` derives it from `flag` (section 12). |
 | `want_path` | desired | The `rel` the original should have: `<folder path>/<name>`. Changes when the asset is renamed or its folder is renamed or moved. |
 | `trashed_at` | desired | Set when the user deletes the photo. |
@@ -370,12 +386,16 @@ flag `none`, no label, no keywords and no edit.
 | # | Condition | Operation |
 |---|---|---|
 | 1 | `tier` empty (not yet stored) | none in the plan. The **store** operation is created by import and starts at once (durability first). Nothing else is planned for the asset until it commits. |
-| 2 | `trashed_at` set | `trash` (original and sidecar). Nothing else is planned for a trashed asset. |
+| 2 | `trashed_at` set | `trash` (original and sidecar) when `stored_path` is not yet under `.okphotos/trash/`; nothing when it is. Nothing else is planned for a trashed asset. |
 | 3 | `tier = working`, `want_tier = picked` | `promote` to `want_path` on the picked root. Includes the sidecar. |
 | 4 | `tier = picked`, `want_tier = working` | `demote` to `want_path` on the working root. Includes the sidecar. Held unless approved (7.5). |
-| 5 | `want_tier = tier`, `want_path ≠ stored_path` | `move` inside the tier root (original, then sidecar). |
+| 5 | `want_tier = tier`, `want_path ≠ stored_path` | `move` inside the tier root (original, then sidecar). This also brings a file back from the trash after `trashed_at` is cleared (8.4). |
 | 6 | `meta_rev ≠ sidecar_rev_stored`, and the asset is not covered by row 3 or 4 | `sidecar_put`. May follow a `move` of the same asset in one plan; the move runs first. |
 | 7 | otherwise | nothing |
+
+An asset that has a non-terminal operation in `ops` (`queued`, `running`, `retrying`, `blocked`)
+gets no new operation until that one ends; the API reports such operations as `in_flight`
+(API.md 8.2), so the plan never duplicates work an earlier batch still owns.
 
 Because `want_tier` is derived (R4): a row with `flag = pick` and `damaged = 0` has
 `want_tier = picked`; every other row has `want_tier = working`. So a damaged file never reaches
@@ -404,7 +424,9 @@ Consequences that the tests must show:
 - Before an operation of a running batch starts, it re-checks that the desired state still asks
   for it. If not (the user unpicked the photo in the meantime), the operation ends in state
   `skipped`. Changes made after apply started appear in the next plan.
-- Only one batch runs at a time. Store operations run beside it and are not part of any plan.
+- Only one batch runs at a time (one `storage_apply` job). The job ends when no operation can
+  progress now; its `blocked` and `retrying` operations stay in `ops` and finish later, release
+  phase included. Store operations run beside it and are not part of any plan.
 
 ### 7.5 Apply policy and held demotions
 
@@ -420,14 +442,18 @@ Demotions lower a photo's replica count, so they never run unattended. A batch c
 only when the apply request approves them explicitly, or when the setting `auto_demote` is on
 (default off). Under `scheduled` and `idle` the automatic batch leaves the demotions in the plan,
 where they wait for approval by hand. Under `manual` the review lists the demotions as their own
-group with their own approval.
+group with their own approval. In the API the `demote` group is `held` exactly when `auto_demote`
+is off (API.md 8.2), and apply takes the groups that are not held unless the request names more.
 
 ---
 
 ## 8. Operation state machines
 
 Every operation is a row in `ops` and a resumable state machine. `ops.step` names the next step to
-run; it is advanced in the catalog transaction that records the step's result.
+run; it is advanced in the catalog transaction that records the step's result. This section
+defines the six kinds of the normal plan; the repair kinds of a verify plan (section 11) use the
+same states, and their step names are left to WP-B7, which adds them here and in API.md 8.4 in a
+`contract:` commit.
 
 `ops.state` (the API shows the same values, API.md 8.4): `queued`, `running`, `retrying` (a
 retryable error; the next attempt is at `next_try_at`), `blocked` (the root it needs is offline or
@@ -452,7 +478,7 @@ Starts as soon as the file is hashed in the inbox. Destination: `want_path` on t
 | `mkdir` | `MkdirAll` the parent folder | (idempotent) |
 | `put` | Remove a leftover `.part-<op>`; `Put` from the inbox copy | destination exists with the asset's size |
 | `verify` | Verify the destination (5.4) | — (cheap to repeat) |
-| `commit` | **Commit point.** `tier = working`, `stored_path`, `stored_verified_at`, `local_state = cached` | `tier` is set |
+| `commit` | **Commit point.** `tier = working`, `stored_path`, `stored_verified_at`, `local_state = cached` (set to `none` by `unpin` if the copy is removed instead of cached) | `tier` is set |
 | `unpin` | Move the inbox copy to the cache (section 6) | inbox copy is gone |
 
 If `put` finds the destination present with the right size, `verify` decides: a matching hash means
@@ -517,11 +543,16 @@ appended. The destination is fixed when the operation is created and stored in `
 | `mkdir` | `MkdirAll` the parent under `.okphotos/trash/` | (idempotent) |
 | `rename` | `Rename` the original to the trash path | source absent and trash path present |
 | `rename_sidecar` | `Rename` the sidecar beside it, if one is recorded | source absent |
-| `commit` | **Commit point.** Clear `tier` and `stored_path`; mark the asset as in the trash and keep its trash path for restore | recorded |
+| `commit` | **Commit point.** `stored_path` = the trash path (`ops.dst`). `tier` is kept: the file is still on that root | `stored_path` is the trash path |
+
+**Restoring from the trash** clears `trashed_at`. If the `trash` operation has not run, it is
+simply no longer planned (or ends `skipped`, 7.4). If it has, `want_path ≠ stored_path` and the
+plan shows a `move` from the trash path back to `want_path` (7.3 row 5), original then sidecar.
 
 **Empty trash** is a separate, confirmed operation. It `Remove`s the files under
-`.okphotos/trash/` on both tier roots and then deletes the trashed assets from the catalog. The UI
-does not promise that this freed space.
+`.okphotos/trash/` on both tier roots and then deletes from the catalog the trashed assets whose
+`trash` operation has committed and whose file was removed. A root that is not online is skipped;
+its trashed assets stay until a later run. The UI does not promise that this freed space.
 
 ### 8.5 move (rename or folder reorganisation)
 
@@ -631,7 +662,8 @@ directory.
   (option), and "Back up now".
 - **Restore**: on a new install choose "Restore from backup", pick a snapshot, `Fetch` it into
   STATE, check its hash against the manifest when the manifest names it, gunzip, run
-  `PRAGMA integrity_check`, install it as the catalog, then run a reconcile (section 11). A snapshot
+  `PRAGMA integrity_check`, install it as the catalog, write the root paths and settings from its
+  `settings` table (7.1) into `config.json`, then run a reconcile (section 11). A snapshot
   with another `library_id` than the backup root's marker is refused. Thumbnails and previews are
   caches and regenerate.
 - No SQLite file is ever opened on the backup root. A change journal between snapshots is not in
@@ -649,10 +681,15 @@ directory.
   - *Deep* also re-hashes the originals. It reads everything through the mount, so it runs as a
     resumable, throttled job (for example a slice per night) and records its position.
   - An offline root is never verified: with no marker, nothing is reported missing.
+  - Assets in the trash (`stored_path` under `.okphotos/trash/`) are not checked; `Walk` does not
+    enter `.okphotos/`.
+  - The plan it produces uses the repair kinds of API.md 8.6 (`restore`, `adopt`, `forget`,
+    `remove_part`, `release_duplicate`); it is stored and applied by its id (7.4).
 - **Add in place**: catalog files that are already under a tier root, put there outside the app.
   Each new file is read once into the cache (`Fetch`) to get its hash, metadata and embedded
   preview. Nothing is copied or moved. The asset is recorded with `tier` and `stored_path` as
-  found. A sidecar beside the file is read as in a rebuild.
+  found. A sidecar beside the file is read as in a rebuild; sidecars (`*.okp`) and names starting
+  with `.` (`._*` AppleDouble files, `.part-` leftovers) are never catalogued (section 13).
 - **Rebuild catalog**: build a candidate catalog from the roots and the sidecars, show it for
   review, then promote it to be the catalog. Marks are taken from the sidecars as stored (R5).
 
@@ -674,9 +711,13 @@ Three independent marks per photo.
   `flag = pick`, unless the write lowers the rating (R2). This holds for a rejected photo too:
   starring it makes it picked. Writing the rating a photo already has counts as starring it.
 - **R2 Pick is sticky.** Lowering the stars, or clearing them with `0`, never changes the flag,
-  whatever the flag is. PLAN 6.13 words R1 without this exception and I7 with it; I7 is the
-  tested invariant, so a write that lowers 4 stars to 2 on a photo that was unpicked on purpose
-  leaves it unpicked.
+  whatever the flag is, **even on an unpicked photo**. PLAN 6.13 words R1 without this exception
+  and I7 with it; I7 is the tested invariant, so a write that lowers 4 stars to 2 (or `[` from 4
+  to 3) on a photo that was unpicked on purpose leaves it unpicked.
+
+**Decision (R1 versus I7), kept on purpose:** raising or setting stars on a write that carries no
+flag picks; lowering or clearing stars never changes the flag. API.md 4.5 and its section 13,
+item 7, state the same rule.
 - **R3 Only an explicit flag change unpicks.** `U` or `X` clears the pick and keeps the stars. A
   later star change picks the photo again through R1.
 - **R4 The tier follows the flag and nothing else.** `want_tier = picked` exactly when
@@ -713,7 +754,7 @@ meta_rev'  = old.meta_rev + 1   if rating', flag' or label' differs from old; el
 | Input | Stars | Flag | Notes |
 |---|---|---|---|
 | `rating ≥ 1` and not below the old rating, no flag | set | **pick** | R1. Also when the old flag was `reject` or `none`, and also when the rating given equals the old rating. |
-| `rating ≥ 1` but below the old rating, no flag | set | unchanged | R2: a lowering write never changes the flag. |
+| `rating ≥ 1` but below the old rating, no flag | set | unchanged | R2: a lowering write never changes the flag, even when the photo is unpicked (`none` stays `none`, `reject` stays `reject`). |
 | `rating = 0`, no flag | 0 | unchanged | R2 |
 | `flag` only | unchanged | set | R3. `none` or `reject` unpicks and keeps the stars. |
 | `rating` and `flag` | set | set as given | R1 does not apply. This is how undo restores "3 stars, not picked". |
@@ -735,6 +776,8 @@ If any check fails, nothing is written. The whole call is one transaction. It re
 | Press `P` with no stars | 0 | pick | promote |
 | Press `4` on a rejected photo | 4 | pick | promote |
 | Press `3`, then `U`, before any apply | 3 | none | nothing |
+| Press `[` on an unpicked 4-star photo | 3 | none | nothing (R2) |
+| Press `]` on an unpicked 3-star photo | 4 | pick | promote (R1) |
 
 "Next plan" assumes each row follows an apply of the row before it, except the last row.
 
@@ -746,11 +789,20 @@ One flow, two choices: **where from** and **where to**.
 
 1. **Source**: any readable directory, typed or browsed. Mounted cards and drives are listed as
    shortcuts. The scan is recursive and read-only. The source is opened read-only and nothing in it
-   is ever written, deleted, renamed or formatted.
+   is ever written, deleted, renamed or formatted. A source inside STATE, CACHE or the backup root
+   is refused; directories below the source that are a storage root, STATE or CACHE are skipped.
+   **Ignored names**: every file and directory whose name starts with `.` is skipped, above all
+   the macOS AppleDouble companions `._*` (4 KB metadata files; the WP-S0 census found 478 on the
+   sample drive, including `._*.jpg` and `._*.arw`, which would otherwise import as broken JPEGs
+   and RAWs), and also `.DS_Store`, `.Trashes`, `.Spotlight-V100`. They are not read, not
+   listed and not imported; the scan reports only their number.
 2. **Destination**: a folder in the library, new or existing. The source's subfolders are kept
    under it: importing `/media/card/DCIM` into `2026/2026-12 Kyoto` gives
    `2026/2026-12 Kyoto/100LEICA/L1000123.DNG`.
 3. **Scan result**. Every file is placed in exactly one group:
+
+   The groups are checked in this order and the first match wins: damaged-empty, duplicate,
+   damaged-truncated, collision, new (API.md 7 states the same precedence).
 
    | Group | Rule | What happens |
    |---|---|---|
@@ -758,7 +810,7 @@ One flow, two choices: **where from** and **where to**.
    | duplicate | a file with the same SHA-256 is already in the library (any folder), or appeared earlier in this scan (files are taken in sorted path order) | skipped |
    | damaged, empty | zero length | reported, **not imported** |
    | damaged, truncated | the header parses but strip or tile data runs past the end of the file. Checked for the TIFF-based formats the container parser reads; other kinds can only be "empty". | imported with `damaged = 1` |
-   | collision | the destination folder already has a file with that name (case-folded, 5.1) and different content | imported under a new name |
+   | collision | the destination folder already has a file with that name (case-folded, 5.1) and different content, or an earlier file of this scan lands there with the same case-folded name | imported under a new name |
 
    **Collision names**: `-2` is inserted before the extension (`L1000123.DNG` → `L1000123-2.DNG`);
    if that is taken too, `-3`, and so on. A truncated file is checked for collisions like any other
@@ -850,3 +902,15 @@ Pinned here because the plan left them open. Each can be changed in a `contract:
 18. **Collision suffix** continues `-2`, `-3`, … before the extension.
 19. **`Remove` of a missing file succeeds**; `Rename` and `Put` never overwrite and treat a
     case-folded match as existing.
+20. **A trashed file keeps its `tier`**; `stored_path` points into `.okphotos/trash/`, and
+    restoring from the trash is an ordinary `move` back to `want_path` (8.4). This is what
+    API.md 4.6 promises ("a `move` operation brings the file back").
+21. **Root paths and settings are copied into the catalog `settings` table** (7.1) so a snapshot
+    carries them; `config.json` stays authoritative.
+22. **Import ignores names starting with `.`**, in particular AppleDouble `._*` files (WP-S0
+    finding), in scan, import and add in place.
+23. **No new operation for an asset with a live one** (7.3); `blocked` and `retrying` operations
+    outlive their apply job.
+24. **`<import-id>` is the `import_id`**, not a job id, so a resumed import finds its inbox.
+25. **R1 versus I7** (12.1): raising or setting stars without a flag picks; lowering or clearing
+    never changes the flag, even on an unpicked photo.
