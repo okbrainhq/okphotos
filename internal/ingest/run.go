@@ -723,7 +723,7 @@ func (r *runner) catalogue(ctx context.Context, f *fileRow) (inserted bool, err 
 // catalog. problem is a decode problem code ("" when none).
 func (r *runner) describe(ctx context.Context, f *fileRow, inboxPath string) (meta *Meta, hasEmbedded bool, problem, problemMsg string, err error) {
 	cfg := &r.in.cfg
-	embedded := ""
+	embedded, rendered := "", ""
 	switch {
 	case f.format.containerParsed():
 		out := filepath.Join(r.tmp, fmt.Sprintf("%d.embedded.jpg", f.idx))
@@ -738,6 +738,10 @@ func (r *runner) describe(ctx context.Context, f *fileRow, inboxPath string) (me
 		if fd.preview != "" {
 			embedded = fd.preview
 			defer os.Remove(embedded)
+		}
+		if fd.rendered != "" {
+			rendered = fd.rendered
+			defer os.Remove(rendered)
 		}
 	case f.format == FormatJPEG:
 		if fh, err := os.Open(inboxPath); err == nil {
@@ -774,12 +778,15 @@ func (r *runner) describe(ctx context.Context, f *fileRow, inboxPath string) (me
 				r.p.Warnf("%s: rendered preview failed, using the embedded JPEG: %v", f.rel, err)
 			}
 		}
-		src := embedded
+		src, srcOrientation := embedded, orientation
 		if f.format == FormatJPEG {
 			src = inboxPath
 		}
+		if rendered != "" {
+			src, srcOrientation = rendered, 1 // already upright
+		}
 		if rend == nil && src != "" {
-			rr, err := renditionsOfFile(src, orientation, cfg.Encoder)
+			rr, err := renditionsOfFile(src, srcOrientation, cfg.Encoder)
 			if err != nil {
 				r.p.Warnf("%s: no preview: %v", f.rel, err)
 				if problem == "" {

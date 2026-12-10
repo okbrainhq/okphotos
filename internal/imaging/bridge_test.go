@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"okphotos/internal/filecheck"
 )
 
 func newCtx(t *testing.T) *Context {
@@ -300,25 +302,57 @@ func TestEncoderWriterErrors(t *testing.T) {
 	}
 }
 
-func TestExportNotImplementedYet(t *testing.T) {
+// Export through the bridge (okp_export, WP-A8b): every format decodes with the size the
+// options ask for; a cancelled context, a failing writer and bad options come back as errors.
+func TestExport(t *testing.T) {
 	c := newCtx(t)
-	img, err := c.OpenSynthetic(64, 64)
+	img, err := c.OpenSynthetic(96, 64)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer img.Close()
-	err = img.Export(context.Background(), DefaultParamsValue(), ExportOptions{Format: ExportJPEG}, &bytes.Buffer{})
-	if HasCapability(CapExport) {
-		if err != nil {
+	p := DefaultParamsValue()
+	var out bytes.Buffer
+	if err := img.Export(context.Background(), p, ExportOptions{Format: ExportJPEG, MaxWidth: 48, Quality: 80}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := jpeg.Decode(bytes.NewReader(out.Bytes())); err != nil || m.Bounds().Dx() != 48 || m.Bounds().Dy() != 32 {
+		t.Fatalf("jpeg: %v %v", err, m)
+	}
+	exif, icc, _, _, err := filecheck.JPEGSegments(out.Bytes())
+	if err != nil || exif == nil || icc == nil {
+		t.Fatalf("jpeg metadata: exif %d icc %d bytes, %v", len(exif), len(icc), err)
+	}
+	out.Reset()
+	if err := img.Export(context.Background(), p, ExportOptions{Format: ExportJPEG, NoEXIF: true, NoICC: true}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if exif, icc, _, _, _ := filecheck.JPEGSegments(out.Bytes()); exif != nil || icc != nil {
+		t.Fatal("NoEXIF / NoICC ignored")
+	}
+	for _, f := range []ExportFormat{ExportTIFF8, ExportTIFF16} {
+		out.Reset()
+		if err := img.Export(context.Background(), p, ExportOptions{Format: f, MaxHeight: 32}, &out); err != nil {
 			t.Fatal(err)
 		}
-		return
+		im, err := filecheck.DecodeTIFF(out.Bytes())
+		if err != nil || im.Width != 48 || im.Height != 32 || im.SPP != 3 || (im.Bits == 16) != (f == ExportTIFF16) || im.ICC == nil {
+			t.Fatalf("tiff %d: %v %+v", f, err, im)
+		}
 	}
-	if !errors.Is(err, ErrNotImplemented) {
-		t.Fatalf("export: %v", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := img.Export(ctx, p, ExportOptions{Format: ExportJPEG}, &out); !errors.Is(err, ErrCancelled) {
+		t.Fatalf("cancelled: %v", err)
 	}
-	if err := img.Export(context.Background(), DefaultParamsValue(), ExportOptions{Format: 9}, &bytes.Buffer{}); coreCode(err) != CodeInvalid {
+	if err := img.Export(context.Background(), p, ExportOptions{Format: ExportTIFF8}, &failWriter{}); !errors.Is(err, errSink) {
+		t.Fatalf("failing writer: %v", err)
+	}
+	if err := img.Export(context.Background(), p, ExportOptions{Format: 9}, &out); coreCode(err) != CodeInvalid {
 		t.Fatalf("bad format: %v", err)
+	}
+	if err := img.Export(context.Background(), p, ExportOptions{Format: ExportJPEG, Quality: 101}, &out); err == nil {
+		t.Fatal("quality 101 accepted")
 	}
 }
 
