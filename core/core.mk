@@ -107,11 +107,18 @@ core-bench: $(CORE_BENCH_BIN)
 
 # Fuzz targets are whole-program sanitizer builds (libFuzzer needs clang). Each target runs for
 # FUZZ_SECONDS; seeds in core/tests/corpus/<target>/ are used when that directory exists.
-$(BUILD)/fuzz/%: core/tests/%.c $(CORE_SRC) core/include/okphoto.h core/src/okp_internal.h
+# *_avx2.c kernels need -mavx2 -mfma, so they are compiled to objects of their own first.
+CORE_FUZZ_SAN      := -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+CORE_FUZZ_AVX2_SRC := $(filter $(CORE_AVX2_SRC),$(CORE_SRC))
+CORE_FUZZ_AVX2_OBJ := $(patsubst core/src/%.c,$(BUILD)/fuzz/obj/%.o,$(CORE_FUZZ_AVX2_SRC))
+$(BUILD)/fuzz/obj/%.o: core/src/%.c
 	@mkdir -p $(@D)
-	$(FUZZ_CC) $(CPPFLAGS_CORE) $(CSTD) $(WARN) -O1 -g -pthread \
-	    -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-	    $< $(CORE_SRC) $(LDLIBS_CORE) -o $@
+	$(FUZZ_CC) $(CPPFLAGS_CORE) $(CSTD) $(WARN) -O1 -g -pthread -mavx2 -mfma -fsanitize=fuzzer-no-link \
+	    $(CORE_FUZZ_SAN) -c $< -o $@
+$(BUILD)/fuzz/%: core/tests/%.c $(CORE_SRC) $(CORE_FUZZ_AVX2_OBJ) $(CORE_TEST_HDR) core/include/okphoto.h core/src/okp_internal.h
+	@mkdir -p $(@D)
+	$(FUZZ_CC) $(CPPFLAGS_CORE) $(CSTD) $(WARN) -O1 -g -pthread -fsanitize=fuzzer $(CORE_FUZZ_SAN) \
+	    $< $(filter-out $(CORE_FUZZ_AVX2_SRC),$(CORE_SRC)) $(CORE_FUZZ_AVX2_OBJ) $(LDLIBS_CORE) -o $@
 
 core-fuzz:
 	@command -v $(FUZZ_CC) >/dev/null 2>&1 || { echo "core-fuzz: $(FUZZ_CC) not found (libFuzzer needs clang)" >&2; exit 1; }
