@@ -9,10 +9,12 @@ package basecheck
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../include -I${SRCDIR}/../../src
 #cgo LDFLAGS: -L${SRCDIR}/../../../build -lokphoto -lm -lpthread
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "base/base.h"
 #include "decode/decode.h"
+#include "profile/profile.h"
 
 static okp_ctx *basecheck_ctx(uint32_t threads)
 {
@@ -61,8 +63,10 @@ static int basecheck_pregain(okp_image *img, float wb[3], float clip[3], float *
 }
 
 // For every pixel of the base at `scale`: how many photosites of each colour its block holds
-// at or above the clip level of the profile. counts: w * h * 3 (red, green, blue).
-static int basecheck_clipped(okp_image *img, int scale, uint16_t *counts, uint32_t w, uint32_t h, okp_err *err)
+// at or above `fraction` of the clip level of the profile (1: clipped; OKP__HL_KNEE: where the
+// highlight rule starts to act). counts: w * h * 3 (red, green, blue).
+static int basecheck_clipped(okp_image *img, int scale, float fraction, uint16_t *counts, uint32_t w, uint32_t h,
+                             okp_err *err)
 {
 	okp__develop *dv = malloc(sizeof *dv);
 	if (!dv) return OKP_E_NOMEM;
@@ -77,7 +81,7 @@ static int basecheck_clipped(okp_image *img, int scale, uint16_t *counts, uint32
 				const uint32_t x = dv->rect[0] + i, y = dv->rect[1] + j, p = (x & 1u) + 2u * (y & 1u);
 				const int c = dv->cfa[p];
 				const float lin = ((float)cfa.px[(size_t)y * cfa.stride + x] - dv->black[p]) * dv->scale[p];
-				if (lin >= dv->pregain.clip[c]) counts[((size_t)(j / scale) * w + i / scale) * 3 + c]++;
+				if (lin >= fraction * dv->pregain.clip[c]) counts[((size_t)(j / scale) * w + i / scale) * 3 + c]++;
 			}
 	}
 	okp__cfa_free(&cfa);
@@ -149,6 +153,52 @@ static int basecheck_walk_tiles(okp_image *img, okp__tile_stats *st, okp_err *er
 	free(buf);
 	okp_base_free(base);
 	return rc;
+}
+// The white-balance picker (okp_base_wb_pick) at n points of the developed image, with the
+// params given as JSON. For every point: the outcome, and the base pixel under it (the centre
+// of the 5 x 5 window), so that a test can look at what the picker read.
+static int basecheck_picks(okp_base *base, const char *params_json, size_t n, const double *xy, okp_wb_pick *out,
+                           uint32_t *bx, uint32_t *by, okp_err *err)
+{
+	okp_params params;
+	int rc = okp_params_parse(params_json, strlen(params_json), &params, err);
+	if (rc != OKP_OK) return rc;
+	okp_base_info bi;
+	okp__geom g;
+	rc = okp_base_get_info(base, &bi, err);
+	if (rc == OKP_OK) rc = okp__geom_init(&g, bi.width, bi.height, bi.orientation, &params, 0, err);
+	for (size_t i = 0; rc == OKP_OK && i < n; i++) {
+		double fx, fy;
+		okp__geom_dev_to_base(&g, xy[2 * i], xy[2 * i + 1], &fx, &fy);
+		long ix = (long)floor(fx), iy = (long)floor(fy);
+		if (ix < 0) ix = 0;
+		if (iy < 0) iy = 0;
+		if (ix > (long)bi.width - 1) ix = (long)bi.width - 1;
+		if (iy > (long)bi.height - 1) iy = (long)bi.height - 1;
+		bx[i] = (uint32_t)ix;
+		by[i] = (uint32_t)iy;
+		rc = okp_base_wb_pick(base, &params, xy[2 * i], xy[2 * i + 1], 0, &out[i], err);
+	}
+	return rc;
+}
+
+// Renders the part (x, y, w, h) of the developed image (normalised, as okp_view) at ow x oh
+// pixels, RGB16: 3 native-endian uint16 per pixel.
+static int basecheck_render16(okp_base *base, const char *params_json, double x, double y, double w, double h,
+                              uint32_t ow, uint32_t oh, uint16_t *dst, okp_err *err)
+{
+	okp_params params;
+	int rc = okp_params_parse(params_json, strlen(params_json), &params, err);
+	if (rc != OKP_OK) return rc;
+	okp_view view = {x, y, w, h, ow, oh, 0, OKP_CS_SRGB};
+	return okp_render(base, &params, &view, OKP_PIX_RGB16, (uint8_t *)dst, (size_t)ow * 6, NULL, err);
+}
+
+// The as-shot white balance as the profile `auto` reports it (the "as_shot" mode of stage 7).
+// Returns 1 when it is the file's, 0 when it is the generic default.
+static int basecheck_as_shot(okp_image *img, double *temp, double *tint)
+{
+	return okp__image_wb_as_shot(img, NULL, temp, tint);
 }
 */
 import "C"
@@ -251,15 +301,23 @@ func (im *Image) Base(scale int) ([]float32, error) {
 // Clipped counts, for every pixel of the base at a scale, the photosites of its block that are
 // at or above the profile's clip level: 3 counts per pixel (red, green, blue). A block holds
 // scale*scale/4 red, twice as many green and scale*scale/4 blue photosites.
-func (im *Image) Clipped(scale int) ([]uint16, error) {
+func (im *Image) Clipped(scale int) ([]uint16, error) { return im.ClippedAt(scale, 1) }
+
+// ClippedAt is Clipped for a fraction of the clip level: the photosites at or above
+// fraction * clip. HLKnee is the fraction from which the highlight rule acts.
+func (im *Image) ClippedAt(scale int, fraction float64) ([]uint16, error) {
 	w, h := im.Size(scale)
 	n := make([]uint16, w*h*3)
 	var e C.okp_err
-	if rc := C.basecheck_clipped(im.img, C.int(scale), (*C.uint16_t)(unsafe.Pointer(&n[0])), C.uint32_t(w), C.uint32_t(h), &e); rc != C.OKP_OK {
+	if rc := C.basecheck_clipped(im.img, C.int(scale), C.float(fraction), (*C.uint16_t)(unsafe.Pointer(&n[0])), C.uint32_t(w), C.uint32_t(h), &e); rc != C.OKP_OK {
 		return nil, cerr(rc, &e)
 	}
 	return n, nil
 }
+
+// HLKnee is OKP__HL_KNEE: the highlight rule leaves a photosite below this fraction of its clip
+// level exactly as measured.
+const HLKnee = float64(C.OKP__HL_KNEE)
 
 // Pregain describes the highlight rule's constants for an image.
 type Pregain struct {
@@ -317,4 +375,91 @@ func (im *Image) WalkTiles() (TileStats, error) {
 	}
 	return TileStats{Limit: uint64(st.limit), Peak: uint64(st.peak), Builds: uint64(st.builds), Evictions: uint64(st.evictions),
 		ImageBytes: uint64(im.Width) * uint64(im.Height) * 12}, nil
+}
+
+// Base is a base built with okp_base_build and kept, for the calls that need one base for
+// many picks and renders. One call at a time (the one-render-per-base rule).
+type Base struct {
+	ptr           *C.okp_base
+	Width, Height int
+	Scale         int
+}
+
+// Build builds the base at a scale (1: tile based).
+func (im *Image) Build(scale int) (*Base, error) {
+	var b *C.okp_base
+	var e C.okp_err
+	if rc := C.okp_base_build(im.img, C.int(scale), 0, nil, &b, &e); rc != C.OKP_OK {
+		return nil, cerr(rc, &e)
+	}
+	var bi C.okp_base_info
+	C.okp_base_get_info(b, &bi, nil)
+	return &Base{ptr: b, Width: int(bi.width), Height: int(bi.height), Scale: scale}, nil
+}
+
+// Free frees the base. The image must still be open.
+func (b *Base) Free() {
+	if b.ptr != nil {
+		C.okp_base_free(b.ptr)
+		b.ptr = nil
+	}
+}
+
+// Pick statuses (okp_wb_pick_status).
+const (
+	PickOK      = int(C.OKP_WB_PICK_OK)
+	PickClipped = int(C.OKP_WB_PICK_CLIPPED)
+	PickTooDark = int(C.OKP_WB_PICK_TOO_DARK)
+)
+
+// Pick is one outcome of okp_base_wb_pick. BaseX, BaseY: the base pixel under the point, the
+// centre of the 5 x 5 window the picker read.
+type Pick struct {
+	Status       int
+	Temp, Tint   float32
+	BaseX, BaseY int
+}
+
+// Picks runs the white-balance picker at points of the developed image (normalised x, y).
+func (b *Base) Picks(params string, pts [][2]float64) ([]Pick, error) {
+	if len(pts) == 0 {
+		return nil, nil
+	}
+	cp := C.CString(params)
+	defer C.free(unsafe.Pointer(cp))
+	out := make([]C.okp_wb_pick, len(pts))
+	bx := make([]C.uint32_t, len(pts))
+	by := make([]C.uint32_t, len(pts))
+	var e C.okp_err
+	if rc := C.basecheck_picks(b.ptr, cp, C.size_t(len(pts)), (*C.double)(unsafe.Pointer(&pts[0])), &out[0], &bx[0], &by[0], &e); rc != C.OKP_OK {
+		return nil, cerr(rc, &e)
+	}
+	res := make([]Pick, len(pts))
+	for i := range res {
+		res[i] = Pick{Status: int(out[i].status), Temp: float32(out[i].temp), Tint: float32(out[i].tint), BaseX: int(bx[i]), BaseY: int(by[i])}
+	}
+	return res, nil
+}
+
+// Render16 renders the part (x, y, w, h) of the developed image (normalised) at ow x oh pixels
+// and returns 3 uint16 per pixel (sRGB encoded).
+func (b *Base) Render16(params string, x, y, w, h float64, ow, oh int) ([]uint16, error) {
+	cp := C.CString(params)
+	defer C.free(unsafe.Pointer(cp))
+	px := make([]uint16, ow*oh*3)
+	var e C.okp_err
+	if rc := C.basecheck_render16(b.ptr, cp, C.double(x), C.double(y), C.double(w), C.double(h), C.uint32_t(ow), C.uint32_t(oh),
+		(*C.uint16_t)(unsafe.Pointer(&px[0])), &e); rc != C.OKP_OK {
+		return nil, cerr(rc, &e)
+	}
+	return px, nil
+}
+
+// AsShot is the as-shot white balance of the file on the temp / tint scale of PARAMS.md.
+func (im *Image) AsShot() (temp, tint float64, err error) {
+	var t, n C.double
+	if C.basecheck_as_shot(im.img, &t, &n) != 1 {
+		return 0, 0, fmt.Errorf("the image has no as-shot white balance of its own")
+	}
+	return float64(t), float64(n), nil
 }
