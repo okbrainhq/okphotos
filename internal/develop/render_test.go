@@ -8,6 +8,7 @@ import (
 	"image/jpeg"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -513,4 +514,27 @@ func median(d []time.Duration) time.Duration {
 	s := append([]time.Duration(nil), d...)
 	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
 	return s[len(s)/2]
+}
+
+// TestWBAsShotPassThrough: capabilities.wb_as_shot carries the metadata's numbers unrounded and
+// byte for byte (docs/API.md: custom with exactly these values renders as as_shot), and is null
+// when the file records none (the synthetic chart).
+func TestWBAsShotPassThrough(t *testing.T) {
+	meta := []byte(`{"profile":"leica_q2","wb_as_shot":{"temp":5413.91943,"tint":-3.12500012},"preview":null}`)
+	wb := parseWBAsShot(meta)
+	if wb == nil {
+		t.Fatal("wb_as_shot not read")
+	}
+	out, err := json.Marshal(capsJSON{Develop: true, WBAsShot: wb})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"wb_as_shot":{"temp":5413.91943,"tint":-3.12500012}`) {
+		t.Errorf("wb_as_shot changed on the way: %s", out)
+	}
+	for _, m := range []string{`{"wb_as_shot":null}`, `{}`, `{"wb_as_shot":{"temp":5000}}`, `not json`} {
+		if wb := parseWBAsShot([]byte(m)); wb != nil {
+			t.Errorf("%s: got %+v, want nil", m, wb)
+		}
+	}
 }

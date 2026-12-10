@@ -30,9 +30,12 @@ type sourceEntry struct {
 	wbAsShot *wbPair // nil when the file has none (meta wb_as_shot)
 }
 
+// wbPair is the as-shot white balance of the metadata JSON. The numbers are kept as the core
+// wrote them: they are the exact float32 values for which wb custom renders as as_shot
+// (docs/API.md capabilities.wb_as_shot), so they pass through without a float round trip.
 type wbPair struct {
-	Temp float64 `json:"temp"`
-	Tint float64 `json:"tint"`
+	Temp json.Number `json:"temp"`
+	Tint json.Number `json:"tint"`
 }
 
 // wait blocks until the original is open or failed.
@@ -135,10 +138,14 @@ func readWBAsShot(img *imaging.Image) *wbPair {
 	if err != nil {
 		return nil
 	}
+	return parseWBAsShot(meta)
+}
+
+func parseWBAsShot(meta []byte) *wbPair {
 	var m struct {
 		WB *wbPair `json:"wb_as_shot"`
 	}
-	if json.Unmarshal(meta, &m) != nil {
+	if json.Unmarshal(meta, &m) != nil || m.WB == nil || m.WB.Temp == "" || m.WB.Tint == "" {
 		return nil
 	}
 	return m.WB
