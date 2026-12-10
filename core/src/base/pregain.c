@@ -25,13 +25,19 @@
  *   a   = smoothstep(L; knee[c], clip[c])        how clipped the site is, 0 .. 1
  *   The 3 x 3 neighbourhood of a Bayer site holds both other colours: four edge neighbours
  *   and four diagonal ones at a red or blue site, two horizontal and two vertical ones at a
- *   green site. For each of the two, with LA / LB the mean linear value of its sites:
+ *   green site. For each of the two (call them A and B), with LA the mean linear value of
+ *   its sites:
  *   aA  = smoothstep(LA; knee[A], clip[A])       how clipped that colour is here
- *   MA  = LA wb[A]                               what it says the white-balanced level is
- *   E0  = the mean of MA and MB weighted by (1 - aA) and (1 - aB): only colours that still
- *         measure something are believed (white_out when both are fully clipped)
- *   E   = lerp(E0, white_out, min(aA, aB))       fade to white as the last colour clips
+ *   MA  = LA wb[A]                               its white-balanced level: the truth when A is
+ *                                                not clipped, a lower bound when it is
+ *   E   = max((MA + MB) / 2, aB MA, aA MB)       what the site should be at least
+ *   E   = lerp(E, white_out, aA aB)              nothing measures any more: white
  *   out = min(lerp(V, max(V, E), a), white_out)
+ *
+ * E in words: the mean of the two other colours; but when one of them is clipped its level
+ * only says "at least this much", so the mean may not fall below what the other one says
+ * (aB MA: A counts in full once B is clipped). That second term is what keeps neutrals
+ * neutral; the mean is what keeps colours plausible.
  *
  * What follows from it:
  *  - A site below its knee is returned as V, untouched: no colour that the sensor measured is
@@ -42,10 +48,16 @@
  *    point of the last colour (this is real highlight recovery: about one stop above the green
  *    clip point in daylight). When the last colour reaches its knee all three fade to
  *    white_out together, and beyond that the area is exactly white_out in all three.
- *  - Never magenta: green is never left below the level red and blue agree on.
- *  - A coloured highlight with one clipped channel is pulled towards the mean of the other
- *    two (a blown sky drifts to a lighter blue, a blown skin highlight keeps its hue within a
- *    few degrees). That is a guess, as every reconstruction is; it is a bounded one.
+ *  - Never magenta: green is never left below the mean of red and blue.
+ *  - Monotone: E never falls when a neighbour gets brighter or more clipped, so a gradient
+ *    running into clipping has no dark or tinted band where one more channel gives up. (An
+ *    earlier form of this rule dropped a channel from the estimate as it clipped, and a skin
+ *    coloured ramp then showed a pink band where red clipped; the golden chart keeps that ramp:
+ *    testdata/golden/base/chart-s1-headroom.png.)
+ *  - A coloured highlight with one clipped channel takes the mean of the other two for it (a
+ *    blown sky stays a lighter blue, a blown skin highlight keeps its hue within a few
+ *    degrees) and drifts to white as the others clip. That is a guess, as every
+ *    reconstruction is; it is a bounded and continuous one.
  *  - white_out = max over colours of clip[c] wb[c] is the largest value the base holds.
  *
  * clip[c] is the profile's linear_max (profile.h okp__levels): the level from which a site MAY
@@ -60,8 +72,8 @@
  * site depends on its 3 x 3 neighbourhood of the input only: one pass, any order, any tiling.
  *
  * FOR WP-A6: a vector of sites whose L is all at or below the knee is the plain multiply; the
- * rest is branch-free arithmetic (min, max, a clamp and two divisions that can be reciprocal
- * estimates only if the result stays bit-identical, see fp_exact.h).
+ * rest is branch-free arithmetic (multiply, add, min, max and a clamp; no division). Keep
+ * the operation order: the tile == whole-image guarantee is bit for bit (fp_exact.h).
  */
 #include "base/fp_exact.h"
 
@@ -86,10 +98,12 @@ static inline float rebuild(float v, float a, float la, int ca, float lb, int cb
 {
     const float aa = smooth(la, pg->knee[ca], pg->knee_inv[ca]);
     const float ab = smooth(lb, pg->knee[cb], pg->knee_inv[cb]);
-    const float ua = 1.0f - aa, ub = 1.0f - ab, usum = ua + ub;
-    float e = pg->white_out;
-    if (usum > 0.0f) e = mix(la * pg->wb[ca], lb * pg->wb[cb], ub / usum);
-    e = mix(e, pg->white_out, aa < ab ? aa : ab);
+    const float ma = la * pg->wb[ca], mb = lb * pg->wb[cb];
+    float e = 0.5f * (ma + mb);
+    const float fa = ab * ma, fb = aa * mb; /* a colour counts in full once the other one is clipped */
+    e = e > fa ? e : fa;
+    e = e > fb ? e : fb;
+    e = mix(e, pg->white_out, aa * ab);
     const float out = mix(v, v > e ? v : e, a);
     return out < pg->white_out ? out : pg->white_out;
 }

@@ -277,12 +277,33 @@ static void test_highlight_colour(void)
         CHECK_NEAR(out[1], 0.5 * (0.9 + 1.2), 1e-6);
         CHECK(out[0] == 0.9f && out[2] == 0.8f * 1.5f);
         CHECK(out[1] >= (out[0] < out[2] ? out[0] : out[2]));
-        /* A blown sky: green and blue clipped, red still measuring. Never magenta. */
+        /* A blown sky: green and blue clipped, red still measuring. Green becomes the mean of
+         * red and the blue clip level: a lighter blue, not magenta, not cyan. */
         const float sky[3] = {0.5f, 1.0f, 1.0f}; /* 1.0, 1.0 (clipped), 1.5 (clipped) */
         CHECK(pregain_flat(&pg, sky, fg, rc, out));
-        CHECK(out[1] >= (out[0] < out[2] ? out[0] : out[2]));
-        CHECK(out[2] == 1.5f); /* blue keeps its clip level: red says nothing higher */
+        CHECK(out[0] == 1.0f && out[1] == 1.25f && out[2] == 1.5f);
+        /* A skin tone far into clipping: green and red clipped, blue still measuring. Green
+         * is the mean of the red clip level and blue: no pink (green dropping to blue), no
+         * yellow (green jumping to red). */
+        const float skin[3] = {1.0f, 1.0f, 0.8f}; /* 2.0 (clipped), 1.0 (clipped), 1.2 */
+        CHECK(pregain_flat(&pg, skin, fg, rc, out));
+        CHECK(out[0] == 2.0f && out[1] == 1.6f && out[2] == 1.2f);
     }
+    /* Monotone: a skin-coloured ramp (1 : 0.75 : 0.6) into clipping never gets darker or
+     * less green as it gets brighter, through every clip point (this is the ramp of the
+     * golden chart; an estimator that drops a channel when it clips shows a pink band). */
+    float prev[3] = {0.0f, 0.0f, 0.0f};
+    for (double v = 0.1; v < 4.0; v *= 1.01) {
+        float lin[3];
+        const double level[3] = {v, 0.75 * v, 0.6 * v};
+        for (int c = 0; c < 3; c++) lin[c] = (float)(level[c] / pg.wb[c] < 1.0 ? level[c] / pg.wb[c] : 1.0);
+        CHECK(pregain_flat(&pg, lin, 0, OKP__CFA_R, out));
+        for (int c = 0; c < 3; c++) CHECK(out[c] >= prev[c] * (1.0f - 1e-6f));
+        CHECK(out[1] >= (out[0] < out[2] ? out[0] : out[2]) * (1.0f - 1e-6f)); /* never magenta */
+        CHECK(out[1] <= (out[0] > out[2] ? out[0] : out[2]) * (1.0f + 1e-6f)); /* never green   */
+        memcpy(prev, out, sizeof prev);
+    }
+    CHECK(prev[0] == pg.white_out && prev[1] == pg.white_out && prev[2] == pg.white_out);
     /* The hand-over is continuous: sweeping green through its knee and clip level moves the
      * output by no more than a small step at a time. */
     float last = -1.0f;

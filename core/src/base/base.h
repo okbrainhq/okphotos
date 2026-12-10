@@ -53,9 +53,11 @@
  *
  *   L       linear value of the site (1.0 = white level), V = L * wb[colour]
  *   a       how clipped the site is: 0 below knee[colour], 1 at clip[colour] (smoothstep)
- *   E       what the two other colours say the site should be at least: their means in the
- *           3 x 3 neighbourhood, white balanced, weighted by how unclipped each one is, and
- *           blended towards `white_out` as the less clipped of the two clips
+ *   MA, MB  the white-balanced means of the two other colours in the 3 x 3 neighbourhood,
+ *           aA, aB how clipped each of them is
+ *   E       max((MA + MB) / 2, aB * MA, aA * MB), then lerp(E, white_out, aA * aB): the mean
+ *           of the other two, not below what one of them says when the other is clipped, and
+ *           white when both are
  *   out     min(lerp(V, max(V, E), a), white_out)
  *
  * clip[c] is the profile's linear_max (the level from which a photosite may be clipped; below
