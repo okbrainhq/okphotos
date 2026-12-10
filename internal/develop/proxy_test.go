@@ -80,9 +80,20 @@ func (pe *proxyEnv) newAsset() int64 {
 }
 
 // close ends a session and lets its bases go, as time would: the original is then closed too.
+// A render answers before its handler drops its base reference, so when this was the last open
+// session it waits until every base is gone (one evictIdle right after the close could miss a
+// base still referenced for a moment, and the next open would reuse it without reading).
 func (pe *proxyEnv) close(session string) {
 	pe.ok("POST", "/api/develop/close", map[string]any{"session": session}, 200, nil)
 	pe.m.bases.evictIdle(time.Now().Add(time.Hour))
+	if pe.m.Stats().Sessions > 0 {
+		return
+	}
+	waitFor(pe.t, 10*time.Second, "the bases of the closed sessions released", func() bool {
+		pe.m.bases.evictIdle(time.Now().Add(time.Hour))
+		n, _, _ := pe.m.bases.stats()
+		return n == 0
+	})
 }
 
 func (pe *proxyEnv) waitProxy(t *testing.T) ProxyEvent {
