@@ -895,6 +895,54 @@ export class Storage {
     return {job_id: job.id};
   }
 
+  // ---- catalog rebuild (8.8) ------------------------------------------------------------------
+  // A shape-level stand-in: the candidate is the current catalog's counts; install changes
+  // nothing in the mock's library.
+
+  rebuild(body) {
+    for (const k of Object.keys(body)) if (k !== "working" && k !== "picked") throw badRequest(k, `unknown field "${k}"`);
+    const paths = {};
+    for (const role of ["working", "picked"]) {
+      const p = body[role] ?? this.roots[role].path;
+      if (p == null) throw badRequest(role, `no ${role} root is configured: give its path`);
+      if (!isCleanAbs(p)) throw fail(400, "root_invalid", `the ${role} path must be an absolute, clean path`, {param: role, reason: "not_absolute"});
+      if (!this.markers.has(p)) throw fail(409, "marker_missing", `the ${role} path has no OKPhotos marker`, {roles: [role]});
+      paths[role] = p;
+    }
+    const job = this.m.jobs.start("catalog_rebuild", {total: 2, unit: "files", run: async (ctx) => {
+      await ctx.sleep(20);
+      ctx.progress(2, 2);
+      const byTier = {working: 0, picked: 0};
+      let assets = 0;
+      for (const i of this.lib ? this.lib.live() : []) {
+        const t = TIERS[this.lib.tier[i]];
+        if (t in byTier && !this.lib.trashed[i]) { byTier[t]++; assets++; }
+      }
+      this.rebuildId = `rb_${ts(this.m.now()).replace(/[-:]/g, "")}`;
+      return {rebuild_id: this.rebuildId, library_id: this.m.libraryId || hex8(1).repeat(4), working: paths.working, picked: paths.picked,
+        assets, by_tier: byTier, folders: 0, stacks: 0, edited: 0, sidecars_used: assets, no_sidecar: [], damaged: [],
+        duplicates: [], renamed: [], failed: [], not_recovered: ["collections and collection membership (sidecars do not carry them)"]};
+    }});
+    return {job_id: job.id};
+  }
+
+  rebuildInstall(body) {
+    for (const k of Object.keys(body)) if (k !== "rebuild_id" && k !== "replace") throw badRequest(k, `unknown field "${k}"`);
+    if (typeof body.rebuild_id !== "string" || !body.rebuild_id) throw badRequest("rebuild_id", "rebuild_id is required");
+    if (!this.rebuildId || body.rebuild_id !== this.rebuildId) throw fail(404, "rebuild_not_found", `no complete rebuilt catalog ${body.rebuild_id}`);
+    if (this.m.libraryId && body.replace !== true) throw fail(409, "library_exists", "a library exists; send replace: true to replace its catalog");
+    const id = this.rebuildId;
+    const job = this.m.jobs.start("catalog_rebuild", {total: 1, unit: "steps", run: async (ctx) => {
+      await ctx.sleep(20);
+      this.rebuildId = null;
+      let assets = 0;
+      for (const i of this.lib ? this.lib.live() : []) if (!this.lib.trashed[i]) assets++;
+      return {rebuild_id: id, library_id: this.m.libraryId, assets,
+        replaced: this.m.libraryId ? "okphotos.db.replaced-20261210T081500Z" : null};
+    }});
+    return {job_id: job.id};
+  }
+
   dispose() {
     clearTimeout(this.storeTimer);
     clearTimeout(this.planTimer);

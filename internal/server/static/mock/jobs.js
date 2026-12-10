@@ -21,8 +21,9 @@ export class Bus {
 }
 
 export const JOB_KINDS = ["import_scan", "import", "import_in_place", "storage_apply", "storage_verify",
-  "storage_probe", "trash_empty", "backup", "restore", "export"];
-const EXCLUSIVE = new Set(["storage_apply", "storage_verify", "backup", "restore", "import", "import_in_place", "trash_empty"]);
+  "storage_probe", "trash_empty", "backup", "restore", "export", "catalog_rebuild"];
+const EXCLUSIVE = new Set(["storage_apply", "storage_verify", "backup", "restore", "import", "import_in_place", "trash_empty",
+  "catalog_rebuild"]);
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
 
 class Cancelled extends Error {

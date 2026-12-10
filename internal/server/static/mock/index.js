@@ -255,6 +255,8 @@ const ROUTES = [
   ["POST", "/api/storage/cache/evict", (c, m) => m.storage.evict(c.body)],
   ["POST", "/api/storage/verify", (c, m) => accepted(m.storage.verify(c.body))],
   ["POST", "/api/storage/trash/empty", (c, m) => accepted(m.storage.emptyTrash(c.body))],
+  ["POST", "/api/storage/rebuild", (c, m) => accepted(m.storage.rebuild(c.body)), {nolib: true}],
+  ["POST", "/api/storage/rebuild/install", (c, m) => accepted(m.storage.rebuildInstall(c.body)), {nolib: true}],
 
   ["GET", "/api/backup", (c, m) => m.backup.body(), {q: []}],
   ["POST", "/api/backup/run", (c, m) => accepted(m.backup.run(c.body))],
