@@ -100,7 +100,8 @@ responses are the image renditions of section 5.
   `409 no_library`. Exceptions: `/api/status`, `/api/events`, `/api/jobs*`, `/api/dev/chart`,
   `/api/fs/list`, `/api/import/sources`, `/api/settings`, `GET` and `PUT /api/storage/roots`,
   `GET /api/storage/cache` (the first-run screen shows free space, PLAN 6.2; every kind then
-  reports 0), `GET /api/backup/snapshots`, `POST /api/backup/restore`. The probe needs a
+  reports 0), `GET /api/backup/snapshots`, `POST /api/backup/restore`, `POST /api/storage/rebuild`
+  and `POST /api/storage/rebuild/install` (8.8). The probe needs a
   configured root and therefore a library (8.1).
 - The `not_implemented` error carries `owner`: the work package that will implement the endpoint.
 
@@ -134,11 +135,11 @@ List endpoints that page use keyset pagination:
 ### 1.8 Jobs
 
 Long work runs as a job (import scan, import, add in place, apply, verify, probe, empty trash,
-backup, restore, export; the kinds are listed in 2.3). The starting endpoint returns
+backup, restore, export, catalog rebuild; the kinds are listed in 2.3). The starting endpoint returns
 `202 {"job_id": "…", …}`. Progress arrives over SSE (`job` events) and can be polled with
 `GET /api/jobs/{id}`. At most one job of each of these kinds runs at a time:
 `storage_apply`, `storage_verify`, `backup`, `restore`, `import`, `import_in_place`,
-`trash_empty`; a second request returns `409 job_running` with `job_id` of the running one.
+`trash_empty`, `catalog_rebuild`; a second request returns `409 job_running` with `job_id` of the running one.
 Other kinds (`import_scan`, `storage_probe`, `export`) may run several at once. Jobs have no
 pause: a deep verify is paused by cancelling it (the next one continues where it stopped, 8.6),
 an apply can only be cancelled (8.3).
@@ -256,7 +257,7 @@ Events are notifications, not a log: bursts are coalesced and throttled as state
 
 | Field | Meaning |
 |---|---|
-| `kind` | `import_scan`, `import`, `import_in_place`, `storage_apply`, `storage_verify`, `storage_probe`, `trash_empty`, `backup`, `restore`, `export` |
+| `kind` | `import_scan`, `import`, `import_in_place`, `storage_apply`, `storage_verify`, `storage_probe`, `trash_empty`, `backup`, `restore`, `export`, `catalog_rebuild` |
 | `state` | `queued` → `running` → `done` \| `failed` \| `cancelled` |
 | `progress` | `total` is `0` while unknown. `unit` is `files`, `bytes`, `assets` or `steps`. `message` is a short current item, may be empty |
 | `error` | `null`, or `{"error": CODE, "message": TEXT}` when `failed` |
@@ -1632,13 +1633,76 @@ server behind the folder may keep its own recycle bin, the UI never says the spa
 Listing the trash is `GET /api/assets?trashed=1`; restoring is `POST /api/assets/trash` with
 `"trashed": false` (4.6).
 
-### Reserved
+### 8.8 Catalog rebuild
 
-`/api/storage/rebuild*` is reserved for the catalog rebuild of PLAN 6.10 (WP-B7). It has no v1
-contract and no route yet (a request gets `404 not_found`). The rebuild itself exists
-(internal/reconcile: `Rebuild` builds a candidate catalog and a report of what it found and what
-it cannot recover, STORAGE.md 11; `InstallCandidate` swaps it in with the catalog closed); its
-HTTP shape is added with a route in a later `contract:` commit.
+The rebuild of PLAN 6.10 and STORAGE.md 11, for a library whose catalog is lost or damaged and
+that has no usable backup: a candidate catalog is built from the two tier roots and the sidecars
+on them, the owner reviews its report, and then it is installed as the catalog. Both endpoints
+work with or without a library (1.5); the first-run screen offers it beside "Restore from backup".
+Nothing on a root is written by either.
+
+**POST /api/storage/rebuild** `{"working": PATH, "picked": PATH}` → `202 {"job_id": "…"}` (job
+kind `catalog_rebuild`). Both paths are optional and default to the configured roots (`400
+bad_request` with `param` when one is neither given nor configured). Each must be an absolute,
+clean path to a directory (`400 root_invalid`) carrying the marker of its role (`409
+marker_missing`); both markers must name the same library, and the existing library when there is
+one (`409 root_foreign` with `roles`); both must be online (`503 root_offline`). `409 job_running`
+while a `catalog_rebuild`, `import`, `import_in_place`, `storage_apply`, `storage_verify`,
+`trash_empty`, `backup` or `restore` job runs. The job reads every original under both roots once
+(through the SSD cache; progress `unit` `files`, `total` twice the number of files: each is read,
+then catalogued) and builds the candidate under STATE; a previous candidate that was not installed
+is discarded. The library, if any, keeps working meanwhile and is not changed. Job result (the
+report):
+
+```json
+{
+  "rebuild_id": "rb_20261210T081500.123Z",
+  "library_id": "5f0c…32 hex…",
+  "working": "/mnt/okdisk/okphotos-working",
+  "picked": "/mnt/okdisk/okphotos-picked",
+  "assets": 33634, "by_tier": {"working": 31002, "picked": 2632},
+  "folders": 412, "stacks": 380, "edited": 1250, "sidecars_used": 4120,
+  "no_sidecar": [{"root": "picked", "path": "2026/Kyoto/L1000123.DNG", "reason": "no sidecar", "asset_id": 17}],
+  "damaged": [], "duplicates": [], "renamed": [], "failed": [],
+  "not_recovered": ["collections and collection membership (sidecars do not carry them)", "…"]
+}
+```
+
+| Member | Meaning |
+|---|---|
+| `assets`, `by_tier`, `folders`, `stacks` | what the candidate holds |
+| `edited`, `sidecars_used` | photos whose current edit, and whose marks, keywords and edit, came from their sidecar (as stored: a starred photo unpicked on purpose stays unpicked) |
+| `no_sidecar` | photos catalogued without a usable sidecar (`reason`: `no sidecar`, or why it was not used): no stars, label or edit; `pick` in the picked root, `none` in the working root |
+| `damaged` | truncated photos (catalogued, never promoted) and empty files (not catalogued) |
+| `duplicates` | further copies of a photo already catalogued from another place; left on the root for the next verify (`both_tiers` or `unknown`) |
+| `renamed` | a name that clashed (case-insensitively) with another photo of the folder in the other tier: catalogued with a `-2` suffix, which the next apply gives the file |
+| `failed` | files that could not be catalogued (unreadable, at the top of a root, …) |
+| `not_recovered` | text lines: what a rebuild cannot bring back (STORAGE.md 11) |
+
+Each file entry is `{"root", "path", "reason", "asset_id"?}`; `asset_id` is the id in the
+candidate. A cancelled or failed job leaves no candidate. A daemon killed during the job leaves
+an unfinished candidate that cannot be installed; the next rebuild removes it.
+
+**POST /api/storage/rebuild/install** `{"rebuild_id": "rb_…", "replace": false}` →
+`202 {"job_id": "…"}` (job kind `catalog_rebuild`). `replace` must be `true` when a library
+exists (`409 library_exists`). `404 rebuild_not_found` when `rebuild_id` is not the latest
+complete candidate (a newer rebuild replaced it, it was installed, or its job did not finish).
+`409 job_running` as above. The job installs the candidate as a restore installs a snapshot (9):
+from the swap until the new catalog is open, catalog endpoints answer `503 unavailable`; the
+previous catalog, if any, is kept beside it as `okphotos.db.replaced-<time>`; the two tier paths
+are written to `config.json` (the backup root and the settings are kept), and the daemon sends the
+events of a restore (`assets` and `folders` with `reason: "restore"`, `settings`, a `root` event
+per root). Job result:
+`{"rebuild_id": "rb_…", "library_id": ID, "assets": 33634, "replaced": "okphotos.db.replaced-20261210T081500Z"}`
+(`replaced` is `null` when there was no catalog). Afterwards the normal plan shows only what the
+roots do not reflect (sidecars to write for photos that had none, renames of clashing names, held
+demotions of damaged photos found in the picked root); a quick verify reports the duplicates.
+
+The same rebuild runs with the daemon stopped as `okphotosd rebuild-catalog [--state DIR]
+[--cache DIR] [--working DIR] [--picked DIR] [--dry-run] [--replace] [--json]`: it prints the
+report (with `--json` the result above without `rebuild_id`, plus `installed`), then installs the
+candidate, or with `--dry-run` removes it. It refuses to replace an existing catalog without
+`--replace` (exit status 4, before anything is read) and exits 3 while a daemon holds STATE.
 
 ---
 
@@ -1730,7 +1794,7 @@ folder_ids: []`, a `folders` event with `reason: "restore"`, a `settings` event 
 event per root. Errors: `404 snapshot_not_found`, `422 snapshot_invalid` (also for a snapshot
 whose `library_id` differs from the backup root's marker), `409 library_exists`,
 `409 job_running` (also while an `import`, `import_in_place`, `storage_apply`, `storage_verify`,
-`trash_empty` or `backup` job runs: a restore waits for none of them), and the errors of
+`trash_empty`, `backup` or `catalog_rebuild` job runs: a restore waits for none of them), and the errors of
 `GET /api/backup/snapshots` for `root`.
 
 ---
@@ -1819,7 +1883,7 @@ started after the change. The PUT is always followed by a `settings` event.
 | `unavailable` | 503 | `root`? | temporarily impossible: shutting down, restore in progress, too many event streams, a rendition that needs an offline root |
 | `internal_error` | 500 | | a bug or an unexpected failure; details are in the daemon log |
 | `no_library` | 409 | | no catalog yet (1.5) |
-| `library_exists` | 409 | | restore without `replace: true` |
+| `library_exists` | 409 | | restore, or the install of a rebuilt catalog, without `replace: true` |
 | `asset_not_found` | 404 | `ids`? | unknown asset id or `sha` |
 | `folder_not_found` | 404 | | |
 | `folder_exists` | 409 | | sibling folder with the same name (case-insensitive) |
@@ -1852,6 +1916,7 @@ started after the change. The PUT is always followed by a `settings` event.
 | `op_not_found` | 404 | | |
 | `snapshot_not_found` | 404 | | |
 | `snapshot_invalid` | 422 | | snapshot fails its hash, gzip or SQLite integrity check |
+| `rebuild_not_found` | 404 | | no complete rebuilt catalog with this `rebuild_id` (8.8) |
 
 Codes that appear only inside objects (`Op.last_error`, job `error`, per-item `failed` lists):
 `io_error`, `read_error`, `no_space`, `timeout`, `hash_mismatch`, `rename_refused`, `dest_exists`,
@@ -1902,6 +1967,7 @@ that are not in the PLAN section 8 list (section 13).
 | `GET /api/storage/cache`, `POST /api/storage/cache/evict` | 8.5 | C4 |
 | `POST /api/storage/verify` | 8.6 | C4 |
 | `POST /api/storage/trash/empty` + | 8.7 | C4 |
+| `POST /api/storage/rebuild` +, `POST /api/storage/rebuild/install` + | 8.8 | C4, B7 |
 | `GET /api/backup`, `POST /api/backup/run`, `POST /api/backup/restore` | 9 | C4 |
 | `GET /api/backup/snapshots` + | 9 | C4 |
 | `GET /api/settings` +, `PUT /api/settings` + | 10 | C4 |
@@ -1965,7 +2031,10 @@ Shapes the plan left open and what was chosen. Each can be revisited in a `contr
     `GET /api/backup/snapshots?root=` lists what is there before any library exists.
 17. **Export** takes `ids` or a `filter` string, writes to a local directory outside the storage
     roots, and offers only `srgb` in v1.
-18. **Catalog rebuild** (`/api/storage/rebuild*`) is reserved without a v1 shape or route.
+18. **Catalog rebuild** (8.8) is two jobs of one kind: building a candidate with its report, and
+    installing it after review. The candidate is kept under STATE between the two, so a large
+    library is read only once; the command line `okphotosd rebuild-catalog` does both with the
+    daemon stopped.
 19. **Unknown body fields and query parameters are rejected** (`bad_request` with `param`), to
     catch client mistakes early.
 20. **Develop render waits for the base** up to 30 s (`not_ready` after that) and reports the base
