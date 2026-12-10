@@ -494,6 +494,110 @@ static void test_base_threads(void)
     free(cfa);
 }
 
+/* ---------------------------------------------------------------------------------------- */
+/* Several API calls on one context at once (the daemon: a render per base, base builds)     */
+/* ---------------------------------------------------------------------------------------- */
+
+typedef struct api_worker {
+    int        kind;  /* 0: render a chart base, 1: build preview bases of the DNG, 2: read scale-1 tiles */
+    okp_image *img;
+    okp_base  *base;  /* kind 0 and 2: this thread's own base (one render per base) */
+    const uint8_t *want;
+    size_t     bytes;
+    int        rounds;
+    int        failures;
+} api_worker;
+
+static void *api_main(void *arg)
+{
+    api_worker *w = arg;
+    okp_err err;
+    okp_params p;
+    okp_params_parse(EVERYTHING, strlen(EVERYTHING), &p, &err);
+    uint8_t *px = okp_pixels_alloc(w->bytes ? w->bytes : 1);
+    for (int r = 0; r < w->rounds && px; r++) {
+        if (w->kind == 0) {
+            okp_view v = {0, 0, 1, 1, 640, 420, 0, OKP_CS_SRGB};
+            if (okp_render(w->base, &p, &v, OKP_PIX_RGBA8, px, 640 * 4, NULL, &err) != OKP_OK ||
+                memcmp(px, w->want, w->bytes) != 0)
+                w->failures++;
+            uint32_t hist[4][256];
+            if (okp_histogram(w->base, &p, hist, &err) != OKP_OK) w->failures++;
+        } else if (w->kind == 1) {
+            okp_base *b = NULL;
+            if (okp_base_build(w->img, 4 << (r % 2), 0, NULL, &b, &err) != OKP_OK) w->failures++;
+            okp_base_free(b);
+        } else {
+            okp_view v = {0.1, 0.1, 0.5, 0.5, 600, 400, 0, OKP_CS_SRGB};
+            if (okp_render(w->base, &p, &v, OKP_PIX_RGBA8, px, 600 * 4, NULL, &err) != OKP_OK ||
+                memcmp(px, w->want, w->bytes) != 0)
+                w->failures++;
+        }
+    }
+    okp_pixels_free(px);
+    return NULL;
+}
+
+static void test_concurrent_api(void)
+{
+    okp_ctx_opts co = {0};
+    co.threads = 6;
+    co.tile_cache_bytes = 16u << 20;
+    okp_ctx *ctx = okp_ctx_new(&co);
+    okp_err err;
+    okp_params p;
+    okp_params_parse(EVERYTHING, strlen(EVERYTHING), &p, &err);
+    /* Two chart images, a synthetic DNG with a scale-1 base per reader. */
+    okp_image *chart[2] = {NULL, NULL};
+    for (int i = 0; i < 2; i++) CHECK_EQ_INT(okp_open_synthetic(ctx, 1800 + 200 * (uint32_t)i, 1200, &chart[i], &err), OKP_OK);
+    const uint32_t W = 1200, H = 800;
+    bb_opts o = BB_DEFAULTS;
+    uint16_t *cfa = noise_cfa(W, H);
+    size_t len = 0;
+    uint8_t *file = cfa ? bb_dng(cfa, W, H, &o, &len) : NULL;
+    okp_image *dng = NULL;
+    CHECK(file && okp_open_mem(ctx, file, len, &dng, &err) == OKP_OK);
+
+    enum { NW = 7 };
+    api_worker w[NW];
+    uint8_t *want[NW];
+    memset(w, 0, sizeof w);
+    for (int i = 0; i < NW; i++) {
+        want[i] = NULL;
+        w[i].kind = i < 4 ? 0 : (i < 5 ? 1 : 2);
+        w[i].rounds = w[i].kind == 1 ? 6 : 12;
+        w[i].img = w[i].kind == 0 ? chart[i % 2] : dng;
+        if (w[i].kind == 1 || !w[i].img) continue;
+        CHECK_EQ_INT(okp_base_build(w[i].img, w[i].kind == 0 ? 2 : 1, 0, NULL, &w[i].base, &err), OKP_OK);
+        /* The reference: the same render alone, before the threads start. */
+        const uint32_t ow = w[i].kind == 0 ? 640 : 600, oh = w[i].kind == 0 ? 420 : 400;
+        okp_view v = w[i].kind == 0 ? (okp_view){0, 0, 1, 1, ow, oh, 0, OKP_CS_SRGB}
+                                    : (okp_view){0.1, 0.1, 0.5, 0.5, ow, oh, 0, OKP_CS_SRGB};
+        w[i].bytes = (size_t)ow * oh * 4;
+        want[i] = okp_pixels_alloc(w[i].bytes);
+        CHECK(w[i].base && want[i] &&
+              okp_render(w[i].base, &p, &v, OKP_PIX_RGBA8, want[i], (size_t)ow * 4, NULL, &err) == OKP_OK);
+        w[i].want = want[i];
+    }
+    pthread_t tid[NW];
+    for (int i = 0; i < NW; i++) CHECK_EQ_INT(pthread_create(&tid[i], NULL, api_main, &w[i]), 0);
+    int failures = 0;
+    for (int i = 0; i < NW; i++) {
+        pthread_join(tid[i], NULL);
+        failures += w[i].failures;
+    }
+    CHECK_EQ_INT(failures, 0);
+    for (int i = 0; i < NW; i++) {
+        okp_base_free(w[i].base);
+        okp_pixels_free(want[i]);
+    }
+    okp_close(dng);
+    for (int i = 0; i < 2; i++) okp_close(chart[i]);
+    okp_ctx_free(ctx);
+    free(file);
+    free(cfa);
+}
+
 int main(void)
 {
     RUN(test_coverage);
@@ -504,5 +608,6 @@ int main(void)
     RUN(test_lifecycle);
     RUN(test_render_threads);
     RUN(test_base_threads);
+    RUN(test_concurrent_api);
     return okp_test_finish();
 }

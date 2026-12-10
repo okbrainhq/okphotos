@@ -7,6 +7,8 @@
 #   make run               build, then start the daemon on 127.0.0.1:$(PORT) with state in var/
 #
 #   make core-asan         C core and its tests under ASan + UBSan (build/asan)
+#   make core-tsan         C core and its tests under ThreadSanitizer (build/tsan)        [WP-A6]
+#   make core-neon-check   compile the NEON kernels for aarch64 (clang --target)         [WP-A6]
 #   make fuzz              libFuzzer targets core/tests/fuzz_*.c, FUZZ_SECONDS each (needs clang)
 #   make bench             benchmarks core/tests/bench_*.c and Go benchmarks, numbers only
 #   make bench-gate        the benchmarks against tests/bench/budgets.txt (PLAN 7.7): a table,
