@@ -42,10 +42,14 @@ typedef struct bb_opts {
     int64_t     len_adjust;    /* added to StripByteCounts (a negative value is harmless, a
                                   positive one makes the strip run past the end: truncated)      */
     uint32_t    photometric;   /* 32803 (CFA)                                                    */
+    /* Called with the file under construction and its only IFD just before layout, to add
+     * tags of the caller's own (opcode lists, an orientation: core/tests/lens_build.h). */
+    void      (*extra)(tb_file *f, int ifd0, void *arg);
+    void       *extra_arg;
 } bb_opts;
 
 #define BB_DEFAULTS {"LEICA Q2", BB_RGGB, 16, {512, 512, 512, 512}, 16383, 0, {0, 0, 0, 0}, 0, {0, 0, 0, 0}, \
-                     1, {5000, 10000, 6250}, NULL, 0, 0, 32803}
+                     1, {5000, 10000, 6250}, NULL, 0, 0, 32803, NULL, NULL}
 
 /* One strip, samples of `bps` bits (16: whole little-endian words, which keeps big files quick
  * to build; other depths packed MSB first as the DNG specification says). */
@@ -107,6 +111,7 @@ static inline uint8_t *bb_dng(const uint16_t *cfa, uint32_t W, uint32_t H, const
         }
         tb_rat(f, ifd0, 0xC628, 5, 3, nd);
     }
+    if (o->extra) o->extra(f, ifd0, o->extra_arg);
     uint8_t *p = tb_layout(f, len);
     free(strip);
     free(f);

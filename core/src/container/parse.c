@@ -25,6 +25,7 @@
  *                     0x74C8 SonyCropSize (public tag documentation; ExifTool names).
  */
 #include "container/container.h"
+#include "geometry/lens.h"
 #include "profile/profile.h"
 
 #include <math.h>
@@ -558,38 +559,6 @@ static void read_sony_lens(okp__container *ct)
     read_sony_param(ct, 0x7037, s->distortion, 32, &s->n_distortion);
 }
 
-static int any_nonzero(const int16_t *v, uint32_t n)
-{
-    for (uint32_t i = 0; i < n; i++)
-        if (v[i]) return 1;
-    return 0;
-}
-
-static uint32_t lens_flags(const okp__container *ct)
-{
-    uint32_t f = 0;
-    for (int l = 0; l < 3; l++) {
-        const okp__opcode_list *ol = &ct->opcodes[l];
-        for (uint32_t i = 0; i < ol->n; i++) {
-            const okp__opcode *op = &ol->op[i];
-            if (op->id == OKP__OP_WARP_RECTILINEAR || op->id == OKP__OP_WARP_RECTILINEAR2
-                || op->id == OKP__OP_WARP_FISHEYE) {
-                f |= OKP_IMG_LENS_DISTORTION;
-                /* One coefficient set per plane: with more than one plane the warp also
-                   corrects lateral chromatic aberration (DNG 1.4, WarpRectilinear). */
-                if (op->len >= 4 && be32(op->params) > 1) f |= OKP_IMG_LENS_CA;
-            }
-            if (op->id == OKP__OP_FIX_VIGNETTE_RADIAL || op->id == OKP__OP_GAIN_MAP) f |= OKP_IMG_LENS_VIGNETTE;
-        }
-    }
-    /* Sony: status 511 / 255 and all-zero parameters mean "no data" (adapted manual lenses). */
-    const okp__sony_lens *s = &ct->sony_lens;
-    if (s->status_distortion != 255 && any_nonzero(s->distortion, s->n_distortion)) f |= OKP_IMG_LENS_DISTORTION;
-    if (s->status_vignette != 511 && any_nonzero(s->vignette, s->n_vignette)) f |= OKP_IMG_LENS_VIGNETTE;
-    if (s->status_ca != 255 && any_nonzero(s->ca, s->n_ca)) f |= OKP_IMG_LENS_CA;
-    return f;
-}
-
 /* ---- Exif ---- */
 
 static int digits(const char *s, int n)
@@ -810,7 +779,17 @@ static void derive(okp__container *ct)
         }
     }
 
-    ct->lens_flags = lens_flags(ct);
+    /* What the opcode lists and Sony's lens tables amount to (WP-A7, geometry/lens.h): the
+       corrections the file carries usable data for, and whether it needs an opcode the core
+       cannot apply. */
+    okp__lens_plan *plan = malloc(sizeof *plan);
+    int opcode_missing = 1; /* without a plan nothing is known about the lists */
+    if (plan) {
+        okp__lens_plan_build(ct, plan);
+        ct->lens_flags = plan->data;
+        opcode_missing = plan->unsupported[0] != '\0';
+        free(plan);
+    }
     ct->flags = ct->lens_flags;
     if (ct->best_preview >= 0) ct->flags |= OKP_IMG_HAS_PREVIEW;
     if (r->present && r->truncated) ct->flags |= OKP_IMG_TRUNCATED;
@@ -823,6 +802,7 @@ static void derive(okp__container *ct)
              || r->samples_per_pixel != 1 || r->photometric != 32803)
         ct->reason = "unsupported_compression";
     else if (!okp__profile_for_container(ct)) ct->reason = "unsupported_camera"; /* no profile (WP-A3) */
+    else if (opcode_missing) ct->reason = "unsupported_opcode"; /* a mandatory DNG opcode (WP-A7) */
     else ct->reason = NULL;
     if (!ct->reason) ct->flags |= OKP_IMG_DEVELOPABLE;
 }

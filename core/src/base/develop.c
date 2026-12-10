@@ -16,6 +16,7 @@
 #include "base/base_simd.h" /* WP-A6: the kernels of the context (scalar or SIMD, same bits) */
 
 #include "decode/decode.h"
+#include "geometry/lens.h"
 #include "profile/profile.h"
 
 #include <math.h>
@@ -122,13 +123,16 @@ int okp__develop_init(okp__develop *dv, const okp_image *img, uint32_t lens, okp
     }
     free(ic);
     if (!ok) return okp__fail(err, OKP_E_FORMAT, "the black, white or white-balance levels of the file make no picture");
-    return OKP_OK;
+    /* Lens corrections and the sensor's bad-pixel opcode (WP-A7). */
+    return okp__lens_new(&dv->lc, ct, lens, pg->white_out, err);
 }
 
 void okp__develop_free(okp__develop *dv)
 {
     if (!dv || !dv->scratch_ready) return;
     for (int i = 0; i < OKP__DEV_SCRATCH; i++) okp__aligned_free(dv->scratch[i]);
+    okp__lens_free(dv->lc);
+    dv->lc = NULL;
     pthread_mutex_destroy(&dv->scratch_mu);
     dv->scratch_ready = 0;
 }
@@ -221,6 +225,11 @@ static int fetch_linear(const okp__develop *dv, int64_t x0, int64_t y0, size_t w
     int rc = okp__decode_region(dv->ct, (uint32_t)ix0, (uint32_t)iy0, (uint32_t)wi, (uint32_t)hi, cfa, cfa_stride, 1,
                                 cancel, err);
     if (rc != OKP_OK) return rc;
+    /* Stage 1, OpcodeList1: FixBadPixelsConstant (WP-A7). */
+    if (okp__lens_has_bad(dv->lc)) {
+        rc = okp__lens_fix_bad(dv->lc, dv->ct, cfa, cfa_stride, (uint32_t)ix0, (uint32_t)iy0, (uint32_t)wi, (uint32_t)hi, err);
+        if (rc != OKP_OK) return rc;
+    }
 
     okp__lin_row row;
     row.table = r->linearization_n ? r->linearization : NULL;
@@ -265,55 +274,30 @@ static int fetch_linear(const okp__develop *dv, int64_t x0, int64_t y0, size_t w
 }
 
 /*
- * STAGE 3 SLOT, WP-A7: the DNG GainMap (OpcodeList2, opcode 9). It multiplies the linear CFA,
- * per photosite and plane, before white balance, so it belongs exactly here: after
- * fetch_linear, before okp__k_pregain. `lin` covers the raw rectangle x0, y0, w, h (it may
- * reach past the valid area by up to three mirrored photosites; evaluate the map at the
- * mirrored coordinate, okp__mirror_index). One thing to settle when filling it in: the
- * highlight rule compares linear values with the sensor's clip level, which is a level BEFORE
- * this gain. Either keep the gain per site and hand it to okp__k_pregain (clip detection on
- * the ungained value, the gain folded into wb), or accept that a gain above 1 lets clipped
- * sites pass as "above clip", which the rule treats as clipped anyway. None of the v1 bodies
- * carries a GainMap (tools/corpus/REPORT.md), so today this is the identity.
+ * STAGE 3 SLOT (WP-A7, geometry/lens.c): the DNG GainMap and a FixVignetteRadial of
+ * OpcodeList2. They multiply the linear CFA, per photosite, before white balance, so they
+ * belong exactly here: after fetch_linear, before okp__k_pregain. `lin` covers the raw
+ * rectangle x0, y0, w, h (it may reach past the valid area by up to three mirrored photosites;
+ * a mirrored photosite takes the gain of the one it mirrors). The highlight rule compares
+ * linear values with the sensor's clip level, a level BEFORE this gain: a gain above 1 lets a
+ * clipped site pass as "above clip", which the rule treats as clipped anyway (the gains of a
+ * lens shading map are 1 or more). None of the v1 bodies carries a GainMap, and then this is
+ * the identity.
  */
 static inline void gain_map_slot(const okp__develop *dv, int64_t x0, int64_t y0, size_t w, size_t h, float *lin,
                                  size_t stride)
 {
-    (void)dv;
-    (void)x0;
-    (void)y0;
-    (void)w;
-    (void)h;
-    (void)lin;
-    (void)stride;
+    if (okp__lens_has_cfa_gain(dv->lc)) okp__lens_cfa_gain(dv->lc, x0, y0, w, h, lin, stride);
 }
 
 /*
- * STAGE 5 SLOT, WP-A7: lens geometry (distortion and lateral CA warp) and the vignetting gain,
- * on white-balanced camera RGB, before the matrix of stage 6. `rgb` holds the rectangle
- * x, y, w, h of the base at `scale`; dv->lens says which corrections were asked for
- * (OKP_LENS_*), dv->ct holds the opcode lists and the Sony parameters. A warp needs source
- * pixels around the rectangle: get them with okp__develop_camera_rect for the rectangle the
- * inverse map covers (any rectangle is allowed, and pixels at the edge of the base are
- * already well defined), resample into `rgb`, then multiply by the vignetting gain. The
- * rectangle a caller asks for stays the same, so the tile cache, the preview builder and the
- * tests above this function do not change. Identity today.
+ * STAGE 5 (WP-A7): lens geometry (distortion and lateral CA, one warp) and the vignetting
+ * gain, on white-balanced camera RGB, before the matrix of stage 6. It lives in
+ * geometry/lens.c: okp__lens_develop_rect develops the camera image around the rectangle
+ * (okp__develop_camera_rect, below) and resamples it, so the rectangle a caller asks for stays
+ * the same and the tile cache and the tests above this function do not change. Without lens
+ * data, or with the switches off, okp__develop_rect takes the path it always took.
  */
-static inline int lens_slot(okp__develop *dv, uint32_t scale, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                            float *rgb, size_t stride, const okp_cancel *cancel, okp_err *err)
-{
-    (void)dv;
-    (void)scale;
-    (void)x;
-    (void)y;
-    (void)w;
-    (void)h;
-    (void)rgb;
-    (void)stride;
-    (void)cancel;
-    (void)err;
-    return OKP_OK;
-}
 
 #define CANCEL_ROWS 32u /* rows between two looks at the cancel flag: well under a millisecond */
 
@@ -413,8 +397,8 @@ done:
 int okp__develop_rect(okp__develop *dv, uint32_t scale, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                       float *dst, size_t dst_stride, const okp_cancel *cancel, okp_err *err)
 {
-    int rc = okp__develop_camera_rect(dv, scale, x, y, w, h, dst, dst_stride, cancel, err);
-    if (rc == OKP_OK) rc = lens_slot(dv, scale, x, y, w, h, dst, dst_stride, cancel, err);
+    int rc = dv && okp__lens_has_stage5(dv->lc) ? okp__lens_develop_rect(dv, scale, x, y, w, h, dst, dst_stride, cancel, err)
+                                               : okp__develop_camera_rect(dv, scale, x, y, w, h, dst, dst_stride, cancel, err);
     if (rc != OKP_OK) return rc;
     for (uint32_t j = 0; j < h; j++) okp__base_kernels_for(dv->img->ctx)->cam_to_work(dst + (size_t)j * dst_stride, w, dv->cam);
     return OKP_OK;

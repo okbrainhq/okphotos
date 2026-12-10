@@ -12,6 +12,7 @@
  */
 #include "base/base.h"
 #include "decode/decode.h"
+#include "geometry/lens.h"
 #include "util/pool.h"
 
 #include <stdlib.h>
@@ -61,7 +62,10 @@ int okp__file_base_build(okp_image *img, int scale, uint32_t lens, const okp_can
         if (!base->px)
             rc = okp__fail(err, OKP_E_NOMEM, "out of memory for a %ux%u base", (unsigned)base->width, (unsigned)base->height);
     }
-    if (rc == OKP_OK) {
+    if (rc == OKP_OK && okp__lens_warps(dv->lc)) {
+        /* A warped picture (WP-A7): developed whole, then resampled; geometry/lens.h says why. */
+        rc = okp__lens_preview_build(dv, base->scale, base->width, base->height, base->px, base->stride, cancel, err);
+    } else if (rc == OKP_OK) {
         preview_job j;
         j.dv = dv;
         j.base = base;

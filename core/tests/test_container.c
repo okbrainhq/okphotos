@@ -237,7 +237,10 @@ static void test_arw(void)
     CHECK_EQ_INT(ct->sony_lens.n_distortion, 5);
     CHECK_EQ_INT(ct->sony_lens.distortion[0], -33);
     CHECK_EQ_INT(ct->npreview, 2); /* IFD0 and IFD1 share one thumbnail */
-    CHECK_EQ_INT(ct->lens_flags, OKP_IMG_LENS_DISTORTION | OKP_IMG_LENS_VIGNETTE | OKP_IMG_LENS_CA);
+    /* Distortion (status 17) and CA (status 1) are applied by the core. The vignetting table is
+       parsed but never applied: the raw data of these cameras already contains the compensation
+       (WP-A7, core/src/geometry/lens.c), so the file carries no vignetting correction to apply. */
+    CHECK_EQ_INT(ct->lens_flags, OKP_IMG_LENS_DISTORTION | OKP_IMG_LENS_CA);
 
     okp__json *m;
     okp__json_doc *doc = meta_of(img, &m);
