@@ -466,7 +466,7 @@ int okp_histogram(okp_base *base, const okp_params *params, uint32_t hist[4][256
 /* Outcome of the white-balance picker (okp_wb_pick.status). */
 typedef enum okp_wb_pick_status {
     OKP_WB_PICK_OK       = 0, /* temp and tint are valid                                       */
-    OKP_WB_PICK_CLIPPED  = 1, /* a channel of a sampled pixel is at the white level            */
+    OKP_WB_PICK_CLIPPED  = 1, /* a channel of a sampled pixel is at or near the clip level     */
     OKP_WB_PICK_TOO_DARK = 2  /* too little light in some channel to measure (or outside the
                                  base: a point the crop angle shows as black)                  */
 } okp_wb_pick_status;

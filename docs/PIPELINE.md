@@ -756,10 +756,28 @@ The light (`temp`, `tint`) under which a patch of the base is neutral: sent back
   `okp_render`); a light outside them (a strongly coloured patch) comes back clamped.
 - **`clipped`**: some pixel of the window has a channel of its camera RGB (the base undone
   through stage 6 and the as-shot multipliers of stage 3, in units of the white level) at or
-  above 0.98 × the clip level `(linear_max − black) / (white − black)` of the profile's levels
-  (the largest of the four blacks). The green multiplier is 1, so a highlight that stage 3
-  clipped to white is caught by its green channel. Without a camera the base itself is
-  compared with 0.98. `+Inf` counts as clipped.
+  above the knee of the highlight rule of stage 3: 0.9 (`OKP__HL_KNEE`) × the clip level
+  `(linear_max − black) / (white − black)` of the profile's levels (the largest of the four
+  blacks). Below the knee a photosite is exactly what the sensor measured; from the knee on
+  stage 3 may have put an estimate from the other two colours in its place (section 17.3), and
+  an estimate made with the as-shot multipliers says nothing about the light. A rebuilt
+  photosite is only ever raised, so it stays above the knee, and a blown area (`white_out` in
+  every channel) is far above it. Without a camera (no stage 3) the base itself is compared
+  with 0.98. `+Inf` counts as clipped. Measured on the sample set (WP-A4,
+  `TestSamplesBaseWBPick`): the picker's scale agrees with the bases of real files (no window
+  with a blown colour is accepted, none without a photosite near the knee is refused); the
+  band between the knee and the clip level is 0.15 stop, and refusing it costs at most 1.8 %
+  of the points of a body's samples (RX100 VII; Q2 0.5 %, A7C II 0.3 %, A7 IV none). With
+  0.98 × the clip level, which this section named before the highlight rule existed, the rule
+  had moved R/G or B/G by more than 1 % (up to 3 %) in 19 accepted scale-2 windows of the six
+  overexposed files; with the knee 4 are left, of the kind described next.
+  **Limit at preview scales**: a base pixel of scale 2, 4 or 8 is the mean of a block of
+  photosites. A block with a few clipped photosites in it (a specular highlight, the edge of
+  a blown area against something dark) has a mean far below any threshold, and the base keeps
+  no clip mask, so such a window is accepted with the rebuilt photosites in its mean: the
+  rule moved the colour by more than 1 % in 0.04 % (Q2, A7C II) and 0.2 % (RX100 VII) of the
+  accepted windows of the samples, 2.2 % in the worst sample. A scale-1 pick reads photosites
+  one by one and does not have this limit.
 - **`too_dark`**: a channel of the sample's mean camera RGB is below 1/1024 of the white level
   (ten stops down), or not a number, or the colour names no light (a channel without light).
 - Counts as a render for the one-call-per-base rule. On a tile-based scale-1 base the window is
@@ -917,6 +935,13 @@ Rec.2020, D65; dual-illuminant for the Q2). Its rows sum to 1, and the kernel us
   to a render from the same pixels held whole (tested). With a crop angle a strip is also cut
   into column segments, so a window stays small whatever the angle. `okp_histogram` and
   `wb.mode = "auto"` use a scale-8 overview that the scale-1 base builds on first use.
+- **What a base holds** (the figures `internal/imaging` accounts a base at, and its cache
+  caps by). A preview base: `stride × height` floats with `stride = width × 3` rounded up to
+  16 floats. A scale-1 base of a file: at most `tile_cache_bytes`; the scale-8 overview (1/64
+  of the float image, 9 MB for 47 MP) is charged to the same budget as the tiles when it is
+  built, and room is made for it first. Memory a build or a tile needs while it runs (decoded
+  CFA rows, per-thread scratch) is freed when it returns, also when it is cancelled or fails,
+  and is in neither figure.
 - **Full-resolution iteration for export and proxies** (WP-A8b, WP-E3): read the scale-1 base
   in strips with `okp__base_read_rect` (memory: the strip plus the cache bound), or bypass the
   interactive cache with `okp__develop_rect` on `okp__base_develop(base)`.
@@ -949,7 +974,10 @@ Rec.2020, D65; dual-illuminant for the Q2). Its rows sum to 1, and the kernel us
   scale and renders; the truncated files fail with `truncated`; clipped regions render neutral
   and the same measurement finds magenta with the rule switched off; the default render is
   compared with the camera's JPEG (exposure offset and ΔE per body, reported). Golden renders
-  of the samples live beside the set (`docs/SAMPLES.md` section 5).
+  of the samples live beside the set (`docs/SAMPLES.md` section 5). The white-balance picker
+  on real bases (`TestSamplesBaseWBPick`): `clipped` against the photosites of the file, a
+  patch that is neutral as shot gives the as-shot light back, and a picked patch renders with
+  R = G = B through `okp_render`, at scale 8 and from the tiles of scale 1.
 
 Measured on the sample set (49 intact RAW files, 4 bodies):
 
