@@ -16,6 +16,7 @@ import (
 
 	"okphotos/internal/cache"
 	"okphotos/internal/catalog"
+	"okphotos/internal/imaging"
 	"okphotos/internal/samples"
 	"okphotos/tools/corpus/mountcheck"
 )
@@ -261,13 +262,19 @@ func TestSamplesImport(t *testing.T) {
 	}
 }
 
-// TestSamplesRenditionTiming measures the thumbnail path on the embedded JPEGs of one file per
-// body: Go decode, Go area resize, then the C and the Go encoders.
+// TestSamplesRenditionTiming measures the rendition path on the embedded JPEG of one file per
+// body, on one thread: the core's scaled decode, the remaining area resize, orientation and
+// thumbnail resize, and the C encodes (what the import does), beside the image/jpeg path it
+// replaced (full-size Go decode and resize; the fallback today) and the Go encoders.
 func TestSamplesRenditionTiming(t *testing.T) {
 	set := samples.Open(t)
 	c := ctl{path: ctlPath(t), timeout: time.Minute}
 	tmp := t.TempDir()
-	for _, body := range []string{"q2", "a7c2", "rx100m7", "a7m4"} {
+	med := func(ds []time.Duration) time.Duration {
+		sort.Slice(ds, func(i, j int) bool { return ds[i] < ds[j] })
+		return ds[len(ds)/2].Round(100 * time.Microsecond)
+	}
+	for _, body := range []string{"q2", "a7c2", "a7m4", "rx100m7"} {
 		ss := set.Select(samples.Body(body), samples.Intact())
 		if len(ss) == 0 {
 			continue
@@ -278,16 +285,25 @@ func TestSamplesRenditionTiming(t *testing.T) {
 			t.Fatalf("%s: %v %+v", body, err, fd.problem)
 		}
 		b, _ := os.ReadFile(out)
-		var times [4][]time.Duration
-		for i := 0; i < 3; i++ {
+		info, err := imaging.ReadJPEGInfo(b)
+		if err != nil {
+			t.Fatalf("%s: %v", body, err)
+		}
+		scale := decodeScale(info.Width, info.Height, PreviewSize)
+		pw, ph := fitSize(info.Width, info.Height, PreviewSize)
+		var times [9][]time.Duration
+		for i := 0; i < 5; i++ {
 			t0 := time.Now()
-			img, err := decodeJPEG(strings.NewReader(string(b)))
+			dec, err := imaging.DecodeJPEG(b, scale)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t1 := time.Now()
-			w, h := fitSize(img.Bounds().Dx(), img.Bounds().Dy(), PreviewSize)
-			prev := orient(toRGBA(img, w, h), fd.meta.Orientation)
+			prev := dec
+			if pw != dec.Rect.Dx() || ph != dec.Rect.Dy() {
+				prev = resizeRGBAExtent(dec, float64(info.Width)/float64(scale), float64(info.Height)/float64(scale), pw, ph)
+			}
+			prev = orient(prev, fd.meta.Orientation)
 			tw, th := fitSize(prev.Rect.Dx(), prev.Rect.Dy(), ThumbSize)
 			thumb := resizeRGBA(prev, tw, th)
 			t2 := time.Now()
@@ -297,16 +313,29 @@ func TestSamplesRenditionTiming(t *testing.T) {
 			EncodeGo(prev, previewQuality)
 			EncodeGo(thumb, thumbQuality)
 			t4 := time.Now()
-			for k, d := range []time.Duration{t1.Sub(t0), t2.Sub(t1), t3.Sub(t2), t4.Sub(t3)} {
+			img, err := decodeJPEG(strings.NewReader(string(b)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t5 := time.Now()
+			old := orient(toRGBA(img, pw, ph), fd.meta.Orientation)
+			resizeRGBA(old, tw, th)
+			t6 := time.Now()
+			if _, err := renditionsOfJPEG(b, fd.meta.Orientation, nil, false); err != nil {
+				t.Fatal(err)
+			}
+			t7 := time.Now()
+			if _, err := renditionsOfJPEG(b, fd.meta.Orientation, nil, true); err != nil {
+				t.Fatal(err)
+			}
+			t8 := time.Now()
+			for k, d := range []time.Duration{t1.Sub(t0), t2.Sub(t1), t3.Sub(t2), t4.Sub(t3), t5.Sub(t4), t6.Sub(t5), t7.Sub(t6), t8.Sub(t7)} {
 				times[k] = append(times[k], d)
 			}
 		}
-		med := func(ds []time.Duration) time.Duration {
-			sort.Slice(ds, func(i, j int) bool { return ds[i] < ds[j] })
-			return ds[len(ds)/2].Round(100 * time.Microsecond)
-		}
-		t.Logf("%-8s embedded %dx%d: decode %s, resize %s, encode C %s / Go %s", body, fd.meta.Preview.Width,
-			fd.meta.Preview.Height, med(times[0]), med(times[1]), med(times[2]), med(times[3]))
+		t.Logf("%-8s embedded %dx%d (%.1f MB): core decode at 1/%d %s, resize + orient %s, encode C %s / Go %s; whole rendition %s. image/jpeg path: decode %s, resize + orient %s, whole rendition %s",
+			body, info.Width, info.Height, float64(len(b))/1e6, scale, med(times[0]), med(times[1]), med(times[2]), med(times[3]),
+			med(times[6]), med(times[4]), med(times[5]), med(times[7]))
 	}
 }
 
