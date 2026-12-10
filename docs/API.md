@@ -102,6 +102,7 @@ responses are the image renditions of section 5.
 | Type | Encoding |
 |---|---|
 | asset, folder, keyword, collection, preset, saved filter, op, batch id | JSON integer (catalog rowid, below 2^53) |
+| `library_id` | 32 lowercase hex characters (16 random bytes), as in the root markers (STORAGE.md 3.1) |
 | job, session, scan, plan, import id | opaque string, `[A-Za-z0-9_-]{1,64}` |
 | `sha` | 64 lowercase hex characters: the SHA-256 of the original file |
 | `rev` | integer; in image URLs it is the asset's `edit_rev` |
@@ -163,7 +164,7 @@ After that:
 
 ```json
 "library": {
-  "library_id": "b3f1c0de-7a55-4e0b-9d2e-2f6f0a1c9e77",
+  "library_id": "5f0c2a9e7b1d4c38a6e0f4b2d9c1e7a3",
   "schema": 1,
   "assets": 33634,
   "picked": 3184,
@@ -1171,7 +1172,7 @@ Root object:
   "state": "online",
   "since": "2026-12-10T07:40:09Z",
   "error": null,
-  "marker": {"library_id": "b3f1c0de-…", "role": "working", "created_at": "2026-12-01T10:00:00Z"},
+  "marker": {"library_id": "5f0c2a9e…", "role": "working", "created_at": "2026-12-01T10:00:00Z"},
   "assets": 30450,
   "bytes": 2100000000000,
   "free_bytes_hint": 800000000000,

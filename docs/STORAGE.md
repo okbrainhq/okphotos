@@ -408,7 +408,7 @@ Consequences that the tests must show:
 
 ### 7.5 Apply policy and held demotions
 
-Setting `apply_policy`:
+Setting `apply.policy` (the settings object is in API.md section 10):
 
 | Value | Behaviour |
 |---|---|
