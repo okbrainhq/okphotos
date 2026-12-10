@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -716,5 +717,32 @@ func TestShutdown(t *testing.T) {
 	}
 	if _, herr := s.StartJob(jobs.KindBackup, nil); herr == nil || herr.Code != "unavailable" {
 		t.Fatalf("start after shutdown: %+v", herr)
+	}
+}
+
+// OnInput sees requests to endpoints with methods other than GET and HEAD (the idle policy of
+// docs/API.md 10), not reads, refused requests or unknown paths.
+func TestOnInput(t *testing.T) {
+	var n atomic.Int32
+	s := startServerWith(t, nil, func(s *Server) {
+		s.OnInput(func() { n.Add(1) })
+	})
+	do(t, s, "GET", "/api/status")
+	do(t, s, "GET", "/api/jobs")
+	h := withHeader("X-OKPhotos", "1")
+	do(t, s, "POST", "/api/nowhere", h)
+	do(t, s, "POST", "/api/jobs/j_99999/cancel") // refused by the guard
+	if got := n.Load(); got != 0 {
+		t.Fatalf("reads counted as input: %d", got)
+	}
+	do(t, s, "POST", "/api/jobs/j_99999/cancel", h)
+	do(t, s, "PUT", "/api/settings", h)
+	if got := n.Load(); got != 2 {
+		t.Fatalf("input count %d, want 2", got)
+	}
+	s.OnInput(nil)
+	do(t, s, "PUT", "/api/settings", h)
+	if got := n.Load(); got != 2 {
+		t.Fatalf("input after OnInput(nil): %d", got)
 	}
 }
