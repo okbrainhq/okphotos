@@ -1379,6 +1379,21 @@ static void test_render_tiled_equals_whole(void)
             CHECK((pa->stages & OKP__ST_MATRIX) != 0); /* the estimate is not the identity here */
             free(pa);
             free(pb);
+        } else if (params.highlights != 0.0f || params.shadows != 0.0f) {
+            /* Stage 9's grid comes from the scale-8 overview of the tile-based base and from
+             * the pixels themselves for the base held whole (pipeline/tone_local.c): the same
+             * picture reduced two ways, so the renders agree closely, not bit for bit. */
+            CHECK_EQ_INT(okp_render(&whole, &params, view, cases[k].fmt, b, stride, NULL, &err), OKP_OK);
+            CHECK(cases[k].fmt == OKP_PIX_RGBA16);
+            unsigned worst = 0;
+            for (size_t i = 0; i < bytes / 2; i++) {
+                uint16_t x, y;
+                memcpy(&x, a + i * 2, 2), memcpy(&y, b + i * 2, 2);
+                const unsigned d = x > y ? (unsigned)(x - y) : (unsigned)(y - x);
+                if (d > worst) worst = d;
+            }
+            printf("     tiles (grid from the overview) against the whole base, highlights -80: %u of 65535\n", worst);
+            CHECK(worst <= 1311); /* 2 % of the range, at the edges of the blown area */
         } else {
             CHECK_EQ_INT(okp_render(&whole, &params, view, cases[k].fmt, b, stride, NULL, &err), OKP_OK);
             CHECK(memcmp(a, b, bytes) == 0);
