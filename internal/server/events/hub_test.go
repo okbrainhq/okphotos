@@ -78,7 +78,7 @@ func TestPayloadShapes(t *testing.T) {
 			`{"role":"picked","path":"/mnt/x","state":"offline","since":"2026-12-10T06:40:09Z","error":null}`},
 		{Develop("s1", "ready", nil), `{"session":"s1","state":"ready","error":null}`},
 		{Job("j_00001", map[string]any{"id": "j_00001"}, false), `{"job":{"id":"j_00001"}}`},
-		{Batch(BatchData{BatchID: 4, Phase: "copy"}), `{"batch_id":4,"job_id":null,"total":0,"done":0,"failed":0,"running":0,"bytes_done":0,"bytes_total":0,"phase":"copy"}`},
+		{Batch(BatchData{BatchID: 4, Phase: "copy"}), `{"batch_id":4,"job_id":null,"total":0,"done":0,"failed":0,"running":0,"retrying":0,"blocked":0,"bytes_done":0,"bytes_total":0,"phase":"copy"}`},
 		{Backup(BackupData{State: "idle"}), `{"state":"idle","last":null,"next_at":null,"error":null}`},
 	}
 	for _, c := range cases {

@@ -508,7 +508,8 @@ func (e *Engine) RunBatch(ctx context.Context, batchID int64, t *jobs.Task) (Bat
 			t.Progress(terminal, sum.Ops, "")
 		}
 		e.pub.Publish(events.Batch(events.BatchData{BatchID: batchID, JobID: jobID, Total: sum.Ops, Done: sum.Done,
-			Failed: sum.Failed, Running: sum.Running, BytesDone: sum.Bytes, BytesTotal: sum.bytesTotal, Phase: e.batchPhase(batchID)}))
+			Failed: sum.Failed, Running: sum.Running, Retrying: sum.Retrying, Blocked: sum.Blocked, BytesDone: sum.Bytes,
+			BytesTotal: sum.bytesTotal, Phase: e.batchPhase(batchID)}))
 		return sum, nil
 	}
 	if _, err := report(); err != nil {
@@ -680,7 +681,7 @@ func (e *Engine) settleBatch(batch int64) {
 	delete(e.cancelled, batch)
 	e.mu.Unlock()
 	e.pub.Publish(events.Batch(events.BatchData{BatchID: batch, Total: sum.Ops, Done: sum.Done, Failed: sum.Failed,
-		BytesDone: sum.Bytes, BytesTotal: sum.bytesTotal, Phase: "done"}))
+		Retrying: sum.Retrying, Blocked: sum.Blocked, BytesDone: sum.Bytes, BytesTotal: sum.bytesTotal, Phase: "done"}))
 }
 
 // CancelBatch cancels a batch cleanly: every operation of it that is waiting and has done

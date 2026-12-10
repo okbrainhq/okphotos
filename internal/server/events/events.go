@@ -95,6 +95,8 @@ type BatchData struct {
 	Done       int64   `json:"done"`
 	Failed     int64   `json:"failed"`
 	Running    int64   `json:"running"`
+	Retrying   int64   `json:"retrying"`
+	Blocked    int64   `json:"blocked"`
 	BytesDone  int64   `json:"bytes_done"`
 	BytesTotal int64   `json:"bytes_total"`
 	Phase      string  `json:"phase"` // "copy", "release" or "done"
