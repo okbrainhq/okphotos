@@ -38,7 +38,7 @@ run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: 
 | A3 | neutral patch neutral; matrix provenance | met | `test_profile.c`; `profinspect` TestSamplesProfileColour, TestSamplesProfileProvenance |
 | A4 | golden bases; no magenta highlights | met | `basecheck` TestSamplesBaseRender, TestSamplesBaseHighlights |
 | A5 | golden renders; each slider monotonic, range-checked | met (sliders on synthetic linear input, as planned) | `test_sliders.c`, `test_stages.c`, `core/tests/golden` |
-| A6 | SIMD = scalar; 7.7 targets | AVX2 met; NEON only under emulation; one 7.7 row expected-fail | `test_simd.c`, TestSamplesSIMDvsScalar, `make core-neon-check`/`core-neon-emul`; budgets below |
+| A6 | SIMD = scalar; 7.7 targets | AVX2 met; NEON only under emulation; every 7.7 row enforced (the import renditions since the core's JPEG decoder, PIPELINE 13.1) | `test_simd.c`, TestSamplesSIMDvsScalar, `make core-neon-check`/`core-neon-emul`; budgets below |
 | A7 | straight lines straight; geometry within 0.5 % of the embedded preview | straight lines met on synthetic data; 0.5 % met on samples | `test_lens.c` test_warp_straightens; `lenscheck` TestSamplesLensGeometry |
 | A8a | decodes in Go and browsers; PSNR budget | met (browser: Chromium only) | `jpegcheck` TestDecodeAndPSNR; UI passes |
 | A8b | full-res export of every sample; ICC + EXIF; TIFF scans get previews | met | `exportcheck` TestSamplesExport, TestSamplesExportScans |
@@ -92,10 +92,13 @@ branch's code (the final commit adds only this file).
 
 ## Budgets not enforced (`tests/bench/budgets.txt`)
 
-- `import.renditions_q2` (250 ms, **expected-fail:unowned**): thumbnail + 2048 px preview from a
-  47 MP embedded JPEG takes about 700 ms; Go's `image/jpeg` decode (about 340 ms) and resize
-  (about 175 ms) dominate. Meeting it needs a JPEG decoder that decodes at 1/4 scale in the DCT
-  domain (new API and ingest code), not a faster kernel.
+- No row is `expected-fail` any more. `import.renditions_q2` (250 ms: thumbnail + 2048 px
+  preview from a 47 MP embedded JPEG) is **enforced** and measures 161–174 ms on one thread (640–670 ms
+  through `image/jpeg`, the only path before): the core's JPEG decoder (`okp_jpeg_decode`,
+  docs/PIPELINE.md 13.1) decodes the frame at 1/4 size in the DCT domain. Real previews of the
+  sample set take 66 ms (Q2), 75 ms (A7C II), 107 ms (A7 IV) and 29 ms (RX100 VII) on a quiet
+  machine. Progressive, arithmetic-coded, 12-bit, CMYK and RGB JPEGs still go through Go's
+  `image/jpeg` at the old speed (no file of the sample set is one).
 - 24 rows are `report` (no PLAN target; recorded for trends): `api.deep_page_p50`,
   `api.ids_p50`, `api.marks_1000_p50`, `api.status_p50`, the one-thread and scalar variants of
   decode/base/export, viewport and all-tile timings, `base.q2_proxy_write_mt`,

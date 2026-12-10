@@ -236,7 +236,20 @@ func toRGBA(img image.Image, dw, dh int) *image.RGBA {
 
 // resizeRGBA downsizes an RGBA image (alpha ignored) to dw x dh.
 func resizeRGBA(src *image.RGBA, dw, dh int) *image.RGBA {
+	return resizeRGBAExtent(src, float64(src.Rect.Dx()), float64(src.Rect.Dy()), dw, dh)
+}
+
+// resizeRGBAExtent downsizes the top-left extW x extH samples of an RGBA image (alpha ignored;
+// the extent may end inside the last column and row) to dw x dh. A reduction below 2 on both
+// axes (what is left after the core's scaled JPEG decode) takes a path with at most three
+// samples per output pixel and axis; the result is the same area average.
+func resizeRGBAExtent(src *image.RGBA, extW, extH float64, dw, dh int) *image.RGBA {
 	w, h := src.Rect.Dx(), src.Rect.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	if w >= 3 && h >= 3 && extW < 2*float64(dw) && extH < 2*float64(dh) {
+		resizeSmall(src, extW, extH, dst)
+		return dst
+	}
 	rgb := make([]byte, w*h*3)
 	for y := 0; y < h; y++ {
 		line := src.Pix[y*src.Stride:]
@@ -244,9 +257,75 @@ func resizeRGBA(src *image.RGBA, dw, dh int) *image.RGBA {
 			copy(rgb[(y*w+x)*3:], line[4*x:4*x+3])
 		}
 	}
-	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	writeRGB(boxPlane(rgb, 3*w, 3, w, h, float64(w), float64(h), dw, dh), dst)
+	writeRGB(boxPlane(rgb, 3*w, 3, w, h, extW, extH, dw, dh), dst)
 	return dst
+}
+
+// tap3 is the footprint of one output sample as three consecutive source samples from first
+// (weights of samples outside the footprint are zero).
+type tap3 struct {
+	first      int
+	w0, w1, w2 float32
+}
+
+// taps3 are the spans of a reduction below 2 (at most three source samples each) in fixed form.
+func taps3(ext float64, size, n int) []tap3 {
+	out := make([]tap3, n)
+	for i, s := range spans(ext, size, n) {
+		first := min(s.first, size-3)
+		var w [3]float32
+		for k, wv := range s.w {
+			if j := s.first + k - first; j < 3 {
+				w[j] += wv
+			}
+		}
+		out[i] = tap3{first, w[0], w[1], w[2]}
+	}
+	return out
+}
+
+// resizeSmall is the area average of resizeRGBAExtent for reductions below 2: every output pixel
+// reads 3 x 3 source pixels (some with weight zero). Source rows are filtered horizontally once
+// and kept while output rows still need them.
+func resizeSmall(src *image.RGBA, extW, extH float64, dst *image.RGBA) {
+	w, h := src.Rect.Dx(), src.Rect.Dy()
+	dw, dh := dst.Rect.Dx(), dst.Rect.Dy()
+	hs, vs := taps3(extW, w, dw), taps3(extH, h, dh)
+	rows := [3][]float32{make([]float32, 3*dw), make([]float32, 3*dw), make([]float32, 3*dw)}
+	have := [3]int{-1, -1, -1} // the source row each buffer holds
+	hrow := func(j int) []float32 {
+		slot := j % 3
+		if have[slot] == j {
+			return rows[slot]
+		}
+		have[slot] = j
+		line := src.Pix[j*src.Stride : j*src.Stride+4*w]
+		out := rows[slot]
+		for x, t := range hs {
+			p := line[4*t.first : 4*t.first+12]
+			o := out[3*x : 3*x+3]
+			o[0] = t.w0*float32(p[0]) + t.w1*float32(p[4]) + t.w2*float32(p[8])
+			o[1] = t.w0*float32(p[1]) + t.w1*float32(p[5]) + t.w2*float32(p[9])
+			o[2] = t.w0*float32(p[2]) + t.w1*float32(p[6]) + t.w2*float32(p[10])
+		}
+		return out
+	}
+	for y, t := range vs {
+		r0, r1, r2 := hrow(t.first), hrow(t.first+1), hrow(t.first+2)
+		o := dst.Pix[y*dst.Stride : y*dst.Stride+4*dw]
+		r1, r2 = r1[:len(r0)], r2[:len(r0)]
+		for x := 0; x < dw; x++ {
+			i := 3 * x
+			a := r0[i : i+3]
+			b := r1[i : i+3]
+			c := r2[i : i+3]
+			q := o[4*x : 4*x+4]
+			q[0] = clamp8(t.w0*a[0] + t.w1*b[0] + t.w2*c[0])
+			q[1] = clamp8(t.w0*a[1] + t.w1*b[1] + t.w2*c[1])
+			q[2] = clamp8(t.w0*a[2] + t.w1*b[2] + t.w2*c[2])
+			q[3] = 255
+		}
+	}
 }
 
 func writeRGB(f []float32, dst *image.RGBA) {
@@ -314,26 +393,34 @@ func orient(img *image.RGBA, o int) *image.RGBA {
 		ow, oh = h, w
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, ow, oh))
+	// Source pixel (x, y) goes to (dx, dy) = (x0 + x*xx + y*xy, y0 + x*yx + y*yy); written as a
+	// walk over the destination offset so the inner loop is one 4-byte copy and one add.
+	var x0, y0, xx, xy, yx, yy int
+	switch o {
+	case 2: // mirror horizontal
+		x0, xx, yy = w-1, -1, 1
+	case 3: // rotate 180
+		x0, y0, xx, yy = w-1, h-1, -1, -1
+	case 4: // mirror vertical
+		y0, xx, yy = h-1, 1, -1
+	case 5: // transpose
+		xy, yx = 1, 1
+	case 6: // rotate 90 clockwise
+		x0, xy, yx = h-1, -1, 1
+	case 7: // transverse
+		x0, y0, xy, yx = h-1, w-1, -1, -1
+	case 8: // rotate 90 counter-clockwise
+		y0, xy, yx = w-1, 1, -1
+	}
+	step := 4*xx + dst.Stride*yx // destination offset change per source x
 	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			var dx, dy int
-			switch o {
-			case 2: // mirror horizontal
-				dx, dy = w-1-x, y
-			case 3: // rotate 180
-				dx, dy = w-1-x, h-1-y
-			case 4: // mirror vertical
-				dx, dy = x, h-1-y
-			case 5: // transpose
-				dx, dy = y, x
-			case 6: // rotate 90 clockwise
-				dx, dy = h-1-y, x
-			case 7: // transverse
-				dx, dy = h-1-y, w-1-x
-			case 8: // rotate 90 counter-clockwise
-				dx, dy = y, w-1-x
-			}
-			copy(dst.Pix[dy*dst.Stride+4*dx:dy*dst.Stride+4*dx+4], img.Pix[y*img.Stride+4*x:y*img.Stride+4*x+4])
+		src := img.Pix[y*img.Stride : y*img.Stride+4*w]
+		at := (y0+y*yy)*dst.Stride + 4*(x0+y*xy)
+		for x := 0; x < 4*w; x += 4 {
+			d := dst.Pix[at : at+4 : at+4]
+			s := src[x : x+4 : x+4]
+			d[0], d[1], d[2], d[3] = s[0], s[1], s[2], s[3]
+			at += step
 		}
 	}
 	return dst

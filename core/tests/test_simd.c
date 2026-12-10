@@ -881,6 +881,111 @@ static void test_tone_local_kernel(void)
     okp__aligned_free(t);
 }
 
+/* ---- the JPEG decoder's kernels (simd/idct*.c): scaled IDCT and Y'CbCr rows ---- */
+
+/* The two passes of okp_simd.h written straight from the definition, for every size: the
+ * scalar reference has a short path for 2 x 2, and must still be this. */
+static void idct_by_definition(const int16_t coef[64], uint8_t *out, size_t stride, int nh, int nv)
+{
+    const int lh = nh == 8 ? 3 : nh == 4 ? 2 : nh == 2 ? 1 : 0, lv = nv == 8 ? 3 : nv == 4 ? 2 : nv == 2 ? 1 : 0;
+    int32_t   t[8][8];
+    for (int v = 0; v < nv; v++)
+        for (int x = 0; x < nh; x++) {
+            int64_t s = 0;
+            for (int u = 0; u < nh; u++) s += (int64_t)coef[v * 8 + u] * okp__idct_basis[lh][u][x];
+            s = (s + 1024) >> 11;
+            t[v][x] = (int32_t)(s < -32768 ? -32768 : s > 32767 ? 32767 : s);
+        }
+    for (int y = 0; y < nv; y++)
+        for (int x = 0; x < nh; x++) {
+            int64_t s = 0;
+            for (int v = 0; v < nv; v++) s += (int64_t)t[v][x] * okp__idct_basis[lv][v][y];
+            s = ((s + 65536) >> 17) + 128;
+            out[(size_t)y * stride + (size_t)x] = (uint8_t)(s < 0 ? 0 : s > 255 ? 255 : s);
+        }
+}
+
+static void test_jpeg_decoder_kernels(void)
+{
+    for (int isa = OKP__ISA_AVX2; isa <= OKP__ISA_NEON; isa++) {
+#ifdef OKP_TEST_NEON_EMUL
+        if (isa != OKP__ISA_NEON) continue;
+        const okp__idct_fn    idct = okp__idct_neon;
+        const okp__ycc_rgb_fn ycc = okp__ycc_rgb_neon;
+#else
+        if (!okp__simd_isa_available((okp__isa)isa)) continue;
+        const okp__idct_fn    idct = okp__idct_get((okp__isa)isa);
+        const okp__ycc_rgb_fn ycc = okp__ycc_rgb_get((okp__isa)isa);
+#endif
+        long blocks = 0, bad = 0;
+        static const int N[4] = {1, 2, 4, 8};
+        for (int round = 0; round < 6000; round++) {
+            int16_t coef[64];
+            /* Kinds of blocks: photo-like (decaying), full range noise, the extremes that
+             * saturate both narrowing steps, sparse. */
+            for (int i = 0; i < 64; i++) {
+                const double r = rnd();
+                switch (round % 5) {
+                case 0: coef[i] = (int16_t)((r - 0.5) * 2040.0 / (1 + (i >> 3) + (i & 7))); break;
+                case 1: coef[i] = (int16_t)((r - 0.5) * 65535.0); break;
+                case 2: coef[i] = r < 0.34 ? 32767 : r < 0.67 ? -32768 : 0; break;
+                case 3: coef[i] = (int16_t)(r < 0.9 ? 0 : (rnd() - 0.5) * 4000.0); break;
+                default: coef[i] = (int16_t)((i & 1 ? -1 : 1) * (round & 2 ? 32767 : -32768)); break;
+                }
+            }
+            for (int a = 0; a < 4; a++)
+                for (int b = 0; b < 4; b++) {
+                    const int nh = N[a], nv = N[b];
+                    uint8_t   want[12 * 16], got[12 * 16];
+                    memset(want, 0x3C, sizeof want);
+                    memset(got, 0x3C, sizeof got);
+                    okp__idct_scalar(coef, want + 16 + 2, 16, nh, nv);
+                    idct(coef, got + 16 + 2, 16, nh, nv);
+                    uint8_t def[12 * 16];
+                    memset(def, 0x3C, sizeof def);
+                    idct_by_definition(coef, def + 16 + 2, 16, nh, nv);
+                    if (memcmp(want, def, sizeof want) != 0) bad++;
+                    blocks++;
+                    /* the same samples, and nothing written outside nh x nv */
+                    if (memcmp(want, got, sizeof want) != 0) bad++;
+                    for (int y = 0; y < 12; y++)
+                        for (int x = 0; x < 16; x++)
+                            if ((y < 1 || y >= 1 + nv || x < 2 || x >= 2 + nh) && got[y * 16 + x] != 0x3C) bad++;
+                }
+            /* A block with only a DC coefficient is that one sample everywhere. */
+            int16_t dc[64] = {0};
+            dc[0] = coef[0];
+            uint8_t flat[64];
+            idct(dc, flat, 8, 8, 8);
+            for (int i = 0; i < 64; i++)
+                if (flat[i] != okp__idct_dc(dc[0])) bad++;
+        }
+        CHECK_EQ_INT(bad, 0);
+
+        long rows = 0, badrows = 0;
+        for (int round = 0; round < 400; round++) {
+            const size_t n = (size_t)(round % 67);
+            uint8_t      y[80], cb[80], cr[80], want[80 * 4 + 8], got[80 * 4 + 8];
+            for (size_t i = 0; i < 80; i++) {
+                y[i] = (uint8_t)(rnd() * 256.0);
+                cb[i] = round % 3 ? (uint8_t)(rnd() * 256.0) : (uint8_t)(i & 1 ? 255 : 0);
+                cr[i] = round % 3 ? (uint8_t)(rnd() * 256.0) : (uint8_t)(i & 2 ? 255 : 0);
+            }
+            for (int bpp = 3; bpp <= 4; bpp++) {
+                memset(want, 0x77, sizeof want);
+                memset(got, 0x77, sizeof got);
+                okp__ycc_rgb_scalar(y, cb, cr, want, n, bpp);
+                ycc(y, cb, cr, got, n, bpp);
+                rows++;
+                if (memcmp(want, got, sizeof want) != 0) badrows++;
+            }
+        }
+        CHECK_EQ_INT(badrows, 0);
+        printf("     %s: %ld scaled IDCT blocks and %ld colour rows equal the scalar reference\n", set_name(isa), blocks,
+               rows);
+    }
+}
+
 int main(void)
 {
 #ifdef OKP_TEST_NEON_EMUL
@@ -890,6 +995,7 @@ int main(void)
     RUN(test_encoders);
     RUN(test_base_kernels);
     RUN(test_rcd_kernels);
+    RUN(test_jpeg_decoder_kernels);
     /* Built but not run here: they go through the library's own dispatch. */
     (void)test_dispatch, (void)test_pipeline_chart, (void)test_pipeline_raw, (void)test_base_same_bits;
 #else
@@ -900,6 +1006,7 @@ int main(void)
     RUN(test_encoders);
     RUN(test_base_kernels);
     RUN(test_rcd_kernels);
+    RUN(test_jpeg_decoder_kernels);
     RUN(test_pipeline_chart);
     RUN(test_pipeline_raw);
     RUN(test_base_same_bits);

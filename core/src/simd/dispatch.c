@@ -81,3 +81,31 @@ okp__fdct_quant_fn okp__fdct_quant_get(okp__isa isa)
     default: return okp__fdct_quant_scalar;
     }
 }
+
+okp__idct_fn okp__idct_get(okp__isa isa)
+{
+    if (!okp__simd_isa_available(isa)) return okp__idct_scalar;
+    switch (isa) {
+#if defined(__x86_64__) || defined(_M_X64)
+    case OKP__ISA_AVX2: return okp__idct_avx2;
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    case OKP__ISA_NEON: return okp__idct_neon;
+#endif
+    default: return okp__idct_scalar;
+    }
+}
+
+okp__ycc_rgb_fn okp__ycc_rgb_get(okp__isa isa)
+{
+    if (!okp__simd_isa_available(isa)) return okp__ycc_rgb_scalar;
+    switch (isa) {
+#if defined(__x86_64__) || defined(_M_X64)
+    case OKP__ISA_AVX2: return okp__ycc_rgb_avx2;
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    case OKP__ISA_NEON: return okp__ycc_rgb_neon;
+#endif
+    default: return okp__ycc_rgb_scalar;
+    }
+}

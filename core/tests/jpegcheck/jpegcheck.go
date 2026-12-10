@@ -51,6 +51,19 @@ static int jc_resize(const uint8_t *px, uint32_t w, uint32_t h, uint32_t bpp, ui
 	return okp__resize8(&p, dst, (size_t)dw * bpp, dw, dh, flags, NULL, err);
 }
 
+// The public decoder (okp_jpeg_decode) at 1/scale into packed RGBA8; *w and *h get the size.
+static int jc_decode(const uint8_t *jpeg, size_t n, int scale, uint8_t **out, uint32_t *w, uint32_t *h, okp_err *err)
+{
+	okp_jpeg_info info;
+	int st = okp_jpeg_read_info(jpeg, n, &info, err);
+	if (st != OKP_OK) return st;
+	*w = (info.width + (uint32_t)scale - 1) / (uint32_t)scale;
+	*h = (info.height + (uint32_t)scale - 1) / (uint32_t)scale;
+	*out = malloc((size_t)*w * *h * 4);
+	if (!*out) return OKP_E_NOMEM;
+	return okp_jpeg_decode(jpeg, n, scale, OKP_PIX_RGBA8, *out, (size_t)*w * 4, NULL, err);
+}
+
 // The synthetic chart rendered at w x h (>= 16 each) as RGB8, through the public API.
 static int jc_chart(uint32_t w, uint32_t h, uint8_t *dst, okp_err *err)
 {
@@ -136,4 +149,20 @@ func Chart(w, h int) ([]byte, error) {
 		return nil, cerror("chart", rc, &cerr)
 	}
 	return dst, nil
+}
+
+// Decode decodes a JPEG with the core's decoder at 1/scale into packed RGBA8.
+func Decode(jpeg []byte, scale int) (pix []byte, w, h int, err error) {
+	if len(jpeg) == 0 {
+		return nil, 0, 0, fmt.Errorf("decode: empty input")
+	}
+	var out *C.uint8_t
+	var cw, ch C.uint32_t
+	var cerr C.okp_err
+	rc := C.jc_decode((*C.uint8_t)(unsafe.Pointer(&jpeg[0])), C.size_t(len(jpeg)), C.int(scale), &out, &cw, &ch, &cerr)
+	defer C.free(unsafe.Pointer(out))
+	if rc != C.OKP_OK {
+		return nil, 0, 0, cerror("decode", rc, &cerr)
+	}
+	return C.GoBytes(unsafe.Pointer(out), C.int(cw*ch*4)), int(cw), int(ch), nil
 }

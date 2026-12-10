@@ -50,7 +50,10 @@ Rules that follow from it:
   `truncated: true`, `developable: false`, `reason: "truncated"`; their embedded preview is served
   when it lies inside the file. No input may crash the parser: every read is bounds-checked
   against the mapped length.
-- **Other kinds**: JPEG is handled in Go (`image/jpeg`), not by the core. Baseline TIFF (8- and
+- **Other kinds**: JPEG files and embedded JPEG previews are decoded for thumbnails and previews
+  by the core's JPEG decoder (`okp_jpeg_decode`, section 13.1; baseline and extended sequential
+  Huffman JPEG), with Go's `image/jpeg` as the fallback for the variants it refuses; they are
+  not developed. Baseline TIFF (8- and
   16-bit RGB or grey; uncompressed, LZW, Deflate or PackBits; strips or tiles; the horizontal
   predictor) is read by the core for thumbnails and previews, through `okp_export` (section
   19.6); Develop is disabled for it in v1. HEIC, video and everything else have no preview.
@@ -574,18 +577,114 @@ The preview base of a 47 MP photo is therefore about 13 ms against the 300 ms ta
 of it. Every full-resolution tile of a 47 MP file develops in about 50 ms, the develop share of
 the 1.5 s export (WP-A8b has the rest; its JPEG encode of 47 MP takes 85–115 ms).
 
-Not met: **thumbnail + preview during import**, about 700 ms per 47 MP photo
-(`internal/ingest` BenchmarkRenditionsQ2). The core runs only the two JPEG encodes of it (about
-15–25 ms); Go's `image/jpeg` decode of the embedded 47 MP JPEG (about 340 ms of one core) and the
-Go resize (about 175 ms) are the rest. Meeting 250 ms needs a JPEG decoder that scales in the
-DCT domain (decoding at 1/4 directly), which is new API and new ingest code, not a faster
-kernel; the budget stays `expected-fail` until a package takes it on.
+**Thumbnail + preview during import** is met since the core has a JPEG decoder (section 13.1):
+`internal/ingest` BenchmarkRenditionsQ2 (`import.renditions_q2`, enforced) takes 159–179 ms on
+one thread, against 640–670 ms through `image/jpeg`; real camera previews take 29–107 ms.
 
 `core/tests/bench_export.c` (WP-A8b) measures the whole export, decode to JPEG: 340–490 ms for a
 47 MP Q2 file on all threads, 0.95–1.2 s on one; with the lens warp every real Q2 file carries
 (WP-A7, stage 5 a scalar kernel) 1.08 s on all threads, 5.6–5.8 s on one (section 19.8). Both
 budgets (`export.full_47mp`, `export.full_47mp_lens`) are enforced on all threads. With RCD
 (wave 5): 430–500 ms and, with the warp, 1.14–1.26 s (section 21.6).
+
+### 13.1 The JPEG decoder and the import renditions
+
+The import makes a 2048 px preview and a 384 px thumbnail from the camera's embedded JPEG (or
+from a JPEG original). Until this decoder existed Go's `image/jpeg` decoded the whole frame
+(8368 × 5584 for a Leica Q2: about 340 ms of one core) and a Go area resize reduced it (about
+175 ms), 660–700 ms per photo with the encodes.
+
+**`okp_jpeg_read_info`, `okp_jpeg_decode`** (`core/src/decode/jpegdec.c`, kernels in
+`core/src/simd/idct*.c`) decode baseline and extended sequential DCT JPEG (SOF0, SOF1): 8-bit
+samples, Huffman coding, greyscale or Y'CbCr in one interleaved scan with any sampling whose
+factors divide the largest (4:4:4, 4:2:2, 4:4:0, 4:2:0, 4:1:1), with or without restart
+intervals, 8- and 16-bit quantisation tables; APPn and COM segments are skipped by their
+length. Refused with `OKP_E_UNSUPPORTED` (the caller falls back to `image/jpeg`): progressive,
+lossless, hierarchical and arithmetic-coded JPEG, 12-bit samples, four components (CMYK,
+YCCK), three components stored as RGB, a frame split over several scans, a height given by
+DNL. Every read is checked against the input length; a stream that ends early gives
+`OKP_E_TRUNCATED`, a damaged one `OKP_E_FORMAT`, a frame above 200 megapixels `OKP_E_LIMIT`. No
+partial picture is returned.
+
+- **DCT-domain scaling.** The picture is decoded at 1/1, 1/2, 1/4 or 1/8 size: each 8 × 8 block
+  becomes N × N samples (N = 8, 4, 2, 1) through the N-point inverse DCT of its first N
+  coefficients per axis, which is the block's picture at N/8 size (N = 1 is the block mean). A
+  subsampled chroma component takes a larger N where that removes the subsampling (4:2:2 at
+  1/4: luma 2 × 2, chroma 4 wide × 2 high), so a reduced decode has full chroma resolution;
+  where chroma still has fewer samples (1/1) they are replicated, as `image/jpeg` and the area
+  resize treat them. The Q2 frame comes out at 2092 × 1396 without the 47 MP picture ever
+  existing; the memory beside the output is one row of blocks.
+- **IDCT.** Two passes of an exact integer matrix product with the basis scaled by 2^14 and
+  saturating narrowing (`okp_simd.h`), so the scalar reference, AVX2 (`vpmaddwd`) and NEON
+  give the same bytes; AVX2 and NEON take the 4- and 8-point sizes, the 2- and 1-point ones
+  are scalar. Blocks with only a DC coefficient are filled directly. Y'CbCr → R'G'B' is the
+  JFIF equations in 16.16 fixed point, rounded to nearest, also in AVX2 and NEON (Go's
+  `color.YCbCrToRGB` has the same coefficients but is up to a level below the exact value in
+  the shadows and above it in the highlights).
+- **Entropy decoding** is most of the time of a reduced decode (the IDCT of a 2 × 2 block is a
+  few multiplications): a 64-bit bit buffer refilled eight bytes at a time when none of them is
+  0xFF; 10-bit lookahead tables whose entries give run, size and, for short codes, the value
+  itself; and for the coefficients beyond the reduced IDCT a 12-bit table that steps over two
+  symbols per lookup without building their values.
+- **Threads.** One: the calling thread. The import already renders several photos in parallel
+  on its own workers (Config.Workers, default 4), and no camera in the sample set writes
+  restart markers that would let one photo be split (restart intervals are decoded, in order).
+
+**In the import** (`internal/ingest/thumb.go`): the decode scale is the largest of 8, 4, 2
+whose picture still has 2048 px on its long edge (1/4 for the Q2, 1/2 for the Sony bodies'
+7008 and 6224 px previews, 1/1 for the RX100 VII's 1616 px one); the area resize takes the
+result to the preview size (a factor below 2: three taps per axis); the EXIF orientation is
+applied; the core's encoder writes preview and thumbnail as before. Sizes and orientation are
+those of the `image/jpeg` path, which stays as the fallback for refused and damaged streams.
+
+Measured on the embedded previews of the sample set (`TestSamplesRenditionTiming`: medians of
+5, one thread, the machine quiet at a load average of 1.2–1.6), in ms:
+
+| Embedded JPEG | decode scale | core decode | resize + orient + thumbnail resize | encodes (C) | whole rendition | before (`image/jpeg` path): decode, resize, whole |
+|---|---|---|---|---|---|---|
+| Q2, 8368 × 5584 | 1/4 | 22 | 26 | 16 | 66 | 219, 105, 348 |
+| A7C II, 7008 × 4672 | 1/2 | 36 | 38 | 16 | 75 | 171, 93, 268 |
+| A7 IV, 6224 × 4672 | 1/2 | 45 | 36 | 23 | 107 | 169, 90, 300 |
+| RX100 VII, 1616 × 1080 | 1/1 | 7 | 11 | 13 | 29 | 14, 31, 58 |
+
+The budget's benchmark (BenchmarkRenditionsQ2) is harder than a camera file: a synthetic
+8368 × 5584 picture that Go's encoder turns into 35 MB of entropy-coded data (a Q2 preview is
+1–3 MB). It takes 159–179 ms (`make bench-gate`: 161 and 174 ms in two runs, the best of three each), of which the core's
+decode is about 80 ms; the same picture through the `image/jpeg` path
+(BenchmarkRenditionsQ2ImageJPEG) takes 640–670 ms. With the machine busy (load 5–6) the same
+measurements were 225 ms for the benchmark and 93, 104, 136 and 45 ms for the four cameras.
+
+Quality (`TestSamplesJPEGDecoder`): PSNR of the 2048 px preview of both paths against a
+reference, which is the full-size `image/jpeg` decode converted with the JFIF equations in
+float and reduced with a Lanczos-3 filter.
+
+| Stream | scaled decode | `image/jpeg` + area resize | difference |
+|---|---|---|---|
+| Q2 preview, 8368 × 5584 | 56.16 dB | 56.04 dB | +0.13 |
+| Q2 JPEG original, 8368 × 5584 | 45.53 dB | 45.38 dB | +0.15 |
+| A7 IV preview, 6224 × 4672 | 47.77 dB | 44.49 dB | +3.28 |
+| A7C II preview, 7008 × 4672 | 53.68 dB | 55.00 dB | −1.32 |
+| RX100 VII preview, 1616 × 1080 (not reduced) | 61.03 dB | is the reference | n/a |
+
+The new path is as good or better where the filter matters, and 1.3 dB lower on the A7C II.
+That difference is rounding and not filtering: both pictures are within a third of an 8-bit
+level RMS of the reference; the reference is made from `image/jpeg`'s decode, so it shares the
+old path's IDCT rounding, and the new path rounds to 8 bits once more (after the decode, before
+the last resize). Where nothing is reduced the two decoders differ by the rounding of their
+IDCTs only (61 dB). The test bounds a loss at 1.5 dB, with at least 45 dB for a reduced picture
+and 58 dB for one that is not. (The comparison depends on the reference's colour arithmetic.
+While the decoder and the reference both converted with `color.YCbCrToRGB`, the new path came
+out ahead on every stream, by up to 6 dB: that measured the shared rounding, so the reference
+now uses the exact equations and the decoder rounds to nearest.) All 59 JPEG streams of the sample set (56 embedded
+previews, 3 originals; every one 4:2:2 baseline without restart intervals) are decoded by the
+core; none needs the fallback.
+
+Tests: `core/tests/test_jpegdec.c` (every sampling, restart setting and scale against the
+writer's reference and against the full-size decode reduced; every truncation; random damage;
+the refused variants; SIMD = scalar), `test_simd.c` (the kernels, also through the NEON
+model), `core/tests/jpegcheck` TestDecoderAgainstGo (within 4 levels of `image/jpeg` at 1/1),
+`fuzz_jpegdec.c`, `internal/ingest` TestRenditionsScaledDecodeMatchesGoPath and
+TestRenditionsFallBackToGo.
 
 ## 14. What is a stub today
 

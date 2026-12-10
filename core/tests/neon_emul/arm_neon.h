@@ -216,5 +216,69 @@ static inline uint16x4_t vmovn_u32(uint32x4_t a) { uint16x4_t r; OKP_E_LANES4((u
 static inline uint8x8_t vmovn_u16(uint16x8_t a) { uint8x8_t r; for (int l = 0; l < 8; l++) r.v[l] = (uint8_t)a.v[l]; return r; }
 static inline uint32x4_t vmovl_u16(uint16x4_t a) { uint32x4_t r; OKP_E_LANES4(a.v[l_]); return r; }
 
+/* ---- the JPEG decoder's IDCT and colour rows (simd/idct_neon.c) ---- */
+typedef struct { int16_t v[8]; } int16x8_t;
+typedef struct { int16_t v[4]; } int16x4_t;
+static inline int16x8_t vld1q_s16(const int16_t *p) { int16x8_t r; memcpy(r.v, p, 16); return r; }
+static inline uint8x8_t vld1_u8(const uint8_t *p) { uint8x8_t r; memcpy(r.v, p, 8); return r; }
+static inline void vst1_u8(uint8_t *p, uint8x8_t a) { memcpy(p, a.v, 8); }
+static inline int32x4_t vdupq_n_s32(int32_t x) { int32x4_t r; OKP_E_LANES4(x); return r; }
+static inline int16x4_t vget_low_s16(int16x8_t a) { int16x4_t r; memcpy(r.v, a.v, 8); return r; }
+static inline int16x4_t vget_high_s16(int16x8_t a) { int16x4_t r; memcpy(r.v, a.v + 4, 8); return r; }
+static inline int16x8_t vcombine_s16(int16x4_t lo, int16x4_t hi)
+{
+    int16x8_t r;
+    memcpy(r.v, lo.v, 8);
+    memcpy(r.v + 4, hi.v, 8);
+    return r;
+}
+/* SMLAL: a + widening product of each int16 lane with the scalar (wraps modulo 2^32). */
+static inline int32x4_t vmlal_n_s16(int32x4_t a, int16x4_t b, int16_t c)
+{
+    int32x4_t r;
+    OKP_E_LANES4((int32_t)((uint32_t)a.v[l_] + (uint32_t)((int32_t)b.v[l_] * (int32_t)c)));
+    return r;
+}
+static inline int32x4_t vaddq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; OKP_E_LANES4((int32_t)((uint32_t)a.v[l_] + (uint32_t)b.v[l_])); return r; }
+static inline int32x4_t vsubq_s32(int32x4_t a, int32x4_t b) { int32x4_t r; OKP_E_LANES4((int32_t)((uint32_t)a.v[l_] - (uint32_t)b.v[l_])); return r; }
+/* SRSHR: rounding shift right, computed without overflow of the rounding add. */
+static inline int32x4_t okp_e_rshrq_n_s32(int32x4_t a, int n)
+{
+    int32x4_t r;
+    OKP_E_LANES4((int32_t)(((int64_t)a.v[l_] + ((int64_t)1 << (n - 1))) >> n));
+    return r;
+}
+#define vrshrq_n_s32(a, n) okp_e_rshrq_n_s32((a), (n))
+/* SSHR: arithmetic shift right. */
+static inline int32x4_t okp_e_shrq_n_s32(int32x4_t a, int n) { int32x4_t r; OKP_E_LANES4(a.v[l_] >> n); return r; }
+#define vshrq_n_s32(a, n) okp_e_shrq_n_s32((a), (n))
+/* SQXTN / SQXTUN / UQXTN: saturating narrowing. */
+static inline int16x4_t vqmovn_s32(int32x4_t a)
+{
+    int16x4_t r;
+    OKP_E_LANES4((int16_t)(a.v[l_] < -32768 ? -32768 : a.v[l_] > 32767 ? 32767 : a.v[l_]));
+    return r;
+}
+static inline uint16x4_t vqmovun_s32(int32x4_t a)
+{
+    uint16x4_t r;
+    OKP_E_LANES4((uint16_t)(a.v[l_] < 0 ? 0 : a.v[l_] > 65535 ? 65535 : a.v[l_]));
+    return r;
+}
+static inline uint8x8_t vqmovun_s16(int16x8_t a)
+{
+    uint8x8_t r;
+    for (int l = 0; l < 8; l++) r.v[l] = (uint8_t)(a.v[l] < 0 ? 0 : a.v[l] > 255 ? 255 : a.v[l]);
+    return r;
+}
+static inline uint8x8_t vqmovn_u16(uint16x8_t a)
+{
+    uint8x8_t r;
+    for (int l = 0; l < 8; l++) r.v[l] = (uint8_t)(a.v[l] > 255 ? 255 : a.v[l]);
+    return r;
+}
+static inline uint16x8_t vmovl_u8(uint8x8_t a) { uint16x8_t r; for (int l = 0; l < 8; l++) r.v[l] = a.v[l]; return r; }
+static inline int32x4_t vreinterpretq_s32_u32(uint32x4_t a) { int32x4_t r; memcpy(r.v, a.v, 16); return r; }
+
 #undef OKP_E_LANES4_UNUSED
 #endif /* OKP_NEON_EMUL_ARM_NEON_H */

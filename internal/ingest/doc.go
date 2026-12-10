@@ -116,26 +116,49 @@
 // JPEG is stored unchanged in the cache (embedded/, served by /img/embedded). JPEG originals
 // are read in process by a bounds-checked EXIF reader (exif.go).
 //
-// Renditions: Go image/jpeg decodes the embedded JPEG (or the JPEG original), refusing frames
-// above 200 megapixels; a pure-Go area-average resize works on the Y'CbCr planes directly
-// (resize.go: the core's Lanczos resizer, okp__resize8, is internal and not in okphoto.h); the
-// EXIF orientation is applied; the core's encoder (okp_jpeg_encode through
-// imaging.EncodeJPEG) writes a preview fitting 2048 px (quality 90) and a thumbnail fitting
-// 384 px made from the preview (quality 85), stored as thumbs/ and previews/ with rev 0.
-// Measured on the sample set (TestSamplesRenditionTiming, one core):
+// Renditions: the core's JPEG decoder (okp_jpeg_decode through imaging.DecodeJPEG; baseline and
+// extended sequential Huffman JPEG, docs/PIPELINE.md 13.1) decodes the embedded JPEG (or the
+// JPEG original) at the smallest of 1/1, 1/2, 1/4 and 1/8 size that still has PreviewSize pixels
+// on its long edge, scaling in the DCT domain: the 8368 x 5584 preview of a Q2 file comes out at
+// 2092 x 1396 and the 47 MP picture is never made. Frames above 200 megapixels are refused. A
+// pure-Go area-average resize (resize.go; after a scaled decode the factor is below 2, three
+// taps per axis) takes the result to the preview size; the EXIF orientation is applied; the
+// core's encoder (okp_jpeg_encode through imaging.EncodeJPEG) writes a preview fitting 2048 px
+// (quality 90) and a thumbnail fitting 384 px made from the preview (quality 85), stored as
+// thumbs/ and previews/ with rev 0. Scan thumbnails (scanthumb.go) decode the same way, at the
+// scale that covers 384 px.
 //
-//	embedded JPEG          decode   resize   encode C / Go (preview + thumbnail)
-//	Q2      8368 x 5584    340 ms   175 ms   23 ms / 52 ms
-//	A7C II  7008 x 4672    222 ms   133 ms   23 ms / 45 ms
-//	A7 IV   6224 x 4672    208 ms    97 ms   27 ms / 49 ms
-//	RX100   1616 x 1080     19 ms    34 ms   17 ms / 35 ms
+// Fallback: a JPEG the core does not decode (progressive, arithmetic coded, 12-bit, CMYK, three
+// components stored as RGB, a frame in several scans) or reports as damaged goes through Go's
+// image/jpeg at full size and the area resize on its Y'CbCr planes, as every file did before the
+// core had a decoder; sizes and orientation are the same on both paths
+// (TestRenditionsScaledDecodeMatchesGoPath, TestRenditionsFallBackToGo). None of the 59 JPEG
+// streams of the sample set needs it: every embedded preview and JPEG original there is 4:2:2
+// baseline without restart intervals (TestSamplesJPEGDecoder, which also compares the previews
+// of both paths with a Lanczos reference: the scaled path is +0.1 dB on the Q2, +3.3 dB on the
+// A7 IV, -1.3 dB on the A7C II (53.7 against 55.0 dB: rounding, see PIPELINE.md 13.1), and
+// within IDCT rounding of image/jpeg (61 dB) where nothing is reduced, the RX100 VII; the test
+// bounds a loss at 1.5 dB).
+//
+// Measured on the sample set (TestSamplesRenditionTiming: medians of 5, one thread, the machine
+// quiet at a load average of 1.2 to 1.6), the import's path and the image/jpeg path it replaced:
+//
+//	embedded JPEG          core decode    resize, orient,   encode C / Go         whole       image/jpeg path:
+//	                                      thumbnail resize  (preview + thumbnail) rendition   decode, resize, whole
+//	Q2      8368 x 5584    22 ms at 1/4   26 ms             16 ms / 31 ms          66 ms      219 ms, 105 ms, 348 ms
+//	A7C II  7008 x 4672    36 ms at 1/2   38 ms             16 ms / 33 ms          75 ms      171 ms,  93 ms, 268 ms
+//	A7 IV   6224 x 4672    45 ms at 1/2   36 ms             23 ms / 43 ms         107 ms      169 ms,  90 ms, 300 ms
+//	RX100   1616 x 1080     7 ms at 1/1   11 ms             13 ms / 25 ms          29 ms       14 ms,  31 ms,  58 ms
 //
 // The C encoder is about twice as fast as image/jpeg, so it is the default (Config.Encoder;
-// EncodeGo is the alternative). Large reductions first average k x k blocks with integer sums
-// (BenchmarkResizeQ2Preview: about 110-150 ms for 47 MP to 2048 px). Decoding dominates: a Q2
-// photo costs about 0.55 s of one core, over the 250 ms per photo of PLAN 7.7 for a single
-// photo; with 4 workers an import renders one every ~140 ms. Meeting 250 ms per photo needs a
-// JPEG decoder with DCT-domain scaling (decode at 1/4 size), which the core does not have.
+// EncodeGo is the alternative). A Q2 photo therefore costs about 0.07 s of one core, inside the
+// 250 ms per photo of PLAN 7.7. The budget's benchmark (BenchmarkRenditionsQ2: a synthetic
+// 47 MP JPEG with 35 MB of entropy-coded data, far more than a camera preview's 1-3 MB) takes
+// 159-179 ms, of which the core's decode is about 80 ms, against 640-670 ms through image/jpeg
+// (BenchmarkRenditionsQ2ImageJPEG, same machine state); `make bench-gate` enforces it. The
+// decoder runs on the worker's own thread: the import renders Config.Workers photos in
+// parallel, and no camera of the sample set writes restart markers that would let one photo
+// be split.
 //
 // Whole imports (TestSamplesImport, TestImportDriveSlice; SSD scratch library, a store
 // stand-in that re-hashes and adopts each inbox file):

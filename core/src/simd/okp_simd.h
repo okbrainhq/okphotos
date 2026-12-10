@@ -77,4 +77,49 @@ void okp__fdct_quant_neon(const int16_t *in, size_t stride, const okp__qtab *q, 
 /* The kernel for `isa`, or the scalar reference when `isa` is not available here. */
 okp__fdct_quant_fn okp__fdct_quant_get(okp__isa isa);
 
+/* ---- scaled inverse DCT of the JPEG decoder (simd/idct.c, idct_avx2.c, idct_neon.c) ----
+ *
+ * The picture of one 8x8 block of dequantised coefficients (natural order, row v * 8 + u) at
+ * nh x nv samples, nh and nv each 1, 2, 4 or 8: the N-point inverse DCT of the first N
+ * coefficients along each axis, scaled so that the mean is kept (N = 8 is the inverse of
+ * T.81 A.3.3; N = 1 is the block mean). Only the coefficients with u < nh and v < nv are
+ * read. With M = okp__idct_basis[log2 N] (the N-point basis scaled by 2^14):
+ *
+ *   pass 1: T[v][x] = sat16((sum_u C[v][u] * Mh[u][x] + 2^10) >> 11)        (8 * 1-D inverse)
+ *   pass 2: out[y][x] = clamp8(((sum_v T[v][x] * Mv[v][y] + 2^16) >> 17) + 128)
+ *
+ * Exact integer sums and saturating narrowing: every implementation gives the same bytes
+ * (core/tests/test_simd.c, test_jpegdec.c). The SIMD versions take nh, nv of 4 or 8 and pass
+ * the smaller sizes to the scalar code. `out` rows are `stride` bytes apart; exactly nh bytes
+ * of nv rows are written.
+ */
+extern const int16_t okp__idct_basis[4][8][8];
+
+typedef void (*okp__idct_fn)(const int16_t coef[64], uint8_t *out, size_t stride, int nh, int nv);
+
+void okp__idct_scalar(const int16_t coef[64], uint8_t *out, size_t stride, int nh, int nv);
+#if defined(__x86_64__) || defined(_M_X64)
+void okp__idct_avx2(const int16_t coef[64], uint8_t *out, size_t stride, int nh, int nv);
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(OKP_TEST_NEON_EMUL)
+void okp__idct_neon(const int16_t coef[64], uint8_t *out, size_t stride, int nh, int nv);
+#endif
+/* The sample every output of a block with only a DC coefficient has (any nh, nv). */
+uint8_t okp__idct_dc(int16_t dc);
+okp__idct_fn okp__idct_get(okp__isa isa);
+
+/* ---- Y'CbCr to R'G'B' rows of the JPEG decoder (simd/idct.c, idct_avx2.c, idct_neon.c) ----
+ * n pixels of full-range JFIF Y'CbCr to RGB8 (bpp 3) or RGBA8 (bpp 4, alpha 255), in 16-bit
+ * fixed point, bit-identical in every implementation. */
+typedef void (*okp__ycc_rgb_fn)(const uint8_t *y, const uint8_t *cb, const uint8_t *cr, uint8_t *dst, size_t n,
+                                int bpp);
+void okp__ycc_rgb_scalar(const uint8_t *y, const uint8_t *cb, const uint8_t *cr, uint8_t *dst, size_t n, int bpp);
+#if defined(__x86_64__) || defined(_M_X64)
+void okp__ycc_rgb_avx2(const uint8_t *y, const uint8_t *cb, const uint8_t *cr, uint8_t *dst, size_t n, int bpp);
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(OKP_TEST_NEON_EMUL)
+void okp__ycc_rgb_neon(const uint8_t *y, const uint8_t *cb, const uint8_t *cr, uint8_t *dst, size_t n, int bpp);
+#endif
+okp__ycc_rgb_fn okp__ycc_rgb_get(okp__isa isa);
+
 #endif /* OKP_SIMD_H */
