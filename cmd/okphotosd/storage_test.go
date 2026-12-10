@@ -28,7 +28,7 @@ import (
 
 // The child daemon: TestMain re-executes the test binary with OKPHOTOSD_CHILD set, and that
 // process is a daemon (killed with SIGKILL by the restart tests). OKPHOTOSD_ARGS holds its
-// arguments as JSON. Its roots are opened with fsx.OpenFromEnv, so OKPHOTOS_FSX_FAULTS can
+// arguments as JSON, OKPHOTOSD_UMASK (octal) the umask it starts with. Its roots are opened with fsx.OpenFromEnv, so OKPHOTOS_FSX_FAULTS can
 // make it kill itself at a chosen step; OKPHOTOSD_INBOX_ROOM paces an import at the inbox
 // high-water mark (free space = the default mark + ROOM - bytes in the inbox).
 func TestMain(m *testing.M) {
@@ -39,6 +39,11 @@ func TestMain(m *testing.M) {
 	if err := json.Unmarshal([]byte(os.Getenv("OKPHOTOSD_ARGS")), &args); err != nil {
 		fmt.Fprintln(os.Stderr, "OKPHOTOSD_ARGS:", err)
 		os.Exit(2)
+	}
+	if v := os.Getenv("OKPHOTOSD_UMASK"); v != "" { // the umask the child daemon starts with
+		var u int
+		fmt.Sscanf(v, "%o", &u)
+		syscall.Umask(u)
 	}
 	openVolume = fsx.OpenFromEnv
 	storageOpts = childOptions

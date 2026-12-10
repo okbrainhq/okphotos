@@ -131,7 +131,7 @@ func (m *Module) handleExport(w http.ResponseWriter, r *http.Request, _ server.P
 		server.WriteError(w, errAssetNotFound(missing))
 		return
 	}
-	if herr := makeDest(o.dest); herr != nil {
+	if herr := makeDest(o.dest, m.opts.ExportDirMode); herr != nil {
 		server.WriteError(w, herr)
 		return
 	}
@@ -266,8 +266,21 @@ func within(p, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// makeDest creates the output directory (API.md 6.6: 403 fs_denied, 400 fs_not_dir).
-func makeDest(dest string) *server.HTTPError {
+// makeDest creates the output directory (API.md 6.6: 403 fs_denied, 400 fs_not_dir). With a
+// dirMode, the folders it created (not the ones that existed) get that permission.
+func makeDest(dest string, dirMode os.FileMode) *server.HTTPError {
+	var created []string // innermost first
+	if dirMode != 0 {
+		for p := dest; ; p = filepath.Dir(p) {
+			if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+				break
+			}
+			created = append(created, p)
+			if filepath.Dir(p) == p {
+				break
+			}
+		}
+	}
 	err := os.MkdirAll(dest, 0o755)
 	if err == nil {
 		var st os.FileInfo
@@ -277,6 +290,11 @@ func makeDest(dest string) *server.HTTPError {
 	}
 	switch {
 	case err == nil:
+		for i := len(created) - 1; i >= 0; i-- {
+			if cerr := os.Chmod(created[i], dirMode); cerr != nil {
+				return server.NewError(http.StatusForbidden, "fs_denied", "cannot set the permission of "+created[i]+": "+cerr.Error())
+			}
+		}
 		return nil
 	case errors.Is(err, fs.ErrPermission):
 		return server.NewError(http.StatusForbidden, "fs_denied", "cannot create or write "+dest)
@@ -430,6 +448,11 @@ func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte,
 	}
 	if err = bw.Flush(); err != nil {
 		return fallback, err
+	}
+	if mode := m.opts.ExportFileMode; mode != 0 {
+		if err = tmp.Chmod(mode); err != nil {
+			return fallback, err
+		}
 	}
 	if err = tmp.Close(); err != nil {
 		return fallback, err

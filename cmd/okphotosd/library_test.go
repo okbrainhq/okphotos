@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"okphotos/internal/catalog"
+	"okphotos/internal/catalog/catalogtest"
 	"okphotos/internal/server/libraryapi"
 )
 
@@ -94,4 +95,75 @@ func TestDaemonOpensCatalog(t *testing.T) {
 	if code != exitFail || !strings.Contains(stderr, "catalog") {
 		t.Fatalf("broken catalog: exit %d: %s", code, stderr)
 	}
+}
+
+// TestSeededLibraryWithoutRoots: a STATE with a catalog and a library id but no roots in
+// config.json (what tests/ui/seedlib leaves for the browser passes) starts and serves: the
+// library, roots that are not configured, no storage engine, and export. The daemon runs with
+// umask 077, but exported files and the folders an export creates get the umask the daemon was
+// started with (022 here).
+func TestSeededLibraryWithoutRoots(t *testing.T) {
+	isolateHome(t)
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	if err := os.MkdirAll(filepath.Dir(libraryapi.CatalogPath(state)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c, err := catalog.Open(libraryapi.CatalogPath(state), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := c.SetSetting(ctx, catalog.SettingLibraryID, strings.Repeat("cd", 16)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogtest.Generate(ctx, c, catalogtest.Options{Assets: 12, Seed: 3}); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := c.AssetIDs(ctx, nil)
+	if err != nil || len(ids.IDs) < 2 {
+		t.Fatalf("ids %v %v", ids, err)
+	}
+	c.Close()
+
+	d := startChild(t, dir, nil, "OKPHOTOSD_UMASK=022")
+	if lib := d.status(); lib == nil || lib["assets"] != float64(12) {
+		t.Fatalf("status library: %v", lib)
+	}
+	roots := d.ok(200, "GET", "/api/storage/roots", nil)
+	for _, r := range roots["roots"].([]any) {
+		if r := r.(map[string]any); r["path"] != nil || r["state"] != "unset" {
+			t.Fatalf("roots: %v", roots)
+		}
+	}
+	d.ok(200, "GET", "/api/settings", nil)
+	// No tier root, no engine: the plan and apply need roots that are not online.
+	if code, m := d.do("GET", "/api/storage/plan", nil); code != 503 || m["error"] != "root_offline" || m["root"] != "working" {
+		t.Fatalf("plan without roots: %d %v", code, m)
+	}
+	if code, m := d.do("POST", "/api/storage/apply", map[string]any{"plan_id": "x"}); code != 503 || m["error"] != "root_offline" {
+		t.Fatalf("apply without roots: %d %v", code, m)
+	}
+
+	dest := filepath.Join(dir, "out", "export")
+	job := d.ok(202, "POST", "/api/export", map[string]any{"ids": ids.IDs[:2], "dest": dest, "long_edge": 64})
+	j := d.waitJob(job["job_id"].(string))
+	if j["state"] != "done" {
+		t.Fatalf("export: %v", j)
+	}
+	names := files(dest)
+	if len(names) == 0 {
+		t.Fatalf("nothing exported: %v", j)
+	}
+	for p, want := range map[string]os.FileMode{filepath.Join(dir, "out"): 0o755, dest: 0o755,
+		filepath.Join(dest, names[0]): 0o644} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != want {
+			t.Errorf("%s: mode %o, want %o", p, fi.Mode().Perm(), want)
+		}
+	}
+	d.kill()
 }

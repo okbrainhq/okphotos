@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
+	"syscall"
 
 	"okphotos/internal/backup"
 	"okphotos/internal/cache"
@@ -74,13 +76,22 @@ func registerModules(srv *server.Server) error {
 		return err
 	}
 
+	user := os.FileMode(startUmask()) & os.ModePerm
 	develop.Register(srv, develop.Options{
 		Catalog:      lib.Use,
 		EditsChanged: library.PlanChanged,
 		Source:       developSource(ssd, st),
+		// Exports are the user's files outside the library: the permissions of their umask.
+		ExportFileMode: 0o666 &^ user,
+		ExportDirMode:  0o777 &^ user,
 	})
 	return nil
 }
+
+// startUmask sets the daemon's umask to 077 (the state, cache and library stay private to the
+// user) and returns the umask the process was started with, which export destinations get. It
+// sets it once per process: run may be called more than once in tests.
+var startUmask = sync.OnceValue(func() int { return syscall.Umask(0o077) })
 
 // developSource decides from what the core reports (the capability list of GET /api/status):
 // with real RAW decoding and base building (WP-A2, WP-A4) Develop opens the asset's original from

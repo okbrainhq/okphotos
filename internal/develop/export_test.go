@@ -346,3 +346,45 @@ func TestCacheSource(t *testing.T) {
 		t.Fatal("a failed open left a session")
 	}
 }
+
+// TestExportPermissions: with ExportFileMode and ExportDirMode, exported files and the folders the
+// export created get those permissions whatever the process umask is; a folder that existed keeps
+// its own. Without them, the files are what os.CreateTemp gives (0600).
+func TestExportPermissions(t *testing.T) {
+	e := newEnv(t, Options{ExportFileMode: 0o644, ExportDirMode: 0o751})
+	id := e.asset(600, 400, "")
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(base, "out", "kyoto")
+	j := e.waitJob(e.startExport(map[string]any{"ids": []int64{id}, "dest": dest, "long_edge": 64}))
+	var res exportResult
+	if err := json.Unmarshal(j.Job.Result, &res); err != nil || j.Job.State != "done" || len(res.Files) != 1 {
+		t.Fatalf("job %+v %v", j.Job, err)
+	}
+	mode := func(p string) os.FileMode {
+		st, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Mode().Perm()
+	}
+	for p, want := range map[string]os.FileMode{base: 0o700, filepath.Join(base, "out"): 0o751, dest: 0o751,
+		filepath.Join(dest, res.Files[0]): 0o644} {
+		if got := mode(p); got != want {
+			t.Errorf("%s: mode %o, want %o", p, got, want)
+		}
+	}
+
+	plain := newEnv(t, Options{})
+	id = plain.asset(600, 400, "")
+	dest = t.TempDir()
+	j = plain.waitJob(plain.startExport(map[string]any{"ids": []int64{id}, "dest": dest, "long_edge": 64}))
+	if err := json.Unmarshal(j.Job.Result, &res); err != nil || len(res.Files) != 1 {
+		t.Fatalf("job %+v %v", j.Job, err)
+	}
+	if got := mode(filepath.Join(dest, res.Files[0])); got != 0o600 {
+		t.Errorf("default file mode %o, want 600", got)
+	}
+}

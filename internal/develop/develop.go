@@ -58,6 +58,7 @@ package develop
 import (
 	"context"
 	"log"
+	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -92,6 +93,12 @@ type Options struct {
 	ImageDefaults func(ctx context.Context, assetID int64) ([]byte, error)
 	// OnRender, when set, is called with the timing of every render answered with a frame.
 	OnRender func(RenderTiming)
+	// ExportFileMode, when not zero, is the permission of every exported file, and
+	// ExportDirMode that of every folder an export creates (folders that exist are left as they
+	// are). Exports are the user's files outside the library: the daemon, which runs with umask
+	// 077 to keep its own files private, sets them from the umask it was started with. Zero
+	// keeps what os.CreateTemp (0600) and os.MkdirAll(0755) under the process umask give.
+	ExportFileMode, ExportDirMode os.FileMode
 
 	// Workers is the number of render slots. Default min(NumCPU, 8).
 	Workers int
