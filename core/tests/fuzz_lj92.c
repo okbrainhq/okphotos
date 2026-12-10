@@ -141,7 +141,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         return 0;
     }
 
-    const uint32_t W = 1 + take16(&r) % 200, H = 1 + take(&r) % 40;
+    uint32_t W = 1 + take16(&r) % 200;
+    const uint32_t H = 1 + take(&r) % 40;
     const uint32_t layout = take(&r);
     lb_opts o = LB_DNG_DEFAULTS;
     if (mode == 1) {
@@ -168,6 +169,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         o.compression = 1;
         o.sony_uncompressed = 1 + (layout & 1);
         o.bps = o.sony_uncompressed == 2 ? 12 : 8 + layout % 9;
+        /* One packed 12-bit photosite per row takes 2 bytes, as a 16-bit word does: the layouts
+           are told apart by size, so that one width is ambiguous (and no camera's). */
+        if (o.sony_uncompressed == 2 && W < 2) W = 2;
         o.enc.precision = o.bps;
         o.rows_per_strip = (layout >> 1) % (H + 1);
     }
