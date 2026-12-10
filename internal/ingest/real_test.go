@@ -228,8 +228,11 @@ func TestSamplesImport(t *testing.T) {
 		if sm.Model != "" && a.Model != sm.Model {
 			t.Errorf("%s: model %q, manifest %q", sm.ID, a.Model, sm.Model)
 		}
-		if sm.Kind != "tiff" && !e.cache.Contains(cache.Thumbs, cache.Key{SHA: a.SHA()}) {
-			t.Errorf("%s: no thumbnail", sm.ID)
+		if !e.cache.Contains(cache.Thumbs, cache.Key{SHA: a.SHA()}) || !e.cache.Contains(cache.Previews, cache.Key{SHA: a.SHA()}) {
+			t.Errorf("%s: no thumbnail or preview", sm.ID) // TIFF scans included (WP-A8b)
+		}
+		if sm.Kind == "tiff" && (a.EmbeddedWidth != 0 || a.DevelopReason != "tiff") {
+			t.Errorf("%s: embedded %dx%d develop %q", sm.ID, a.EmbeddedWidth, a.EmbeddedHeight, a.DevelopReason)
 		}
 		if sm.Kind == "raw" && sm.Damaged == "" && (a.EmbeddedWidth == 0 || a.DevelopReason != "") {
 			t.Errorf("%s: embedded %dx%d develop %q", sm.ID, a.EmbeddedWidth, a.EmbeddedHeight, a.DevelopReason)

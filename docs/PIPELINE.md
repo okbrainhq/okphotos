@@ -13,7 +13,8 @@ Contents: 1 camera support · 2 camera profiles · 3 stages · 4 colour and numb
 5 the base image · 6 geometry · 7 render, views and histogram · 8 metadata JSON · 9 synthetic
 chart · 10 `okphotoctl` · 11 source layout and build · 12 C rules · 13 performance targets ·
 14 what is a stub today · 15 decisions beyond PLAN.md · 16 stages 7–13 in detail
-(16.10 the white-balance picker) · 17 stages 1–6 in detail · 18 lens corrections
+(16.10 the white-balance picker) · 17 stages 1–6 in detail · 18 lens corrections · 19 export,
+stage 14 and the TIFF reader
 
 ---
 
@@ -49,8 +50,9 @@ Rules that follow from it:
   when it lies inside the file. No input may crash the parser: every read is bounds-checked
   against the mapped length.
 - **Other kinds**: JPEG is handled in Go (`image/jpeg`), not by the core. Baseline TIFF (8- and
-  16-bit RGB, uncompressed and LZW) is read by the core for thumbnails and previews (WP-A8b);
-  Develop is disabled for it in v1. HEIC, video and everything else have no preview.
+  16-bit RGB or grey; uncompressed, LZW, Deflate or PackBits; strips or tiles; the horizontal
+  predictor) is read by the core for thumbnails and previews, through `okp_export` (section
+  19.6); Develop is disabled for it in v1. HEIC, video and everything else have no preview.
 
 ## 2. Camera profiles (PLAN 7.2)
 
@@ -117,7 +119,7 @@ Float32, linear, scene-referred until the output transform. Working space: linea
 | 1–6 | `okp_base_build` | A2 (1), A4 (2–4, 6), A7 (5), A3 (6 maths) | once per opened photo and scale; cancellable |
 | 7–13 | `okp_render`, `okp_histogram` | A5 (scalar reference), A6 (SIMD), A7 (stage 12 resampling) | on every slider change |
 | 7 inverted | `okp_base_wb_pick` | A3 maths, C3 (section 16.10) | per WB-picker click |
-| 1–14 | `okp_export` | A8b | per export, tile based |
+| 1–14 | `okp_export` | A8b | per export: the render of stages 1–13 strip by strip, then 14 (section 19) |
 
 Design points:
 
@@ -370,7 +372,8 @@ okphotoctl render SOURCE --out FILE [--scale 1|2|4|8] [--params JSON|@FILE]
                   [--width N] [--height N] [--view X,Y,W,H] [--no-crop] [--format ppm|rgba8|rgb16]
 okphotoctl histogram SOURCE [--scale N] [--params JSON|@FILE]
 okphotoctl export SOURCE --out FILE [--params JSON|@FILE] [--format jpeg|tiff8|tiff16]
-                  [--quality N] [--max-width N] [--max-height N]
+                  [--quality N] [--max-width N] [--max-height N] [--subsampling auto|444|420]
+                  [--metadata all|no_gps|none] [--no-icc] [--no-sharpen]
 ```
 
 - `SOURCE` is a file path, or `synthetic:WxH` for the chart.
@@ -385,7 +388,13 @@ okphotoctl export SOURCE --out FILE [--params JSON|@FILE] [--format jpeg|tiff8|t
 - `render` writes the developed image at the base's scale by default; `--width` or `--height`
   alone keeps the aspect ratio. `ppm` is binary P6 (8-bit RGB); `rgba8` and `rgb16` are headerless
   (use `tools/goldendiff --raw WxH:fmt`).
-- `export` writes to `FILE.part` and renames, so a failed export leaves no partial file.
+- `export` writes to `FILE.part` and renames, so a failed export leaves no partial file. It
+  prints `{"bytes": N}`. The options map onto `okp_export_opts` (section 19): `--quality`
+  (0 = 90), `--max-width` / `--max-height` (0 = no limit), `--subsampling` (default `auto`),
+  `--metadata no_gps` and `none` (`OKP_EXPORT_NO_GPS`, `OKP_EXPORT_NO_EXIF`), `--no-icc`,
+  `--no-sharpen`. Without `--params` the generic defaults apply (like `render`); pass
+  `params default SOURCE` for an image's own defaults. A TIFF source exports its pixels as
+  stored (section 19.6): this is how import makes the previews of scans.
 - Tests find the binary through the environment variable `OKPHOTOS_CTL` (set by the Makefile).
 
 ## 11. Source layout and build
@@ -395,20 +404,23 @@ core/include/okphoto.h      the public API (contract)
 core/src/okp_internal.h     internal structs and helpers shared across packages (okp__ prefix)
 core/src/util/              errors, buffers, aligned alloc, cancel flags, JSON reader, context
 core/src/container/         image.c (API entry points), synthetic.c, open.c (A1: TIFF/EXIF/DNG/ARW)
-core/src/decode/            A2: dng_packed.c, arw2_lossy.c; A2b: lj92.c, arw_lossless.c, arw_raw.c
+core/src/decode/            A2: dng_packed.c, arw2_lossy.c; A2b: lj92.c, arw_lossless.c, arw_raw.c;
+                            A8b: tiffrgb.c (the TIFF reader), inflate.c, lzw.c (LZW, PackBits)
 core/src/profile/           A3: generated profile table, matching, dual-illuminant maths
 core/src/pipeline/          params.c, chart.c, base.c (A4); stages 7-13 (A5): stages.h (the kernel
                             boundary), render.c (driver), plan.c, colourspace.c, wb.c, tone.c,
                             curves.c, colour.c, resample.c, output.c
 core/src/geometry/          developed.c (the mapping of section 6), lens.c (A7), warp, resample
-core/src/encode/            jpeg.c (A8a), export.c, icc.c, exif_write.c, tiff.c (A8b)
+core/src/encode/            jpeg.c, resize.c (A8a); export.c, icc.c, exif_write.c, tiff.c,
+                            sharpen.c, stream.c (A8b; okp_export.h is their internal API)
 core/src/simd/              dispatch.c (A6): CPU detection, OKPHOTOS_SIMD; okp_avx2.h, okp_neon.h helpers
                             SIMD kernels sit beside their stage: <name>.c (scalar), <name>_avx2.c,
                             <name>_neon.c, in any directory (pipeline/, base/, simd/)
 core/src/util/pool.[ch]     the worker pool of a context (A6)
 core/src/cli/               okphotoctl.c
 core/tests/                 okp_test.h, test_*.c, bench_*.c, fuzz_*.c, corpus/<fuzz target>/,
-                            golden/ (Go test over okphotoctl: reference renders of the chart)
+                            golden/ (Go test over okphotoctl: reference renders of the chart),
+                            exportcheck/ (Go test over okphotoctl: exports read back, section 19.8)
 ```
 
 `core/core.mk` finds everything by wildcard: a new `.c` file under `core/src/<dir>/` joins
@@ -499,7 +511,7 @@ renders in 2.6 ms (70 ms before) and the JPEG frame's HTTP round trip takes 15�
 before), of which the JPEG encode of WP-A8a is about 13 ms. The resample of stage 12 is still
 scalar; it is about half of the SIMD one-thread time, and with a crop angle (the per-pixel
 affine sampler, a cubic tap since WP-A7) most of it. The lens warp of stage 5 is scalar too:
-section 18.6 has its cost.
+section 19.6 has its cost.
 
 `core/tests/bench_base.c` (give it RAW files as arguments to measure them too): the base build,
 stages 1–6, decode included, in ms:
@@ -524,6 +536,11 @@ Go resize (about 175 ms) are the rest. Meeting 250 ms needs a JPEG decoder that 
 DCT domain (decoding at 1/4 directly), which is new API and new ingest code, not a faster
 kernel; the budget stays `expected-fail` until a package takes it on.
 
+`core/tests/bench_export.c` (WP-A8b) measures the whole export, decode to JPEG: 340–490 ms for a
+47 MP Q2 file on all threads, 0.95–1.2 s on one; with the lens warp every real Q2 file carries
+(WP-A7, stage 5 a scalar kernel) 1.08 s on all threads, 5.6–5.8 s on one (section 19.8). Both
+budgets (`export.full_47mp`, `export.full_47mp_lens`) are enforced on all threads.
+
 ## 14. What is a stub today
 
 `okp_capabilities()` after WP-00: `synthetic`, `params`. WP-A5 adds `render`, WP-A3 `profiles`,
@@ -537,11 +554,11 @@ WP-A4 `base`, WP-A6 `simd`, WP-A7 `geometry`.
 | `okp_params_init/default/parse/json` | real; since WP-A7 `okp_params_default(img)` carries the crop the camera recorded (PARAMS.md section 7) |
 | `okp_base_build`, `okp_base_free`, `okp_base_get_info` | real for synthetic images at all four scales and, since WP-A4, for RAW files (section 17): scales 2, 4, 8 held whole, scale 1 tile based. Since WP-A6 on the worker pool with SIMD kernels. Since WP-A7 with the lens corrections of section 18 (stage 5, the gains of stage 3) |
 | `okp_render_size` | real |
-| `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8) and since WP-A4 for tile-based scale-1 bases (section 17.6): stages 7–13 (section 16), since WP-A6 with SIMD kernels on the worker pool (`OKP_CTX_NO_SIMD` and `threads` switch them). Still open: `sharpen` is not applied (A8b, stage 14) |
+| `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8) and since WP-A4 for tile-based scale-1 bases (section 17.6): stages 7–13 (section 16), since WP-A6 with SIMD kernels on the worker pool (`OKP_CTX_NO_SIMD` and `threads` switch them). `sharpen` is stage 14, which only `okp_export` runs (section 19.3) |
 | `okp_base_wb_pick` | real (section 16.10), on tile-based scale-1 bases since WP-A4 |
 | `okp_open_path`, `okp_open_mem`, `okp_embedded_preview` | `not_implemented` (A1) |
 | `okp_jpeg_encode` | `not_implemented` (A8a) |
-| `okp_export` | `not_implemented` (A8b) |
+| `okp_export` | real since WP-A8b (section 19): JPEG, 8- and 16-bit TIFF, ICC, EXIF, output sharpening, every size option; TIFF sources |
 
 ## 15. Decisions beyond PLAN.md
 
@@ -609,6 +626,17 @@ WP-A4 `base`, WP-A6 `simd`, WP-A7 `geometry`.
     quad, and scales 4 and 8 are box reductions of it (section 17.4). Scale 2 is therefore
     sited half a photosite off per colour plane compared with a box-reduced scale 1; the
     difference is bounded and tested (section 17.7).
+29. **Output sharpening (stage 14) is export only** (WP-A8b, section 19.3). PARAMS.md first
+    said that Develop views from the scale-1 base would show it; no `okp_render` view does, at
+    any scale. `radius` is in output pixels of the file being made, which a zoomed or reduced
+    view does not share; a view would need a margin of rendered pixels around it to sharpen its
+    edges like the whole image, which breaks the "16-bit views tile exactly" rule of section 7
+    and the bit-identical tile renders of section 17.6; and the reference renders and every
+    test of stages 7–13 would change meaning. A Develop 1:1 view therefore shows the picture
+    before output sharpening (as an editor's "sharpening off" preview does).
+30. **TIFF files are exported, not developed** (section 19.6): `okp_export` reads a plain TIFF
+    and writes it as stored (orientation applied, colour converted), which is how scans get
+    thumbnails and previews; `okp_base_build` still refuses them (`not_raw`).
 
 ## 16. Stages 7–13 in detail (WP-A5)
 
@@ -1177,3 +1205,223 @@ the warp (one thread: 320 ms against 90 ms, above the 300 ms target, which the p
 the tiles under a 2048 × 1366 view at scale 1 take 60 ms against 3 ms; every scale-1 tile
 takes 0.8 to 0.9 s against 0.05 s (one thread: 5.5 s). The warp is a scalar kernel of about
 110 ns per pixel and thread; a SIMD version is the obvious next step for exports.
+
+## 19. Export, stage 14 and the TIFF reader (WP-A8b)
+
+`okp_export(img, params, opts, write, user, err)`: the developed image at full resolution (or
+fitted into a size), stages 1–14, encoded as JPEG or TIFF with an ICC profile and EXIF, streamed
+to `write` in order. Code: `core/src/encode/` (`export.c` is the driver; `okp_export.h` the
+internal API of the parts), `core/src/decode/tiffrgb.c` and its codecs. Tests:
+`core/tests/test_export.c`, `test_tiffrgb.c`, `fuzz_tiffrgb.c`, `core/tests/exportcheck/`
+(Go, through `okphotoctl`, with independent readers), `bench_export.c`.
+
+### 19.1 What runs
+
+```
+source rows (W0 x H0, the developed image)
+  RAW, synthetic   okp_render of the scale-1 base, strips of 128 rows, RGB16
+  TIFF             the TIFF reader, orientation applied, colour converted (19.6)
+→ resize           only when the output is smaller (19.2), linear light
+→ stage 14         output sharpening (19.3), sRGB-encoded values
+→ quantise         8 bit: floor(v · 255 + d(x, y)), the dither of section 16.8 at the output
+                   pixel's position; 16 bit: round(v · 65535)
+→ sink             JPEG (A8a's streaming encoder) or TIFF (19.5), ICC and EXIF (19.4)
+```
+
+- **Stages 1–13 are the Develop view's.** A strip is the view `{0, y0 / H0, 1, n / H0}` at 1:1,
+  rendered from a scale-1 base the export builds with `okp_params_lens_flags(params)`: the same
+  base, tile cache, sampler, plan and kernels as `okp_render` (A6's kernels and A7's lens
+  corrections apply without change). For axis-aligned views the export runs the kernels of
+  `pipeline/stages.h` itself, rows in parallel (`okp__render_rows` on the window that
+  `okp__base_read_rect` develops on the context's threads); with a crop angle, or a developed
+  image wider than `OKP_MAX_OUT_DIM` (then in column blocks), it calls `okp_render`. Either
+  way a strip is exactly what `okp_render` gives for that view, and since 16-bit output is not
+  dithered, strips tile exactly: **an unsharpened, full-size 16-bit export equals
+  `okp_render`'s RGB16 of the whole developed image, sample for sample**, and an 8-bit export
+  equals its RGB8 except for at most one code where the 16-bit rounding crosses a dither
+  decision (measured: under 0.5 % of the samples).
+- **Memory.** Every stage keeps only the rows the next one reads (ring buffers indexed by row
+  number): the render strip (128 rows of RGB16), the window of base pixels under it, the
+  resize window (one filter span of output-width rows), the sharpening window (2 taps + 1 +
+  128 rows) and one batch of quantised rows. The export's base has a tile cache of its own whose
+  bound is lowered to what one strip reads: three rows of tiles across the base (columns when
+  the developed image is turned a quarter; both with a crop angle), plus the scale-8 overview.
+  The JPEG encoder with optimised Huffman tables (A8a) keeps the coded symbols of the whole
+  image, about 1.2 bytes per pixel for a photograph at quality 90. A 47 MP float image is never
+  held: peak resident memory of a whole `okphotoctl export` of a 47 MP Q2 file, the mapped
+  85 MB DNG included, is in 19.8.
+- **Threads.** Within a batch rows are independent and run on `okp__parallel_ranges` with the
+  context's thread count; tiles are developed on the same threads; the JPEG encoder gets the
+  thread count too. Output bytes do not depend on the thread count (tested).
+- **Cancel** (`opts->cancel`) is checked before every batch and inside the parallel pieces and
+  the render: `OKP_E_CANCELLED` within a batch's time. A write function that returns nonzero
+  stops the export with `OKP_E_IO`. In both cases the caller discards what was written
+  (`okphotoctl` writes to `FILE.part`, the daemon to a hidden temporary file).
+
+### 19.2 Sizes
+
+`max_width` and `max_height` (0 = no limit on that axis): the output is the largest size with
+the developed image's aspect ratio that fits, never larger than the developed image, each side
+rounded to the nearest pixel and at least 1 (`okp__fit_size`, the rule of A8a's thumbnails).
+API.md's `long_edge` is both limits at once. When the output is smaller the image is reduced by
+a separable **Lanczos-3** filter widened by the reduction factor (the filter of A8a's
+`okp_resize.h`; Duchon 1979), on float rows in **linear light**, output pixel `i` sampling the
+source at `(i + 0.5) · in / out`, taps past the edge dropped and the weights renormalised;
+negative lobes are clamped to 0..1 before the transfer curve. The full-resolution render runs
+first, so a reduced export costs about as much as a full one plus the filter (stage 12's own
+filter is a preview filter: area-like and limited to 8× reductions).
+
+### 19.3 Stage 14: output sharpening
+
+An unsharp mask on luma, applied to the output pixels (after the resize) in sRGB-encoded
+values, before quantisation:
+
+```
+Y'  = 0.2126 R' + 0.7152 G' + 0.0722 B'             encoded values 0..1 (Rec. 709 luma)
+G   = Gaussian, sigma = sharpen.radius output pixels, taps to ceil(3 sigma) on each side,
+      weights normalised, edges repeat the outermost pixel
+D   = G * Y' − Y'                                   computed as sum of w (Y'_neighbour − Y'_centre)
+out = clamp01(c − (sharpen.amount / 100) · D)       for c = R', G', B'
+```
+
+- The same change is added to R', G' and B': no colour fringes, greys stay grey.
+- `D` is evaluated as weighted differences (a horizontal pass of differences, then a vertical
+  pass of those plus a vertical pass of differences of luma), so a flat field gives exactly 0:
+  flat areas, black and white are never touched, bit for bit.
+- At a step of height `h` the overshoot on each side is at most `amount / 100 · h / 2`, then
+  clamped to 0..1; it grows with `amount` and with `radius`.
+- `amount` 0, or `OKP_EXPORT_NO_SHARPEN`, does not run the stage at all: the file is the same
+  bytes either way.
+- Encoded rather than linear values, because the transfer curve is close to perceptually
+  uniform: a halo is about equally visible on dark and light sides of an edge.
+- Streaming: the stage reads a window of `2 · taps + 1` rows; the result is the same as a
+  whole-image filter (tested against a direct two-dimensional double-precision mask).
+- `okp_render` never applies it (decision 29): previews at every scale, the 1:1 view included,
+  show the picture before output sharpening. API.md's `sharpen` option chooses `none`, the
+  edit's own sharpening (`screen`), or a stronger and wider one (`print`).
+
+### 19.4 Metadata
+
+**ICC profile** (`encode/icc.c`), embedded unless `OKP_EXPORT_NO_ICC`: a compact ICC v2.1
+display profile generated in code from IEC 61966-2-1 (sRGB primaries, D65 white, the sRGB
+transfer curve as a 1024-entry `curv`, colorants Bradford-adapted to the D50 PCS and rounded so
+that they sum to the PCS white exactly; description "sRGB IEC61966-2.1"), deterministic, 2,524
+bytes. No vendor profile is copied. Version 2 because every colour-managed reader handles it;
+a reader that ignores the profile assumes sRGB, which is what the file holds. In JPEG it is APP2
+`ICC_PROFILE` (ICC.1 annex B.4); in TIFF tag 34675. A Display P3 profile is built by the same
+code and tested, for when `OKP_CS_DISPLAY_P3` becomes available; today it gives
+`OKP_E_UNSUPPORTED`.
+
+**EXIF** (`encode/exif_write.c`), written unless `OKP_EXPORT_NO_EXIF`: the source's own tags,
+copied value for value from a whitelist and written little-endian:
+
+| Where | Copied | Written by the export |
+|---|---|---|
+| IFD0 | Make, Model, DateTime, ImageDescription, Artist, Copyright, X/YResolution and ResolutionUnit (72 dpi when the source has none) | Orientation 1 (the pixels are upright), Software `OKPhotos <version>`, YCbCrPositioning 1 (JPEG) |
+| Exif IFD | ExposureTime, FNumber, ExposureProgram, ISO and the sensitivity tags, DateTimeOriginal / Digitized, OffsetTime / Original / Digitized, SubSecTime*, the APEX values, ExposureBias, MaxAperture, SubjectDistance, MeteringMode, LightSource, Flash, FocalLength, SensingMethod, CustomRendered, ExposureMode, WhiteBalance, DigitalZoomRatio, FocalLengthIn35mmFilm, SceneCaptureType, GainControl, Contrast, Saturation, Sharpness, SubjectDistanceRange, LensSpecification, LensMake, LensModel | ExifVersion 0232, FlashpixVersion 0100, ColorSpace 1 (sRGB), PixelXDimension / PixelYDimension of the output, ComponentsConfiguration (JPEG) |
+| GPS IFD | every GPS tag (0–31), unless `OKP_EXPORT_NO_GPS` | |
+
+Never written: MakerNote (the camera's private processing data, whose offsets break when
+moved), UserComment, serial numbers (body and lens), ImageUniqueID, the thumbnail IFD (IFD1
+would show the unedited picture), the interoperability IFD, XMP, IPTC and Photoshop blocks
+(they can carry the source's develop settings and a stale orientation). A lens name the
+container found outside the Exif IFD is written as LensModel. In JPEG the block is APP1
+`Exif`, at most 65,527 bytes: copied strings are dropped, longest first, until it fits. In TIFF
+the same tags are part of the file's own IFD0 with Exif and GPS sub-IFDs. A synthetic image has
+only the generated tags.
+
+### 19.5 Formats
+
+- **JPEG** (`OKP_EXPORT_JPEG`): A8a's encoder, streaming, `jpeg_quality` 1–100 (0 = 90),
+  `jpeg_subsampling` auto / 4:4:4 / 4:2:0, optimised Huffman tables, then APP0 JFIF, APP1 EXIF,
+  APP2 ICC. At most 65,535 pixels a side.
+- **TIFF** (`OKP_EXPORT_TIFF8`, `TIFF16`): baseline TIFF 6.0, little-endian, RGB, chunky,
+  **uncompressed** (as the contract's format names say: every reader opens it, it streams at
+  disk speed; Deflate would save 30–50 % but costs more time than the rest of the export),
+  strips of about 256 KiB. The header, every directory and value (ICC, Exif and GPS IFDs)
+  come first and the strips last, so the file is written front to back in one pass. Classic
+  TIFF has 32-bit offsets: a 47 MP 16-bit file is 280 MB and the largest image the render can
+  produce (16,384²) 1.6 GB, so BigTIFF is never needed; a file that would pass 4 GiB is
+  `OKP_E_LIMIT` (tested). 16-bit samples are `round(v · 65535)` of the sRGB-encoded value.
+- `colorspace`: `OKP_CS_SRGB`. `OKP_CS_DISPLAY_P3` gives `OKP_E_UNSUPPORTED`.
+
+### 19.6 TIFF sources and the TIFF reader
+
+A plain TIFF (format `tiff`, `not_raw`) opens through the container parser (A1); `okp_export`
+reads its pixels with the baseline reader (`decode/tiffrgb.h`) and writes them **as stored**:
+EXIF orientation applied, converted to the output colour space, fitted and sharpened as the
+options and `params.sharpen` say; every other develop parameter is ignored (Develop is not
+available for TIFF in v1). Import makes the previews of scans this way: `okphotoctl export
+SCAN --max-width 2048 --max-height 2048 --no-sharpen --metadata none`.
+
+Read (IFD0): photometric RGB (3 or more samples, extra samples ignored) and grey
+(BlackIsZero, WhiteIsZero); 8 or 16 bits per sample, unsigned; chunky (planar only with one
+sample); strips or tiles; compression none, LZW (TIFF 6.0 section 13, MSB-first codes with the
+early change), Deflate (8 and 32946: zlib, RFC 1950 / 1951, Adler-32 checked) and PackBits;
+predictor 1 or 2; either byte order. Not read (`OKP_E_UNSUPPORTED`; the file still opens and
+reports its metadata): JPEG-in-TIFF, old-style LZW, CCITT, floating point and predictor 3,
+1/2/4-bit, palette, CMYK, YCbCr, CIELab, FillOrder 2, planar RGB. The two sample scans are 8-bit
+RGB, Deflate with predictor 2, 16 rows per strip and an sRGB profile; LZW, 16-bit, tiles and
+the other variants are covered by synthetic files, by files written with Go's zlib and by
+libtiff's own (`exportcheck`).
+
+**Colour.** An embedded ICC profile of the matrix / TRC kind (RGB: rXYZ, gXYZ, bXYZ, the three
+TRCs as `curv` or `para`; grey: kTRC) is applied: TRC to linear, the colorants to XYZ (D50),
+Bradford to D65, then stage 13a's gamut map into the output space. A profile that is sRGB as
+far as 8 or 16 bits can tell (colorants within 2 × 10⁻³, curves within 1/1024) is treated as
+sRGB exactly, so an sRGB scan exported at full size without sharpening reproduces its pixels
+bit for bit (tested on both sample scans). Without a profile, or with one of another kind
+(LUT-based), the pixels are taken as sRGB.
+
+**Safety.** Every strip and tile is checked against the file size when the reader opens
+(`OKP_E_TRUNCATED` past the end); decoders write into a buffer of the chunk's exact decoded
+size and stop there, so no input can make them produce more (the decompression-bomb limit is
+the image size, which `max_pixels` bounds); a band (a strip, or a row of tiles) over 256 MiB
+or more than 2²⁰ strips or tiles is `OKP_E_LIMIT`; a stream that ends early leaves the rest of
+its chunk black, a malformed one is `OKP_E_FORMAT`. Orientations 5–8 need the image's columns:
+the file is decoded whole (at most 1 GiB, else `OKP_E_LIMIT`); 1–4 stream by bands.
+`core/tests/fuzz_tiffrgb.c` fuzzes the codecs, the ICC reader, the reader and the export.
+
+### 19.7 Errors
+
+`OKP_E_INVALID` (NULL, unknown format, flag, subsampling or colour space value, quality outside
+0–100, geometry out of range), `OKP_E_PARAMS` (`sharpen` out of range, with the field),
+`OKP_E_UNSUPPORTED` (Display P3; an image that cannot be developed or a TIFF variant that is not
+read), `OKP_E_TRUNCATED`, `OKP_E_FORMAT` (from the base or the TIFF reader), `OKP_E_LIMIT`,
+`OKP_E_NOMEM`, `OKP_E_IO` (the write function failed), `OKP_E_CANCELLED`. Nothing is written
+when an option is invalid.
+
+### 19.8 Measured
+
+On this machine (24 threads, AVX2; stages 1–13 with WP-A6's SIMD kernels on the context's
+worker pool, which the export's own row splits use too), shared with other work while measured:
+
+| Export | All threads | One thread |
+|---|---|---|
+| 47 MP Q2 DNG (synthetic, `bench_export`) → JPEG q90 4:2:0, default params (sharpening 40) | 340–490 ms | 0.95–1.2 s |
+| the same → 16-bit TIFF | 240–260 ms | |
+| the same file with a Q2's WarpRectilinear (lens corrections on, WP-A7) → JPEG | 1.08 s | 5.6–5.8 s |
+| a real Q2 sample (its own warp) → JPEG, the same settings | 1.04 s | 5.8 s |
+
+Breakdown of 340 ms (all threads): stages 1–13 (tiles developed and the render kernels, rows
+in parallel) 114 ms, RGB16 to float 13, sharpening 20, sharpened rows quantised 43, JPEG
+encoder 149 (A8a's encoder, which runs threads of its own; the larger part on a detailed
+photo). Before WP-A6 (scalar kernels) the same export took 490 ms, 1.55 s on one thread. With
+the warp, stages 1–13 take 870 ms of 1.08 s (5.25 s of 5.8 s on one thread): stage 5 is the
+scalar reference kernel of section 18.4 run on every pixel; a SIMD version of it is what would
+bring a Q2 export back to about 0.4 s. The PLAN 7.7 target (≤ 1.5 s) is enforced by
+`make bench-gate` for both (`export.full_47mp`, `export.full_47mp_lens`); the one-thread
+figures are reported only.
+
+Whole `okphotoctl export` processes on the sample set (`TestSamplesExport`, default params of
+each file, so the lens corrections of section 18 on; JPEG q90 4:2:0; process start, the mapped
+file and the write included), measured with WP-A7 merged on a machine at load 18–20: median
+1.46 s for a Q2 file (1.13–2.36 s), 0.70 s A7C II, 1.2 s A7 IV, 1.46 s RX100 VII (stage 5
+runs for every file with lens data, section 18.1); before WP-A7, on a quieter machine, 890,
+560, 450 and 330 ms. Peak resident memory (the whole process, the mapped RAW file included):
+298–444 MiB for the Q2 files (47 MP; their float image alone would be 535 MiB), 227–290 MiB
+A7C II, 243–269 MiB A7 IV, 198–235 MiB RX100 VII; the test bounds it at 700 MiB. One Q2 file
+through `bench_export --rss`: 230 MiB on one thread, 283 MiB on 24. The JPEG and the 16-bit
+TIFF of a file differ by 0.4–0.5 codes on average over 8 × 8 blocks (JPEG coding). The two
+scans export at full size in 40 and 74 ms with every sample equal to the file's, and their
+2048 px previews take 63 and 103 ms.

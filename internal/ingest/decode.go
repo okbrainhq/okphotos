@@ -157,11 +157,22 @@ func (c *ctl) preview(ctx context.Context, file, out string) error {
 	return err
 }
 
+// scanPreview renders a TIFF scan (docs/PIPELINE.md 19.6) to a JPEG at out that fits
+// PreviewSize, upright (the EXIF orientation is applied), without output sharpening (previews
+// are not sharpened, PARAMS.md "Sharpening") or metadata. The child writes out.part and renames.
+func (c *ctl) scanPreview(ctx context.Context, file, out string) error {
+	size := fmt.Sprint(PreviewSize)
+	_, err := c.run(ctx, "export", file, "--out", out, "--format", "jpeg", "--quality", "90",
+		"--max-width", size, "--max-height", size, "--no-sharpen", "--metadata", "none")
+	return err
+}
+
 // firstDecode is the result of the first parse of an inbox copy.
 type firstDecode struct {
-	meta    *Meta  // nil when the metadata could not be read
-	preview string // path of the extracted embedded JPEG, "" when none
-	problem *DecodeError
+	meta     *Meta  // nil when the metadata could not be read
+	preview  string // path of the extracted embedded JPEG, "" when none
+	rendered string // path of a preview rendered from the image itself (TIFF scans), upright
+	problem  *DecodeError
 }
 
 // decodeFirst runs the out-of-process first decode of an inbox file of a container-parsed
@@ -179,6 +190,20 @@ func (c *ctl) decodeFirst(ctx context.Context, file, tmpOut string) (firstDecode
 		return r, err
 	}
 	r.meta = m
+	if m.Format == "tiff" && m.Preview == nil {
+		// A scan has no embedded JPEG: the core renders one from its pixels (WP-A8b).
+		if err := c.scanPreview(ctx, file, tmpOut); err != nil {
+			os.Remove(tmpOut)
+			var de *DecodeError
+			if errors.As(err, &de) {
+				r.problem = de
+				return r, nil
+			}
+			return r, err
+		}
+		r.rendered = tmpOut
+		return r, nil
+	}
 	if m.Preview == nil {
 		return r, nil
 	}

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"net/http"
 	"os"
 	"path"
@@ -312,7 +311,6 @@ func (m *Module) runExport(ctx context.Context, t *jobs.Task, ids []int64, o exp
 	res := &exportResult{Dest: o.dest, Skipped: []pasteSkipped{}, Failed: []exportFailed{}, Files: []string{}}
 	total := int64(len(ids))
 	t.Infof("export of %d assets to %s", total, o.dest)
-	warned := false
 	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return res, err
@@ -348,11 +346,7 @@ func (m *Module) runExport(ctx context.Context, t *jobs.Task, ids []int64, o exp
 			t.Progress(int64(i+1), total, a.Name)
 			continue
 		}
-		fallback, err := m.exportOne(ctx, &a, edit.Params, o, name)
-		if fallback && !warned {
-			warned = true
-			t.Warnf("the C core has no exporter yet (WP-A8b): JPEG files are rendered without ICC profile, EXIF or output sharpening")
-		}
+		err = m.exportOne(ctx, &a, edit.Params, o, name)
 		if err != nil {
 			if ctx.Err() != nil {
 				return res, ctx.Err()
@@ -398,15 +392,22 @@ func outputName(o exportOpts, assetName string) (name string, skip bool) {
 	}
 }
 
-// exportOne writes one file: to a hidden temporary name in dest, then renamed into place.
-// fallback reports that the core's exporter was missing and the render path was used.
-func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte, o exportOpts, name string) (fallback bool, err error) {
+// Print sharpening (API.md 6.6, sharpen "print"): the edit's sharpening, stronger and wider,
+// because ink on paper softens what a screen shows crisply.
+const (
+	printAmount = 1.5 // times the edit's amount, at most 150
+	printRadius = 1.5 // times the edit's radius, at most 3 output pixels
+)
+
+// exportOne writes one file through the core's exporter (okp_export: stages 1-14, ICC profile,
+// EXIF): to a hidden temporary name in dest, then renamed into place.
+func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte, o exportOpts, name string) (err error) {
 	src := m.sources.get(m.opts.Source.Key(a), func(ctx context.Context) (Original, error) {
 		return m.opts.Source.Acquire(ctx, a)
 	})
 	defer m.sources.release(src)
 	if err := src.wait(ctx); err != nil {
-		return false, err
+		return err
 	}
 	doc := params
 	if doc == nil {
@@ -414,11 +415,15 @@ func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte,
 	}
 	p, err := imaging.ParseParams(doc)
 	if err != nil {
-		return false, err
+		return err
+	}
+	if o.sharpen == "print" {
+		amount, radius := p.Sharpen()
+		p.SetSharpen(amount*printAmount, radius*printRadius)
 	}
 	tmp, err := os.CreateTemp(o.dest, ".okp-export-*.part")
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer func() {
 		if err != nil {
@@ -430,72 +435,29 @@ func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte,
 	eo := imaging.ExportOptions{Format: o.format, MaxWidth: o.longEdge, MaxHeight: o.longEdge, Quality: o.quality,
 		Subsampling: o.subsampling, NoEXIF: o.metadata == "none", NoGPS: o.metadata == "no_gps", NoSharpen: o.sharpen == "none"}
 	if err = m.pool.acquire(ctx); err != nil {
-		return false, err
+		return err
 	}
 	err = src.img.Export(ctx, p, eo, bw)
-	if errors.Is(err, imaging.ErrNotImplemented) && o.format == imaging.ExportJPEG {
-		fallback = true
-		if serr := tmp.Truncate(0); serr != nil {
-			err = serr
-		} else if _, serr := tmp.Seek(0, 0); serr == nil {
-			bw.Reset(tmp)
-			err = m.exportByRender(ctx, src, p, o, bw)
-		}
-	}
 	m.pool.release()
 	if err != nil {
-		return fallback, err
+		return err
 	}
 	if err = bw.Flush(); err != nil {
-		return fallback, err
+		return err
 	}
 	if mode := m.opts.ExportFileMode; mode != 0 {
 		if err = tmp.Chmod(mode); err != nil {
-			return fallback, err
+			return err
 		}
 	}
 	if err = tmp.Close(); err != nil {
-		return fallback, err
+		return err
 	}
 	if err = os.Rename(tmp.Name(), filepath.Join(o.dest, name)); err != nil {
 		os.Remove(tmp.Name())
-		return fallback, err
-	}
-	return fallback, nil
-}
-
-// exportByRender is the JPEG export while okp_export is a stub (WP-A8b): the developed image
-// at full size (or fitted inside long_edge), rendered from the coarsest base that covers it
-// and encoded with okp_jpeg_encode. No ICC profile, EXIF or output sharpening.
-func (m *Module) exportByRender(ctx context.Context, src *sourceEntry, p *imaging.Params, o exportOpts, w *bufio.Writer) error {
-	info := src.info
-	dw, dh := imaging.DevelopedSize(info.Width, info.Height, info.Orientation, p.Geometry(), false)
-	outW, outH := dw, dh
-	if o.longEdge > 0 && max(dw, dh) > o.longEdge {
-		f := float64(o.longEdge) / float64(max(dw, dh))
-		outW, outH = max(int(math.Round(float64(dw)*f)), 1), max(int(math.Round(float64(dh)*f)), 1)
-	}
-	if outW > imaging.MaxOutDim || outH > imaging.MaxOutDim {
-		return &imaging.Error{Code: imaging.CodeLimit, Msg: fmt.Sprintf("%dx%d is larger than the renderer's %d pixel limit", outW, outH, imaging.MaxOutDim)}
-	}
-	scale := 1
-	for _, sc := range []int{8, 4, 2} {
-		if dw/sc >= outW && dh/sc >= outH {
-			scale = sc
-			break
-		}
-	}
-	base, err := src.img.Build(ctx, scale, p.LensFlags())
-	if err != nil {
 		return err
 	}
-	defer base.Close()
-	px, err := base.RenderPixels(ctx, p, imaging.FullView(outW, outH), imaging.RGB8)
-	if err != nil {
-		return err
-	}
-	defer px.Free()
-	return px.EncodeJPEG(ctx, imaging.JPEGOptions{Quality: o.quality, Subsampling: o.subsampling}, w)
+	return nil
 }
 
 // exportErrorCode maps a per-asset failure to an API code and message (API.md 11).

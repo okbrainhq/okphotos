@@ -80,14 +80,19 @@ base.a7c2_viewport_mt        -       ms    report               the same, A7C II
 base.q2_lens_preview_mt      300     ms    enforced             scale-4 base of the 47 MP Q2 DNG with its lens warp, all threads
 base.q2_lens_preview_1t      -       ms    report               the same, one thread
 base.q2_lens_viewport_mt     -       ms    report               scale-1 tiles under a 2048 x 1366 view with the lens warp, cold cache
-
-# PLAN 7.7 "full-resolution 47 MP export to JPEG <= 1.5 s". The whole export has no bench
-# until WP-A8b; its encode share is measured (core/tests/bench_jpeg.c), and so is the
-# full-resolution develop it reads from (every scale-1 tile, core/tests/bench_base.c).
-export.full_47mp             1500    ms    expected-fail:WP-A8b no export benchmark yet (okp_export)
 base.q2_tiles_all_mt         -       ms    report               every scale-1 tile of a 47 MP Q2 DNG (stages 1-6 at full resolution), all threads
 base.a7c2_tiles_all_mt       -       ms    report               the same, 33 MP A7C II ARW2
 base.q2_lens_tiles_all_mt    -       ms    report               every scale-1 tile of the 47 MP Q2 DNG with its lens warp (what an export of a Q2 file reads)
+
+# PLAN 7.7 "full-resolution 47 MP export to JPEG <= 1.5 s" (core/tests/bench_export.c: okp_export
+# of a synthetic 47 MP Q2 DNG, decode and stages 1-14, default params, q90 4:2:0); its encode
+# share is measured on its own too (core/tests/bench_jpeg.c). The _lens rows are the same file
+# with the WarpRectilinear every real Q2 file carries (stage 5, WP-A7): what a Q2 export costs.
+export.full_47mp             1500    ms    enforced             whole export to JPEG, all threads
+export.full_47mp_1t          -       ms    report               the same, one thread
+export.tiff16_47mp           -       ms    report               whole export to 16-bit TIFF, all threads
+export.full_47mp_lens        1500    ms    enforced             whole export to JPEG with the lens warp, all threads
+export.full_47mp_lens_1t     -       ms    report               the same, one thread
 jpeg.encode_47mp_444         1500    ms    enforced             JPEG encode share of the export: 47 MP q90 4:4:4, all threads
 jpeg.encode_47mp_420         1500    ms    enforced             the same, 4:2:0
 jpeg.resize_47mp_preview     -       ms    report               resize 47 MP to the 2048 px preview

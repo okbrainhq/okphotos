@@ -130,9 +130,11 @@ type ExportOptions struct {
 	NoSharpen            bool
 }
 
-// Export develops the image at full resolution with p and streams the encoded file to w
-// (okp_export, stages 1-14). Cancelling ctx stops it. Until WP-A8b lands the core answers
-// Code "not_implemented" (errors.Is(err, ErrNotImplemented)).
+// Export develops the image at full resolution with p (fitted inside MaxWidth x MaxHeight when
+// they are set) and streams the encoded file to w: okp_export, stages 1-14, JPEG or TIFF with
+// an sRGB ICC profile and the source's EXIF (docs/PIPELINE.md section 19). A TIFF scan is
+// written as stored. Cancelling ctx stops it (ErrCancelled); when w fails, its error is
+// returned.
 func (m *Image) Export(ctx context.Context, p *Params, o ExportOptions, w io.Writer) error {
 	if o.MaxWidth < 0 || o.MaxHeight < 0 || o.Quality < 0 || o.Quality > 100 {
 		return invalid("export options out of range")

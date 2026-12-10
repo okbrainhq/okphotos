@@ -6,6 +6,7 @@ package imaging
 import "C"
 
 import (
+	"math"
 	"unsafe"
 )
 
@@ -83,6 +84,21 @@ func (p *Params) Geometry() Geometry {
 		Rotate:    int(p.c.rotate),
 		FlipH:     p.c.flip_h != 0,
 	}
+}
+
+// Sharpen returns the output sharpening of the params (pipeline stage 14, docs/PARAMS.md):
+// amount 0..150 and radius 0.5..3 output pixels.
+func (p *Params) Sharpen() (amount, radius float64) {
+	return float64(p.c.sharpen_amount), float64(p.c.sharpen_radius)
+}
+
+// SetSharpen changes the output sharpening, clamped to the ranges of docs/PARAMS.md. The export
+// uses it for API.md's sharpen "print"; nothing else changes a parsed params value.
+func (p *Params) SetSharpen(amount, radius float64) {
+	amount = math.Max(0, math.Min(150, amount))
+	radius = math.Max(0.5, math.Min(3, radius))
+	p.c.sharpen_amount = C.float(amount)
+	p.c.sharpen_radius = C.float(radius)
 }
 
 // CanonicalParams validates a develop params document (docs/PARAMS.md) and returns its

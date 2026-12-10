@@ -17,6 +17,7 @@ import (
 
 	"okphotos/internal/cache"
 	"okphotos/internal/catalog"
+	"okphotos/internal/filecheck"
 	"okphotos/internal/imaging"
 )
 
@@ -120,13 +121,15 @@ func TestExportJob(t *testing.T) {
 			t.Fatalf("%s is %v", n, img.Bounds())
 		}
 	}
-	if !imaging.HasCapability(imaging.CapExport) {
-		warned := false
-		for _, l := range j.Log {
-			warned = warned || (l.Level == "warn" && strings.Contains(l.Msg, "WP-A8b"))
+	// The core's exporter wrote them: sRGB ICC profile and EXIF in every file.
+	for _, n := range names {
+		f, _ := os.ReadFile(filepath.Join(dest, n))
+		exif, icc, _, _, err := filecheck.JPEGSegments(f)
+		if err != nil || exif == nil || icc == nil {
+			t.Fatalf("%s: exif %d, icc %d bytes, %v", n, len(exif), len(icc), err)
 		}
-		if !warned {
-			t.Fatalf("no warning about the missing exporter: %+v", j.Log)
+		if p, err := filecheck.ParseICC(icc); err != nil || p.Description != "sRGB IEC61966-2.1" {
+			t.Fatalf("%s: icc %+v %v", n, p, err)
 		}
 	}
 
@@ -151,11 +154,19 @@ func TestExportJob(t *testing.T) {
 			t.Fatalf("replaced file: %v %v", img.Bounds(), err)
 		}
 	}
-	// TIFF needs the core's exporter (WP-A8b).
-	j = e.waitJob(e.startExport(map[string]any{"ids": ids[:1], "dest": dest, "format": "tiff16"}))
-	json.Unmarshal(j.Job.Result, &res)
-	if !imaging.HasCapability(imaging.CapExport) && (j.Job.State != "done" || len(res.Failed) != 1 || res.Failed[0].Error != "not_implemented") {
-		t.Fatalf("tiff: %s %+v", j.Job.State, res)
+	// TIFF, 8 and 16 bits: full size, with the ICC profile.
+	for _, format := range []string{"tiff8", "tiff16"} {
+		j = e.waitJob(e.startExport(map[string]any{"ids": ids[1:2], "dest": dest, "format": format}))
+		json.Unmarshal(j.Job.Result, &res)
+		if j.Job.State != "done" || res.Exported != 1 || !strings.HasSuffix(res.Files[0], ".tif") {
+			t.Fatalf("%s: %s %+v", format, j.Job.State, res)
+		}
+		f, _ := os.ReadFile(filepath.Join(dest, res.Files[0]))
+		im, err := filecheck.DecodeTIFF(f)
+		if err != nil || im.Width != 800 || im.Height != 1200 || im.Bits != map[string]int{"tiff8": 8, "tiff16": 16}[format] || im.ICC == nil {
+			t.Fatalf("%s: %v %dx%d %d bits", format, err, im.Width, im.Height, im.Bits)
+		}
+		os.Remove(filepath.Join(dest, res.Files[0]))
 	}
 	// A filter selects the assets.
 	j = e.waitJob(e.startExport(map[string]any{"filter": "edited=1", "dest": dest, "long_edge": 100}))
@@ -204,6 +215,34 @@ func TestExportJob(t *testing.T) {
 		if c.code == "asset_not_found" && !reflect.DeepEqual(obj["ids"], []any{float64(999999)}) {
 			t.Fatalf("ids %v", obj["ids"])
 		}
+	}
+}
+
+// The sharpen option: none, screen (the edit's sharpening) and print (stronger and wider) give
+// three different files; none is the same file as an edit without sharpening.
+func TestExportSharpen(t *testing.T) {
+	e := newEnv(t, Options{})
+	id := e.asset(600, 400, "")
+	dest := t.TempDir()
+	files := map[string][]byte{}
+	for _, mode := range []string{"none", "screen", "print"} {
+		j := e.waitJob(e.startExport(map[string]any{"ids": []int64{id}, "dest": dest, "format": "tiff16", "sharpen": mode, "on_conflict": "replace"}))
+		var res exportResult
+		json.Unmarshal(j.Job.Result, &res)
+		if res.Exported != 1 {
+			t.Fatalf("%s: %+v", mode, res)
+		}
+		files[mode], _ = os.ReadFile(filepath.Join(dest, res.Files[0]))
+	}
+	if bytes.Equal(files["none"], files["screen"]) || bytes.Equal(files["screen"], files["print"]) || bytes.Equal(files["none"], files["print"]) {
+		t.Fatal("sharpen modes give the same file")
+	}
+	e.ok("PUT", fmt.Sprintf("/api/assets/%d/edit", id), map[string]any{"params": map[string]any{"sharpen": map[string]any{"amount": 0}}}, 200, nil)
+	j := e.waitJob(e.startExport(map[string]any{"ids": []int64{id}, "dest": dest, "format": "tiff16", "sharpen": "print", "on_conflict": "replace"}))
+	var res exportResult
+	json.Unmarshal(j.Job.Result, &res)
+	if f, _ := os.ReadFile(filepath.Join(dest, res.Files[0])); !bytes.Equal(f, files["none"]) {
+		t.Fatal("print sharpening of an edit with amount 0 is not a no-op")
 	}
 }
 
