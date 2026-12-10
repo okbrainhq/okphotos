@@ -67,7 +67,8 @@ static int usage(const char *msg)
             "         [--width N] [--height N] [--view X,Y,W,H] [--no-crop] [--format ppm|rgba8|rgb16]\n"
             "  histogram SOURCE [--scale N] [--params JSON|@FILE]\n"
             "  export SOURCE --out FILE [--params JSON|@FILE] [--format jpeg|tiff8|tiff16]\n"
-            "         [--quality N] [--max-width N] [--max-height N]\n"
+            "         [--quality N] [--max-width N] [--max-height N] [--subsampling auto|444|420]\n"
+            "         [--metadata all|no_gps|none] [--no-icc] [--no-sharpen]\n"
             "SOURCE is a file path, or synthetic:WxH for the built-in test chart.\n");
     return EXIT_USAGE;
 }
@@ -135,9 +136,16 @@ static int open_source(okp_ctx *ctx, const char *source, okp_image **img)
     return rc == OKP_OK ? 0 : core_error(&err);
 }
 
+typedef struct out_file {
+    FILE  *f;
+    size_t bytes;
+} out_file;
+
 static int write_file(void *user, const uint8_t *data, size_t len)
 {
-    return fwrite(data, 1, len, (FILE *)user) == len ? 0 : 1;
+    out_file *o = user;
+    o->bytes += len;
+    return fwrite(data, 1, len, o->f) == len ? 0 : 1;
 }
 
 /* Finds "--name VALUE"; returns NULL when absent. Flags without a value use has_flag. */
@@ -388,6 +396,18 @@ static int cmd_export(okp_ctx *ctx, int argc, char **argv)
     opts.jpeg_quality = (int32_t)quality;
     opts.max_width = (uint32_t)max_w;
     opts.max_height = (uint32_t)max_h;
+    const char *ss = opt(argc, argv, "--subsampling");
+    if (!ss || strcmp(ss, "auto") == 0) opts.jpeg_subsampling = OKP_SS_AUTO;
+    else if (strcmp(ss, "444") == 0) opts.jpeg_subsampling = OKP_SS_444;
+    else if (strcmp(ss, "420") == 0) opts.jpeg_subsampling = OKP_SS_420;
+    else return usage("--subsampling must be auto, 444 or 420");
+    const char *meta = opt(argc, argv, "--metadata");
+    if (!meta || strcmp(meta, "all") == 0) opts.flags |= 0;
+    else if (strcmp(meta, "no_gps") == 0) opts.flags |= OKP_EXPORT_NO_GPS;
+    else if (strcmp(meta, "none") == 0) opts.flags |= OKP_EXPORT_NO_EXIF;
+    else return usage("--metadata must be all, no_gps or none");
+    if (has_flag(argc, argv, "--no-icc")) opts.flags |= OKP_EXPORT_NO_ICC;
+    if (has_flag(argc, argv, "--no-sharpen")) opts.flags |= OKP_EXPORT_NO_SHARPEN;
     okp_params params;
     if ((rc = load_params(opt(argc, argv, "--params"), &params)) != 0) return rc;
     okp_image *img = NULL;
@@ -395,17 +415,17 @@ static int cmd_export(okp_ctx *ctx, int argc, char **argv)
     /* Write under a temporary name so a failed export leaves no partial file behind. */
     size_t n = strlen(out) + 8;
     char *tmp = malloc(n);
-    FILE *f = NULL;
+    out_file of = {NULL, 0};
     if (tmp) {
         snprintf(tmp, n, "%s.part", out);
-        f = fopen(tmp, "wb");
+        of.f = fopen(tmp, "wb");
     }
-    if (!f) {
+    if (!of.f) {
         rc = plain_error(OKP_E_IO, "cannot create the output file");
     } else {
         okp_err err;
-        int status = okp_export(img, &params, &opts, write_file, f, &err);
-        int closed = fclose(f) == 0;
+        int status = okp_export(img, &params, &opts, write_file, &of, &err);
+        int closed = fclose(of.f) == 0;
         if (status != OKP_OK) {
             rc = core_error(&err);
             remove(tmp);
@@ -413,7 +433,7 @@ static int cmd_export(okp_ctx *ctx, int argc, char **argv)
             rc = plain_error(OKP_E_IO, "cannot write the output file");
             remove(tmp);
         } else {
-            printf("{\"ok\":true}\n");
+            printf("{\"bytes\":%zu}\n", of.bytes);
         }
     }
     free(tmp);
