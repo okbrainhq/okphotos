@@ -285,3 +285,101 @@ func TestReconcileAfterRestore(t *testing.T) {
 		t.Fatalf("a verify at the next start although the reconcile completed: %v", v)
 	}
 }
+
+// Through the whole daemon (WP-B7 plugged into WP-C4's endpoints; written by WP-B7): add in place catalogues a
+// file dropped into the working root without copying it; a quick verify finds a deleted copy
+// and a leftover temp file, its repair plan is read and applied through POST /api/storage/apply,
+// and the root holds the photo again.
+func TestReconcileThroughHTTP(t *testing.T) {
+	isolateHome(t)
+	dir, roots := scratch(t)
+	d := startInProcess(t, dir, roots)
+	d.setRoots()
+	writeJPEGs(t, filepath.Join(dir, "src", "a"), 3)
+	sc := d.scan(filepath.Join(dir, "src"), "Rec")
+	imp := d.ok(202, "POST", "/api/import", map[string]any{"scan_id": sc})
+	d.waitJob(imp["job_id"].(string))
+	d.waitStored()
+
+	// Add in place.
+	// IMG_0000..0002 have the bytes of the imported photos (known, not catalogued twice).
+	writeJPEGs(t, filepath.Join(roots["working"], "Hand"), 4)
+	before := files(roots["working"])
+	if code, m := d.do("POST", "/api/import/in-place", map[string]any{"folder": "../x", "tier": nil}); code != 400 || m["error"] != "bad_request" {
+		t.Fatalf("bad folder: %d %v", code, m)
+	}
+	r := d.ok(202, "POST", "/api/import/in-place", map[string]any{"folder": "Hand", "tier": "working"})
+	j := d.waitJob(r["job_id"].(string))
+	res, _ := j["result"].(map[string]any)
+	if j["state"] != "done" || res["added"] != 1.0 || res["known"] != 3.0 {
+		t.Fatalf("add in place: %v", j)
+	}
+	if after := files(roots["working"]); strings.Join(after, ",") != strings.Join(before, ",") {
+		t.Fatalf("add in place changed the root: %v → %v", before, after)
+	}
+	n := len(d.ok(200, "GET", "/api/assets/ids?recursive=1", nil)["ids"].([]any))
+	if n != 4 {
+		t.Fatalf("%d assets after add in place, want 4", n)
+	}
+
+	// The owner removes the duplicates dropped by hand. Verify, plan, apply.
+	for i := 0; i < 3; i++ {
+		os.Remove(filepath.Join(roots["working"], "Hand", "IMG_000"+string(rune('0'+i))+".JPG"))
+	}
+	var victim string
+	for _, f := range files(roots["working"]) {
+		if strings.HasPrefix(f, "Rec/") && strings.HasSuffix(f, ".JPG") {
+			victim = f
+			break
+		}
+	}
+	orig, err := os.ReadFile(filepath.Join(roots["working"], victim))
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(roots["working"], victim))
+	os.WriteFile(filepath.Join(roots["working"], "Rec", ".IMG_0001.JPG.part-999"), []byte("half"), 0o644)
+	if code, m := d.do("POST", "/api/storage/verify", map[string]any{"depth": "shallow"}); code != 400 || m["param"] != "depth" {
+		t.Fatalf("bad depth: %d %v", code, m)
+	}
+	v := d.ok(202, "POST", "/api/storage/verify", map[string]any{"depth": "quick"})
+	j = d.waitJob(v["job_id"].(string))
+	res, _ = j["result"].(map[string]any)
+	findings, _ := res["findings"].(map[string]any)
+	if j["state"] != "done" || findings["missing"] != 1.0 || findings["leftover_part"] != 1.0 || res["plan_id"] == nil {
+		t.Fatalf("verify: %v", j)
+	}
+	planID := res["plan_id"].(string)
+	p := d.ok(200, "GET", "/api/storage/plan?plan_id="+planID, nil)
+	if p["kind"] != "repair" || p["plan_id"] != planID {
+		t.Fatalf("repair plan: %v", p)
+	}
+	items := d.ok(200, "GET", "/api/storage/plan/items?plan_id="+planID+"&kind=restore", nil)["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["dst"].(map[string]any)["path"] != victim {
+		t.Fatalf("restore items: %v", items)
+	}
+	ap := d.ok(202, "POST", "/api/storage/apply", map[string]any{"plan_id": planID})
+	if j := d.waitJob(ap["job_id"].(string)); j["state"] != "done" {
+		t.Fatalf("apply: %v", j)
+	}
+	got, err := os.ReadFile(filepath.Join(roots["working"], victim))
+	if err != nil || string(got) != string(orig) {
+		t.Fatalf("not restored: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(roots["working"], "Rec", ".IMG_0001.JPG.part-999")); !os.IsNotExist(err) {
+		t.Fatalf("temp file still there: %v", err)
+	}
+	// The plan is applied: again is plan_empty; a stale or unknown repair plan is plan_stale.
+	if code, m := d.do("POST", "/api/storage/apply", map[string]any{"plan_id": planID}); code != 409 || m["error"] != "plan_empty" {
+		t.Fatalf("second apply: %d %v", code, m)
+	}
+	if code, m := d.do("GET", "/api/storage/plan?plan_id=r_unknown", nil); code != 409 || m["error"] != "plan_stale" || m["current_plan_id"] != nil {
+		t.Fatalf("unknown plan: %d %v", code, m)
+	}
+	v = d.ok(202, "POST", "/api/storage/verify", map[string]any{"depth": "deep"})
+	j = d.waitJob(v["job_id"].(string))
+	res, _ = j["result"].(map[string]any)
+	if j["state"] != "done" || res["complete"] != true || res["plan_id"] != nil {
+		t.Fatalf("deep verify after the repair: %v", j)
+	}
+}
