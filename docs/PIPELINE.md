@@ -136,7 +136,7 @@ Float32, linear, scene-referred until the output transform. Working space: linea
  ───────────────────────────────────────────── base image (section 5)
  7 white balance delta (user temp/tint relative to as-shot)
  8 exposure
- 9 tone: highlights, shadows, whites, blacks (global, luminance based in v1)
+ 9 tone: highlights, shadows, whites, blacks (luminance based; highlights and shadows locally adaptive, section 16.3)
 10 base curve (profile look) + contrast + user curve
 11 colour: vibrance, saturation, HSL bands, in Oklab
 12 crop, rotate, flip, resample
@@ -162,8 +162,8 @@ Design points:
 - Full resolution is tile based. For 1:1 only the visible tiles are demosaiced and cached; a
   47 MP float image is never held whole in memory.
 - Every stage has a scalar reference implementation. SIMD versions are tested against it.
-- A better demosaic and locally adaptive highlights/shadows are later upgrades behind the same
-  parameters.
+- A better demosaic is a later upgrade behind the same parameters. Highlights and shadows are
+  locally adaptive since wave 5 (section 16.3), behind the same two parameters.
 - **Order of execution in a render.** The numbers above are the order in which the stages are
   *defined*. `okp_render` runs stage 12 first (it resamples the base to the output grid once, in
   scene-linear light) and then stages 7–11 and 13 on output pixels only. Stages 7 and 8 are linear
@@ -536,6 +536,15 @@ image (the slider change "in C"), in ms:
 | every stage and a crop angle | 135 | 16–21 | 57 | 7.7 |
 | histogram (long edge 1024), every stage | 32 | – | – | 4–6 |
 
+Wave 5 (locally adaptive highlights and shadows, section 16.3), same frame, SIMD on the pool,
+measured while other gates ran on the machine: highlights −100 with shadows +100 alone 4.6 ms
+(`render.c.preview_tone_local`; the same two sliders through the old global table: the "tone"
+row of `bench_render`, 4.3 ms with whites and blacks); every stage active 9.2 ms under that
+load. The `tone_local` kernel costs 9.2 ns per pixel scalar and 2.9 ns with AVX2, against
+4.0 and 1.0 ns for the global `tone` kernel. The one-off grid of a 2092 × 1396 base takes
+1.8 ms (`render.c.tone_grid_build`), new coefficients after an exposure or white-balance
+change 1.1 ms (scalar: 256 × 171 cells).
+
 Through the daemon (`internal/develop` TestLatency2048, synthetic 47 MP base): a slider change
 renders in 2.6 ms (70 ms before) and the JPEG frame's HTTP round trip takes 15–18 ms (80 ms
 before), of which the JPEG encode of WP-A8a is about 13 ms. The resample of stage 12 is still
@@ -682,7 +691,7 @@ pixels, well under a millisecond), a **sampler** from the geometry and the view,
 the kernels row by row on planar float32 scratch:
 
 ```
-resample (12) → matrix (7 + 8) → tone (9) → curve or clamp (10) → channel curves (10)
+resample (12) → matrix (7 + 8) → tone_local, tone (9) → curve or clamp (10) → channel curves (10)
              → colour (11) → to_display (13a) → encode (13b)
 ```
 
@@ -735,9 +744,10 @@ A gain of `2^exposure`, folded with stage 7 into one matrix.
 
 ### 16.3 Stage 9: tone
 
-Global and luminance based. With `Y` the Rec.2020 luminance of a pixel and `x = log2(Y / 0.18)`
-(stops from middle grey), every channel gets `rgb · gain(Y) + offset(Y)`. The map of `Y` is four
-maps applied in this order (`a` = slider / 100, `ss` = smoothstep):
+Luminance based: with `Y` the Rec.2020 luminance of a pixel, every channel gets
+`rgb · gain + offset`, so hue and linear saturation are kept. Two kernels, in this order:
+`tone_local` (highlights, shadows) and `tone` (whites, blacks). With `x = log2(Y / 0.18)` (stops
+from middle grey), `a` = slider / 100 and `ss` = smoothstep, the maps are:
 
 | Slider | Map of Y | Reach |
 |---|---|---|
@@ -747,9 +757,92 @@ maps applied in this order (`a` = slider / 100, `ss` = smoothstep):
 | `blacks` < 0 | `Y · (1 − e^(−Y / t))`, `t = −0.04 a` | a soft toe; white stays |
 | `blacks` > 0 | `Y + 0.02 a · e^(−Y / 0.25)` | lifts black to 0.02 (the only additive part: a grey veil) |
 
-Each map is increasing in `Y` for every slider value and increasing in its slider for every `Y`,
-so no combination of sliders can invert tones. Hue and linear saturation are kept. `highlights`
-−100 with `whites` −100 shows the chart's whole 0–4 highlight ramp.
+`whites` and `blacks` are **global**: a function of the pixel's own `Y` (after highlights and
+shadows), as a table.
+
+**Highlights and shadows are locally adaptive** (wave 5; `core/src/pipeline/tone_local.c`). Their
+two maps (highlights, then shadows) give a gain `k`; that gain is looked up not for the pixel's
+own luminance but for the luminance of its **base**:
+
+```
+L = log2(Y)            the pixel, Y clamped to [0.18 / 256, 16] (below and above, k is constant)
+B = a(p) · L + b(p)    its base: an edge-aware local mean of L at the pixel's position p
+rgb' = rgb · k(2^B)    the detail L − B keeps its contrast
+```
+
+`a` and `b` are the coefficients of a **guided filter** of `L` guided by itself (He, Sun, Tang
+2010): `a = var / (var + ε)`, `b = mean · (1 − a)` over a window, each then averaged over the
+same window; `ε = 0.25` stops². In a flat or finely textured area `a → 0` and `B` is the local
+mean, so texture and local contrast pass with one gain, where the global curve compressed
+them; at an edge stronger than about half a stop `a → 1` and `B` follows the pixel across the
+edge, so there is no halo band. With `a = 1, b = 0` the stage **is** the global curve of the
+table above; a flat area gets exactly that curve's value, so the reach of the sliders and the
+statement of PARAMS.md (−100 recovers one stop above sensor white) are unchanged, and for a
+fixed pixel the output still rises with its own `Y` (`0 ≤ a < 1`) and with each slider.
+
+Why this filter: its result is linear in the guide inside a window, so the coefficients can be
+computed on a small picture and applied to the full-resolution pixel's own `L` (He, Sun 2015,
+"Fast guided filter"). A render then needs two smooth numbers per pixel from the rest of the
+image, whatever its zoom, and the base still has the pixel's own edges. A bilateral grid needs
+a third dimension for the same; a pyramid ties the result to the pixel grid of each render.
+
+**The scale rule.** The coefficients live on **one grid per base image**: 256 cells along the
+long edge of the base (sensor orientation, the whole base: no crop, no rotation, no view), each
+cell the exact area mean of the linear RGB under it; the window radius is 10 cells, **3.9 % of
+the long edge of the uncropped image**, never a number of output pixels. A render samples
+`(a, b)` bilinearly at the base position of each output pixel (the sampler's affine map), so:
+
+- a fit-to-view preview, a zoomed viewport, a tile and an export strip of the same picture
+  read the same coefficients; strips need no overlap;
+- a tile-based scale-1 base (1:1 views, `okp_export`) takes its grid from its scale-8
+  overview (`okp__base_overview`, the picture `wb.mode: auto` already estimates from), a
+  preview base from its own pixels: the same picture reduced two ways;
+- cropping or straightening does not change the tones of the pixels that remain (the crop tool
+  with `OKP_VIEW_NO_CROP` shows what the cropped picture will show). The radius is therefore
+  relative to the uncropped frame, a deliberate choice over "relative to the crop".
+
+**Caching.** The RGB grid is built once per base by the first render that needs it and lives
+with the base (`okp_base.tone_grid`; freed by `okp_base_free`); the coefficients depend
+further only on the luminance weights of stages 7 + 8 and are recomputed when white balance,
+profile or exposure change, not when highlights, shadows or anything later changes. No Go
+change: `internal/develop` keeps its bases, and the one-render-per-base rule covers the cache.
+`highlights = 0` and `shadows = 0` (the default) is an exact no-op: the kernel does not run,
+no grid is built, and the output is bit-identical to the pipeline before wave 5
+(`test_tone_local.c test_noop`; the default goldens did not change).
+
+**Histogram and WB picker.** `okp_histogram` is a render and reads the same grid; the picker
+reads the base before stage 7 and is not affected.
+
+**Measured** (`core/tests/test_tone_local.c`, synthetic scenes; 16-bit output):
+
+| What | Result |
+|---|---|
+| flat area against the global curve | 2.8 × 10⁻⁴ relative (table interpolation) |
+| halo at a step edge, highlights −100, edge of 0.5 / 1 / 2 / 4 / 6 stops | 0.044 / 0.10 / 0.13 / 0.027 / 0.023 stops of output |
+| halo at a step edge, shadows +100, same edges | 0.000 / 0.040 / 0.13 / 0.13 / 0.010 stops; bound tested: 0.15 |
+| local contrast of a ±0.25 stop texture, highlights −100 at 1.4 | kept 1.000; the global curve kept 0.779 |
+| the same, shadows +100 at 0.02 | kept 0.999; the global curve kept 0.517 |
+| every pixel of an HDR scene, each slider −100…100 | monotonic (one 16-bit step of slack) |
+| neutrals | stay R = G = B bit for bit; channel ratios of colours within 16-bit rounding |
+| a viewport against the crop of the full render | ≤ 1 of 65535 (coordinate rounding) |
+| export-style strips against the whole | 0 of 65535 |
+| base scales 2, 4, 8 against scale 1 (chart, 512 px frame) | mean difference no larger than with the sliders off |
+| tiles with the overview's grid against the whole scale-1 base (`test_base.c`) | 118 of 65535 at worst |
+
+On the sample set (38 RAW files of the four bodies, 1024 px renders from the preview base,
+against the global curve of the build before wave 5; nothing of it is in the repository): with
+both sliders at 0 all 38 renders are byte-identical; `highlights −100` keeps 1.09 × the fine
+detail (RMS of luma against its 9 × 9 mean) in the bright areas of the 14 files that have
+some (1.03–1.21) at the same mean brightness (210 against 208 of 255); `shadows +100` keeps
+1.08 × in the dark areas of 27 files (1.00–1.32; mean 35.0 against 35.2). Preview against
+export at the same size with both sliders at their ends differs by 2.8 codes of 255 on average
+(old curve: 2.7; sliders off: 1.5), preview base against the scale-1 base by 1.5 (old: 1.5):
+what remains is the old order-of-stages difference on noisy dark frames (tone after
+resampling), which the grid neither causes nor removes.
+
+Cost: section 13. The scalar kernel is the definition (`okp__tone_local_gain` in `stages.h`);
+the AVX2 and NEON kernels perform the same operations and are compared bit for bit
+(`test_tone_local.c`, `test_simd.c`).
 
 ### 16.4 Stage 10: look, contrast, curves
 

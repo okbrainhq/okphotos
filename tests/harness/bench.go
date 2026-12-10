@@ -138,6 +138,7 @@ func benchMetrics(out, name string) map[string]float64 {
 
 var (
 	reCatRow    = regexp.MustCompile(`^(\S.*?)\s+(\S+ms|-)\s+(\S+ms|-)\s+(\S+ms|-)\s+(\S+ms|-)\s+(\S+ms|-)\s+(\d+)$`)
+	reToneGrid  = regexp.MustCompile(`^\s+one-off build \(grid \+ coefficients\)\s+([\d.]+) ms$`)
 	reRenderRow = regexp.MustCompile(`^\s+(.+?)\s+([\d.]+) ms\s+[\d.]+ ns/pixel$`)
 	reJPEGRow   = regexp.MustCompile(`^(encode|resize)\s+(.+?)\s+\d+x\d+(?:\s+->\s+\d+x\d+)?\s+([\d.]+) ms`)
 	reExportRow = regexp.MustCompile(`^export\s+47 MP Q2 DNG( \+ warp)?\s+(.+?)\s+\d+x\d+\s+([\d.]+) ms`)
@@ -166,7 +167,7 @@ func probes() []probe {
 				}
 				section := ""
 				for _, l := range lines(out) {
-					if strings.HasPrefix(l, "preview ") || strings.HasPrefix(l, "1:1 ") || strings.HasPrefix(l, "histogram") || strings.HasPrefix(l, "kernels") {
+					if strings.HasPrefix(l, "preview ") || strings.HasPrefix(l, "1:1 ") || strings.HasPrefix(l, "histogram") || strings.HasPrefix(l, "kernels") || strings.HasPrefix(l, "tone-grid ") {
 						section = strings.Fields(l)[0]
 					}
 					if r := reRenderRow.FindStringSubmatch(l); r != nil && section == "preview" {
@@ -176,6 +177,13 @@ func probes() []probe {
 							m["render.c.preview_defaults"] = v
 						case "everything":
 							m["render.c.preview_everything"] = v
+						case "highlights -100, shadows +100 (local)":
+							m["render.c.preview_tone_local"] = v
+						}
+					}
+					if r := reToneGrid.FindStringSubmatch(l); r != nil && section == "tone-grid" {
+						if v, err := strconv.ParseFloat(r[1], 64); err == nil {
+							m["render.c.tone_grid_build"] = v
 						}
 					}
 					if r := reJPEGRow.FindStringSubmatch(l); r != nil {

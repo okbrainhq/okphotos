@@ -385,7 +385,7 @@ static void test_dispatch(void)
     for (int isa = 0; isa <= 2; isa++) {
         const okp__kernels *k = okp__render_kernels_isa(isa);
         if (!k) continue;
-        CHECK(k->resample && k->matrix && k->tone && k->curve && k->clamp01 && k->channel_curves && k->colour &&
+        CHECK(k->resample && k->matrix && k->tone && k->tone_local && k->curve && k->clamp01 && k->channel_curves && k->colour &&
               k->to_display && k->encode8 && k->encode16);
     }
 #if defined(__x86_64__) || defined(_M_X64)
@@ -738,11 +738,51 @@ static void test_base_same_bits(void)
     free(cfa);
 }
 
+/* Stage 9's locally adaptive kernel (pipeline/tone_local.c): a table and a coefficient grid of
+ * random values, rows at random grid positions (inside, outside, slanted), any input. */
+static void test_tone_local_kernel(void)
+{
+    enum { GW = 37, GH = 23, N = 300 };
+    okp__tone_local *t = okp__aligned_alloc(sizeof *t);
+    float *ab = okp__aligned_alloc((size_t)(GH + 1) * 2 * (GW + 1) * sizeof(float));
+    static float in[3][N], ref[3][N], got[3][N];
+    for (int isa = 1; isa <= 2; isa++) {
+        const okp__kernels *k = render_set(isa);
+        if (!k) continue;
+        int ok = 1;
+        for (int trial = 0; trial < 300 && ok; trial++) {
+            for (int i = 0; i < (GH + 1) * (GW + 1); i++) {
+                ab[2 * i] = (float)rnd();
+                ab[2 * i + 1] = (float)(rnd() * 8 - 6);
+            }
+            t->ab = ab;
+            t->row = 2 * (GW + 1);
+            t->gx_max = GW - 1, t->gy_max = GH - 1;
+            t->log2y = okp__tone_log2_table();
+            const double hs = rnd() * 200 - 100, sh = rnd() * 200 - 100;
+            for (int i = 0; i <= OKP__TONE_LOCAL_LUT_N + 1; i++)
+                t->lut[i] = (float)okp__tone_eval(exp2(-10.5 + 14.5 * i / (OKP__TONE_LOCAL_LUT_N + 1)), hs, sh, 0, 0, NULL);
+            const size_t n = trial < 280 ? (size_t)trial : N;
+            fill3(in[0], in[1], in[2], n, -1.0f, 20.0f, 0);
+            const float pos[4] = {(float)(rnd() * 60 - 10), (float)(rnd() * 0.6 - 0.3), (float)(rnd() * 40 - 8),
+                                  trial % 3 ? 0.0f : (float)(rnd() * 0.4 - 0.2)};
+            memcpy(ref, in, sizeof in), memcpy(got, in, sizeof in);
+            okp__kernels_scalar.tone_local(t, pos, ref[0], ref[1], ref[2], n);
+            k->tone_local(t, pos, got[0], got[1], got[2], n);
+            for (int c = 0; c < 3; c++) ok &= same_floats("tone_local", ref[c], got[c], n, PIPE_ULPS);
+        }
+        CHECK(ok);
+    }
+    okp__aligned_free(ab);
+    okp__aligned_free(t);
+}
+
 int main(void)
 {
 #ifdef OKP_TEST_NEON_EMUL
     printf("     NEON kernels through the C model of the intrinsics (not an arm64 CPU)\n");
     RUN(test_planar_kernels);
+    RUN(test_tone_local_kernel);
     RUN(test_encoders);
     RUN(test_base_kernels);
     /* Built but not run here: they go through the library's own dispatch. */
@@ -751,6 +791,7 @@ int main(void)
     printf("     instruction set in use: %s\n", okp__simd_isa_name(okp__simd_isa()));
     RUN(test_dispatch);
     RUN(test_planar_kernels);
+    RUN(test_tone_local_kernel);
     RUN(test_encoders);
     RUN(test_base_kernels);
     RUN(test_pipeline_chart);

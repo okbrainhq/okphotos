@@ -57,6 +57,8 @@ import.renditions_q2         250     ms    expected-fail:unowned thumbnail + pre
 # synthetic 47 MP base).
 render.c.preview_defaults    16      ms    enforced             okp_render 2048 px frame, default params
 render.c.preview_everything  16      ms    enforced             okp_render 2048 px frame, every stage active
+render.c.preview_tone_local  16      ms    enforced             okp_render 2048 px frame, highlights -100 and shadows +100 (stage 9 locally adaptive)
+render.c.tone_grid_build     16      ms    enforced             the one-off stage 9 grid of a preview base (first frame with highlights or shadows: it must fit the frame it delays)
 develop.slider_render        16      ms    enforced             render share of a slider change through the daemon
 develop.slider_http          33      ms    enforced             slider change, JPEG frame, HTTP round trip (end to end)
 

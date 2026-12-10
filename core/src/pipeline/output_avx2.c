@@ -135,4 +135,5 @@ void okp__k_encode16_avx2(const float *restrict r, const float *restrict g, cons
 const okp__kernels okp__kernels_avx2 = {
     okp__k_resample,            okp__k_matrix_avx2, okp__k_tone_avx2,       okp__k_curve_avx2,   okp__k_clamp01_avx2,
     okp__k_channel_curves_avx2, okp__k_colour_avx2, okp__k_to_display_avx2, okp__k_encode8_avx2, okp__k_encode16_avx2,
+    okp__k_tone_local_avx2,
 };

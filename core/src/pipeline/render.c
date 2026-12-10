@@ -21,6 +21,7 @@ int okp__cap_render(void)
 const okp__kernels okp__kernels_scalar = {
     okp__k_resample,       okp__k_matrix, okp__k_tone,       okp__k_curve,   okp__k_clamp01,
     okp__k_channel_curves, okp__k_colour, okp__k_to_display, okp__k_encode8, okp__k_encode16,
+    okp__k_tone_local,
 };
 
 const okp__kernels *okp__render_kernels_isa(int isa)
@@ -72,6 +73,11 @@ int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float
         if (okp__cancelled(job->cancel)) return OKP_E_CANCELLED;
         k->resample(s, oy, r, g, b, tmp);
         if (plan->stages & OKP__ST_MATRIX) k->matrix(plan->matrix, r, g, b, n);
+        if (plan->stages & OKP__ST_TONE_LOCAL) {
+            float pos[4];
+            okp__tone_local_pos(&plan->tone_local, s, oy, pos);
+            k->tone_local(&plan->tone_local, pos, r, g, b, n);
+        }
         if (plan->stages & OKP__ST_TONE) k->tone(&plan->tone, r, g, b, n);
         if (plan->stages & OKP__ST_CURVE) k->curve(&plan->curve, r, g, b, n);
         else k->clamp01(r, g, b, n);

@@ -25,8 +25,18 @@ int okp__plan_build(okp__plan *plan, const okp_base *base, const okp_params *p, 
         for (int j = 0; j < 3; j++) plan->matrix[i][j] = (float)(wb[i][j] * gain);
     if (!wb_identity || p->exposure != 0.0f) plan->stages |= OKP__ST_MATRIX;
 
-    if (p->highlights != 0.0f || p->shadows != 0.0f || p->whites != 0.0f || p->blacks != 0.0f) {
-        okp__tone_build(&plan->tone, p->highlights, p->shadows, p->whites, p->blacks);
+    /* Stage 9. Highlights and shadows are locally adaptive (tone_local.c) and run first; whites
+     * and blacks stay the global table. With both local sliders at 0 nothing of the local part
+     * is built or run and the table is the one it always was. */
+    const int local = p->highlights != 0.0f || p->shadows != 0.0f;
+    if (local) {
+        int rc = okp__tone_local_build(&plan->tone_local, base, (const float (*)[3])plan->matrix, p->highlights,
+                                       p->shadows, err);
+        if (rc != OKP_OK) return rc;
+        plan->stages |= OKP__ST_TONE_LOCAL;
+    }
+    if (p->whites != 0.0f || p->blacks != 0.0f) {
+        okp__tone_build(&plan->tone, 0.0, 0.0, p->whites, p->blacks);
         plan->stages |= OKP__ST_TONE;
     }
     if (!okp__curve_build(&plan->curve, p)) plan->stages |= OKP__ST_CURVE;
