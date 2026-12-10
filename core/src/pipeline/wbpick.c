@@ -18,11 +18,13 @@
  *    the working space, so m b is neutral (D65) exactly when the light's white is
  *    Bradford(D65 -> as-shot) applied to the XYZ of b.
  *
- * Reads the base the way the renderer does (base->px; tile-based bases are WP-A4's) and maps
- * the point with the renderer's geometry (okp__geom_*), so the picked pixel is the one the user
- * sees. Pure function of its inputs; no allocation.
+ * Reads the base through okp__base_read_rect (base/base.h), which serves bases held whole and
+ * the tile-based scale-1 base of a file alike, and maps the point with the renderer's geometry
+ * (okp__geom_*), so the picked pixel is the one the user sees. Pure function of its inputs; no
+ * allocation of its own (a tile that is not resident is developed into the tile cache).
  */
 #include "okp_internal.h"
+#include "base/base.h"
 #include "profile/profile.h"
 
 #include <math.h>
@@ -148,7 +150,6 @@ int okp_base_wb_pick(okp_base *base, const okp_params *params, double x, double 
     okp__geom g;
     int rc = okp__geom_init(&g, base->width, base->height, base->img->orientation, params, view_flags, err);
     if (rc != OKP_OK) return rc;
-    if (!base->px) return okp__fail(err, OKP_E_NOT_IMPLEMENTED, "tile-based bases are not implemented yet (WP-A4)");
 
     okp_wb_pick res = {OKP_WB_PICK_TOO_DARK, 0.0f, 0.0f};
     x = clampd(x, 0.0, 1.0);
@@ -180,10 +181,16 @@ int okp_base_wb_pick(okp_base *base, const okp_params *params, double x, double 
     const double clip = WB_PICK_CLIP_FRACTION * pm.clip;
     double sum[3] = {0, 0, 0};
     int clipped = 0;
+    /* The window, copied out: a base held whole or the tiles of a scale-1 base (WP-A4), which
+     * are developed here when they are not resident, so the decoder's errors can surface. */
+    float win[OKP_WB_PICK_SIZE * OKP_WB_PICK_SIZE * 3];
+    const uint32_t ww = (uint32_t)(x1 - x0 + 1), wh = (uint32_t)(y1 - y0 + 1);
+    rc = okp__base_read_rect(base, (uint32_t)x0, (uint32_t)y0, ww, wh, win, (size_t)OKP_WB_PICK_SIZE * 3, 1, NULL, err);
+    if (rc != OKP_OK) return rc;
     for (long j = y0; j <= y1; j++) {
-        const float *row = base->px + (size_t)j * base->stride;
+        const float *row = win + (size_t)(j - y0) * OKP_WB_PICK_SIZE * 3;
         for (long i = x0; i <= x1; i++) {
-            const float *p = row + (size_t)i * 3;
+            const float *p = row + (size_t)(i - x0) * 3;
             double v[3] = {p[0], p[1], p[2]}, c[3];
             okp__m3_vec(pm.raw, v, c);
             /* NaN reads as no light (below), +Inf as clipped. */

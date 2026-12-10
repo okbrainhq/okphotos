@@ -1181,6 +1181,80 @@ static void test_overexposed_renders_white(void)
     close_file(&f);
 }
 
+/* The white-balance picker (okp_base_wb_pick, docs/PIPELINE.md 16.10) reads a scale-1 base
+ * through its tiles: the same answer as on the preview base of the same flat patch, also where
+ * the 5 x 5 window lies across four tiles, and "clipped" where the sensor was blown. */
+static void test_wb_pick_on_tiles(void)
+{
+    bb_opts o = BB_DEFAULTS;
+    o.neutral[0] = 4780;
+    o.neutral[2] = 5640;
+    const uint32_t W = 576, H = 320, edge = 384;
+    uint16_t *cfa = malloc(sizeof *cfa * W * H);
+    for (uint32_t y = 0; y < H; y++)
+        for (uint32_t x = 0; x < W; x++) {
+            const int pos = (int)(((y & 1) << 1) | (x & 1));
+            /* Left of `edge`: a grey card at 0.3 under the light the file names, with a cast
+             * (red 10 % up) so that the picked light is not simply the as-shot one. */
+            double v = o.black[pos] + (o.white - o.black[pos]) * 0.3 * (o.neutral[o.cfa[pos]] / 10000.0);
+            if (o.cfa[pos] == 0) v *= 1.1;
+            cfa[y * W + x] = x < edge ? (uint16_t)(v + 0.5) : 16383;
+        }
+    okp_ctx_opts copts = {0};
+    copts.threads = 1;
+    copts.tile_cache_bytes = (uint64_t)OKP__TILE * OKP__TILE * 3 * sizeof(float); /* one tile */
+    tfile f;
+    CHECK_EQ_INT(open_cfa(&f, cfa, W, H, &o, &copts), OKP_OK);
+    okp_params params;
+    okp_params_init(&params);
+    okp_base *b1 = NULL, *b2 = NULL;
+    okp_err err;
+    CHECK_EQ_INT(okp_base_build(f.img, 1, 0, NULL, &b1, &err), OKP_OK);
+    CHECK_EQ_INT(okp_base_build(f.img, 2, 0, NULL, &b2, &err), OKP_OK);
+    if (b1 && b2) {
+        CHECK(b1->px == NULL && b1->tiles != NULL);
+        /* Base pixel (255, 256): the window 253..257 x 254..258 has a part in each of the
+         * tiles (0,0), (1,0), (0,1) and (1,1). Then the middle of a tile, and a corner. */
+        const double pts[3][2] = {{255.5 / W, 256.5 / H}, {100.5 / W, 100.5 / H}, {0.0, 1.0}};
+        for (int i = 0; i < 3; i++) {
+            okp_wb_pick p1 = {99, 0, 0}, p2 = {99, 0, 0};
+            CHECK_EQ_INT(okp_base_wb_pick(b1, &params, pts[i][0], pts[i][1], 0, &p1, &err), OKP_OK);
+            CHECK_EQ_INT(okp_base_wb_pick(b2, &params, pts[i][0], pts[i][1], 0, &p2, &err), OKP_OK);
+            CHECK_EQ_INT((int)p1.status, OKP_WB_PICK_OK);
+            CHECK_EQ_INT((int)p2.status, OKP_WB_PICK_OK);
+            /* A flat field is exactly flat at both scales, so the two samples are equal. */
+            CHECK(p1.temp == p2.temp && p1.tint == p2.tint);
+            CHECK(p1.temp > 2000.0f && p1.temp < 50000.0f);
+            /* Rendered with the picked light, the patch is neutral. */
+            okp_params q = params;
+            q.wb_mode = OKP_WB_CUSTOM;
+            q.wb_temp = p1.temp;
+            q.wb_tint = p1.tint;
+            uint16_t px[4];
+            const double u = pts[i][0] < 0.01 ? 0.01 : pts[i][0], v = pts[i][1] > 0.99 ? 0.99 : pts[i][1];
+            okp_view view = {u, v, 1.0 / W, 1.0 / H, 1, 1, 0, OKP_CS_SRGB};
+            CHECK_EQ_INT(okp_render(b1, &q, &view, OKP_PIX_RGBA16, (uint8_t *)px, sizeof px, NULL, &err), OKP_OK);
+            CHECK(abs((int)px[0] - (int)px[1]) <= 24 && abs((int)px[2] - (int)px[1]) <= 24);
+            /* ... and with the as-shot light it is not (the cast is there to be picked). */
+            CHECK_EQ_INT(okp_render(b1, &params, &view, OKP_PIX_RGBA16, (uint8_t *)px, sizeof px, NULL, &err), OKP_OK);
+            CHECK((int)px[0] - (int)px[1] > 500);
+        }
+        /* In the blown part every channel is at the clip level. */
+        okp_wb_pick p1 = {99, 0, 0}, p2 = {99, 0, 0};
+        CHECK_EQ_INT(okp_base_wb_pick(b1, &params, 500.5 / W, 256.5 / H, 0, &p1, &err), OKP_OK);
+        CHECK_EQ_INT(okp_base_wb_pick(b2, &params, 500.5 / W, 256.5 / H, 0, &p2, &err), OKP_OK);
+        CHECK_EQ_INT((int)p1.status, OKP_WB_PICK_CLIPPED);
+        CHECK_EQ_INT((int)p2.status, OKP_WB_PICK_CLIPPED);
+        /* The one-tile cache was enough: the bound held while four tiles were read in turn. */
+        okp__tile_stats st;
+        okp__tiles_stats(b1->tiles, &st);
+        CHECK(st.peak <= st.limit && st.builds >= 4);
+    }
+    okp_base_free(b1);
+    okp_base_free(b2);
+    close_file(&f);
+}
+
 /* A render from tiles is bit-identical to the render from the same pixels held whole. */
 static void test_render_tiled_equals_whole(void)
 {
@@ -1854,6 +1928,7 @@ int main(int argc, char **argv)
     RUN(test_scale_consistency);
     RUN(test_neutral_every_profile);
     RUN(test_overexposed_renders_white);
+    RUN(test_wb_pick_on_tiles);
     RUN(test_render_tiled_equals_whole);
     RUN(test_tile_cache_bound);
     RUN(test_cancel);

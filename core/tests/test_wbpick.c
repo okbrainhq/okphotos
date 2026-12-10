@@ -564,10 +564,11 @@ static void test_robustness(void)
     q.crop_angle = NAN;
     CHECK_EQ_INT(okp_base_wb_pick(b, &q, 0.5, 0.5, 0, &pk, &err), OKP_E_INVALID);
 
-    /* A tile-based base (scale 1 of a file, WP-A4) is not readable yet. */
+    /* A base without pixels and without tiles is refused, not dereferenced. (The tile-based
+     * scale-1 base of a file is picked from in test_base.c, WP-A4.) */
     float *px = b->px;
     b->px = NULL;
-    CHECK_EQ_INT(okp_base_wb_pick(b, &p, 0.5, 0.5, 0, &pk, &err), OKP_E_NOT_IMPLEMENTED);
+    CHECK_EQ_INT(okp_base_wb_pick(b, &p, 0.5, 0.5, 0, &pk, &err), OKP_E_INVALID);
     b->px = px;
 
     okp_base_free(b);
