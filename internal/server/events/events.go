@@ -248,13 +248,17 @@ func Folders(reason string) Event {
 }
 
 // Develop is the `develop` event: a Develop session's base image changed state ("fetching",
-// "decoding", "ready", "failed"). errText is nil unless the state is failed.
-func Develop(session, state string, errText *string) Event {
+// "decoding", "ready", "failed"). errText is nil unless the state is failed. fullRes is
+// capabilities.full_res of open (API.md 6.2): false while the session renders from a proxy
+// whose original is neither on the SSD nor on a root that is online (WP-E3); a session whose
+// original comes back sends the event again with true.
+func Develop(session, state string, errText *string, fullRes bool) Event {
 	return Event{Name: NameDevelop, Key: session, Data: struct {
 		Session string  `json:"session"`
 		State   string  `json:"state"`
 		Error   *string `json:"error"`
-	}{session, state, errText}, Final: state == "ready" || state == "failed"}
+		FullRes bool    `json:"full_res"`
+	}{session, state, errText, fullRes}, Final: state == "ready" || state == "failed"}
 }
 
 // Settings is the `settings` event: {} (refetch GET /api/settings).

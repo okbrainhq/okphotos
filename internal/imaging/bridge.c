@@ -61,3 +61,9 @@ int okp_go_export(okp_image *img, const okp_params *params, uint32_t format, uin
     o.cancel = cancel;
     return okp_export(img, params, &o, okp_go_write, (void *)sink, err);
 }
+
+/* okp_proxy_write to the Go sink (WP-E3). */
+int okp_go_proxy_write(okp_base *base, const uint8_t *sha256, const okp_cancel *cancel, uintptr_t sink, okp_err *err)
+{
+    return okp_proxy_write(base, sha256, okp_go_write, (void *)sink, cancel, err);
+}

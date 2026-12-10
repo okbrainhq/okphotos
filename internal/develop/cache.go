@@ -29,6 +29,7 @@ type sourceEntry struct {
 	info     imaging.ImageInfo
 	defaults []byte  // full JSON image defaults (okp_params_default)
 	wbAsShot *wbPair // nil when the file has none (meta wb_as_shot)
+	proxy    *imaging.ProxyKey // set when img was opened from a proxy (WP-E3)
 }
 
 // wbPair is the as-shot white balance of the metadata JSON. The numbers are kept as the core
@@ -96,7 +97,9 @@ func (c *sourceCache) open(e *sourceEntry, acquire func(ctx context.Context) (Or
 	orig, err := acquire(c.m.ctx)
 	var img *imaging.Image
 	if err == nil {
-		if orig.Path != "" {
+		if orig.Proxy {
+			img, err = c.m.core.OpenProxy(orig.Path, nil)
+		} else if orig.Path != "" {
 			img, err = c.m.core.OpenPath(orig.Path)
 		} else {
 			img, err = c.m.core.OpenSynthetic(orig.SyntheticWidth, orig.SyntheticHeight)
@@ -107,6 +110,17 @@ func (c *sourceCache) open(e *sourceEntry, acquire func(ctx context.Context) (Or
 	}
 	var defaults []byte
 	var wb *wbPair
+	var pk *imaging.ProxyKey
+	if err == nil && orig.Proxy {
+		var k imaging.ProxyKey
+		if k, err = img.ProxyKey(); err == nil {
+			pk = &k
+		} else {
+			img.Close()
+			orig.release()
+			img = nil
+		}
+	}
 	if err == nil {
 		defaults, err = img.DefaultParams()
 		if err == nil {
@@ -118,7 +132,7 @@ func (c *sourceCache) open(e *sourceEntry, acquire func(ctx context.Context) (Or
 		}
 	}
 	c.mu.Lock()
-	e.err, e.orig, e.img, e.defaults, e.wbAsShot = err, orig, img, defaults, wb
+	e.err, e.orig, e.img, e.defaults, e.wbAsShot, e.proxy = err, orig, img, defaults, wb, pk
 	if img != nil {
 		e.info = img.Info()
 	}
@@ -412,6 +426,7 @@ func (c *baseCache) build(e *baseEntry) {
 		base, err = e.src.img.Build(c.m.ctx, e.key.scale, e.key.lens)
 		c.m.pool.release()
 	}
+	proxy := err == nil && c.m.wantsProxy(e.src, e.key.scale)
 	c.mu.Lock()
 	e.base, e.err = base, err
 	var orphan []*baseEntry
@@ -421,10 +436,17 @@ func (c *baseCache) build(e *baseEntry) {
 		orphan = append(orphan, &baseEntry{src: e.src})
 	} else if e.gone && e.refs == 0 {
 		orphan = append(orphan, e)
+		proxy = false
+	}
+	if proxy {
+		e.refs++ // the proxy writer's, released when it is done (WP-E3)
 	}
 	close(e.done)
 	c.mu.Unlock()
 	c.free(orphan)
+	if proxy {
+		c.m.writeProxyLater(e)
+	}
 }
 
 // retain adds a reference to an entry the caller already holds one on.

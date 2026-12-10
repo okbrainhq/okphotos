@@ -67,6 +67,7 @@ import (
 	"sync"
 	"time"
 
+	"okphotos/internal/cache"
 	"okphotos/internal/catalog"
 	"okphotos/internal/imaging"
 	"okphotos/internal/jobs"
@@ -123,6 +124,18 @@ type Options struct {
 	// with what the catalog knows. Default 2 s.
 	OpenWait time.Duration
 
+	// Proxies, when set, is the SSD cache that holds proxies (kind cache.Proxies, WP-E3):
+	// sessions open from them and write them. nil disables proxies.
+	Proxies *cache.Cache
+	// ProxyWriteDelay is how long after a preview base is built its proxy is written, so the
+	// write does not compete with the first frames. Default 1 s.
+	ProxyWriteDelay time.Duration
+	// OnProxy, when set, is called after each proxy written.
+	OnProxy func(ProxyEvent)
+	// FullResPoll is how often a session opened from a proxy without its original checks
+	// whether the original became available (develop event with full_res). Default 2 s.
+	FullResPoll time.Duration
+
 	// Core is the C core context. Default: the server's.
 	Core *imaging.Context
 	// Logf is the daemon log. Default: the server's logger.
@@ -160,6 +173,12 @@ func (o *Options) defaults() {
 	if o.Logf == nil {
 		o.Logf = log.Printf
 	}
+	if o.ProxyWriteDelay <= 0 {
+		o.ProxyWriteDelay = time.Second
+	}
+	if o.FullResPoll <= 0 {
+		o.FullResPoll = 2 * time.Second
+	}
 }
 
 // defaultBaseCacheBytes is an eighth of physical memory, clamped to 512 MiB..4 GiB.
@@ -181,9 +200,10 @@ type Module struct {
 	jobs    Jobs
 	exclude func() []string // directories an export may not write into
 
-	pool    *pool
-	sources *sourceCache
-	bases   *baseCache
+	pool      *pool
+	sources   *sourceCache
+	bases     *baseCache
+	proxySlot chan struct{} // one proxy write at a time
 
 	ctx    context.Context // module lifetime: background opens and builds
 	cancel context.CancelFunc
@@ -208,6 +228,7 @@ func New(core *imaging.Context, pub events.Publisher, jm Jobs, opts Options) *Mo
 	m.exclude = func() []string { return nil }
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.pool = newPool(opts.Workers)
+	m.proxySlot = make(chan struct{}, 1)
 	m.sources = newSourceCache(m)
 	m.bases = newBaseCache(m, opts.BaseCacheBytes)
 	m.wg.Add(1)
@@ -279,6 +300,8 @@ func (m *Module) janitor() {
 	every := min(m.opts.SessionIdle/4, m.opts.BaseIdle/4, 30*time.Second)
 	t := time.NewTicker(max(every, 10*time.Millisecond))
 	defer t.Stop()
+	full := time.NewTicker(max(m.opts.FullResPoll, 10*time.Millisecond))
+	defer full.Stop()
 	for {
 		select {
 		case <-m.ctx.Done():
@@ -286,6 +309,8 @@ func (m *Module) janitor() {
 		case now := <-t.C:
 			m.closeIdleSessions(now)
 			m.bases.evictIdle(now)
+		case <-full.C:
+			m.pollFullRes()
 		}
 	}
 }
