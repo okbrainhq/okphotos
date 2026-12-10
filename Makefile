@@ -125,8 +125,9 @@ bench: core-bench
 # ---- sample set --------------------------------------------------------------------------
 
 # Runs every Go test named TestSamples* with OKPHOTOS_SAMPLES pointing at the local sample set
-# (docs/SAMPLES.md). Without a manifest the tests skip and the target succeeds; with STRICT=1 a
-# missing set is a failure, as is a sample run that executed no test at all.
+# (docs/SAMPLES.md). Without a manifest nothing runs and the target succeeds with a SKIPPED
+# line; with STRICT=1 a missing set is a failure. The first test of the run is
+# internal/samples.TestSamplesManifest, which checks every file against the manifest.
 test-samples: $(CORE_LIB) $(CORE_CLI) $(BUILD)/goldendiff
 	$(GO_CHECK)
 	@if [ ! -f "$(OKPHOTOS_SAMPLES)/manifest.json" ]; then \
@@ -177,11 +178,15 @@ test-ui: build
 
 # The drive is an import SOURCE only. tools/check-ro-mount.sh refuses to continue unless the
 # mount that holds OKPHOTOS_DRIVE is read-only (PLAN 10.1 rule 2); nothing here writes to it.
+# The target is opt-in: OKPHOTOS_DRIVE must be given explicitly. The default that
+# tools/corpus/corpus.mk sets for its own targets does not count.
 test-import-drive: build
 	$(GO_CHECK)
-	@if [ -z "$(OKPHOTOS_DRIVE)" ]; then \
-	  echo "test-import-drive: needs OKPHOTOS_DRIVE=/path/to/the/read-only/sample/drive (PLAN 10)" >&2; exit 2; \
-	fi
+	@case "$(origin OKPHOTOS_DRIVE)" in \
+	  environment*|command*) ;; \
+	  *) echo "test-import-drive: opt-in: set OKPHOTOS_DRIVE=/path/to/the/read-only/sample/drive on the command line or in the environment (PLAN 10)" >&2; exit 2;; \
+	esac; \
+	if [ -z "$(OKPHOTOS_DRIVE)" ]; then echo "test-import-drive: OKPHOTOS_DRIVE is empty" >&2; exit 2; fi
 	@tools/check-ro-mount.sh "$(OKPHOTOS_DRIVE)"
 	$(call run-named-tests,test-import-drive,TestImportDrive,WP-B5,$(GATE_TIMEOUT))
 

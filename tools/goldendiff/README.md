@@ -107,18 +107,26 @@ to red (full scale).
 
 ## Examples
 
-A C golden test renders with `okphotoctl` and compares with the stored reference:
+A golden test renders with `okphotoctl` and compares with the stored reference:
 
 ```sh
-build/okphotoctl chart --width 512 --height 384 --out "$tmp/chart.ppm"
+build/okphotoctl render synthetic:960x640 --scale 2 --out "$tmp/chart.ppm"
 build/goldendiff --max-de 1.0 --mean-de 0.2 --diff-out "$tmp/chart.diff.png" \
-    "$tmp/chart.ppm" core/tests/golden/chart-512x384.png
+    "$tmp/chart.ppm" testdata/golden/chart-s2.png
 ```
 
-A decoder test compares a CFA dump bit for bit with the oracle's:
+A headerless render (`--format rgba8` or `rgb16`) needs its geometry:
 
 ```sh
-build/goldendiff --raw 8424x5632:gray16 "$tmp/cfa.raw" "$OKPHOTOS_SAMPLES/oracle/q2-01.cfa.raw"
+build/okphotoctl render synthetic:960x640 --format rgb16 --out "$tmp/chart.raw"
+build/goldendiff --raw-a 960x640:rgb16 "$tmp/chart.raw" testdata/golden/chart-16.png --max-abs 1
+```
+
+A decoder test compares a CFA dump bit for bit with the dump of the LibRaw oracle
+(`tools/corpus`: `okcorpus-oracle --dump-cfa`; both are uint16 little-endian, row-major):
+
+```sh
+build/goldendiff --raw 8424x5632:gray16 "$tmp/cfa.raw" "$tmp/oracle-cfa.raw"
 ```
 
 A render endpoint returns RGBA8 over HTTP; compare the saved body with a golden PNG:
@@ -142,5 +150,5 @@ if err := golden.CompareRGBA8(frame, w, h, "testdata/golden/chart.png", golden.T
 }
 ```
 
-The `okphotoctl` command names above are illustrations; the CLI's own contract is in
-`docs/PIPELINE.md`.
+The `okphotoctl` interface is specified in `docs/PIPELINE.md` section 10; where golden files
+live and which tolerances to use is in `docs/SAMPLES.md` section 5.
