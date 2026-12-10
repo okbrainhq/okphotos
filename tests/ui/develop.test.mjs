@@ -1,0 +1,598 @@
+// tests/ui/develop.test.mjs - the pure logic of the Develop module (WP-D3) under Node:
+//   - the parameter table of modules/develop/schema.js against docs/PARAMS.md (section 1 document,
+//     section 2 table, section 3 white-balance presets, section 4 bands) and API.md 6.5 groups;
+//   - canonical form and normalisation, cross-checked with the mock's implementation;
+//   - tone-curve maths, view and crop geometry (cross-checked with the mock renderer's mapping,
+//     which follows PIPELINE.md 6), history, the latest-wins scheduler and the saver.
+// Run: node --test tests/ui/
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {fileURLToPath} from "node:url";
+import {dirname, join} from "node:path";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const STATIC = join(here, "..", "..", "internal", "server", "static");
+const DEV = join(STATIC, "modules", "develop");
+const S = await import(join(DEV, "schema.js"));
+const C = await import(join(DEV, "curve.js"));
+const G = await import(join(DEV, "geometry.js"));
+const {createHistory} = await import(join(DEV, "history.js"));
+const {createLatestWins} = await import(join(DEV, "scheduler.js"));
+const {createSaver} = await import(join(DEV, "saver.js"));
+const MP = await import(join(STATIC, "mock", "params.js"));
+const MR = await import(join(STATIC, "mock", "render.js"));
+const paramsDoc = readFileSync(join(here, "..", "..", "docs", "PARAMS.md"), "utf8");
+const apiDoc = readFileSync(join(here, "..", "..", "docs", "API.md"), "utf8");
+
+// A small deterministic PRNG for the property checks.
+function rng(seed = 1) {
+  let s = seed >>> 0;
+  return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+}
+
+// ---- the table against PARAMS.md --------------------------------------------------------------
+
+test("GENERIC_DEFAULTS is the document of PARAMS.md section 1, key order included", () => {
+  const m = /## 1\. The document[\s\S]*?```json\n([\s\S]*?)```/.exec(paramsDoc);
+  assert.ok(m, "PARAMS.md section 1 JSON not found");
+  const doc = JSON.parse(m[1]);
+  assert.deepEqual(S.GENERIC_DEFAULTS, doc);
+  assert.deepEqual(Object.keys(S.GENERIC_DEFAULTS), Object.keys(doc));
+  assert.deepEqual(S.GENERIC_DEFAULTS, MP.DEFAULTS, "mock defaults differ");
+});
+
+// Parses the rows of the section-2 table: [keys…], type-and-range text, default text.
+function tableRows() {
+  const sec = /## 2\. Fields([\s\S]*?)\n## 3\./.exec(paramsDoc)[1];
+  const rows = [];
+  for (const line of sec.split("\n")) {
+    if (!line.startsWith("| `")) continue;
+    const cells = line.split("|").slice(1, -1).map((c) => c.trim());
+    const keys = [...cells[0].matchAll(/`([^`]+)`/g)].map((x) => x[1]);
+    rows.push({keys, range: cells[1], def: cells[2]});
+  }
+  return rows;
+}
+const num = (s) => Number(s.replace(/−/g, "-"));
+
+test("every field of the PARAMS.md table is in the schema with its range and default", () => {
+  const rows = tableRows();
+  assert.ok(rows.length >= 25, `only ${rows.length} rows parsed`);
+  const seen = new Set();
+  for (const r of rows) {
+    for (const key of r.keys) {
+      const p = S.PARAM[key];
+      assert.ok(p, `schema lacks ${key}`);
+      seen.add(key);
+      const range = /(−?-?[\d.]+) to (−?-?[\d.]+)/.exec(r.range);
+      if (p.type === "number" || p.type === "bands") {
+        assert.ok(range, `${key}: no range in "${r.range}"`);
+        assert.equal(p.min, num(range[1]), `${key} min`);
+        assert.equal(p.max, num(range[2]), `${key} max`);
+      }
+      if (p.type === "bands") {
+        assert.match(r.range, /exactly 8/);
+        assert.equal(p.length, 8);
+        assert.equal(r.def, "all 0");
+        assert.deepEqual(p.def, [0, 0, 0, 0, 0, 0, 0, 0]);
+        continue;
+      }
+      if (p.type === "enum") {
+        const listed = [...r.range.matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+        const values = listed.length ? listed : r.range.split(/,| or /).map((x) => num(x.trim())).filter((x) => Number.isFinite(x));
+        assert.deepEqual(values, p.values, `${key} values`);
+      }
+      if (p.type === "bool") assert.match(r.range, /boolean/);
+      if (p.type === "curve") {
+        assert.match(r.range, /curve/);
+        assert.equal(r.def === "identity" ? JSON.stringify([[0, 0], [1, 1]]) : r.def === "`null`" ? "null" : r.def, JSON.stringify(p.def));
+        continue;
+      }
+      const def = r.def.replace(/`/g, "");
+      const want = def === "true" ? true : def === "false" ? false : /^"/.test(def) ? JSON.parse(def) : num(def);
+      assert.deepEqual(p.def, want, `${key} default`);
+    }
+  }
+  for (const p of S.PARAMS) assert.ok(seen.has(p.key), `schema has ${p.key}, PARAMS.md does not`);
+});
+
+test("white-balance presets and HSL bands follow PARAMS.md sections 3 and 4", () => {
+  const sec3 = /## 3\. White balance([\s\S]*?)\n## 4\./.exec(paramsDoc)[1];
+  for (const m of sec3.matchAll(/\| `(\w+)` \| (\d+) K, tint ([+-]?\d+) \|/g)) {
+    assert.deepEqual(S.WB_PRESETS[m[1]], [Number(m[2]), Number(m[3])], m[1]);
+  }
+  assert.equal(Object.keys(S.WB_PRESETS).length, 6);
+  const modes = [...(/`wb\.mode` \| ([^|]+)\|/.exec(paramsDoc)[1].matchAll(/"(\w+)"/g))].map((m) => m[1]);
+  assert.deepEqual(S.WB_MODES, modes);
+  const sec4 = /## 4\. HSL bands([\s\S]*?)\n## 5\./.exec(paramsDoc)[1];
+  const bands = [...sec4.matchAll(/\| (\d) \| (\w+) \| `(#[0-9A-F]{6})` \|/g)];
+  assert.deepEqual(bands.map((b) => b[2]), S.HSL_BANDS);
+  assert.deepEqual(bands.map((b) => b[3].toLowerCase()), S.HSL_SWATCH);
+});
+
+test("parameter groups are those of API.md 6.5 and cover every top-level key once", () => {
+  const sec = /### 6\.5 Paste, sync and presets([\s\S]*?)\*\*POST/.exec(apiDoc)[1];
+  const groups = {};
+  for (const m of sec.matchAll(/\| `(\w+)` \| ([^|]+) \|/g)) groups[m[1]] = [...m[2].matchAll(/`(\w+)`/g)].map((x) => x[1]);
+  assert.deepEqual(S.GROUPS, groups);
+  assert.deepEqual(S.GROUPS, MP.GROUPS);
+  const tops = Object.keys(S.GENERIC_DEFAULTS).filter((k) => k !== "v");
+  assert.deepEqual(Object.values(S.GROUPS).flat().sort(), tops.sort());
+});
+
+test("every numeric field with a slider has a label, step, nudge and format; panels cover every control", () => {
+  for (const p of S.PARAMS) {
+    if (p.control === "slider" || p.control === "bands") {
+      assert.ok(p.label && p.step > 0 && p.nudge > 0 && typeof p.fmt === "function", p.key);
+      assert.ok(p.def >= p.min || Array.isArray(p.def), p.key);
+    }
+    if (p.control) assert.ok(S.PANELS.some((x) => x.id === p.panel), `${p.key}: unknown panel ${p.panel}`);
+  }
+});
+
+// ---- documents ----------------------------------------------------------------------------------
+
+test("canonical form: the examples of PARAMS.md 3 and 5", () => {
+  assert.deepEqual(S.canonical(S.fullParams({wb: {mode: "daylight", temp: 7000}})), {v: 1, wb: {mode: "daylight", temp: 5500, tint: 0}});
+  assert.deepEqual(S.canonical(S.fullParams({wb: {temp: 7000}})), {v: 1});
+  assert.deepEqual(S.canonical(S.genericDefaults()), {v: 1});
+  assert.deepEqual(S.canonical(S.fullParams({curve: {rgb: [[0, 0], [1, 1]]}})), {v: 1});
+  assert.deepEqual(S.canonical(S.fullParams({lens: {ca: false}})), {v: 1, lens: {distortion: true, vignette: true, ca: false}});
+  assert.deepEqual(S.canonical(S.fullParams({exposure: 0.1 + 0.2})), {v: 1, exposure: 0.3});
+  assert.equal(S.canonicalJSON(S.fullParams({contrast: 10, exposure: 1})), '{"v":1,"exposure":1,"contrast":10}');
+});
+
+test("canonical form equals the mock's (and therefore the server's contract) on random documents", () => {
+  const r = rng(7);
+  const pick = (a) => a[Math.floor(r() * a.length)];
+  for (let n = 0; n < 400; n++) {
+    const p = S.genericDefaults();
+    for (const row of S.PARAMS) {
+      if (r() < 0.6) continue;
+      if (row.type === "number") S.setPath(p, row.key, row.min + r() * (row.max - row.min));
+      else if (row.type === "bands") S.setPath(p, row.key, Array.from({length: 8}, () => Math.round(-100 + 200 * r())));
+      else if (row.type === "enum") S.setPath(p, row.key, pick(row.values));
+      else if (row.type === "bool") S.setPath(p, row.key, r() < 0.5);
+      else if (row.type === "curve") S.setPath(p, row.key, r() < 0.3 ? (row.nullable ? null : [[0, 0], [1, 1]]) : [[0, r() * 0.2], [0.5, r()], [1, 0.8 + r() * 0.2]]);
+    }
+    p.crop.w = Math.min(p.crop.w, 1 - p.crop.x);
+    p.crop.h = Math.min(p.crop.h, 1 - p.crop.y);
+    if (p.crop.w < 0.01) { p.crop.x = 0; p.crop.w = 0.5; }
+    if (p.crop.h < 0.01) { p.crop.y = 0; p.crop.h = 0.5; }
+    assert.equal(S.check(p), null, JSON.stringify(S.check(p)));
+    const mine = S.canonical(p);
+    const theirs = MP.normalise(mine);
+    assert.deepEqual(mine, theirs, `doc ${n}`);
+    assert.deepEqual(S.canonical(S.fullParams(mine)), mine, "parse(canonical(p)) == p");
+  }
+});
+
+test("pasteGroups copies whole groups and keeps the rest, as the mock's paste does", () => {
+  const a = S.fullParams({exposure: 1, contrast: 20, wb: {mode: "custom", temp: 4000, tint: 5}, crop: {x: 0.1, y: 0.1, w: 0.5, h: 0.5, angle: 2}});
+  const b = S.fullParams({exposure: -1, saturation: 30, wb: {mode: "cloudy"}});
+  const out = S.pasteGroups(a, b, ["tone", "wb"]);
+  assert.equal(out.exposure, -1);
+  assert.equal(out.contrast, 0, "a group is copied whole: contrast takes the source's (default) value");
+  assert.deepEqual(out.wb, {mode: "cloudy", temp: 5500, tint: 0});
+  assert.deepEqual(out.crop, a.crop);
+  assert.equal(out.saturation, 0);
+  assert.deepEqual(S.canonical(out), MP.canonicalParams(MP.pasteGroups(MP.parseParams(S.canonical(a)), MP.parseParams(S.canonical(b)), ["tone", "wb"])));
+  assert.deepEqual(S.changedGroups(a, S.genericDefaults()).sort(), ["crop", "tone", "wb"]);
+  assert.deepEqual(Object.keys(S.pickGroups(a, ["color"])), ["v", "vibrance", "saturation"]);
+});
+
+test("check() rejects what the server rejects", () => {
+  const p = S.genericDefaults();
+  assert.equal(S.check(p), null);
+  assert.equal(S.check({...p, exposure: 5.5}).field, "exposure");
+  assert.equal(S.check({...p, nope: 1}).field, "nope");
+  assert.equal(S.check({...p, crop: {x: 0.6, y: 0, w: 0.5, h: 1, angle: 0}}).field, "crop.w");
+  assert.equal(S.check({...p, curve: {rgb: [[0, 0], [0, 1]], r: null, g: null, b: null}}).field, "curve.rgb[1]");
+  assert.equal(S.check({...p, rotate: 45}).field, "rotate");
+  assert.equal(S.check({...p, hsl: {...p.hsl, s: [0, 0, 0, 101, 0, 0, 0, 0]}}).field, "hsl.s[3]");
+});
+
+test("white balance values per mode and the mired temperature scale", () => {
+  const asShot = {temp: 5150, tint: 6};
+  assert.deepEqual(S.wbValues({mode: "as_shot", temp: 5500, tint: 0}, asShot), asShot);
+  assert.deepEqual(S.wbValues({mode: "tungsten", temp: 5500, tint: 0}, asShot), {temp: 2850, tint: 0});
+  assert.deepEqual(S.wbValues({mode: "custom", temp: 4100, tint: -3}, asShot), {temp: 4100, tint: -3});
+  assert.equal(Math.round(S.posToTemp(0)), 2000);
+  assert.equal(Math.round(S.posToTemp(1)), 50000);
+  for (const k of [2000, 3200, 5500, 9000, 50000]) assert.ok(Math.abs(S.posToTemp(S.tempToPos(k)) - k) < 1e-6);
+  const b = S.beforeParams(S.fullParams({exposure: 2, crop: {x: 0.2, y: 0, w: 0.5, h: 1, angle: 0}, rotate: 90}), S.genericDefaults());
+  assert.equal(b.exposure, 0);
+  assert.equal(b.rotate, 90);
+  assert.equal(b.crop.x, 0.2);
+});
+
+// ---- curves -------------------------------------------------------------------------------------
+
+test("curve interpolation passes through the points, is monotone and flat outside", () => {
+  const pts = [[0.1, 0.05], [0.3, 0.2], [0.5, 0.6], [0.8, 0.85], [0.95, 1]];
+  const f = C.interpolator(pts);
+  for (const [x, y] of pts) assert.ok(Math.abs(f(x) - y) < 1e-9);
+  assert.equal(f(0), 0.05);
+  assert.equal(f(1), 1);
+  let last = -1;
+  for (let i = 0; i <= 1000; i++) { const y = f(i / 1000); assert.ok(y >= last - 1e-12, `not monotone at ${i}`); last = y; }
+  const id = C.interpolator(null);
+  assert.equal(id(0.37), 0.37);
+  const s = C.sample([[0, 0], [1, 1]], 5);
+  assert.deepEqual([...s].map((v) => Math.round(v * 100) / 100), [0, 0.25, 0.5, 0.75, 1]);
+  // No overshoot on a steep step.
+  const g = C.interpolator([[0, 0], [0.45, 0.02], [0.55, 0.98], [1, 1]]);
+  for (let i = 0; i <= 100; i++) { const y = g(i / 100); assert.ok(y >= 0 && y <= 1); }
+});
+
+test("curve edits keep 2..16 points, strictly increasing x, both in 0..1", () => {
+  let pts = [[0, 0], [1, 1]];
+  const r = rng(3);
+  for (let i = 0; i < 60; i++) {
+    const ins = C.insertPoint(pts, r(), r());
+    if (ins) pts = ins.points;
+    if (pts.length > 2 && r() < 0.3) pts = C.removePoint(pts, Math.floor(r() * pts.length));
+    if (pts.length > 2) { const k = Math.floor(r() * pts.length); pts = C.movePoint(pts, k, r() * 1.4 - 0.2, r() * 1.4 - 0.2); }
+    assert.ok(pts.length >= 2 && pts.length <= 16);
+    for (let k = 0; k < pts.length; k++) {
+      assert.ok(pts[k][0] >= 0 && pts[k][0] <= 1 && pts[k][1] >= 0 && pts[k][1] <= 1);
+      if (k) assert.ok(pts[k][0] > pts[k - 1][0], "x must increase");
+    }
+    assert.equal(S.check({...S.genericDefaults(), curve: {rgb: pts, r: null, g: null, b: null}}), null);
+  }
+  let full = [[0, 0], [1, 1]];
+  for (let i = 1; i < 30; i++) { const ins = C.insertPoint(full, i / 30, 0.5); if (ins) full = ins.points; }
+  assert.equal(full.length, 16);
+  assert.equal(C.insertPoint(full, 0.5, 0.5), null);
+  assert.equal(C.insertPoint([[0, 0], [1, 1]], 0.005, 0.5), null, "too close to an existing point");
+  assert.deepEqual(C.removePoint([[0, 0], [1, 1]], 0), [[0, 0], [1, 1]], "a curve keeps two points");
+  assert.equal(C.hitPoint([[0, 0], [0.5, 0.5], [1, 1]], 0.51, 0.49, 0.03), 1);
+  assert.equal(C.hitPoint([[0, 0], [1, 1]], 0.5, 0.5, 0.03), -1);
+});
+
+// ---- view geometry ------------------------------------------------------------------------------
+
+test("fit, fill and 1:1 views request what is visible and nothing more", () => {
+  const C1 = {w: 1000, h: 800};
+  const D = {w: 6000, h: 4000};
+  const fit = G.clampView({s: G.fitScale(C1, D), cx: 0.5, cy: 0.5}, C1, D);
+  let r = G.visibleRect(fit, C1, D);
+  assert.deepEqual([r.x, r.y, r.w, r.h], [0, 0, 1, 1]);
+  assert.equal(r.out_w, 1000);
+  assert.equal(r.out_h, 667);
+  const half = G.visibleRect(fit, C1, D, 0.5);
+  assert.equal(half.out_w, 500);
+  const fill = G.clampView({s: G.fillScale(C1, D), cx: 0.5, cy: 0.5}, C1, D);
+  r = G.visibleRect(fill, C1, D);
+  assert.ok(r.w < 1 && r.h === 1);
+  assert.equal(r.out_h, 800);
+  const one = G.clampView({s: 1, cx: 0.05, cy: 0.95}, C1, D);
+  r = G.visibleRect(one, C1, D);
+  assert.equal(r.out_w, 1000);
+  assert.equal(r.out_h, 800);
+  assert.ok(Math.abs(r.w - 1000 / 6000) < 1e-12 && Math.abs(r.x) < 1e-12, "clamped to the left edge");
+  assert.ok(Math.abs(r.y + r.h - 1) < 1e-12, "clamped to the bottom edge");
+  const d = G.destRect(r, one, C1, D);
+  assert.ok(Math.abs(d.x) < 1e-9 && Math.abs(d.y) < 1e-9 && Math.abs(d.w - 1000) < 1e-9 && Math.abs(d.h - 800) < 1e-9);
+});
+
+test("zooming keeps the point under the cursor; requests never leave [0,1] (fuzz)", () => {
+  const r = rng(11);
+  for (let n = 0; n < 2000; n++) {
+    const C1 = {w: 200 + Math.floor(r() * 3000), h: 200 + Math.floor(r() * 2000)};
+    const D = {w: 1 + Math.floor(r() * 12000), h: 1 + Math.floor(r() * 9000)};
+    let v = G.clampView({s: G.fitScale(C1, D), cx: 0.5, cy: 0.5}, C1, D);
+    const px = r() * C1.w;
+    const py = r() * C1.h;
+    const before = G.canvasToDeveloped(px, py, v, C1, D);
+    v = G.zoomAt(v, v.s * (0.2 + r() * 20), px, py, C1, D);
+    v = G.panBy(v, (r() - 0.5) * 3000, (r() - 0.5) * 3000, C1, D);
+    const q = G.visibleRect(v, C1, D, r() < 0.5 ? 0.5 : 1);
+    assert.ok(q.x >= 0 && q.y >= 0 && q.w > 0 && q.h > 0 && q.x + q.w <= 1 && q.y + q.h <= 1, JSON.stringify(q));
+    assert.ok(Number.isInteger(q.out_w) && q.out_w >= 1 && q.out_w <= 8192 && Number.isInteger(q.out_h) && q.out_h >= 1 && q.out_h <= 8192);
+    if (n % 7 === 0) {
+      // Without the pan, the zoom alone keeps the point (when the view did not hit an edge).
+      const v0 = G.clampView({s: G.fitScale(C1, D), cx: 0.5, cy: 0.5}, C1, D);
+      const z = G.zoomAt(v0, v0.s * 3, px, py, C1, D);
+      const after = G.canvasToDeveloped(px, py, z, C1, D);
+      const vw = C1.w / (z.s * D.w);
+      if (vw < 1 && z.cx > vw / 2 + 1e-9 && z.cx < 1 - vw / 2 - 1e-9) assert.ok(Math.abs(after.x - before.x) < 1e-6);
+    }
+  }
+});
+
+test("developed size follows PARAMS.md 6", () => {
+  const p = S.fullParams({crop: {x: 0.1, y: 0.2, w: 0.5, h: 0.25, angle: 0}, rotate: 90});
+  assert.deepEqual(G.developedSize(p, 8368, 5584), {w: 1396, h: 4184});
+  assert.deepEqual(G.developedSize(p, 8368, 5584, {noCrop: true}), {w: 5584, h: 8368});
+  assert.deepEqual(G.uprightSize({width: 5584, height: 8368}, 90), {w: 8368, h: 5584});
+  for (const s of [developedSizeMock(p, 8368, 5584)]) assert.deepEqual(G.developedSize(p, 8368, 5584), {w: s.width, h: s.height});
+});
+function developedSizeMock(p, W, H) { return MR.developedSize(p, W, H); }
+
+// ---- crop geometry ------------------------------------------------------------------------------
+
+test("upright ↔ display mapping round-trips and agrees with the renderer's geometry", () => {
+  for (const rotate of [0, 90, 180, 270]) {
+    for (const flip of [false, true]) {
+      const p = S.fullParams({rotate, flip_h: flip});
+      const geo = MR.geometry(p, 6000, 4000, {noCrop: true});
+      for (const [x, y] of [[0, 0], [0.25, 0.75], [1, 0.3], [0.6, 1]]) {
+        const u = G.displayToUpright(x, y, rotate, flip);
+        const out = [0, 0];
+        geo(x, y, out);
+        assert.ok(Math.abs(out[0] - u.u) < 1e-9 && Math.abs(out[1] - u.v) < 1e-9, `rotate ${rotate} flip ${flip}`);
+        const back = G.uprightToDisplay(u.u, u.v, rotate, flip);
+        assert.ok(Math.abs(back.x - x) < 1e-12 && Math.abs(back.y - y) < 1e-12);
+      }
+    }
+  }
+});
+
+test("a frame's corners are where the renderer puts the developed image's corners (PIPELINE.md 6)", () => {
+  const W = 6000;
+  const H = 4000;
+  const crop = {x: 0.2, y: 0.15, w: 0.5, h: 0.6, angle: 12.5};
+  const p = S.fullParams({crop});
+  const geo = MR.geometry(p, W, H);
+  const f = G.cropToFrame(crop, W, H);
+  const mine = G.corners(f);
+  [[0, 0], [1, 0], [1, 1], [0, 1]].forEach(([dx, dy], i) => {
+    const out = [0, 0];
+    geo(dx, dy, out);
+    assert.ok(Math.abs(out[0] * W - mine[i][0]) < 1e-6 && Math.abs(out[1] * H - mine[i][1]) < 1e-6, `corner ${i}`);
+  });
+  const back = G.frameToCrop(f, W, H);
+  for (const k of ["x", "y", "w", "h", "angle"]) assert.ok(Math.abs(back[k] - crop[k]) < 1e-6, k);
+});
+
+test("crop gestures keep the frame inside the image and the crop valid (fuzz)", () => {
+  const r = rng(5);
+  const W = 7008;
+  const H = 4672;
+  for (let n = 0; n < 1500; n++) {
+    let f = G.cropToFrame({x: 0, y: 0, w: 1, h: 1, angle: 0}, W, H);
+    f = G.setAngle(f, (r() - 0.5) * 90, W, H);
+    assert.ok(G.frameFits(f, W, H), "setAngle");
+    const hx = [-1, 0, 1][Math.floor(r() * 3)];
+    const hy = hx === 0 ? [-1, 1][Math.floor(r() * 2)] : [-1, 0, 1][Math.floor(r() * 3)];
+    const ratio = r() < 0.5 ? null : [1, 1.5, 0.8, 16 / 9][Math.floor(r() * 4)];
+    if (ratio) f = G.setAspect(f, ratio, W, H);
+    assert.ok(G.frameFits(f, W, H), "setAspect");
+    if (ratio) assert.ok(Math.abs(f.w / f.h - ratio) < 1e-6 || f.w <= 0.0101 * W || f.h <= 0.0101 * H, "aspect kept");
+    const fixed = G.framePoint(f, -hx, -hy);
+    const g = G.dragHandle(f, hx, hy, (r() * 1.6 - 0.3) * W, (r() * 1.6 - 0.3) * H, W, H, ratio);
+    assert.ok(G.frameFits(g, W, H), `dragHandle ${n}`);
+    const fixed2 = G.framePoint(g, -hx, -hy);
+    assert.ok(Math.hypot(fixed[0] - fixed2[0], fixed[1] - fixed2[1]) < 1e-6 * W, "the opposite side stays");
+    if (ratio && hx && hy) assert.ok(Math.abs(g.w / g.h - ratio) < 1e-3, "ratio locked");
+    const m = G.moveFrame(g, (r() - 0.5) * W * 2, (r() - 0.5) * H * 2, W, H);
+    assert.ok(G.frameFits(m, W, H), "moveFrame");
+    const crop = G.frameToCrop(m, W, H);
+    assert.equal(S.check({...S.genericDefaults(), crop}), null, JSON.stringify(crop));
+  }
+});
+
+test("aspect presets: original, portrait and the rotate swap", () => {
+  const W = 6000;
+  const H = 4000;
+  const a = (id) => G.ASPECTS.find((x) => x.id === id);
+  assert.equal(G.uprightRatio(a("free"), {W, H, rotate: 0, portrait: false}), null);
+  assert.equal(G.uprightRatio(a("original"), {W, H, rotate: 0, portrait: false}), 1.5);
+  assert.equal(G.uprightRatio(a("4:5"), {W, H, rotate: 0, portrait: true}), 0.8);
+  assert.equal(G.uprightRatio(a("16:9"), {W, H, rotate: 90, portrait: false}), 9 / 16);
+});
+
+// ---- history ------------------------------------------------------------------------------------
+
+test("history: undo, redo, truncation and coalescing of one control", () => {
+  let t = 0;
+  const h = createHistory({label: "Open", params: {e: 0}}, {now: () => t, coalesceMs: 1000});
+  h.push("Exposure", {e: 1}, {key: "exposure"});
+  t = 500;
+  h.push("Exposure", {e: 2}, {key: "exposure"});
+  assert.equal(h.length, 2, "same control within the window is one step");
+  t = 3000;
+  h.push("Exposure", {e: 3}, {key: "exposure"});
+  assert.equal(h.length, 3);
+  h.push("Contrast", {e: 3, c: 1}, {key: "contrast"});
+  assert.deepEqual(h.undo().params, {e: 3});
+  assert.deepEqual(h.undo().params, {e: 2});
+  assert.ok(h.canRedo());
+  assert.deepEqual(h.redo().params, {e: 3});
+  h.push("Reset", {}, {reset: true});
+  assert.equal(h.canRedo(), false, "a new step drops the undone ones");
+  assert.equal(h.current().reset, true);
+  assert.deepEqual(h.list().map((e) => e.label), ["Open", "Exposure", "Exposure", "Reset"]);
+  assert.deepEqual(h.go(0).params, {e: 0});
+  assert.equal(h.undo(), null);
+});
+
+// ---- latest wins -----------------------------------------------------------------------------------
+
+function deferred() {
+  let resolve;
+  let reject;
+  const p = new Promise((a, b) => { resolve = a; reject = b; });
+  return {p, resolve, reject};
+}
+const tick = () => new Promise((r) => setImmediate(r));
+
+test("latest wins: coalesces a drag into the newest request and delivers in order", async () => {
+  const sent = [];
+  const delivered = [];
+  const lw = createLatestWins({
+    seqStart: 100,
+    send: (payload, seq, signal) => { const d = deferred(); sent.push({payload, seq, signal, d}); return d.p; },
+    deliver: (res, job) => { delivered.push({res, seq: job.seq}); },
+  });
+  lw.request({v: 0}, {interactive: true});
+  for (let i = 1; i <= 10; i++) lw.request({v: i}, {interactive: true});
+  assert.equal(sent.length, 1, "one request in flight");
+  assert.equal(sent[0].signal.aborted, false, "an interactive request does not cancel the running one");
+  assert.deepEqual(lw.pending.payload, {v: 10}, "the pending one is the newest");
+  sent[0].d.resolve("f0");
+  await tick();
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1].payload, {v: 10});
+  assert.ok(sent[1].seq > sent[0].seq && sent[0].seq > 100);
+  sent[1].d.resolve("f10");
+  await tick();
+  assert.deepEqual(delivered.map((d) => d.res), ["f0", "f10"]);
+  assert.equal(lw.idle, true);
+});
+
+test("latest wins: a final request cancels the running one, whose late answer is dropped", async () => {
+  const sent = [];
+  const delivered = [];
+  const lw = createLatestWins({
+    send: (payload, seq, signal) => { const d = deferred(); sent.push({payload, seq, signal, d}); return d.p; },
+    deliver: (res) => { delivered.push(res); },
+  });
+  lw.request("old", {interactive: false});
+  lw.request("new", {interactive: false});
+  assert.equal(sent[0].signal.aborted, true, "the running request is cancelled");
+  // The old answer arrives anyway (a server that ignored the abort): it must not be shown.
+  sent[0].d.resolve("old frame");
+  await tick();
+  assert.equal(sent.length, 2);
+  sent[1].d.resolve("new frame");
+  await tick();
+  assert.deepEqual(delivered, ["new frame"]);
+  assert.equal(lw.stats().dropped, 1);
+});
+
+test("latest wins: never delivers a seq below one already delivered; superseded is silent", async () => {
+  const delivered = [];
+  const failed = [];
+  let calls = 0;
+  const lw = createLatestWins({
+    send: async (payload) => {
+      calls++;
+      if (payload === "gone") throw Object.assign(new Error("superseded"), {code: "superseded"});
+      if (payload === "bad") throw Object.assign(new Error("boom"), {code: "decode_failed"});
+      return payload;
+    },
+    deliver: (res, job) => { delivered.push([res, job.seq]); },
+    fail: (err) => failed.push(err.code),
+  });
+  lw.request("a");
+  await tick(); await tick();
+  lw.request("gone");
+  await tick(); await tick();
+  lw.request("bad");
+  await tick(); await tick();
+  lw.request("b");
+  await tick(); await tick();
+  assert.deepEqual(delivered.map((d) => d[0]), ["a", "b"]);
+  assert.ok(delivered[1][1] > delivered[0][1]);
+  assert.deepEqual(failed, ["decode_failed"]);
+  assert.equal(calls, 4);
+  lw.cancel();
+});
+
+test("latest wins: seq starts from the clock so a reopened session never goes backwards", () => {
+  const seqs = [];
+  const a = createLatestWins({send: (p, seq) => { seqs.push(seq); return new Promise(() => {}); }, deliver: () => {}});
+  a.request(1);
+  const b = createLatestWins({send: (p, seq) => { seqs.push(seq); return new Promise(() => {}); }, deliver: () => {}});
+  b.request(1);
+  assert.ok(seqs[0] >= Date.now() - 1000 && seqs[1] >= seqs[0]);
+  assert.ok(Number.isSafeInteger(seqs[1]));
+});
+
+// ---- saver ------------------------------------------------------------------------------------------
+
+function fakeTimers() {
+  const list = [];
+  return {
+    setTimer: (fn, ms) => { const t = {fn, ms, done: false}; list.push(t); return t; },
+    clearTimer: (t) => { if (t) t.done = true; },
+    async run() { for (;;) { const t = list.find((x) => !x.done); if (!t) return; t.done = true; await t.fn(); await tick(); } },
+    pending: () => list.filter((x) => !x.done),
+  };
+}
+
+test("saver: debounces, sends base_rev, adopts the new revision", async () => {
+  const puts = [];
+  const timers = fakeTimers();
+  let rev = 3;
+  const states = [];
+  const saver = createSaver({
+    rev: 3, stored: {v: 1}, ...timers,
+    put: async (body) => { puts.push(body); rev++; return {edit_rev: rev, params: body.params}; },
+    onState: (s) => states.push(s),
+  });
+  saver.set({v: 1, exposure: 0.5}, "Exposure");
+  saver.set({v: 1, exposure: 0.7}, "Exposure");
+  assert.equal(saver.state, "pending");
+  await timers.run();
+  assert.equal(puts.length, 1, "debounced into one PUT");
+  assert.deepEqual(puts[0], {params: {v: 1, exposure: 0.7}, base_rev: 3, label: "Exposure"});
+  assert.equal(saver.rev, 4);
+  assert.equal(saver.state, "saved");
+  saver.set({v: 1, exposure: 0.7}, "Exposure");
+  assert.equal(saver.state, "saved", "setting the saved state sends nothing");
+  saver.set(null, "Reset");
+  await saver.flush();
+  assert.deepEqual(puts[1], {params: null, base_rev: 4, label: "Reset"});
+  assert.equal(saver.stored, null);
+  assert.ok(states.includes("saving"));
+});
+
+test("saver: an edit conflict keeps the user's state on top of the new revision", async () => {
+  const puts = [];
+  const timers = fakeTimers();
+  const conflicts = [];
+  let server = {rev: 7, params: {v: 1, contrast: 50}};
+  const saver = createSaver({
+    rev: 5, stored: {v: 1}, ...timers,
+    put: async (body) => {
+      puts.push(body);
+      if (body.base_rev !== server.rev) throw Object.assign(new Error("conflict"), {code: "edit_conflict", data: {edit_rev: server.rev, params: server.params}});
+      server = {rev: server.rev + 1, params: body.params};
+      return {edit_rev: server.rev, params: server.params};
+    },
+    onConflict: (d) => conflicts.push(d),
+  });
+  saver.set({v: 1, exposure: 1}, "Exposure");
+  await timers.run();
+  assert.equal(conflicts.length, 1);
+  assert.deepEqual(puts.map((p) => p.base_rev), [5, 7]);
+  assert.deepEqual(server, {rev: 8, params: {v: 1, exposure: 1}});
+  assert.equal(saver.state, "saved");
+});
+
+test("saver: failures are retried with a backoff; bad_params is not; flush waits", async () => {
+  const timers = fakeTimers();
+  let fail = 2;
+  let puts = 0;
+  const saver = createSaver({
+    rev: 1, stored: null, ...timers,
+    put: async (body) => { puts++; if (fail-- > 0) throw Object.assign(new Error("offline"), {code: "network"}); return {edit_rev: 2, params: body.params}; },
+  });
+  saver.set({v: 1, blacks: -5}, "Blacks");
+  await timers.run();
+  assert.equal(puts, 3);
+  assert.equal(saver.state, "saved");
+  assert.ok(timers.pending().length === 0);
+
+  const t2 = fakeTimers();
+  const s2 = createSaver({rev: 1, ...t2, put: async () => { throw Object.assign(new Error("bad"), {code: "bad_params"}); }});
+  s2.set({v: 1, exposure: 9}, "X");
+  await t2.run();
+  assert.equal(s2.state, "error");
+  assert.equal(t2.pending().length, 0, "no retry of a rejected document");
+  assert.deepEqual(s2.pendingBody(), {params: {v: 1, exposure: 9}, base_rev: 1, label: "X"});
+
+  let resolveP;
+  const s3 = createSaver({rev: 1, debounce: 10000, put: (body) => new Promise((r) => { resolveP = () => r({edit_rev: 2, params: body.params}); })});
+  s3.set({v: 1, shadows: 3}, "Shadows");
+  const f = s3.flush();
+  await tick();
+  assert.equal(s3.state, "saving", "flush does not wait for the debounce");
+  resolveP();
+  assert.equal(await f, "saved");
+  s3.close();
+});
