@@ -537,7 +537,10 @@ working space from the as-shot white to the chosen one: linear Bradford (Lam 198
   the CIE 1931 observer; analytic fit of Wyman, Sloan and Shirley, JCGT 2013), moved by
   `tint / 3000` in CIE 1960 uv at a right angle to the locus, towards green for a positive tint.
   A higher temperature therefore renders warmer and a higher tint more magenta, over the whole
-  range (2000–50000 K, ±150).
+  range (2000–50000 K, ±150). Below about 4000 K the locus runs close to the edge of the
+  chromaticity diagram, so the offset towards green is rolled off (plain up to half the distance
+  at which `z = 1 − x − y` would reach 0.02, exponential approach beyond): every pair in range is
+  a light with some blue in it and the gains stay positive and bounded.
 - `as_shot`: identity. Presets: the pairs of PARAMS.md section 3. `custom`: the params' pair.
 - `auto`: grey world on a grid of at most 256 × 256 base pixels (near-black and near-clipped
   pixels left out), as a diagonal gain that keeps the mean luminance, each gain within 0.25–4.
