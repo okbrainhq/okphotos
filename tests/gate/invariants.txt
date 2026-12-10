@@ -1,0 +1,73 @@
+# Coverage of `make storage-gate` (PLAN.md 6.12 and 10; docs/STORAGE.md 14). Read by
+# tests/harness (okharness storage-gate). WP-E1.
+#
+# The gate runs every Go test named TestGate* in the module, plus every test named on a
+# `cover` line below (those are not TestGate*: they run in `make test` too). It fails when
+#   - any of them fails, is skipped, or a `cover` test no longer exists (keep this file current);
+#   - no case ran at all;
+#   - an `invariant` has no passing test that covers it;
+#   - a `crash-kind` or `fault-class` of PLAN 10 is missing from the matrices' reports.
+#
+# invariant <id> <text>                the requirement; every one needs at least one passing test
+# cover <package dir> <Test> <id>...   a test and the invariants it checks
+# crash-kind <kind>                    the crash matrix must have kill points in this operation kind
+#                                      (from "  <kind>  N kill points" in a TestGate* report)
+# fault-class <name>                   the fault matrix must have cases of this fault
+#                                      (from "  <name>  N cases" in a TestGate* report)
+#
+# A new TestGate* test (WP-B7's reconcile tests, for example) needs no line here to run. To
+# count towards an invariant it either gets a `cover` line or logs `GATE-COVERS: I1 I3` itself
+# (t.Log); `GATE-CASES: <n>` sets its case count. Until then the summary lists it as unmapped.
+
+invariant I1  Every asset has at least one hash-verified copy: on a storage root, or in the inbox.
+invariant I2  A source copy is deleted only after the destination is verified and the catalog commit recording it is durable.
+invariant I3  Killing the daemon at any step and restarting converges to the planned state.
+invariant I4  Original bytes on a root are never modified in place; no file on a root is opened for append, update or mmap.
+invariant I5  Eviction never removes inbox files or pinned entries.
+invariant I6  A backup manifest never points at a missing or partial snapshot.
+invariant I7  want_tier = picked exactly when flag = pick and the file is not damaged; lowering or clearing a rating never changes the flag.
+invariant I8  Nothing is written under a root whose marker is missing or foreign.
+invariant SRC The app never writes, deletes or formats anything in an import source.
+invariant BR  Backup/restore round trip restores an identical catalog (PLAN 10).
+
+# The crash matrix (SIGKILL at every executor and root step, restart) and the fault matrix.
+cover internal/storage TestGateCrashMatrix            I1 I2 I3 I4 I8
+cover internal/storage TestGateCrashMatrixConcurrent  I1 I2 I3 I4 I8
+cover internal/storage TestGateCrashMatrixEmptyTrash  I1 I2 I3 I4
+cover internal/storage TestGateFaultMatrix            I1 I2 I3 I4 I8
+# Backup: kill points and faults around every step; restore killed at every point.
+cover internal/backup  TestGateI6Kill                 I6
+cover internal/backup  TestGateI6Faults               I6
+cover internal/backup  TestGateRestoreKill            BR
+cover internal/backup  TestRoundTripRestoresIdenticalCatalogUnderWrites BR
+# Cross-package, seeded: real import + engine + backup killed at random points (WP-E1).
+cover tests/gate       TestGateEndToEnd               I1 I2 I3 I4 I6 SRC BR
+# The rest of STORAGE.md 14 "How it is tested".
+cover internal/fsx     TestOpenFlags                  I4
+cover internal/fsx     TestPutNeverVisibleBeforeComplete I4
+cover internal/fsx     TestLintRootPathsStayInFsx     I4
+cover internal/fsx     TestMarkerMissingOrForeignBlocksEverything I8
+cover internal/fsx     TestMarkerVanishesMidPut       I8
+cover internal/cache   TestConcurrentLoadCapsAndPins  I5
+cover internal/cache   TestPinsBlockEviction          I5
+cover internal/cache   TestAdoptNoRoom                I5
+cover internal/catalog TestI7Property                 I7
+cover internal/ingest  TestImportEndToEnd             SRC
+cover internal/ingest  TestResumeAfterSIGKILL         SRC
+
+# PLAN 10: "SIGKILL at every executor step" of every operation kind.
+crash-kind store
+crash-kind promote
+crash-kind demote
+crash-kind move
+crash-kind sidecar_put
+crash-kind trash
+
+# PLAN 10: the faults of the fault matrix.
+fault-class EIO
+fault-class ENOSPC
+fault-class short write
+fault-class hang
+fault-class marker vanishes
+fault-class write lost after a clean close
+fault-class rename refused

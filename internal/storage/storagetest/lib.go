@@ -46,20 +46,37 @@ import (
 type Layout struct {
 	Dir       string
 	LibraryID string
+	// Roots, when set, places roots outside Dir: role ("working", "picked", "backup") → an
+	// absolute directory. `make test-roots` (WP-E1, tests/roots) uses it to put the three roots
+	// on the owner's real mounts while STATE and CACHE stay under Dir. Unset roles stay at
+	// Dir/<role>. Clone refuses a layout with Roots (it would share the roots).
+	Roots map[string]string
 }
 
 // Roles of the three roots, as directory names under Layout.Dir.
 var rootRoles = []fsx.Role{fsx.RoleWorking, fsx.RolePicked, fsx.RoleBackup}
 
-func (l Layout) StateDir() string           { return filepath.Join(l.Dir, "state") }
-func (l Layout) CacheDir() string           { return filepath.Join(l.Dir, "cache") }
-func (l Layout) CatalogPath() string        { return filepath.Join(l.StateDir(), "catalog", "okphotos.db") }
-func (l Layout) RootDir(role string) string { return filepath.Join(l.Dir, role) }
+func (l Layout) StateDir() string    { return filepath.Join(l.Dir, "state") }
+func (l Layout) CacheDir() string    { return filepath.Join(l.Dir, "cache") }
+func (l Layout) CatalogPath() string { return filepath.Join(l.StateDir(), "catalog", "okphotos.db") }
+func (l Layout) RootDir(role string) string {
+	if p, ok := l.Roots[role]; ok {
+		return p
+	}
+	return filepath.Join(l.Dir, role)
+}
 
 // Create makes the directories of a new scratch library under dir and writes the three root
 // markers.
 func Create(dir string) (Layout, error) {
-	l := Layout{Dir: dir, LibraryID: fsx.NewLibraryID()}
+	return CreateWithRoots(dir, nil)
+}
+
+// CreateWithRoots is Create with some roots placed elsewhere (Layout.Roots): each of those
+// directories must exist; the marker is written into it. The roots are recorded in lib.json,
+// so Load (and a worker process) finds them again.
+func CreateWithRoots(dir string, roots map[string]string) (Layout, error) {
+	l := Layout{Dir: dir, LibraryID: fsx.NewLibraryID(), Roots: roots}
 	for _, d := range []string{l.StateDir(), l.CacheDir()} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return l, err
@@ -77,7 +94,10 @@ func Create(dir string) (Layout, error) {
 			return l, err
 		}
 	}
-	b, _ := json.Marshal(map[string]string{"library_id": l.LibraryID})
+	b, _ := json.Marshal(struct {
+		LibraryID string            `json:"library_id"`
+		Roots     map[string]string `json:"roots,omitempty"`
+	}{l.LibraryID, l.Roots})
 	return l, os.WriteFile(filepath.Join(dir, "lib.json"), b, 0o644)
 }
 
@@ -88,12 +108,13 @@ func Load(dir string) (Layout, error) {
 		return Layout{}, err
 	}
 	var v struct {
-		LibraryID string `json:"library_id"`
+		LibraryID string            `json:"library_id"`
+		Roots     map[string]string `json:"roots"`
 	}
 	if err := json.Unmarshal(b, &v); err != nil {
 		return Layout{}, err
 	}
-	return Layout{Dir: dir, LibraryID: v.LibraryID}, nil
+	return Layout{Dir: dir, LibraryID: v.LibraryID, Roots: v.Roots}, nil
 }
 
 // RootConfig is the fsx configuration of one root of the layout.
@@ -113,6 +134,9 @@ func (l Layout) MarkerFile(role string) string {
 // Clone copies the whole scratch library to dir (which must not exist or be empty) and returns
 // its layout. The library must be closed.
 func (l Layout) Clone(dir string) (Layout, error) {
+	if len(l.Roots) > 0 {
+		return Layout{}, fmt.Errorf("storagetest: a layout with roots outside its directory cannot be cloned")
+	}
 	if err := copyTree(l.Dir, dir); err != nil {
 		return Layout{}, err
 	}

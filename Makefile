@@ -8,13 +8,18 @@
 #
 #   make core-asan         C core and its tests under ASan + UBSan (build/asan)
 #   make fuzz              libFuzzer targets core/tests/fuzz_*.c, FUZZ_SECONDS each (needs clang)
-#   make bench             benchmarks core/tests/bench_*.c and Go benchmarks (budgets: PLAN 7.7)
+#   make bench             benchmarks core/tests/bench_*.c and Go benchmarks, numbers only
+#   make bench-gate        the benchmarks against tests/bench/budgets.txt (PLAN 7.7): a table,
+#                          non-zero exit only when an enforced budget regresses         [WP-E1]
 #   make test-samples      tests that need the local RAW sample set ($(OKPHOTOS_SAMPLES)).
 #                          Skips cleanly when the set is absent; STRICT=1 makes that a failure.
 #   make storage-gate      crash and fault matrices, invariants I1-I8 (PLAN 6.12)      [WP-B4, E1]
 #   make test-roots        storage flows on the real mounts; needs OKPHOTOS_TEST_ROOTS  [WP-B2, E1]
 #   make test-ui           browser pass over the web UI; opt-in                         [WP-D1, E2]
 #   make test-import-drive import from the read-only sample drive; needs OKPHOTOS_DRIVE [WP-B5]
+#   make ci                build, test, storage-gate, bench-gate, test-ui (and test-roots,
+#                          test-samples when configured) with one summary (tests/ci.sh) [WP-E1]
+#   The gates, their variables (GATE_SEED, GATE_SCRATCH, ...) and reports: docs/GATES.md.
 #
 # How later work packages plug in WITHOUT editing this file:
 #   C sources          core/src/<dir>/*.c, found by wildcard (core/core.mk)
@@ -22,7 +27,9 @@
 #   Go tests           any package in the module; `make test` runs `go test ./...`
 #   sample tests       Go tests named TestSamples*, using internal/samples to find the set
 #   gate tests         Go tests named TestGate* that skip unless OKPHOTOS_GATE=1, which only
-#                      `make storage-gate` sets (harness: internal/storage/storagetest)
+#                      `make storage-gate` sets (harness: internal/storage/storagetest; the
+#                      invariants each one covers: tests/gate/invariants.txt)
+#   perf budgets       tests/bench/budgets.txt (read by `make bench-gate`)
 #   real-mount tests   Go tests named TestRoots*     (run only by `make test-roots`)
 #   drive import tests Go tests named TestImportDrive* (run only by `make test-import-drive`)
 #   UI tests           an executable tests/ui/run.sh (run only by `make test-ui`)
@@ -64,7 +71,7 @@ GO_CHECK = @test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go
 GO_SRC := $(shell find cmd internal tools -type f \( -name '*.go' -o -path '*/static/*' \) -not -path 'tools/corpus/*' 2>/dev/null) go.mod
 
 .PHONY: all build daemon tools test test-go run bench core-asan-go fuzz test-samples \
-        storage-gate test-roots test-ui test-import-drive clean
+        storage-gate test-roots test-ui test-import-drive clean bench-gate ci
 
 all: build
 
@@ -94,7 +101,7 @@ test-go: $(CORE_LIB) $(CORE_CLI) $(BUILD)/goldendiff
 	$(GO_CHECK)
 	@gofmt="$(dir $(GO))gofmt"; [ -x "$$gofmt" ] || gofmt=$$(command -v gofmt || true); \
 	  if [ -n "$$gofmt" ]; then \
-	    unformatted=$$("$$gofmt" -l cmd internal tools); \
+	    unformatted=$$("$$gofmt" -l cmd internal tools tests); \
 	    if [ -n "$$unformatted" ]; then echo "gofmt needed on:"; echo "$$unformatted"; exit 1; fi; \
 	  fi
 	$(GO_ENV) "$(GO)" vet ./...
@@ -126,7 +133,7 @@ fuzz: core-fuzz
 bench: core-bench
 	$(GO_CHECK)
 	$(GO_ENV) "$(GO)" test -count=1 -run '^$$' -bench . -benchtime 1x ./...
-	@echo "bench: the PLAN 7.7 pass/fail budgets are added by WP-A6 (C) and WP-E1 (CI form)"
+	@echo "bench: numbers only; make bench-gate compares them with tests/bench/budgets.txt (PLAN 7.7)"
 
 # ---- sample set --------------------------------------------------------------------------
 
@@ -163,21 +170,42 @@ define run-named-tests
 	$(GO_ENV) "$(GO)" test -count=1 -timeout $(4) -run '^$(2)' -v ./...
 endef
 
-# The gate tests are named TestGate* and skip unless OKPHOTOS_GATE=1, so `make test` does not
-# run them (it runs a sample of both matrices instead: internal/storage TestCrashSample and
-# TestFaultSample). The harness is internal/storage/storagetest; WP-E1 adds its TestGate* tests
-# (backup round trip) in any package and they are picked up here without editing this file.
-storage-gate: export OKPHOTOS_GATE := 1
-storage-gate: build
-	$(GO_CHECK)
-	$(call run-named-tests,storage-gate,TestGate,WP-B4 and WP-E1,$(GATE_TIMEOUT))
+# ---- WP-E1: the gate harness (tests/harness, docs/GATES.md) --------------------------------
+# okharness runs `go test -json` in a process group of its own with scratch space under
+# GATE_SCRATCH (default ~/data/okphotos-scratch), size-checked before and watched during the
+# run, removed on success, failure and interrupt; it prints a summary and keeps the raw stream
+# in $(BUILD)/gate/. Its variables (GATE_SEED, GATE_RUN, GATE_TIMEOUT, GATE_BUDGET,
+# GATE_MIN_FREE, GATE_MAX_SCRATCH, BENCH_REPS, BENCH_ONLY, ...) pass through the environment.
+HARNESS     := $(BUILD)/okharness
+HARNESS_ENV  = $(GO_ENV) GO="$(GO)" BUILD="$(BUILD)" GATE_TIMEOUT="$(GATE_TIMEOUT)"
 
-test-roots: build
+$(HARNESS): $(shell find tests/harness -name '*.go' 2>/dev/null) go.mod
 	$(GO_CHECK)
-	@if [ -z "$(OKPHOTOS_TEST_ROOTS)" ]; then \
-	  echo "test-roots: needs OKPHOTOS_TEST_ROOTS=dirA,dirB,dirC: three scratch directories on the real mounts (PLAN 10)" >&2; exit 2; \
-	fi
-	$(call run-named-tests,test-roots,TestRoots,WP-B2 and WP-E1,$(GATE_TIMEOUT))
+	@mkdir -p "$(BUILD)"
+	CGO_ENABLED=0 "$(GO)" build -o "$(abspath $(HARNESS))" ./tests/harness
+
+# Every TestGate* in the module (OKPHOTOS_GATE=1; `make test` runs only samples of the
+# matrices: internal/storage TestCrashSample, TestFaultSample) plus the tests that
+# tests/gate/invariants.txt names, with the coverage of I1-I8 checked. Fails on any failure,
+# on zero cases, and on an invariant without a passing test. Replay a run: GATE_SEED=<seed>.
+storage-gate: build $(HARNESS)
+	@$(HARNESS_ENV) "$(HARNESS)" storage-gate
+
+# The real-mount suite (tests/roots, internal/fsx TestRoots*). Needs three directories:
+# OKPHOTOS_TEST_ROOTS=working,picked,backup, or OKPHOTOS_TEST_ROOT_WORKING, _PICKED and
+# _BACKUP, or a file named by OKPHOTOS_TEST_ROOTS_FILE; refuses (exit 2) without them. It
+# works only inside an okphotos-test-<id>/ folder it creates in each and removes.
+test-roots: build $(HARNESS)
+	@$(HARNESS_ENV) "$(HARNESS)" test-roots
+
+# The benchmarks against tests/bench/budgets.txt: BENCH_REPS repetitions (default 3), the best
+# of them compared, an enforced budget that fails measured again before it counts.
+bench-gate: build $(HARNESS) $(CORE_BENCH_BIN)
+	@$(HARNESS_ENV) CORE_BENCH_BIN="$(CORE_BENCH_BIN)" "$(HARNESS)" bench-gate
+
+# The CI entry point: plain sh, Linux and macOS (tests/ci.sh).
+ci:
+	@MAKE="$(MAKE)" sh tests/ci.sh
 
 test-ui: build
 	@if [ -x tests/ui/run.sh ]; then \
