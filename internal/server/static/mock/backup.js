@@ -123,40 +123,54 @@ export class Backup {
   run(body, {auto = false} = {}) {
     for (const k of Object.keys(body)) throw badRequest(k, `unknown field "${k}"`);
     if (auto && this.m.jobs.running("backup")) return null;
+    // API.md 9: with the backup root not online nothing is taken or staged; the job fails with
+    // root_offline. While a backup runs, its snapshot is listed as `local` (staged under STATE)
+    // until it is verified on the backup root.
     const job = this.m.jobs.start("backup", {total: 3, unit: "steps", run: async (ctx) => {
+      const offline = () => {
+        this.state = "failed";
+        this.error = {error: "root_offline", message: "the backup root is not online; nothing was taken or staged"};
+        return ctx.fail("root_offline", this.error.message, null);
+      };
+      this.lastAttempt = this.m.now();
+      if (!this.m.storage.online("backup")) {
+        this.event();
+        throw offline();
+      }
       this.state = "running";
       this.error = null;
       this.event();
+      let staged = null;
       try {
         ctx.progress(0, 3, "snapshot");
         await ctx.sleep(300);
+        const now = this.m.now();
+        let live = 0;
+        for (const i of this.m.lib.live()) { void i; live++; }
+        const name = snapName(now);
+        staged = {name, at: ts(now), size: 48200100 + live * 13, sha256: shaFor(name), schema: 1, assets: live, state: "local", latest: false};
+        this.snapshots.unshift(staged);
         ctx.progress(1, 3, "gzip");
         await ctx.sleep(300);
         ctx.progress(2, 3, "upload");
         await ctx.sleep(300);
-        const now = this.m.now();
-        this.lastAttempt = now;
-        const name = snapName(now);
-        let live = 0;
-        for (const i of this.m.lib.live()) { void i; live++; }
-        const online = this.m.storage.online("backup");
-        const snap = {name, at: ts(now), size: 48200100 + live * 13, sha256: shaFor(name), schema: 1, assets: live,
-          state: online ? "ok" : "local", latest: online};
-        if (online) for (const s of this.snapshots) s.latest = false;
-        this.snapshots.unshift(snap);
-        if (!online) {
-          this.state = "failed";
-          this.error = {error: "root_offline", message: "the backup root is offline; the snapshot is staged locally"};
-          throw ctx.fail("root_offline", this.error.message, {snapshot: {...snap}, pruned: []});
+        if (!this.m.storage.online("backup")) {
+          this.snapshots = this.snapshots.filter((x) => x !== staged);
+          throw offline();
         }
-        for (const s of this.snapshots) if (s.state === "local") s.state = "ok";
+        for (const x of this.snapshots) x.latest = false;
+        staged.state = "ok";
+        staged.latest = true;
+        const snap = staged;
+        staged = null;
         const keep = this.m.settings.backup.retention.daily;
-        const pruned = this.snapshots.slice(keep).filter((s) => s.state === "ok").map((s) => s.name);
-        this.snapshots = this.snapshots.filter((s) => !pruned.includes(s.name));
+        const pruned = this.snapshots.slice(keep).filter((x) => x.state === "ok" && !x.latest).map((x) => x.name);
+        this.snapshots = this.snapshots.filter((x) => !pruned.includes(x.name));
         this.state = "idle";
         ctx.progress(3, 3, "");
         return {snapshot: {...snap}, pruned};
       } finally {
+        if (staged) this.snapshots = this.snapshots.filter((x) => x !== staged); // cancelled: nothing stays staged
         if (this.state === "running") this.state = "idle";
         this.event();
       }
@@ -189,7 +203,11 @@ export class Backup {
     }
     const ours = m.libraryId && root === m.storage.roots.backup.path;
     const list = ours ? this.snapshots.filter((s) => s.state !== "local") : (this.onRoot.get(root) || []);
-    const snapshots = list.map((s) => ({...s, state: m.libraryId ? (s.state === "missing" ? "missing" : "ok") : "unverified"}));
+    // API.md 9: with no library every snapshot found is `unverified`; sha256, schema and assets
+    // are null unless latest.json (the manifest) describes it.
+    const snapshots = list.map((s) => (m.libraryId
+      ? {...s, state: s.state === "missing" ? "missing" : "ok"}
+      : {...s, state: "unverified", ...(s.latest ? {} : {sha256: null, schema: null, assets: null})}));
     return {root, library_id: marker.library_id, snapshots, marker};
   }
 
