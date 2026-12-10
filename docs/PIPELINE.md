@@ -13,7 +13,7 @@ Contents: 1 camera support · 2 camera profiles · 3 stages · 4 colour and numb
 5 the base image · 6 geometry · 7 render, views and histogram · 8 metadata JSON · 9 synthetic
 chart · 10 `okphotoctl` · 11 source layout and build · 12 C rules · 13 performance targets ·
 14 what is a stub today · 15 decisions beyond PLAN.md · 16 stages 7–13 in detail
-(16.10 the white-balance picker) · 17 stages 1–6 in detail
+(16.10 the white-balance picker) · 17 stages 1–6 in detail · 18 lens corrections
 
 ---
 
@@ -41,8 +41,9 @@ Rules that follow from it:
   film scans carry an in-camera crop).
 - **The embedded JPEG is full resolution on the Q2 and both A7 bodies**, so culling at 1:1 needs
   no RAW decode. The RX100 VII embeds 1616 × 1080 only; its previews are rendered.
-- **Files without lens data** (the sampled A7C II files) take the no-op path for lens corrections
-  and report `lens_data` all false.
+- **Files without lens data** (the sampled A7C II files with adapted lenses, the A7 IV film
+  scans) take the no-op path for lens corrections and report `lens_data` all false. What each
+  body's files carry and what is applied: section 18.
 - **Truncated files** (strip or tile data past the end of the file) open successfully with
   `truncated: true`, `developable: false`, `reason: "truncated"`; their embedded preview is served
   when it lies inside the file. No input may crash the parser: every read is bounds-checked
@@ -164,7 +165,7 @@ Design points:
 - size `(W / scale, H / scale)` rounded down, at least 1 × 1, where `W × H` is the scale-1 size
   (`okp_image_info.width/height`: the active area after demosaicing);
 - **sensor orientation**: EXIF orientation is *not* applied to the base (section 6 applies it);
-- with the lens corrections named by the `lens` argument applied (`OKP_LENS_*` flags; WP-A7).
+- with the lens corrections named by the `lens` argument applied (`OKP_LENS_*` flags; section 18).
   Lens corrections are the one part of the params that belongs to the base and not to the render:
   the caller builds the base with `okp_params_lens_flags(params)`, keys its base cache on that
   value, and rebuilds when it changes. `okp_render` does not consult the lens switches.
@@ -232,9 +233,10 @@ upright image and the angle is 0; rotate and flip still apply.
   output size; the caller keeps the aspect ratio.
 - **Choosing the scale** is the caller's job (WP-C3): use the smallest base whose developed pixel
   density covers the view (`w × developed_width ≥ out_w`), and scale 1 tiles for 1:1.
-- **Resampling**: area-weighted when reducing, bilinear when enlarging (section 16.7; WP-A7
-  replaces the filter with its high-quality one). Up to 8× reduction per axis is filtered
-  properly; beyond that the render undersamples, so pick a smaller base scale.
+- **Resampling**: area-weighted when reducing, cubic (Catmull-Rom, overshoot limited) when
+  enlarging, when shifting by a fraction of a pixel and under a crop angle (section 16.7). Up
+  to 8× reduction per axis is filtered properly; beyond that the render undersamples, so pick
+  a smaller base scale.
 - **Formats**: `OKP_PIX_RGBA8` (the interactive format), `RGB8`, `RGBA16`, `RGB16`.
 - **Colour space**: sRGB in v1. `OKP_CS_DISPLAY_P3` is reserved and returns `unsupported`.
 - **Threads**: one render per base at a time (the caller serialises); renders on different bases
@@ -313,10 +315,10 @@ files; the synthetic image already returns this shape.
 | `profile` | id of the camera profile that matches the model of a RAW file, or `null` (no profile lists the model; not a RAW file) |
 | `wb_as_shot` | the as-shot white balance as `{temp, tint}` on the scales of PARAMS.md, or `null` (no profile, or the file records no white balance). The numbers are not rounded to whole kelvin: they are the 32-bit float values a params document holds, clamped to the ranges of PARAMS.md, so that `wb: {mode: "custom", temp, tint}` with exactly these values renders the same as `as_shot`. A UI rounds them for display |
 | `preview` | the largest embedded JPEG: pixel size and byte length, or `null` |
-| `lens_data` | which corrections the file carries data for |
+| `lens_data` | which corrections the file carries data for that the core applies (section 18): a DNG `WarpRectilinear` (`distortion`; `ca` when it has three planes), `GainMap` or `FixVignetteRadial` (`vignette`); Sony tables whose status says the camera applies them. Sony's vignetting table is never applied, so `vignette` is false for ARW files. These are the switches of `lens` that change the picture |
 | `gps` | `{"lat": deg, "lon": deg, "alt": metres or null}` or `null` |
 | `developable` | `okp_base_build` can produce pixels (`OKP_IMG_DEVELOPABLE`) |
-| `reason` | `null` when developable; otherwise `truncated`, `unsupported_compression`, `unsupported_camera` (no profile), `reduced_size_raw` (Sony M/S modes), `not_raw` (TIFF) |
+| `reason` | `null` when developable; otherwise `truncated`, `unsupported_compression`, `unsupported_camera` (no profile), `reduced_size_raw` (Sony M/S modes), `unsupported_opcode` (a DNG opcode that is not optional and that the core cannot apply, section 18.2), `not_raw` (TIFF) |
 | `truncated` | pixel data runs past the end of the file |
 
 Privacy: this JSON carries GPS and serial-free EXIF of the owner's photos. It goes into the
@@ -495,8 +497,9 @@ image (the slider change "in C"), in ms:
 Through the daemon (`internal/develop` TestLatency2048, synthetic 47 MP base): a slider change
 renders in 2.6 ms (70 ms before) and the JPEG frame's HTTP round trip takes 15–18 ms (80 ms
 before), of which the JPEG encode of WP-A8a is about 13 ms. The resample of stage 12 is still
-scalar (WP-A7 owns its filter); it is about half of the SIMD one-thread time, and with a crop
-angle (the per-pixel affine sampler) most of it.
+scalar; it is about half of the SIMD one-thread time, and with a crop angle (the per-pixel
+affine sampler, a cubic tap since WP-A7) most of it. The lens warp of stage 5 is scalar too:
+section 18.6 has its cost.
 
 `core/tests/bench_base.c` (give it RAW files as arguments to measure them too): the base build,
 stages 1–6, decode included, in ms:
@@ -524,15 +527,15 @@ kernel; the budget stays `expected-fail` until a package takes it on.
 ## 14. What is a stub today
 
 `okp_capabilities()` after WP-00: `synthetic`, `params`. WP-A5 adds `render`, WP-A3 `profiles`,
-WP-A4 `base`, WP-A6 `simd`.
+WP-A4 `base`, WP-A6 `simd`, WP-A7 `geometry`.
 
 | Function | State after WP-00 |
 |---|---|
 | `okp_version`, `okp_abi_version`, `okp_capabilities`, `okp_status_name`, `okp_pixfmt_bytes` | real |
 | `okp_ctx_new/free`, `okp_buf_free`, `okp_cancel_*`, `okp_pixels_alloc/free` | real; the context's worker pool since WP-A6 |
 | `okp_open_synthetic`, `okp_close`, `okp_image_get_info`, `okp_meta_json` | real for synthetic images |
-| `okp_params_init/default/parse/json` | real (no image-specific defaults until A7) |
-| `okp_base_build`, `okp_base_free`, `okp_base_get_info` | real for synthetic images at all four scales and, since WP-A4, for RAW files (section 17): scales 2, 4, 8 held whole, scale 1 tile based. Since WP-A6 on the worker pool with SIMD kernels. Still open: stage 5 and the GainMap are identity slots (A7) |
+| `okp_params_init/default/parse/json` | real; since WP-A7 `okp_params_default(img)` carries the crop the camera recorded (PARAMS.md section 7) |
+| `okp_base_build`, `okp_base_free`, `okp_base_get_info` | real for synthetic images at all four scales and, since WP-A4, for RAW files (section 17): scales 2, 4, 8 held whole, scale 1 tile based. Since WP-A6 on the worker pool with SIMD kernels. Since WP-A7 with the lens corrections of section 18 (stage 5, the gains of stage 3) |
 | `okp_render_size` | real |
 | `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8) and since WP-A4 for tile-based scale-1 bases (section 17.6): stages 7–13 (section 16), since WP-A6 with SIMD kernels on the worker pool (`OKP_CTX_NO_SIMD` and `threads` switch them). Still open: `sharpen` is not applied (A8b, stage 14) |
 | `okp_base_wb_pick` | real (section 16.10), on tile-based scale-1 bases since WP-A4 |
@@ -747,12 +750,28 @@ long edge ≤ 1024 (dither included, which keeps the histogram free of combing).
 ### 16.7 Stage 12: geometry and resampling
 
 The mapping of section 6 is affine, so the sampler stores it as an origin and two step vectors.
-With `f` the number of base pixels one output pixel covers along an output axis: `f ≤ 1` is one
-bilinear tap; `f > 1` averages `n = ceil(f)` bilinear taps spread evenly over `f − 1` base
-pixels, which is the exact box (area) average for whole-number reductions and continuous in `f`.
-Without a crop angle the filter is separable and samples never leave the image (coordinates
-clamp at the edge); with one, each tap is mapped on its own and a tap outside the image is black.
-`n` is capped at 8 per axis.
+With `f` the number of base pixels one output pixel covers along an output axis, an output
+pixel is the average of `n = ceil(f)` taps per axis spread evenly over `f − 1` base pixels
+(`n` is capped at 8 per axis), in scene-linear light. That is the exact box (area) average for
+whole-number reductions and continuous in `f`. Two kernels share the rule:
+
+- **Axis-aligned** (no crop angle; any rotation by 90°, flip and EXIF orientation), for views
+  that reduce the picture or show it pixel for pixel. A tap is bilinear, the filter separable,
+  and samples never leave the image (coordinates clamp at the edge). A tap on a pixel centre is
+  that pixel: a 1:1 view copies the base.
+- **Affine**, for everything where the single tap decides the quality: a crop angle, a view
+  that enlarges the picture or shows it 1:1 shifted by a fraction of a pixel. A tap is **cubic**:
+  Catmull-Rom (Keys' cubic convolution, a = −½) over 4 × 4 base pixels, limited to the range of
+  the four pixels around the tap widened by an eighth. The cubic keeps the detail a bilinear tap
+  blurs when a picture is straightened or enlarged; the limit bounds its overshoot to 0.2
+  stops, which in scene-linear light would otherwise draw a dark line beside every blown
+  highlight. A tap on a pixel centre is that pixel, bit for bit. A tap outside the image is
+  black (section 6), which also anti-aliases the slanted edge of a turned picture; a tap inside
+  whose 4 × 4 pixels reach past the edge continues the picture there in a straight line.
+
+This is the "high quality resampling" of `OKP_CAP_GEOMETRY`. `okp_render_size` and `okp_render`
+agree for every combination of EXIF orientation, crop, angle, quarter turn and flip
+(`core/tests/test_framing.c` checks 1280 of them against what the renderer fills).
 
 ### 16.8 Stage 13: output
 
@@ -861,9 +880,12 @@ DNG default crop (`DefaultCropOrigin`, `DefaultCropSize`, which the Sony raw IFD
 clipped to the active area. Its size is `okp_image_info.width × height`. Nothing is hard-coded
 per model: the Bayer phase, the active area and the crop come from each file.
 
-A crop the camera recorded inside that rectangle (Leica Q2 crop modes, the in-camera crop of
-the A7 IV) is a default *crop* of the develop params and belongs to WP-A7. The base always
-covers the whole rectangle, so the user can undo such a crop.
+A crop the camera recorded inside that rectangle is a default *crop* of the develop params
+(`okp_params_default(img)`, `default_crop` of the metadata JSON; PARAMS.md section 7), never a
+crop of the base: DNG `DefaultUserCrop` (the Leica Q2's 35 / 50 / 75 mm crop modes) and Sony's
+`SonyCropTopLeft` / `SonyCropSize` where they are smaller than the image rectangle (the
+in-camera crop of the A7 IV samples). The base always covers the whole rectangle, so the user
+can widen such a crop again.
 
 Stages 3 and 4 read up to three photosites past the edge of the rectangle (one for the 3 × 3
 highlight stencil, two for the 5 × 5 demosaic filter). Inside the active area they read the
@@ -889,8 +911,9 @@ Levels that make no picture (white ≤ black, a multiplier that is zero or not f
 
 ### 17.3 Stage 3: white balance and the highlight rule
 
-Slot first: the DNG `GainMap` (opcode list 2) multiplies the linear CFA here. It is an identity
-today and is marked `STAGE 3 SLOT` in `develop.c` (WP-A7).
+First the gains of DNG OpcodeList2 multiply the linear CFA: `GainMap` and `FixVignetteRadial`
+(section 18.2), when the file has them and `lens.vignette` is on. (Before that, in stage 1,
+`FixBadPixelsConstant` of OpcodeList1 repairs the photosites the camera marked.)
 
 Then every photosite is multiplied by the as-shot multiplier of its colour (`okp__img_color.wb_mul`,
 green = 1). A clipped photosite would then be worth (clip level × multiplier), so a blown area
@@ -947,10 +970,12 @@ stage 10 maps everything from 1.0 up to white, so a blown area renders as pure w
 
 ### 17.5 Stages 5 and 6
 
-Stage 5 is an identity slot, marked `STAGE 5 SLOT` in `develop.c`: WP-A7 puts the distortion and
-CA warp and the vignetting gain there. `okp__develop_camera_rect` returns the picture up to
-stage 4 (white-balanced camera RGB), which is what a warp reads its source pixels from. The
-lens flags are already carried through `okp_base_build` into the base and the develop state.
+Stage 5 is the lens correction of section 18: one resampling of white-balanced camera RGB for
+distortion and lateral chromatic aberration, and the radial vignetting gain.
+`okp__develop_camera_rect` returns the picture up to stage 4, which is what the warp reads its
+source pixels from; `okp__lens_develop_rect` the picture up to stage 5. A file without lens
+data, or a base built with the switches off, takes the path it took before WP-A7 and gives the
+same bits.
 
 Stage 6 applies `okp__img_color.cam_to_work` (WP-A3: white-balanced camera RGB → XYZ → linear
 Rec.2020, D65; dual-illuminant for the Q2). Its rows sum to 1, and the kernel uses that:
@@ -961,7 +986,9 @@ Rec.2020, D65; dual-illuminant for the Q2). Its rows sum to 1, and the kernel us
 
 - **Scales 2, 4, 8**: `okp_base_build` develops the whole picture in bands of 16 raw rows on
   the context's worker pool (`util/pool.h`, since WP-A6). Cancel is checked
-  per band and inside the decoder.
+  per band and inside the decoder. A picture that is warped (section 18) is developed whole up
+  to stage 4 into the base's own buffer first and then warped and converted row by row, with
+  one extra buffer of the base's size while the build runs.
 - **Scale 1**: `okp_base_build` only resolves the image (levels, matrix, geometry; errors such
   as `truncated`, `unsupported` and `format` are reported here) and creates an empty cache of
   256 × 256 tiles. No pixel is decoded.
@@ -972,6 +999,10 @@ Rec.2020, D65; dual-illuminant for the Q2). Its rows sum to 1, and the kernel us
   others, not developed twice. A 47 MP float image (535 MiB) is never resident with the default
   512 MiB bound; tests show the peak staying inside a bound of a few tiles while every tile of
   an image is read from several threads.
+- **A warped tile** is developed from the camera image around it: the window of source pixels
+  its warp reads is computed exactly, developed block by block (256 × 256 pixels of the tile
+  at a time, so the extra memory is one block's window) and resampled. A pixel depends on its
+  position in the base only, so tiles equal the whole image bit for bit with a warp as well.
 - **Readers.** `okp__base_read_rect(base, x, y, w, h, dst, stride, threads, cancel, err)` copies
   any rectangle of any base; `okp__base_prefetch` develops the tiles under a set of rectangles
   in parallel first. Region decode (`okp__decode_region`) reads only the bytes under a tile and
@@ -991,7 +1022,8 @@ Rec.2020, D65; dual-illuminant for the Q2). Its rows sum to 1, and the kernel us
   and is in neither figure.
 - **Full-resolution iteration for export and proxies** (WP-A8b, WP-E3): read the scale-1 base
   in strips with `okp__base_read_rect` (memory: the strip plus the cache bound), or bypass the
-  interactive cache with `okp__develop_rect` on `okp__base_develop(base)`.
+  interactive cache with `okp__develop_rect` on `okp__base_develop(base)`. Both apply the lens
+  corrections the base was built with (section 18.5).
 - **Errors.** `truncated` and `unsupported` come from `okp_base_build` at every scale. A
   decoder error inside the data (`format`) comes from `okp_base_build` at scales 2, 4, 8 and
   from `okp_render` at scale 1. `cancelled` from either.
@@ -1035,3 +1067,113 @@ Measured on the sample set (49 intact RAW files, 4 bodies):
   offset is taken out. The render is darker because nothing applies a baseline exposure or
   the camera's tone curve yet (`baseline_exposure` and `tone_curve` are resolved by WP-A3 and
   not connected; the Sony bodies record no baseline exposure). This is reported, not tuned.
+
+## 18. Lens corrections (WP-A7)
+
+`core/src/geometry/lens.[ch]`. The lens switches of the params (`lens.distortion`,
+`lens.vignette`, `lens.ca`, all on by default) belong to the base: `okp_base_build(img, scale,
+okp_params_lens_flags(params), …)`. A flag for a correction the file has no data for changes
+nothing. Without any applicable data, or with the flags off, the develop driver takes the path
+it took before this package existed and the output is bit-identical to it (tested).
+
+### 18.1 What the files of the four bodies carry
+
+Verified on the sample set (49 intact RAW files; census in `tools/corpus/REPORT.md`):
+
+| Body | Lens data in the file | Applied |
+|---|---|---|
+| Leica Q2 (DNG) | OpcodeList1: `FixBadPixelsConstant` (constant 0). OpcodeList3: `WarpRectilinear`, three planes, radial terms only, centre 0.5, 0.5. No OpcodeList2, no `FixVignetteRadial`, no `GainMap` | bad pixels (always); distortion; lateral CA. `lens_data` = distortion, ca |
+| Sony RX100 VII (ARW) | raw-IFD tables 0x7032 vignetting (16 values, status 257), 0x7035 chromatic aberration (2 × 11, status 1), 0x7037 distortion (11 values, status 17) | distortion; lateral CA. Not the vignetting table. `lens_data` = distortion, ca |
+| Sony A7C II (ARW), FE 35mm F2.8 ZA | the same tags, 16 knots; distortion status 0, CA status 1, vignetting status 272 | lateral CA only: with status 0 the camera left the distortion uncorrected, in its own JPEG too. `lens_data` = ca |
+| Sony A7C II, A7 IV with adapted manual lenses | status 255 / 511, tables of zeros | nothing: the no-op path |
+
+### 18.2 DNG opcodes
+
+Lists are read as the DNG specification (1.4, chapter 7) lays them out: big-endian, a count,
+then per opcode id, version, flags and parameter length. Every read is bounds-checked against
+the list, which the container parser has bounds-checked against the file.
+
+| Opcode | List | What happens |
+|---|---|---|
+| `FixBadPixelsConstant` (4) | 1 | stage 1: a raw value equal to the constant is rebuilt from the nearest photosites of its own colour. Not a lens switch |
+| `GainMap` (9) | 2 | stage 3: a bilinear gain per CFA plane on the linear CFA (`lens.vignette`) |
+| `FixVignetteRadial` (3) | 2, 3 | a radial gain `1 + k0 r² + … + k4 r¹⁰`, in stage 3 or stage 5 (`lens.vignette`) |
+| `WarpRectilinear` (1) | 3 | stage 5: one or three planes of radial and tangential terms (`lens.distortion`; three planes: `lens.ca`) |
+| any other id, a known one in a list where it does not apply, or parameters that do not parse or are not plausible | any | **optional** (flag bit 0): skipped, as the specification allows. **Not optional**: the file is not developable, `reason` is `unsupported_opcode`, `okp_base_build` answers `OKP_E_UNSUPPORTED`. A list that does not parse to its end counts the same way. Nothing is applied half, and nothing renders silently wrong |
+
+Not exercised by any sample and implemented from the specification alone: tangential terms,
+`FixVignetteRadial`, `GainMap`, a one-plane warp.
+
+### 18.3 Sony tables
+
+Sony does not document the tags. The model was **derived from the sample set** and is tested
+against it; the measurements are recorded at the top of `lens.c`. Value `i` of `n` belongs to
+the radius `i / (n − 1)` of the half diagonal of the image rectangle; values are joined by a
+Catmull-Rom spline; a point of the corrected picture at radius `r` reads the sensor at
+`r · D(r)` with `D = 1 + v / 2¹⁴` (distortion), and the red and blue planes at that radius
+times `1 + v / 2²¹` (first and second half of the CA table). A table is applied when its status
+is neither 255 (no table) nor 0 (the camera did not apply it). The vignetting table is never
+applied: the raw data already contains that compensation (the camera's JPEG and the
+uncorrected render agree over the radius within 0.02 stops where the table asks for 1.9, and
+the raw noise grows towards the corners as a digital gain makes it grow).
+
+### 18.4 Stage 5: the warp and the gain
+
+- **One resampling.** Distortion and lateral CA are one map: each colour plane of the
+  white-balanced camera RGB is read at its own source position. The three switches work on
+  their own: distortion without CA moves all planes with the green one; CA without distortion
+  leaves green untouched and registers red and blue to it.
+- **Kernel**: Catmull-Rom cubic convolution, 4 × 4 taps, limited to the range of the four
+  pixels around the source position widened by an eighth (as stage 12, section 16.7). It
+  interpolates: a plane that does not move is returned bit for bit. Taps past the edge of the
+  base repeat the edge pixel. A scalar reference kernel; cost in 18.6.
+- **Scales.** Each base is warped at its own scale from the camera image of that scale, so
+  the geometry is the same at scales 1, 2, 4 and 8 (tested on a synthetic grid: lines bent by
+  many pixels come back straight and in place within about 0.1 pixel of the scale, at scales 1,
+  2 and 4; tiles, the preview builder and the rectangle driver agree bit for bit at all four).
+- **Vignetting gain** in linear light: OpcodeList2 gains on the linear CFA before white
+  balance (stage 3), OpcodeList3 gains on camera RGB in stage 5, before or after the warp as
+  the list orders them, limited to the white level the highlight rule works with.
+- **The white-balance picker** needs nothing new: it reads the base, which is the corrected
+  picture, through the geometry of stage 12.
+
+### 18.5 What a base depends on
+
+A base is a function of the file's bytes, the scale and the lens flags it was built with
+(`okp_base_info.lens`). Nothing else of the params enters. A cache of bases or of anything
+derived from them (proxies, WP-E3) is keyed by the file (its content hash), the scale, **the
+lens flags masked with the file's `lens_data`** (flags for data the file does not have change
+nothing) and the core's version, since a change to these kernels changes the pixels. An export
+(WP-A8b) builds its scale-1 base with `okp_params_lens_flags(params)` like every render, and
+then gets the same corrections at full resolution.
+
+### 18.6 Measurements
+
+Sample set, `make test-samples` (`core/tests/lenscheck/`), 2026-12-10. Geometry is the
+distance between where a detail lies in the default render and in the camera's embedded JPEG,
+in percent of the half diagonal, over a 32 × 22 grid of patches; the gate of PLAN.md is 0.5 %.
+
+| Body | Files judged | Corrected: median / 95th percentile (worst file) | Uncorrected |
+|---|---|---|---|
+| Leica Q2 | 13 of 16 | 0.08 % / 0.18 % (0.10 % / 0.28 %) | 0.55 % / 4.3 % (1.5 % / 6.0 %) |
+| Sony RX100 VII, 9 to 72 mm | 14 of 15 | 0.01 % / 0.03 % (0.01 % / 0.07 %) | 1.0 % / 2.3 % (1.8 % / 7.9 %) |
+| Sony A7C II | 13 of 13 | 0.01 % / 0.02 % (0.04 % / 0.16 %) | no distortion data applied |
+| Sony A7 IV | 4 of 5 | 0.01 % / 0.02 % (0.01 % / 0.02 %) | no distortion data |
+
+Files not judged have too little detail that both pictures show (blown, dark or unsharp
+frames). The Q2 figure contains a constant offset of about 2 pixels of the full picture
+between the camera's JPEG and the DNG default crop, with and without the correction.
+
+Lateral CA, red and blue against green in camera RGB beyond 0.6 of the half diagonal, in
+pixels of the full picture (medians over the files that could be measured): Q2 red 1.2 → 0.2,
+blue 0.8 → 0.2; RX100 VII red 1.1 → 0.1, blue 0.9 → 0.3. A single file is good to about 0.2
+pixels in red and 0.5 in blue. The 35 mm lens on the A7C II has too little aberration to
+measure (0.2 to 0.3 pixels with and without). Vignetting: the camera's JPEG and the render
+agree over the radius within 0.06 stops for every body, with no gain applied.
+
+Cost (`core/tests/bench_base.c`, synthetic 47 MP Q2 file with the warp of a sample file, 24
+threads, a loaded machine): the scale-4 preview base takes 55 to 60 ms against 14 ms without
+the warp (one thread: 320 ms against 90 ms, above the 300 ms target, which the pool meets);
+the tiles under a 2048 × 1366 view at scale 1 take 60 ms against 3 ms; every scale-1 tile
+takes 0.8 to 0.9 s against 0.05 s (one thread: 5.5 s). The warp is a scalar kernel of about
+110 ns per pixel and thread; a SIMD version is the obvious next step for exports.
