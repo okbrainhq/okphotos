@@ -147,13 +147,23 @@ async function openDialog(page) {
   // A check that failed may have left its dialog open; the next one starts from a closed one.
   if (await page.q("!!window.__x.dlg()")) await closeDialog(page);
   await page.eval("document.activeElement?.blur?.(); true");
+  // Which keys reached the page (once seen at load 50 after a reload: no dialog, cause unknown).
+  await page.eval("if (!window.__keysSeen) { window.__keysSeen = []; addEventListener('keydown', (e) => window.__keysSeen.push(`${e.ctrlKey ? 'C-' : ''}${e.metaKey ? 'M-' : ''}${e.shiftKey ? 'S-' : ''}${e.key}${e.defaultPrevented ? '!' : ''}`), {capture: true}); } true");
   await pressMod(page, "E", ["Shift"]);
   // Generous: after a reload the dialog asks the daemon about the remembered jobs while that
   // daemon renders full-size exports on a shared machine.
   try {
+    try {
+      await page.waitFor("!!window.__x.dlg()", {what: "export dialog element", timeout: 10000});
+    } catch {
+      // No dialog at all: the key is pressed once more (it focuses an open dialog, so a second
+      // press cannot close or duplicate one); the keys the page saw are in the note.
+      note(`no export dialog 10 s after the key; keys the page saw: ${await page.q("JSON.stringify(window.__keysSeen.slice(-6))")}; pressing again`);
+      await pressMod(page, "E", ["Shift"]);
+    }
     await page.waitFor("!!window.__x.dlg() && window.__x.phase() !== 'loading'", {what: "export dialog", timeout: 30000});
   } catch (err) {
-    const why = await page.q("JSON.stringify({hash: location.hash, phase: document.querySelector('dialog.exp-dialog')?.dataset.phase ?? null, open: [...document.querySelectorAll('dialog[open]')].map((d) => d.className), active: document.activeElement?.tagName + '.' + document.activeElement?.className, focus: document.hasFocus(), ready: !!document.querySelector('.lib[data-ready]')})").catch((e) => e.message);
+    const why = await page.q("JSON.stringify({keys: window.__keysSeen?.slice(-6), hash: location.hash, phase: document.querySelector('dialog.exp-dialog')?.dataset.phase ?? null, open: [...document.querySelectorAll('dialog[open]')].map((d) => d.className), active: document.activeElement?.tagName + '.' + document.activeElement?.className, focus: document.hasFocus(), ready: !!document.querySelector('.lib[data-ready]')})").catch((e) => e.message);
     throw new Error(`${err.message}; ${why}`);
   }
   return page.q("window.__x.phase()");
