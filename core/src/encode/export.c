@@ -1,6 +1,6 @@
 /*
  * export.c - okp_export: full-resolution develop and encode, pipeline stages 1-14 (WP-A8b).
- * docs/PIPELINE.md section 18 is the contract; this comment is the map of the code.
+ * docs/PIPELINE.md section 19 is the contract; this comment is the map of the code.
  *
  *   source        rows of the developed image, W0 x H0, as float RGB (sRGB-encoded, or linear
  *                 sRGB when a resize follows):

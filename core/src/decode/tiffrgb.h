@@ -4,7 +4,7 @@
  *
  * Internal to libokphoto. A plain TIFF opens through the container parser (WP-A1: format
  * "tiff", developable false, reason "not_raw"); its pixels are read here, for okp_export, which
- * is how thumbnails and previews of scans are made (docs/PIPELINE.md section 18). Develop is
+ * is how thumbnails and previews of scans are made (docs/PIPELINE.md section 19). Develop is
  * not available for TIFF files in v1: they have no base image.
  *
  * WHAT IS READ (TIFF 6.0, Adobe 1992; Deflate: TIFF Technical Note 2 / Adobe Photoshop TIFF

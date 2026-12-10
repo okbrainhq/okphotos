@@ -1,5 +1,5 @@
 /*
- * test_export.c - okp_export (WP-A8b; docs/PIPELINE.md section 18): the exported pixels against
+ * test_export.c - okp_export (WP-A8b; docs/PIPELINE.md section 19): the exported pixels against
  * okp_render of the same params (16-bit exactly, 8-bit to the dither), strips against the whole
  * image, thread counts, stage 14 (an independent double-precision unsharp mask, flat fields,
  * overshoot, monotony, amount 0), every size option, the ICC profile (structure, colorants,
@@ -319,7 +319,7 @@ static void test_threads_identical(void)
 
 /* ---- stage 14 ---- */
 
-/* The unsharp mask of docs/PIPELINE.md 18.3 in double precision, directly in 2-D. */
+/* The unsharp mask of docs/PIPELINE.md 19.3 in double precision, directly in 2-D. */
 static void ref_sharpen(const uint16_t *in, uint32_t w, uint32_t h, double amount, double radius, double *out)
 {
     int T = (int)ceil(3 * radius);
@@ -558,7 +558,7 @@ static void test_sizes(void)
 
 /* The resize against the documented filter, in double precision: Lanczos-3 widened by the
  * reduction factor, output pixel i centred on source (i + 0.5) * in / out - 0.5, taps past the
- * edge dropped and the weights renormalised, in linear light, clamped (docs/PIPELINE.md 18.2).
+ * edge dropped and the weights renormalised, in linear light, clamped (docs/PIPELINE.md 19.2).
  * A 16-bit sRGB TIFF source passes through the export without any other change. */
 static double lanczos3(double x)
 {

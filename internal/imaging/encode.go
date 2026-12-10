@@ -132,7 +132,7 @@ type ExportOptions struct {
 
 // Export develops the image at full resolution with p (fitted inside MaxWidth x MaxHeight when
 // they are set) and streams the encoded file to w: okp_export, stages 1-14, JPEG or TIFF with
-// an sRGB ICC profile and the source's EXIF (docs/PIPELINE.md section 18). A TIFF scan is
+// an sRGB ICC profile and the source's EXIF (docs/PIPELINE.md section 19). A TIFF scan is
 // written as stored. Cancelling ctx stops it (ErrCancelled); when w fails, its error is
 // returned.
 func (m *Image) Export(ctx context.Context, p *Params, o ExportOptions, w io.Writer) error {

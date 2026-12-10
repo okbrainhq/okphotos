@@ -157,7 +157,7 @@ func (c *ctl) preview(ctx context.Context, file, out string) error {
 	return err
 }
 
-// scanPreview renders a TIFF scan (docs/PIPELINE.md 18.6) to a JPEG at out that fits
+// scanPreview renders a TIFF scan (docs/PIPELINE.md 19.6) to a JPEG at out that fits
 // PreviewSize, upright (the EXIF orientation is applied), without output sharpening (previews
 // are not sharpened, PARAMS.md "Sharpening") or metadata. The child writes out.part and renames.
 func (c *ctl) scanPreview(ctx context.Context, file, out string) error {

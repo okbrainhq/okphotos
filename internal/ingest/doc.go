@@ -149,7 +149,7 @@
 // WP-A4 HOOK: Config.Render. When set, a RAW whose embedded JPEG is missing or smaller than
 // 2048 px on its long edge (the RX100 VII embeds 1616 x 1080) gets rendered renditions instead.
 // TIFF scans have no embedded JPEG: okphotoctl renders one from the pixels (`export --max-width
-// 2048 --max-height 2048 --no-sharpen --metadata none`, docs/PIPELINE.md 18.6; upright, colour
+// 2048 --max-height 2048 --no-sharpen --metadata none`, docs/PIPELINE.md 19.6; upright, colour
 // converted from the scan's ICC profile) in the same child process with the same timeout, and the
 // thumbnail and preview are made from it as from an embedded JPEG. Nothing is stored as the
 // asset's embedded JPEG. HEIC, video and other files are stored without a preview.

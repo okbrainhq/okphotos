@@ -1,7 +1,7 @@
 /*
  * okp_export.h - internals of the exporter (WP-A8b): ICC profiles (icc.c), EXIF and TIFF IFDs
  * (exif_write.c), the TIFF writer (tiff.c), output sharpening (sharpen.c) and the streaming
- * resizer (stream.c). The driver is export.c; docs/PIPELINE.md section 18 is the contract.
+ * resizer (stream.c). The driver is export.c; docs/PIPELINE.md section 19 is the contract.
  */
 #ifndef OKP_EXPORT_H
 #define OKP_EXPORT_H
@@ -103,7 +103,7 @@ int okp__ifdset_write(okp__ifdset *s, uint64_t base, okp_buf *out);
 #define OKP__EXIF_NO_GPS 0x02u
 
 /*
- * The metadata of an export, from the source image's own tags (docs/PIPELINE.md 18.4):
+ * The metadata of an export, from the source image's own tags (docs/PIPELINE.md 19.4):
  * whitelisted tags of IFD0, the Exif IFD and (unless OKP__EXIF_NO_GPS) the GPS IFD, copied
  * value for value into little-endian order, then Orientation 1, Software, the output's pixel
  * dimensions and colour space. Never copied: MakerNote, UserComment, serial numbers, the
@@ -144,7 +144,7 @@ void okp__tiffw_free(okp__tiffw *w);
 /* ---------------------------------------------------------------------------------------- */
 
 /*
- * Unsharp mask on the luma of sRGB-encoded values (docs/PIPELINE.md 18.3):
+ * Unsharp mask on the luma of sRGB-encoded values (docs/PIPELINE.md 19.3):
  *   Y' = 0.2126 R' + 0.7152 G' + 0.0722 B'      (encoded values, 0..1)
  *   D  = G_sigma * Y' - Y'                       Gaussian, sigma = radius output pixels,
  *                                                taps to ceil(3 sigma), edges repeated

@@ -1,5 +1,5 @@
 /*
- * sharpen.c - pipeline stage 14, output sharpening (WP-A8b; docs/PIPELINE.md 18.3).
+ * sharpen.c - pipeline stage 14, output sharpening (WP-A8b; docs/PIPELINE.md 19.3).
  *
  * An unsharp mask (the photographic technique, as in every editor) on luma: the picture minus a
  * Gaussian blur of itself is the detail, and `amount` of it is added back. Choices and why:

@@ -2,7 +2,7 @@
  * exif_write.c - TIFF directories for exported files (WP-A8b): the EXIF block of a JPEG (APP1)
  * and the IFDs of a TIFF. Sources: TIFF Revision 6.0 (IFD layout, field types), Exif 2.32
  * (CIPA DC-008-2019: the Exif and GPS IFDs, which tags exist and their types), and
- * docs/PIPELINE.md 18.4 for what an export keeps.
+ * docs/PIPELINE.md 19.4 for what an export keeps.
  *
  * WHAT IS WRITTEN. The source's own tags, copied value for value (the bytes are read in the
  * source's byte order and written little-endian; strings, rationals and arrays alike), from a
