@@ -136,9 +136,10 @@ function createDevelop(root, ctx) {
   const clipBtn = iconButton("clip", "Show clipping", () => toggleClipping(), {keys: "J", pressed: false, cls: "small"});
   const saveBadge = el("button.dev-save.badge", {type: "button", dataset: {state: "idle"}}, "–");
   saveBadge.addEventListener("click", () => S.saver?.flush());
+  const exportBtn = iconButton("upload", "Export this photo", () => exportPhoto(), {keys: "Mod+Shift+E", cls: "small dev-export"});
   const toolbar = el("div.dev-toolbar",
     el("div.dev-heading", title, sub),
-    el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, clipBtn, el("span.sep"), saveBadge));
+    el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, clipBtn, el("span.sep"), saveBadge, exportBtn));
 
   const stageMsg = el("div.dev-stage-msg", {hidden: true, role: "status"});
   const beforeBadge = el("span.dev-before-badge", {hidden: true}, "Before");
@@ -999,6 +1000,16 @@ function createDevelop(root, ctx) {
     {keys: "Right", label: "Next photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop", () => step(1))},
   ];
   for (const k of keys) ctx.keys.register(k);
+  // Export (WP-D6): the open photo, after its last edit is saved (the export reads the stored edit).
+  async function exportPhoto() {
+    if (!S.id || S.mode === "empty") return;
+    const id = S.id;
+    const name = S.asset?.name || null;
+    await S.saver?.flush();
+    const x = await import("./export/dialog.js");
+    x.openExport(ctx, {from: "develop", ids: [id], name});
+  }
+  ctx.keys.register({keys: "Mod+Shift+E", label: "Export this photo…", group: "Photos", run: only(() => !!S.id && S.mode !== "empty", () => exportPhoto())});
 
   // ---- events -------------------------------------------------------------------------------------
   let assetsTimer = 0;
