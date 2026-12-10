@@ -1,0 +1,236 @@
+/* modules/import.css - the Import module (WP-D4) on the D1 tokens and components: boxy, zero
+   radius, neutral grays, amber/green/red status colours. No new tokens. */
+.module[data-module=import] { overflow: hidden; }
+.imp { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.imp-spacer { flex: 1; }
+
+/* ---- head: steps, status line, primary action ---------------------------------------------- */
+.imp-head {
+  flex: none; display: flex; align-items: center; gap: 14px; min-height: 48px; padding: 4px 10px;
+  background: var(--field); border-bottom: 1px solid var(--border);
+}
+.imp-steps { display: flex; margin: 0; padding: 0; list-style: none; }
+.imp-step { display: flex; align-items: center; gap: 7px; padding: 4px 12px 4px 8px; font-size: 12.5px; color: var(--dim); white-space: nowrap; }
+.imp-step + .imp-step { border-left: 1px solid var(--soft-line); }
+.imp-step-n {
+  display: inline-grid; place-items: center; width: 18px; height: 18px; flex: none;
+  border: 1px solid var(--border); font-size: 11px; font-weight: 700; color: var(--muted);
+}
+.imp-step[data-state=done] { color: var(--muted); }
+.imp-step[data-state=done] .imp-step-n { border-color: color-mix(in srgb, var(--green) 55%, var(--border)); color: var(--green); }
+.imp-step[data-state=current] { color: var(--bright); }
+.imp-step[data-state=current] .imp-step-n { background: var(--bright); border-color: var(--bright); color: var(--field); }
+.imp-status { margin: 0; min-width: 0; flex: 0 1 auto; font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.imp-primary { flex: none; min-width: 168px; }
+
+/* ---- body ---------------------------------------------------------------------------------- */
+.imp-body { flex: 1; display: flex; min-height: 0; min-width: 0; }
+.imp-body > .side-panel { background: var(--field); }
+.imp-side-body { display: flex; flex-direction: column; }
+.imp-sec { padding: 14px 16px 16px; border-bottom: 1px solid var(--border); }
+.imp-sec.locked { opacity: .55; }
+.imp-sec-title { display: flex; align-items: center; gap: 9px; margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--bright); }
+.imp-sec-keys { margin-left: auto; display: inline-flex; gap: 2px; font-size: 11px; text-transform: none; letter-spacing: 0; }
+.imp-sec-note { margin: 0 0 10px; font-size: 12px; }
+.imp-sec .actions { margin-top: 6px; }
+.imp-lock { margin: 10px 0 0; font-size: 12px; }
+
+/* fields */
+.imp-field { display: flex; flex-direction: column; gap: 6px; }
+.imp-path-row { display: flex; gap: 6px; }
+.imp-path-row input { flex: 1; min-width: 0; }
+.imp-path-row button { flex: none; }
+.imp-field-error { margin: 0; font-size: 12px; }
+.imp-field input[aria-invalid=true] { border-color: var(--red); }
+.imp-sc-title { margin: 14px 0 6px; color: var(--muted); }
+
+/* shortcuts */
+.imp-shortcuts { display: flex; flex-direction: column; gap: 4px; }
+.imp-shortcut {
+  display: grid; grid-template-columns: 22px 18px minmax(0, 1fr) auto; align-items: center; gap: 8px;
+  min-height: 38px; padding: 4px 8px; justify-content: stretch; text-align: left; font-weight: 400;
+  background: var(--panel);
+}
+.imp-shortcut svg { width: 16px; height: 16px; color: var(--amber); }
+.imp-shortcut.chosen { border-color: var(--border-hi); background: var(--hover); }
+.imp-sc-key kbd { font-size: 10.5px; }
+.imp-sc-main { display: flex; flex-direction: column; min-width: 0; }
+.imp-sc-label { font-size: 12.5px; font-weight: 600; color: var(--bright); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.imp-sc-ro { font-weight: 400; color: var(--muted); }
+.imp-sc-path { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.imp-sc-meta { font-size: 11px; color: var(--dim); white-space: nowrap; }
+
+/* destination combobox */
+.imp-combo { position: relative; }
+.imp-combo input { width: 100%; }
+.imp-dest-list {
+  position: absolute; z-index: 5; top: calc(100% + 2px); left: 0; right: 0; max-height: 260px; overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--border-hi); box-shadow: 0 8px 24px #000a;
+}
+.imp-dest-opt { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 5px 9px; font-size: 12.5px; cursor: default; }
+.imp-dest-opt svg { width: 14px; height: 14px; color: var(--amber); }
+.imp-dest-opt:hover { background: var(--hover); }
+.imp-dest-opt[aria-selected=true] { background: var(--text); color: var(--field); }
+.imp-dest-opt[aria-selected=true] svg, .imp-dest-opt[aria-selected=true] .imp-dest-count { color: var(--field); }
+.imp-dest-path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.imp-dest-count { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; }
+.imp-dest-none { padding: 7px 9px; font-size: 12px; }
+.imp-dest-info { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; color: var(--muted); }
+.imp-dest-info svg { flex: none; width: 14px; height: 14px; margin-top: 2px; }
+.imp-dest-info[data-state=new] svg { color: var(--amber); }
+.imp-dest-info[data-state=existing] svg { color: var(--green); }
+.imp-lands { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+.imp-lands code { font-size: 11.5px; }
+
+/* add in place */
+.imp-inplace { margin-top: 12px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--amber) 55%, var(--border)); background: var(--amber-wash); font-size: 12.5px; }
+.imp-inplace p { margin: 0 0 8px; }
+.imp-inplace svg { width: 14px; height: 14px; color: var(--amber); vertical-align: -2px; }
+
+/* source folders (after a scan) */
+.imp-folder-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; }
+.imp-folder { display: flex; align-items: flex-start; gap: 8px; padding: 5px 0; border-top: 1px solid var(--soft-line); }
+.imp-folder input { margin-top: 4px; flex: none; }
+.imp-folder-main { display: flex; flex-direction: column; min-width: 0; }
+.imp-folder-name { min-height: 0; padding: 0; border: 0; background: none; justify-content: flex-start; text-align: left; font-size: 12.5px; font-weight: 600; color: var(--bright); overflow-wrap: anywhere; }
+.imp-folder-name:hover:not(:disabled) { background: none; text-decoration: underline; text-underline-offset: 3px; }
+.imp-folder-name[aria-pressed=true] { color: var(--amber); }
+.imp-folder-meta { font-size: 11.5px; color: var(--muted); }
+.imp-folder[data-state=none] .imp-folder-name { color: var(--dim); text-decoration: line-through; }
+
+/* ---- center -------------------------------------------------------------------------------- */
+.imp-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.imp-main-head { flex: none; display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--field); }
+.imp-main-head .segmented button { min-height: 30px; padding: 3px 10px; font-size: 12.5px; }
+.imp-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+/* browser */
+.imp-browser { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 12px 14px; gap: 8px; }
+.imp-browser-head { flex: none; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.imp-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 0 2px; min-width: 0; font-size: 13px; }
+.imp-crumb { min-height: 26px; padding: 1px 6px; border: 0; background: none; font-weight: 500; color: var(--muted); }
+.imp-crumb:hover:not(:disabled) { background: var(--hover); color: var(--bright); }
+.imp-crumb[aria-current] { color: var(--bright); font-weight: 700; }
+.imp-crumb-sep { color: var(--dim); }
+.imp-browse-note { flex: none; display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; font-size: 12.5px; border: 1px solid color-mix(in srgb, var(--amber) 55%, var(--border)); background: var(--amber-wash); }
+.imp-browse-note[data-role=backup] { border-color: color-mix(in srgb, var(--red) 55%, var(--border)); background: var(--red-wash); }
+.imp-browse-note svg { flex: none; width: 15px; height: 15px; margin-top: 2px; color: var(--amber); }
+.imp-browse-error { margin: 0; font-size: 12.5px; }
+.imp-dirlist { flex: 1; min-height: 0; overflow-y: auto; background: var(--field); border: 1px solid var(--border); outline: none; }
+.imp-dirlist:focus-visible { border-color: var(--bright); box-shadow: inset 0 0 0 1px var(--bright); }
+.imp-dirlist[aria-busy=true] { opacity: .6; }
+.imp-dir { display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 10px; font-size: 13px; cursor: default; border-bottom: 1px solid var(--soft-line); }
+.imp-dir svg { width: 15px; height: 15px; flex: none; color: var(--amber); }
+.imp-dir:hover { background: var(--hover); }
+.imp-dir[aria-selected=true] { background: var(--panel); box-shadow: inset 3px 0 0 var(--border-hi); }
+.imp-dirlist:focus .imp-dir[aria-selected=true] { background: var(--text); color: var(--field); box-shadow: none; }
+.imp-dirlist:focus .imp-dir[aria-selected=true] svg { color: var(--field); }
+.imp-dir.denied { color: var(--dim); }
+.imp-dir-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.imp-dir-meta { font-size: 11px; color: var(--red); }
+.imp-dir-empty { padding: 10px; font-size: 12.5px; }
+.imp-files-note { flex: none; margin: 0; font-size: 12px; }
+
+/* scan pane */
+.imp-top { flex: none; max-height: 48%; overflow-y: auto; padding: 10px 10px 0; }
+.imp-top .card-head { padding: 10px 14px; }
+.imp-top .card-head h2 { font-size: 15px; }
+.imp-top .card-head p { margin-top: 2px; font-size: 12px; overflow-wrap: anywhere; }
+.imp-top .inset { padding: 10px 14px 12px; }
+.imp-top .inset > p { margin: 6px 0 0; font-size: 12.5px; }
+.imp-counts { display: flex; flex-wrap: wrap; gap: 6px; }
+.imp-count {
+  display: inline-flex; align-items: baseline; gap: 6px; min-height: 30px; padding: 3px 10px;
+  font-size: 12px; font-weight: 500; color: var(--muted); background: var(--panel);
+}
+.imp-count strong { font-size: 14px; font-variant-numeric: tabular-nums; }
+.imp-count[data-tone=good] strong { color: var(--green); }
+.imp-count[data-tone=error] strong { color: var(--red); }
+.imp-count[data-tone=attention] strong { color: var(--amber); }
+.imp-count[data-tone=dim] strong { color: var(--muted); }
+.imp-count[aria-pressed=true] { border-color: var(--bright); background: var(--hover); }
+.imp-count.static { border: 1px dashed var(--border); background: none; }
+.imp-kinds { color: var(--text); }
+.imp-scan-progress { display: flex; align-items: center; gap: 6px; }
+.imp-space .badge { margin-left: 4px; }
+
+/* progress */
+.imp-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 16px; margin-top: 10px; }
+.imp-stat { display: flex; flex-direction: column; min-width: 0; }
+.imp-stat-label { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.imp-stat-value { font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.imp-current { overflow-wrap: anywhere; }
+.imp-pause { display: flex; gap: 10px; align-items: flex-start; margin-top: 10px; padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--amber) 65%, var(--border)); background: var(--amber-wash); font-size: 12.5px; }
+.imp-pause svg { flex: none; width: 16px; height: 16px; color: var(--amber); margin-top: 2px; }
+.imp-pause strong { color: var(--amber); }
+.imp-pause p { margin: 2px 0 0; }
+.imp-progress .actions { margin-top: 10px; }
+.imp-progress-sub { overflow-wrap: anywhere; }
+
+/* result */
+.imp-metrics { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 10px; }
+.imp-metric { display: inline-flex; align-items: baseline; gap: 6px; padding: 3px 10px; border: 1px solid var(--border); background: var(--panel); font-size: 12px; color: var(--muted); }
+.imp-metric strong { font-size: 15px; font-variant-numeric: tabular-nums; }
+.imp-metric.good strong { color: var(--green); }
+.imp-metric.attention strong { color: var(--amber); }
+.imp-metric.error strong { color: var(--red); }
+.imp-result-error { margin: 0 0 8px; }
+.imp-detail { margin: 6px 0; font-size: 12.5px; }
+.imp-list { margin: 6px 0 0; padding-left: 18px; max-height: 180px; overflow-y: auto; font-size: 12px; }
+.imp-list code { font-size: 11.5px; }
+
+/* grid bar */
+.imp-gridbar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 8px 10px; }
+.imp-gridbar .segmented button { min-height: 30px; padding: 3px 9px; font-size: 12px; }
+.imp-gridbar button.small { min-height: 30px; }
+.imp-folder-chip { display: inline-flex; align-items: center; gap: 6px; padding: 0 0 0 8px; border: 1px solid var(--amber); color: var(--amber); font-size: 12px; }
+.imp-folder-chip svg { width: 13px; height: 13px; }
+.imp-folder-chip .icon-button { min-height: 26px; width: 26px; }
+.imp-selsum { font-size: 12.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.imp-active { flex: none; margin: 0; padding: 5px 10px; min-height: 30px; font-size: 12px; border-top: 1px solid var(--border); background: var(--field); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.imp-active code { font-size: 11.5px; }
+
+/* ---- grid ------------------------------------------------------------------------------------ */
+.imp-grid { flex: 1; position: relative; overflow-x: hidden; overflow-y: auto; contain: strict; outline: none; border-top: 1px solid var(--border); }
+.imp-grid:focus-visible { box-shadow: inset 0 0 0 2px var(--border-hi); }
+.imp-grid-sizer { width: 1px; }
+.imp-grid-empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; pointer-events: none; }
+.imp-cell {
+  position: absolute; top: 0; left: 0; width: var(--cell-w, 168px); height: var(--cell-h, 166px);
+  display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--soft-line);
+  contain: strict; user-select: none; cursor: default;
+}
+.imp-cell:hover { border-color: var(--border); }
+.imp-cell.active { outline: 1px solid var(--border-hi); outline-offset: -1px; }
+.imp-grid:focus .imp-cell.active { outline: 2px solid var(--bright); outline-offset: -2px; }
+.imp-cell-img { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 6px 7px 2px; }
+.imp-cell-img img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; opacity: 0; box-shadow: 0 1px 3px #0008; }
+.imp-cell.loaded .imp-cell-img img { opacity: 1; }
+.imp-cell.noimg .imp-cell-img img { display: none; }
+.imp-cell-note { position: absolute; inset: 0; display: grid; place-items: center; font-size: 11px; letter-spacing: .08em; color: var(--dim); pointer-events: none; }
+.imp-cell-foot { flex: none; display: flex; align-items: center; gap: 6px; height: 40px; padding: 0 6px; font-size: 11px; }
+.imp-check {
+  flex: none; display: inline-grid; place-items: center; width: 16px; height: 16px;
+  border: 1px solid var(--border-hi); background: var(--field); color: transparent; cursor: pointer;
+}
+.imp-check svg { width: 12px; height: 12px; }
+.imp-cell.included .imp-check { background: var(--text); border-color: var(--text); color: var(--field); }
+.imp-cell.unimportable .imp-check { border-style: dashed; border-color: var(--border); cursor: not-allowed; }
+.imp-grid.read-only .imp-check { cursor: default; }
+.imp-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.imp-badge { flex: none; padding: 0 5px; font-size: 9.5px; font-weight: 700; letter-spacing: .05em; border: 1px solid currentColor; }
+.imp-badge[data-tone=error] { color: var(--red); background: var(--red-wash); }
+.imp-badge[data-tone=attention] { color: var(--amber); background: var(--amber-wash); }
+.imp-badge[data-tone=dim] { color: var(--muted); }
+.imp-cell:not(.included) .imp-cell-img img { opacity: .38; }
+.imp-cell:not(.included).loaded .imp-cell-img img { opacity: .38; }
+.imp-cell:not(.included) .imp-name { color: var(--dim); }
+.imp-cell[data-status=duplicate] .imp-name { text-decoration: line-through; }
+
+/* damaged-file report */
+.imp-report { display: flex; flex-direction: column; gap: 10px; }
+.imp-report > p { margin: 0; font-size: 12.5px; color: var(--muted); }
+.imp-report-scroll { max-height: 260px; overflow-y: auto; border: 1px solid var(--border); }
+.imp-report-table { width: 100%; }
+.imp-report-text { width: 100%; font-size: 11.5px; resize: vertical; }
+.imp-report-status { margin: 0; font-size: 12px; min-height: 1.4em; }

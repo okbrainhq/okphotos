@@ -1,0 +1,143 @@
+// modules/import/dest.js - choosing the destination: a library folder path, existing or new
+// (POST /api/import/scan creates it on import, API.md 7), typed into a combobox whose list
+// offers the existing folders of GET /api/folders. Up and Down move in the list, Enter takes the
+// highlighted folder, Esc closes the list. Under the field: whether the folder exists and an
+// example of where a file lands, so it is clear what the import will do.
+import {el, uid} from "../../lib/dom.js";
+import {icon} from "../../lib/icons.js";
+import {count} from "../../lib/format.js";
+import {parseDest, matchFolders, destInfo, landsInHint} from "./model.js";
+
+export function createDest({onChange, onLeave = null}) {
+  const listId = uid("imp-dest-list");
+  const input = el("input.imp-dest", {type: "text", spellcheck: "false", autocomplete: "off", role: "combobox",
+    "aria-autocomplete": "list", "aria-expanded": "false", "aria-controls": listId, placeholder: "2026/2026-12 Kyoto", "aria-label": "Destination folder in the library"});
+  input.id = uid("imp-dest");
+  const list = el("div.imp-dest-list", {role: "listbox", id: listId, "aria-label": "Existing folders", hidden: true});
+  const error = el("p.imp-field-error.error", {role: "alert", hidden: true});
+  const info = el("div.imp-dest-info");
+  const lands = el("p.imp-lands");
+  const field = el("div.imp-field",
+    el("label.field-label", {for: input.id}, "Destination folder"),
+    el("div.imp-combo", input, list),
+    error, info, lands);
+
+  let folders = [];
+  let matches = [];
+  let active = -1;
+  let touched = false;   // the owner typed or picked: no more automatic suggestions
+  let value = "";
+  let problem = null;
+  let source = null;
+  let example = null;    // {rel, destName} of a scanned file
+
+  function setFolders(list_) {
+    folders = list_ || [];
+    paint();
+    if (!list.hidden) fill();
+  }
+
+  function fill() {
+    matches = matchFolders(folders, input.value, 40);
+    list.replaceChildren(...matches.map((f, i) => el("div.imp-dest-opt", {role: "option", id: `${listId}-${i}`, dataset: {index: String(i), path: f.path}, "aria-selected": "false"},
+      icon("folder"), el("span.imp-dest-path", f.path), el("span.imp-dest-count", count(f.count_recursive)))));
+    if (!matches.length) list.append(el("div.imp-dest-none.muted", input.value.trim() ? "No existing folder matches: a new one will be created." : "The library has no folders yet."));
+    setActive(-1);
+  }
+
+  function openList() {
+    if (!list.hidden) return;
+    fill();
+    list.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+  }
+  function closeList() {
+    list.hidden = true;
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+    active = -1;
+  }
+
+  function setActive(i) {
+    active = matches.length ? Math.max(-1, Math.min(matches.length - 1, i)) : -1;
+    for (const n of list.querySelectorAll("[aria-selected=true]")) n.setAttribute("aria-selected", "false");
+    if (active < 0) { input.removeAttribute("aria-activedescendant"); return; }
+    const node = list.children[active];
+    node.setAttribute("aria-selected", "true");
+    input.setAttribute("aria-activedescendant", node.id);
+    node.scrollIntoView({block: "nearest"});
+  }
+
+  function take(i) {
+    const f = matches[i];
+    if (!f) return;
+    touched = true;
+    set(f.path, {user: true});
+    closeList();
+  }
+
+  function set(v, {user = false} = {}) {
+    input.value = v;
+    if (user) touched = true;
+    commit();
+  }
+
+  function commit() {
+    const r = parseDest(input.value);
+    value = r.path;
+    problem = r.error;
+    paint();
+    onChange?.(value, problem);
+  }
+
+  function paint() {
+    error.textContent = problem ? `Not a valid folder path: ${problem}.` : "";
+    error.hidden = !problem;
+    input.setAttribute("aria-invalid", problem ? "true" : "false");
+    if (problem) { info.replaceChildren(); lands.textContent = ""; return; }
+    const d = destInfo(folders, value);
+    info.dataset.state = d.top ? "top" : d.exists ? "existing" : "new";
+    if (d.top) info.replaceChildren(icon("library"), el("span", "Top level of the library: each source subfolder becomes a top-level folder."));
+    else if (d.exists) info.replaceChildren(icon("folder"), el("span", "Existing folder ", el("strong", d.folder.path), ` · ${count(d.folder.count_recursive)} photos`));
+    else info.replaceChildren(icon("plus"), el("span", "New folder ", el("strong", value), d.existingPrefix ? ` inside ${d.existingPrefix}` : "", ": created by the import"));
+    lands.replaceChildren(el("span.muted", "Files land in "), el("code", example ? exampleText() : landsInHint(value, source)));
+  }
+
+  function exampleText() {
+    const dir = example.rel.includes("/") ? example.rel.slice(0, example.rel.lastIndexOf("/")) : "";
+    return [value, dir, example.destName].filter(Boolean).join("/");
+  }
+
+  input.addEventListener("input", () => { touched = true; commit(); if (document.activeElement === input) { list.hidden ? openList() : fill(); } });
+  input.addEventListener("focus", () => openList());
+  input.addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== input) closeList(); }, 120));
+  input.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
+    if (e.key === "ArrowDown") { e.preventDefault(); if (list.hidden) openList(); else setActive(active + 1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); if (!list.hidden) setActive(active - 1); }
+    else if (e.key === "Enter" && !(e.ctrlKey || e.metaKey)) {
+      if (!list.hidden && active >= 0) { e.preventDefault(); take(active); }
+      else if (!list.hidden) { e.preventDefault(); closeList(); }
+    } else if (e.key === "Escape" && !list.hidden) { e.preventDefault(); e.stopPropagation(); closeList(); }
+    else if (e.key === "Escape" && onLeave) { e.preventDefault(); e.stopPropagation(); onLeave(); }
+  });
+  list.addEventListener("pointerdown", (e) => e.preventDefault()); // keep the focus in the field
+  list.addEventListener("click", (e) => {
+    const opt = e.target.closest(".imp-dest-opt");
+    if (opt) take(Number(opt.dataset.index));
+  });
+
+  return {
+    field, input,
+    get value() { return value; },
+    get problem() { return problem; },
+    get touched() { return touched; },
+    set, setFolders, closeList,
+    // A suggestion for a new source, unless the owner already chose.
+    suggest(v) { if (!touched) { input.value = v; commit(); } },
+    setSource(path) { source = path; paint(); },
+    setExample(ex) { example = ex; paint(); },
+    restore(v, {touched: t = true} = {}) { input.value = v; touched = t; commit(); },
+    info: () => destInfo(folders, value),
+  };
+}
