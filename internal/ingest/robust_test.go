@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -230,3 +231,51 @@ func TestNoSpaceWithEmptyInbox(t *testing.T) {
 type publisherFunc func(name string, data any)
 
 func (p publisherFunc) Publish(ev events.Event) { p(ev.Name, ev.Data) }
+
+// The `import` event goes copy → store → done (API.md 2): "store" once, after the last file is
+// copied and handed to the store operation, with every file counted, and before "done". Both
+// phase changes skip the event throttle.
+func TestImportEventPhases(t *testing.T) {
+	var mu sync.Mutex
+	var phases []events.ImportData
+	e := newEnv(t, func(c *Config) {
+		c.Events = publisherFunc(func(name string, data any) {
+			if d, ok := data.(events.ImportData); ok {
+				mu.Lock()
+				phases = append(phases, d)
+				mu.Unlock()
+			}
+		})
+	})
+	for i := 0; i < 4; i++ {
+		e.write(fmt.Sprintf("p/f%d.bin", i), []byte(fmt.Sprintf("file %d", i)))
+	}
+	res := e.importAll(e.scan("P", HashNever))
+	if res.Imported != 4 {
+		t.Fatalf("result %+v", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var seq []string
+	for _, d := range phases {
+		if len(seq) == 0 || seq[len(seq)-1] != d.Phase {
+			seq = append(seq, d.Phase)
+		}
+	}
+	if got := strings.Join(seq, ","); got != "copy,store,done" {
+		t.Fatalf("phase sequence %q, want copy,store,done", got)
+	}
+	for _, d := range phases {
+		if d.Phase == "store" && (d.FilesDone != 4 || d.FilesTotal != 4) {
+			t.Errorf("store event %+v: every file should be counted", d)
+		}
+	}
+	for _, ph := range []string{"store", "done"} {
+		if ev := events.Import(events.ImportData{Phase: ph}); !ev.Final {
+			t.Errorf("phase %q is throttled; a phase change must always be sent", ph)
+		}
+	}
+	if events.Import(events.ImportData{Phase: "copy"}).Final {
+		t.Error(`phase "copy" skips the throttle`)
+	}
+}

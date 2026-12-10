@@ -186,10 +186,10 @@ type ImportData struct {
 	InboxPaused bool   `json:"inbox_paused"`
 }
 
-// Import is the `import` event, at most twice per second per import; phase "done" is always
-// sent.
+// Import is the `import` event, at most twice per second per import; the change to phase
+// "store" and phase "done" are always sent.
 func Import(d ImportData) Event {
-	return Event{Name: NameImport, Key: d.ImportID, Data: d, Final: d.Phase == "done"}
+	return Event{Name: NameImport, Key: d.ImportID, Data: d, Final: d.Phase != "copy"}
 }
 
 // ---- library -------------------------------------------------------------------------------

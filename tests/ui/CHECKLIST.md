@@ -71,6 +71,7 @@ only visible elements and every one shows a focus ring, no console errors or fai
 | Filmstrip without thumbnails: the kind, not a broken-image glyph | E2 visual/journey screenshots; hand (filmstrip.js fix) |
 | Narrow window: toolbar wraps instead of clipping its buttons | E2 visual (narrow) |
 | Not developable (JPEG, damaged) | M develop.smoke.mjs |
+| "Preview only · original offline" badge (WP-E3): shown when opened from a proxy with `capabilities.full_res` false, editing still renders; hidden when a `develop` event brings `full_res: true`; follows `full_res` events both ways | M proxy.smoke.mjs |
 
 ## Import (D4)
 
@@ -80,7 +81,7 @@ only visible elements and every one shows a focus ring, no console errors or fai
 | Counts and badges: new, duplicate, damaged, collision, ignored | M import.smoke.mjs; E2 journey (daemon: empty and truncated DNG) |
 | Damaged-file report (`Shift+D`) | M import.smoke.mjs; E2 journey (daemon) |
 | Progress, back-pressure pause and reason, cancel, failed import | M import.smoke.mjs |
-| Phase `store` shown ("all files copied; storing…") | E2 e2.test (mock sends it now); hand (the daemon does not send it yet) |
+| Phase `store` shown ("all files copied; storing…") | E2 e2.test (mock); daemon: internal/ingest `TestImportEventPhases` (copy → store → done) |
 | Reload during an import, resumed import recognised by `refs.import_id` | M import.smoke.mjs; E2 import.test (pickAttach with refs) |
 | An import started in another tab stays "An import is running" (its second event used to make it ours) | E2 import.smoke.mjs (a second event is sent; found as a load-only flake; fixed in import.js) |
 | Saved session dropped when another backend or library made it | E2 e2.test; the daemon passes no longer request the mock's scans (`cdp.mjs` gives every page its own storage) |
