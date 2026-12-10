@@ -460,7 +460,7 @@ func TestSettingsAndSavedFilters(t *testing.T) {
 
 	// saved filters: canonical query, unique names, CRUD
 	s, err := c.SaveFilter(ctx, 0, "Keepers", "sort=captured_at&rating=ge:3&flag=none,pick")
-	if err != nil || s.Query != "rating=ge%3A3&flag=pick%2Cnone" || s.CreatedAt == "" {
+	if err != nil || s.Query != "rating=ge:3&flag=pick,none" || s.CreatedAt == "" {
 		t.Fatalf("save %+v %v", s, err)
 	}
 	if _, err := c.SaveFilter(ctx, 0, "KEEPERS", "rating=ge:1"); !isConflict(err, "conflict") {
@@ -476,7 +476,7 @@ func TestSettingsAndSavedFilters(t *testing.T) {
 		t.Fatalf("long name %v", err)
 	}
 	s2, err := c.SaveFilter(ctx, s.ID, "Best", "flag=pick&rating=eq:0")
-	if err != nil || s2.ID != s.ID || s2.Name != "Best" || s2.Query != "rating=eq%3A0&flag=pick" {
+	if err != nil || s2.ID != s.ID || s2.Name != "Best" || s2.Query != "rating=eq:0&flag=pick" {
 		t.Fatalf("replace %+v %v", s2, err)
 	}
 	if _, err := c.SaveFilter(ctx, 999, "x", "flag=pick"); !errors.Is(err, catalog.ErrNotFound) {

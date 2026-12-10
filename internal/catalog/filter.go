@@ -423,7 +423,7 @@ func (f *Filter) set(name string, vals []string) error {
 // Canonical is canonical(query) of API.md 3.4.
 func (f *Filter) Canonical() string {
 	var parts []string
-	add := func(k, v string) { parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v)) }
+	add := func(k, v string) { parts = append(parts, k+"="+queryEscape(v)) }
 	b := func(v bool) string {
 		if v {
 			return "1"
@@ -524,6 +524,15 @@ func (f *Filter) Canonical() string {
 	}
 	return strings.Join(parts, "&")
 }
+
+// canonicalUnescaped are the characters that url.QueryEscape encodes but canonical(query) keeps
+// literal (API.md 3.4): ':' (rating=ge:3, sort=name:desc) and ',' (list separators). Both are
+// legal in a query string, and every form decoder reads them the same either way.
+var canonicalUnescaped = strings.NewReplacer("%3A", ":", "%2C", ",")
+
+// queryEscape is application/x-www-form-urlencoded (url.QueryEscape: space as '+', everything
+// but A-Z a-z 0-9 - _ . ~ percent-encoded) with ':' and ',' left literal.
+func queryEscape(v string) string { return canonicalUnescaped.Replace(url.QueryEscape(v)) }
 
 func thousandths(v int64) string {
 	s := strconv.FormatInt(v/1000, 10)
