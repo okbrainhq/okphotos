@@ -113,7 +113,6 @@ int okp_render(okp_base *base, const okp_params *params, const okp_view *view, o
     if (stride < (size_t)view->out_w * bpp)
         return okp__fail(err, OKP_E_INVALID, "okp_render: stride %zu is smaller than a row (%zu bytes)", stride,
                          (size_t)view->out_w * bpp);
-    if (!base->px) return okp__fail(err, OKP_E_NOT_IMPLEMENTED, "tile-based bases are not implemented yet (WP-A4)");
     okp__geom g;
     rc = okp__geom_init(&g, base->width, base->height, base->img->orientation, params, view->flags, err);
     if (rc != OKP_OK) return rc;
@@ -142,8 +141,13 @@ int okp_render(okp_base *base, const okp_params *params, const okp_view *view, o
         job.stride = stride;
         job.cancel = cancel;
         /* WP-A6 splits [0, out_h) into strips here, one scratch block per worker. */
-        rc = okp__render_rows(&job, 0, view->out_h, scratch);
-        if (rc == OKP_E_CANCELLED) okp__fail(err, OKP_E_CANCELLED, "cancelled");
+        if (base->px) {
+            rc = okp__render_rows(&job, 0, view->out_h, scratch);
+            if (rc == OKP_E_CANCELLED) okp__fail(err, OKP_E_CANCELLED, "cancelled");
+        } else {
+            /* A tile-based base (scale 1 of a file, WP-A4): strip by strip from windows of it. */
+            rc = okp__render_tiled(&job, view->out_h, scratch, err);
+        }
     }
     okp__aligned_free(scratch);
     okp__sampler_free(&sampler);

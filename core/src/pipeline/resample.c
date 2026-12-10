@@ -118,8 +118,10 @@ int okp__sampler_init(okp__sampler *s, const okp_base *base, const okp__geom *g,
                       okp_err *err)
 {
     memset(s, 0, sizeof *s);
-    if (!base->px) return okp__fail(err, OKP_E_NOT_IMPLEMENTED, "tile-based bases are not implemented yet (WP-A4)");
+    if (!base->px && !base->tiles) return okp__fail(err, OKP_E_INVALID, "the base has no pixels");
     s->base = base;
+    s->px = base->px; /* NULL for a tile-based base: okp__render_tiled supplies windows */
+    s->px_stride = base->stride;
     s->out_w = view->out_w;
     s->out_h = view->out_h;
 
@@ -214,7 +216,10 @@ static void resample_axis(const okp__sampler *s, uint32_t oy, float *restrict r,
     const okp_base *base = s->base;
     const uint32_t w = s->out_w, span = s->col_span, count = s->col_count;
     const int transposed = s->mode == OKP__SAMPLE_AXIS_T;
-    const size_t stride = base->stride;
+    const size_t stride = s->px_stride;
+    /* The pixel source and the base pixel at its origin (the base itself, or a window). */
+    const float *const px = s->px;
+    const uint32_t wx = s->win_x, wy = s->win_y;
 
     /* Row weights: the taps along the output y axis, folded. */
     uint32_t row_first;
@@ -226,7 +231,7 @@ static void resample_axis(const okp__sampler *s, uint32_t oy, float *restrict r,
      * the row axis: count interleaved RGB pixels. */
     const float *line;
     if (!transposed) {
-        const float *src = base->px + (size_t)row_first * stride + (size_t)s->col_first * 3;
+        const float *src = px + (size_t)(row_first - wy) * stride + (size_t)(s->col_first - wx) * 3;
         if (rows == 1) {
             line = src; /* one base line with weight 1: read it in place */
         } else {
@@ -245,7 +250,7 @@ static void resample_axis(const okp__sampler *s, uint32_t oy, float *restrict r,
     } else {
         /* Output x runs down the base: position c is base row col_first + c, and the row axis
          * is base x. */
-        const float *src = base->px + (size_t)s->col_first * stride + (size_t)row_first * 3;
+        const float *src = px + (size_t)(s->col_first - wy) * stride + (size_t)(row_first - wx) * 3;
         for (uint32_t c = 0; c < count; c++) {
             const float *in = src + (size_t)c * stride;
             float v0 = rw[0] * in[0], v1 = rw[0] * in[1], v2 = rw[0] * in[2];
@@ -309,9 +314,10 @@ static void resample_affine(const okp__sampler *s, uint32_t oy, float *restrict 
                             float *restrict b)
 {
     const okp_base *base = s->base;
-    const float *px = base->px;
-    const size_t stride = base->stride;
+    const float *px = s->px;
+    const size_t stride = s->px_stride;
     const uint32_t w = s->out_w, bw = base->width, bh = base->height;
+    const uint32_t win_x = s->win_x, win_y = s->win_y, xb = s->x_begin;
     /* A hair of tolerance, so that a tap that sits on the image edge up to rounding counts as
      * inside. */
     const double lo = -1e-6, hi_x = (double)bw + 1e-6, hi_y = (double)bh + 1e-6;
@@ -327,7 +333,7 @@ static void resample_affine(const okp__sampler *s, uint32_t oy, float *restrict 
             const double x0 = s->ox0 + fx * s->dxx + fy * s->dyx;
             const double y0 = s->oy0 + fx * s->dxy + fy * s->dyy;
             for (uint32_t x = 0; x < w; x++) {
-                double bx = x0 + (double)x * s->dxx, by = y0 + (double)x * s->dxy;
+                double bx = x0 + (double)(x + xb) * s->dxx, by = y0 + (double)(x + xb) * s->dxy;
                 if (!(bx >= lo && by >= lo && bx <= hi_x && by <= hi_y)) continue; /* black; also NaN */
                 double sx = bx - 0.5, sy = by - 0.5;
                 if (sx < 0.0) sx = 0.0;
@@ -337,9 +343,9 @@ static void resample_affine(const okp__sampler *s, uint32_t oy, float *restrict 
                 uint32_t ix = (uint32_t)sx, iy = (uint32_t)sy;
                 uint32_t ix1 = ix + 1 < bw ? ix + 1 : ix, iy1 = iy + 1 < bh ? iy + 1 : iy;
                 float wx = (float)(sx - (double)ix), wy = (float)(sy - (double)iy);
-                const float *row0 = px + (size_t)iy * stride, *row1 = px + (size_t)iy1 * stride;
-                const float *a = row0 + (size_t)ix * 3, *c = row0 + (size_t)ix1 * 3;
-                const float *d = row1 + (size_t)ix * 3, *e = row1 + (size_t)ix1 * 3;
+                const float *row0 = px + (size_t)(iy - win_y) * stride, *row1 = px + (size_t)(iy1 - win_y) * stride;
+                const float *a = row0 + (size_t)(ix - win_x) * 3, *c = row0 + (size_t)(ix1 - win_x) * 3;
+                const float *d = row1 + (size_t)(ix - win_x) * 3, *e = row1 + (size_t)(ix1 - win_x) * 3;
                 float t0 = a[0] + wx * (c[0] - a[0]), t1 = a[1] + wx * (c[1] - a[1]), t2 = a[2] + wx * (c[2] - a[2]);
                 float u0 = d[0] + wx * (e[0] - d[0]), u1 = d[1] + wx * (e[1] - d[1]), u2 = d[2] + wx * (e[2] - d[2]);
                 r[x] += t0 + wy * (u0 - t0);
@@ -356,6 +362,66 @@ static void resample_affine(const okp__sampler *s, uint32_t oy, float *restrict 
             b[x] *= k;
         }
     }
+}
+
+/*
+ * What the two kernels above read (WP-A4, for bases that exist as windows of tiles only). It
+ * is computed with the kernels' own tap arithmetic, so it is exact for the axis-aligned modes;
+ * for the affine mode it is the bounding box of the tap positions with one pixel to spare.
+ */
+void okp__sampler_footprint(const okp__sampler *s, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1,
+                            uint32_t rect[4])
+{
+    const okp_base *base = s->base;
+    rect[0] = rect[1] = rect[2] = rect[3] = 0;
+    if (y1 <= y0) return;
+    if (s->mode != OKP__SAMPLE_AFFINE) {
+        /* The rows of the strip, folded as resample_axis folds them: the mapping is monotone in
+         * oy, so the first and the last row bound the rest. */
+        const int transposed = s->mode == OKP__SAMPLE_AXIS_T;
+        uint32_t lo = 0xffffffffu, hi = 0;
+        for (int k = 0; k < 2; k++) {
+            uint32_t first;
+            float rw[MAX_SPAN + 1];
+            const uint32_t rows = fold_taps((double)(k ? y1 - 1 : y0), transposed ? s->ox0 : s->oy0,
+                                            transposed ? s->dyx : s->dyy, s->ny, s->sy,
+                                            transposed ? base->width : base->height, &first, rw);
+            if (first < lo) lo = first;
+            if (first + rows - 1 > hi) hi = first + rows - 1;
+        }
+        rect[transposed ? 0 : 1] = lo;
+        rect[transposed ? 2 : 3] = hi - lo + 1;
+        rect[transposed ? 1 : 0] = s->col_first;
+        rect[transposed ? 3 : 2] = s->col_count;
+        return;
+    }
+    if (x1 <= x0) return;
+    /* Affine: the tap positions are linear in (output x, output y, tap offsets), so their
+     * extremes are at the corners of that box. */
+    double min_x = 1e300, max_x = -1e300, min_y = 1e300, max_y = -1e300;
+    for (int c = 0; c < 16; c++) {
+        const double ox = (double)(c & 1 ? x1 - 1 : x0) + sub_offset(c & 2 ? s->nx - 1 : 0, s->nx, s->sx);
+        const double oy = (double)(c & 4 ? y1 - 1 : y0) + sub_offset(c & 8 ? s->ny - 1 : 0, s->ny, s->sy);
+        const double bx = s->ox0 + ox * s->dxx + oy * s->dyx, by = s->oy0 + ox * s->dxy + oy * s->dyy;
+        if (bx < min_x) min_x = bx;
+        if (bx > max_x) max_x = bx;
+        if (by < min_y) min_y = by;
+        if (by > max_y) max_y = by;
+    }
+    /* A tap at b reads pixels floor(b - 0.5) and the next one; one more on each side covers
+     * rounding. Clip to the image: taps outside it read nothing. */
+    const double bw = (double)base->width, bh = (double)base->height;
+    double fx0 = floor(min_x - 0.5) - 1.0, fx1 = floor(max_x - 0.5) + 3.0;
+    double fy0 = floor(min_y - 0.5) - 1.0, fy1 = floor(max_y - 0.5) + 3.0;
+    if (!(fx0 > 0.0)) fx0 = 0.0;
+    if (!(fy0 > 0.0)) fy0 = 0.0;
+    if (!(fx1 < bw)) fx1 = bw;
+    if (!(fy1 < bh)) fy1 = bh;
+    if (!(fx1 > fx0) || !(fy1 > fy0)) return;
+    rect[0] = (uint32_t)fx0;
+    rect[1] = (uint32_t)fy0;
+    rect[2] = (uint32_t)(fx1 - fx0);
+    rect[3] = (uint32_t)(fy1 - fy0);
 }
 
 void okp__k_resample(const okp__sampler *s, uint32_t oy, float *r, float *g, float *b, float *tmp)
