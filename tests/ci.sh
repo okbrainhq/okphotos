@@ -11,13 +11,16 @@
 #   test-samples   needs the local RAW sample set (SKIPPED without it)
 #   test-roots     needs the owner's three directories (SKIPPED without OKPHOTOS_TEST_ROOTS,
 #                  OKPHOTOS_TEST_ROOT_* or OKPHOTOS_TEST_ROOTS_FILE)
+#   test-dist      the Linux tarball: reproducible, installed into a scratch prefix, run as its
+#                  systemd unit would, uninstalled (WP-E4; SKIPPED on macOS, which has
+#                  `make test-macos` instead)
 # Every step runs even when an earlier one (after build) failed; the summary lists them all and
 # the exit status is 1 when any failed. CI_STEPS="test storage-gate" runs a subset;
 # STRICT=1 turns the SKIPPED steps into failures (it is passed on to make).
 set -u
 cd "$(dirname "$0")/.."
 MAKE="${MAKE:-make}"
-steps="${CI_STEPS:-build test storage-gate bench-gate test-ui test-samples test-roots}"
+steps="${CI_STEPS:-build test storage-gate bench-gate test-ui test-samples test-roots test-dist}"
 logs="${BUILD:-build}/ci"
 mkdir -p "$logs"
 

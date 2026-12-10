@@ -1,0 +1,83 @@
+# OKPhotos daemon as a systemd USER service (WP-E4). install.sh replaces @BINDIR@ with the
+# absolute directory of okphotosd and okphotoctl and installs this file as
+# PREFIX/share/systemd/user/okphotos.service (with the default prefix ~/.local, a directory the
+# user manager reads).
+#
+#   systemctl --user enable --now okphotos.service    start now and at every login
+#   systemctl --user stop okphotos.service             graceful stop (SIGTERM)
+#   journalctl --user -u okphotos.service              the daemon's log
+#
+# Settings: ~/.config/okphotos/okphotos.env (optional; KEY=VALUE lines, see the README), or
+# `systemctl --user edit okphotos.service` with Environment= lines.
+
+[Unit]
+Description=OKPhotos photo library daemon (web UI on 127.0.0.1)
+Documentation=file://@DOCDIR@/README
+# No After=remote-fs.target or RequiresMountsFor=: the user manager cannot order itself against
+# the system's mount units, and the storage roots are the owner's choice, not known here. They
+# need not be: a root that is not mounted (no marker file) is treated as offline by the daemon,
+# which keeps working from the SSD cache and picks the root up when it appears.
+# Give up after 5 failed starts in 5 minutes instead of looping (Restart= below).
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+# exec: the daemon does not speak sd_notify; it binds 127.0.0.1:PORT before its first request
+# and prints one "listening on" line. `exec` at least makes a missing or unexecutable binary a
+# failed start instead of a started-then-dead service.
+Type=exec
+# Defaults; ~/.config/okphotos/okphotos.env (the "-" makes it optional) overrides them.
+# OKPHOTOS_STATE and OKPHOTOS_CACHE empty mean the daemon's own defaults (also what a plain
+# `okphotosd` uses): $XDG_DATA_HOME/okphotos or ~/.local/share/okphotos, and $XDG_CACHE_HOME/okphotos
+# or ~/.cache/okphotos. Both must be on a local disk.
+Environment=OKPHOTOS_PORT=8780
+Environment=OKPHOTOS_STATE=
+Environment=OKPHOTOS_CACHE=
+# The decoder child for the first parse of each imported RAW/TIFF file. okphotosd also finds it
+# beside its own executable; stating it keeps the service independent of $PATH.
+Environment=OKPHOTOS_CTL=@BINDIR@/okphotoctl
+EnvironmentFile=-%E/okphotos/okphotos.env
+# ${VAR} is always exactly one argument, so an empty value is passed as "" (the default above).
+ExecStart=@BINDIR@/okphotosd --state ${OKPHOTOS_STATE} --cache ${OKPHOTOS_CACHE} --port ${OKPHOTOS_PORT}
+
+# Stopping. SIGTERM to the daemon only (mixed): it ends event streams, cancels running jobs and
+# records them as interrupted (an import is left resumable), lets requests finish (30 s at most),
+# then closes the catalog. A decoder child (okphotoctl) must not get the SIGTERM at the same time,
+# or a file being parsed at that moment would be recorded as a decode failure; the daemon ends
+# its children itself, and whatever is left gets SIGKILL when the timeout expires.
+KillMode=mixed
+KillSignal=SIGTERM
+# 30 s graceful shutdown + catalog close + margin. A second SIGTERM would make the daemon exit
+# without waiting, so systemd must not send one: after this it sends SIGKILL (the catalog is
+# SQLite in WAL mode and an interrupted import resumes, so even that loses nothing committed).
+TimeoutStopSec=45
+# Start-up opens (and may migrate or recover) the catalog before it listens.
+TimeoutStartSec=120
+
+# Restart after a crash, not after a clean stop. Exit status 2 (bad command line) and 3 (another
+# okphotosd already holds this state directory) would fail the same way again: no restart.
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2 3
+
+# Hardening that cannot get in the way of storage roots and import sources, which may be any
+# directory the user can reach (other disks, /mnt, /run/media, network mounts):
+# no ProtectSystem/ProtectHome/PrivateTmp/ReadWritePaths (they would hide or freeze exactly
+# those paths), no PrivateNetwork (the UI is served over loopback), no MemoryDenyWriteExecute
+# (not needed today, but a cheap way to break a future decoder), no PrivateUsers or other
+# namespace options (they need unprivileged user namespaces, which some distributions disable,
+# and would then make the unit fail to start).
+# The ones below work in a user manager without namespaces (prctl and seccomp only):
+# The daemon and okphotoctl never need to gain privileges (no setuid helpers are run).
+NoNewPrivileges=yes
+# No realtime scheduling, no setuid/setgid files created, no personality changes, native
+# system calls only: none is used by Go or the C core.
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# No UMask=: the daemon sets 077 for its own files itself, and gives exported files the umask it
+# was started with (the user manager's, normally 022). UMask=0077 here would make exports private.
+
+[Install]
+WantedBy=default.target

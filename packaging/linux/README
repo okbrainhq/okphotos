@@ -1,0 +1,78 @@
+OKPhotos @VERSION@ for Linux (@ARCH@)
+=====================================
+
+OKPhotos is a photo library: a daemon (okphotosd) with a web UI on http://127.0.0.1:8780/,
+reachable from this machine only. okphotoctl is its decoder helper (and a command-line tool).
+
+Needs: glibc and the system SQLite library (libsqlite3.so.0; package "sqlite" or "libsqlite3-0").
+Nothing else. LIBS.txt lists the shared libraries the binaries ask for.
+
+
+Install (for you only, no root)
+-------------------------------
+
+    tar xzf okphotos-@VERSION@-linux-@ARCH@.tar.gz
+    cd okphotos-@VERSION@-linux-@ARCH@
+    ./install.sh                  # into ~/.local; --dry-run shows what it would do
+
+This puts okphotosd, okphotoctl and okphotos-open in ~/.local/bin, the systemd user unit in
+~/.local/share/systemd/user/okphotos.service, the menu entry and icon in ~/.local/share, and this
+README in ~/.local/share/doc/okphotos. Running it again (for example with a newer tarball)
+replaces the same files. `--prefix DIR` installs elsewhere, but then systemd and the desktop do
+not find the unit and the menu entry.
+
+
+Start
+-----
+
+    systemctl --user enable --now okphotos.service    # now and at every login
+    xdg-open http://127.0.0.1:8780/
+
+or pick "OKPhotos" in the applications menu: it starts the service when it is not running and
+opens the UI in your browser (~/.local/bin/okphotos-open does the same from a shell).
+
+    systemctl --user status okphotos.service
+    journalctl --user -u okphotos.service             # the daemon's log
+    systemctl --user stop okphotos.service            # graceful: jobs stop, imports resume later
+
+To keep it running while you are logged out: `loginctl enable-linger`.
+
+
+Where data lives
+----------------
+
+- STATE (catalog, settings, import inbox): ~/.local/share/okphotos (or $XDG_DATA_HOME/okphotos)
+- CACHE (thumbnails, previews, cached originals): ~/.cache/okphotos (or $XDG_CACHE_HOME/okphotos)
+- The library itself (your original files) lives in the three storage folders you choose in the
+  UI (Storage): working, picked and backup. They can be on other disks or network mounts; one
+  that is not mounted is shown as offline and nothing breaks.
+
+STATE and CACHE must be on a local disk and both should be on an SSD. To put them elsewhere, or
+use another port, create ~/.config/okphotos/okphotos.env (absolute paths, no ~):
+
+    OKPHOTOS_STATE=/home/me/data/okphotos/state
+    OKPHOTOS_CACHE=/home/me/data/okphotos/cache
+    OKPHOTOS_PORT=8780
+
+then `systemctl --user restart okphotos.service`. okphotos-open reads the same file.
+`okphotosd --help` lists the daemon's options and modes (for example maintenance commands such as
+a catalog rebuild); stop the service before running one by hand on the same STATE.
+
+
+Uninstall
+---------
+
+    ~/.local/share/okphotos/uninstall.sh
+
+stops and disables the service and removes exactly the files install.sh added. It keeps STATE,
+CACHE and the library. `uninstall.sh --purge` also deletes STATE and CACHE (it refuses while the
+daemon runs, and warns when the import inbox still holds files not yet stored on the working
+root). The library on the storage folders is never deleted.
+
+
+Version
+-------
+
+    okphotosd --version
+
+The same version is in GET /api/status ("version").

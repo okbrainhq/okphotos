@@ -55,8 +55,10 @@ import (
 	"okphotos/internal/server/events"
 )
 
-// Version is the daemon version reported by GET /api/status.
-const Version = "0.1.0-dev"
+// Version is the daemon version reported by GET /api/status and okphotosd --version. A variable
+// so that the build can stamp it from git (`-ldflags -X okphotos/internal/server.Version=…`,
+// root Makefile and packaging/); unstamped builds and tests report the default.
+var Version = "0.1.0-dev"
 
 // APIVersion is the version of docs/API.md this server implements.
 const APIVersion = 1

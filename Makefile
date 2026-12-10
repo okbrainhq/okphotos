@@ -21,6 +21,12 @@
 #                          test-samples when configured) with one summary (tests/ci.sh) [WP-E1]
 #   The gates, their variables (GATE_SEED, GATE_SCRATCH, ...) and reports: docs/GATES.md.
 #
+#   make dist              Linux: build/dist/okphotos-$(VERSION)-linux-<arch>.tar.gz     [WP-E4]
+#   make test-dist         Linux: tarball reproducible, install to a scratch prefix, run the
+#                          installed daemon as its systemd unit would, uninstall  (packaging/)
+#   make macos-app         macOS: build/macos/OKPhotos.app (menu bar launcher, signed ad hoc)
+#   make test-macos        macOS: bundle, icon, menu button and launcher lifecycle checks (macos/)
+#
 # How later work packages plug in WITHOUT editing this file:
 #   C sources          core/src/<dir>/*.c, found by wildcard (core/core.mk)
 #   C tests            core/tests/test_*.c, bench_*.c, fuzz_*.c, found by wildcard
@@ -49,6 +55,12 @@ PORT             ?= 8780
 STRICT           ?= 0
 OKPHOTOS_SAMPLES ?= $(HOME)/data/okphotos-samples
 GATE_TIMEOUT     ?= 60m
+# Stamped into okphotosd (GET /api/status "version", --version); packaging/version.sh.
+ifeq ($(origin VERSION),undefined)
+VERSION          := $(shell sh packaging/version.sh 2>/dev/null || echo 0.1.0-dev)
+endif
+GO_LDFLAGS       ?= -X okphotos/internal/server.Version=$(VERSION)
+GO_BUILD_FLAGS   ?=
 
 include core/core.mk
 
@@ -80,10 +92,16 @@ build: core daemon tools
 daemon: $(BUILD)/okphotosd
 tools: $(BUILD)/goldendiff
 
-$(BUILD)/okphotosd: $(GO_SRC) $(CORE_LIB)
+# Rewritten only when VERSION changes, so a new commit relinks the daemon with its version.
+$(BUILD)/version.stamp: FORCE
+	@mkdir -p "$(@D)"
+	@if [ "$$(cat "$@" 2>/dev/null)" != "$(VERSION)" ]; then echo "$(VERSION)" > "$@"; fi
+FORCE:
+
+$(BUILD)/okphotosd: $(GO_SRC) $(CORE_LIB) $(BUILD)/version.stamp
 	$(GO_CHECK)
 	@mkdir -p "$(BUILD)"
-	$(GO_ENV) "$(GO)" build -o "$(abspath $(BUILD))/okphotosd" ./cmd/okphotosd
+	$(GO_ENV) "$(GO)" build $(GO_BUILD_FLAGS) -ldflags "$(GO_LDFLAGS)" -o "$(abspath $(BUILD))/okphotosd" ./cmd/okphotosd
 	@if [ "$$(uname -s)" = Darwin ]; then \
 	  otool -L "$(BUILD)/okphotosd" | awk 'NR > 1 && $$1 !~ /^\/usr\/lib\// && $$1 !~ /^\/System\/Library\// { print "Non-system dylib:", $$1 > "/dev/stderr"; bad = 1 } END { exit bad }'; \
 	fi
@@ -239,3 +257,8 @@ clean:
 # WP-S0's fragment: sample drive scanner, census and sample picker targets. It may use GO,
 # BUILD, GO_ENV and OKPHOTOS_SAMPLES from above.
 -include tools/corpus/corpus.mk
+
+# WP-E4's fragments: the Linux tarball, systemd user unit and desktop entry (packaging/), and the
+# macOS menu bar app (macos/). Each target fails with a clear message on the other OS.
+include packaging/packaging.mk
+include macos/macos.mk

@@ -10,7 +10,8 @@ packages. The Makefile header lists every target; this file explains the gates.
 | `make storage-gate` | every `TestGate*` in the module and the invariant tests of `tests/gate/invariants.txt`, with `OKPHOTOS_GATE=1` | nothing | a test fails or is skipped; zero cases ran; an invariant of PLAN 6.12 has no passing test; a crash kind or fault class of PLAN 10 is missing; scratch over its limit |
 | `make test-roots` | the root rules and the storage/backup scenario on three real directories (`tests/roots`, `internal/fsx TestRoots*`) | the owner's three directories | a required rule or the scenario fails; it **refuses** (exit 2) when the directories are not given |
 | `make bench-gate` | the benchmarks of `tests/bench/budgets.txt` | nothing | an `enforced` budget is over its target after re-measuring, or could not be measured |
-| `make ci` | build, test, storage-gate, bench-gate, test-ui, test-samples, test-roots, then one summary (`tests/ci.sh`) | nothing (steps that need input are SKIPPED) | any step fails |
+| `make test-dist` | the Linux tarball built twice (byte-identical), installed into a scratch prefix, the installed daemon run as its systemd user unit would run it (import through the bundled `okphotoctl`, `SIGTERM` within `TimeoutStopSec`), uninstalled (`packaging/test-dist.sh`, WP-E4) | Linux (SKIPPED on macOS, where `make test-macos` checks the app) | the tarballs differ; a library other than glibc or SQLite is linked; the unit or desktop entry does not validate; the daemon does not start, import, or stop cleanly in time; uninstall leaves the prefix different from before the install |
+| `make ci` | build, test, storage-gate, bench-gate, test-ui, test-samples, test-roots, test-dist, then one summary (`tests/ci.sh`) | nothing (steps that need input are SKIPPED) | any step fails |
 
 Every target prints a summary at the end and keeps the raw `go test -json` stream (or the
 benchmark log) in `build/gate/`; `make ci` keeps each step's output in `build/ci/<step>.log`.
@@ -150,7 +151,7 @@ real regressions still fail them:
 `tests/ci.sh`, plain `sh`. Runs the steps in order; a failed build stops it, any other failure
 is recorded and the rest still run. The summary has one line per step: ok, FAILED (with the
 log), or SKIPPED (the step needs something that is not there: Node and Chromium for test-ui,
-the sample set for test-samples, the owner's directories for test-roots). `STRICT=1` turns
+the sample set for test-samples, the owner's directories for test-roots, Linux for test-dist). `STRICT=1` turns
 SKIPPED into failures; `CI_STEPS="test storage-gate"` runs a subset.
 
 Not verified yet: macOS (the harness uses only portable system calls, `statfs` and process
