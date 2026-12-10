@@ -97,8 +97,10 @@ const okp__json *okp__json_get(const okp__json *obj, const char *key);
 
 /* ---- object layouts ---- */
 
+struct okp__pool;
 struct okp_ctx {
-    okp_ctx_opts opts; /* defaults already applied */
+    okp_ctx_opts      opts; /* defaults already applied */
+    struct okp__pool *pool; /* the worker pool (util/pool.h, WP-A6); workers start on first use */
 };
 
 typedef enum okp__image_kind {

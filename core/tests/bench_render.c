@@ -1,18 +1,23 @@
 /*
  * bench_render.c - timing of the interactive path on the synthetic chart (PLAN.md 7.7).
  *
- * WP-A5: the SCALAR, single-threaded reference pipeline (stages 7-13). The numbers printed here
- * are the baseline WP-A6 measures its SIMD kernels and thread pool against; nothing is gated yet,
- * so this program always exits 0. WP-A6 turns the "preview" lines into pass/fail budgets (slider
- * change to a 2048 px frame: <= 16 ms in C).
+ * WP-A5 wrote it for the scalar, single-threaded reference pipeline (stages 7-13); WP-A6 runs
+ * every case in four configurations: the scalar reference on one thread and on the context's
+ * worker pool, the SIMD kernels (the CPU's best set) on one thread and on the pool. The
+ * program always exits 0; `make bench-gate` compares the "preview" lines (SIMD on the pool,
+ * what the daemon runs) with tests/bench/budgets.txt (render.c.*: a slider change to a 2048 px
+ * frame <= 16 ms in C).
  *
- * Three groups:
+ * Groups:
+ *   configurations  every preview case in the four configurations, side by side;
  *   preview    okp_render of a 2048 px frame from the scale-4 base of a 47 MP image, for params
- *              that switch on more and more stages;
+ *              that switch on more and more stages (SIMD, pool);
  *   1:1        the same base rendered pixel for pixel (no resampling filter);
- *   kernels    each stage kernel on its own, in nanoseconds per pixel.
+ *   histogram  okp_histogram, scalar on one thread and SIMD on the pool;
+ *   kernels    each stage kernel on its own, in nanoseconds per pixel, scalar and SIMD.
  */
 #include "pipeline/stages.h"
+#include "simd/okp_simd.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -107,17 +112,50 @@ static void fill_rows(float scale)
         printf("  %-38s %7.2f ns/pixel\n", label, tk_best * 1e6 / ((double)KERNEL_REPS * KERNEL_N)); \
     } while (0)
 
+/* One configuration: a context, the synthetic 47 MP image and its scale-4 base. */
+typedef struct config {
+    const char *name;
+    okp_ctx    *ctx;
+    okp_image  *img;
+    okp_base   *base;
+} config;
+
+static int config_open(config *c, const char *name, uint32_t threads, uint32_t flags)
+{
+    okp_ctx_opts o = {0};
+    o.threads = threads;
+    o.flags = flags;
+    okp_err err;
+    c->name = name;
+    c->ctx = okp_ctx_new(&o);
+    c->img = NULL;
+    c->base = NULL;
+    /* A 47 MP sensor (Leica Q2 active area) at scale 4 is a 2092 x 1396 preview base. */
+    return c->ctx && okp_open_synthetic(c->ctx, 8368, 5584, &c->img, &err) == OKP_OK &&
+           okp_base_build(c->img, 4, OKP_LENS_ALL, NULL, &c->base, &err) == OKP_OK;
+}
+
+static void config_close(config *c)
+{
+    okp_base_free(c->base);
+    okp_close(c->img);
+    okp_ctx_free(c->ctx);
+}
+
 int main(void)
 {
-    okp_ctx *ctx = okp_ctx_new(NULL);
     okp_err err;
-    okp_image *img = NULL;
-    okp_base *base = NULL;
-    /* A 47 MP sensor (Leica Q2 active area) at scale 4 is a 2092 x 1396 preview base. */
-    if (okp_open_synthetic(ctx, 8368, 5584, &img, &err) != OKP_OK) return 1;
+    enum { SCALAR_1T, SCALAR_POOL, SIMD_1T, SIMD_POOL, NCONF };
+    config conf[NCONF];
+    const char *isa = okp__simd_isa_name(okp__simd_isa());
     double t0 = now_ms();
-    if (okp_base_build(img, 4, OKP_LENS_ALL, NULL, &base, &err) != OKP_OK) return 1;
+    if (!config_open(&conf[SIMD_POOL], "simd pool", 0, 0)) return 1;
     double t_base = now_ms() - t0;
+    if (!config_open(&conf[SCALAR_1T], "scalar 1t", 1, OKP_CTX_NO_SIMD) ||
+        !config_open(&conf[SCALAR_POOL], "scalar pool", 0, OKP_CTX_NO_SIMD) || !config_open(&conf[SIMD_1T], "simd 1t", 1, 0))
+        return 1;
+    okp_ctx *ctx = conf[SIMD_POOL].ctx;
+    okp_base *base = conf[SIMD_POOL].base;
 
     okp_params params[NCASES];
     for (size_t i = 0; i < NCASES; i++) {
@@ -131,23 +169,39 @@ int main(void)
     uint8_t *px = okp_pixels_alloc((size_t)w * h * 8);
     if (!px) return 1;
 
-    printf("scalar reference pipeline, one thread (WP-A5 baseline for WP-A6; nothing is gated)\n");
+    printf("bench_render: %u threads on the pool; kernels: scalar reference and %s (bit-identical)\n",
+           (unsigned)ctx->opts.threads, isa);
     printf("base build  scale 4  %ux%u (synthetic chart)   %8.1f ms\n\n", (unsigned)w, (unsigned)h, t_base);
 
     /* The 2048 px preview: the whole developed image resampled to 2048 pixels on the long edge. */
     const uint32_t pw = 2048, ph = (uint32_t)((uint64_t)h * 2048 / w);
-    printf("preview  rgba8  %ux%u from the %ux%u base (PLAN 7.7 target with SIMD and threads: 16 ms)\n", (unsigned)pw,
-           (unsigned)ph, (unsigned)w, (unsigned)h);
+    printf("configurations  rgba8 %ux%u, ms: scalar 1 thread | scalar, pool | %s, 1 thread | %s, pool\n", (unsigned)pw,
+           (unsigned)ph, isa, isa);
+    double ms_pool[NCASES];
     for (size_t i = 0; i < NCASES; i++) {
         uint32_t dw, dh;
         if (okp_render_size(base, &params[i], 0, &dw, &dh, &err) != OKP_OK) return 1;
         okp_view view = {0, 0, 1, 1, pw, (uint32_t)((uint64_t)dh * pw / dw), 0, OKP_CS_SRGB};
-        double ms = time_render(base, &params[i], &view, OKP_PIX_RGBA8, px, 5);
-        if (ms < 0) return 1;
-        printf("  %-44s %7.1f ms  %6.1f ns/pixel\n", CASES[i].name, ms, ms * 1e6 / ((double)view.out_w * view.out_h));
+        double ms[NCONF];
+        for (int c = 0; c < NCONF; c++) {
+            ms[c] = time_render(conf[c].base, &params[i], &view, OKP_PIX_RGBA8, px, c == SIMD_POOL ? 9 : 5);
+            if (ms[c] < 0) return 1;
+        }
+        ms_pool[i] = ms[SIMD_POOL];
+        printf("  %-44s %8.1f %8.1f %8.1f %8.1f ms\n", CASES[i].name, ms[SCALAR_1T], ms[SCALAR_POOL], ms[SIMD_1T],
+               ms[SIMD_POOL]);
     }
 
-    printf("\n1:1  %ux%u, no resampling filter\n", (unsigned)w, (unsigned)h);
+    printf("\npreview  rgba8  %ux%u from the %ux%u base, %s on the pool (PLAN 7.7: 16 ms in C)\n", (unsigned)pw,
+           (unsigned)ph, (unsigned)w, (unsigned)h, isa);
+    for (size_t i = 0; i < NCASES; i++) {
+        uint32_t dw, dh;
+        if (okp_render_size(base, &params[i], 0, &dw, &dh, &err) != OKP_OK) return 1;
+        const double npx = (double)pw * (uint32_t)((uint64_t)dh * pw / dw);
+        printf("  %-44s %7.1f ms  %6.1f ns/pixel\n", CASES[i].name, ms_pool[i], ms_pool[i] * 1e6 / npx);
+    }
+
+    printf("\n1:1  %ux%u, no resampling filter, %s on the pool\n", (unsigned)w, (unsigned)h, isa);
     {
         okp_view view = {0, 0, 1, 1, w, h, 0, OKP_CS_SRGB};
         static const size_t pick[3] = {0, 1, 8};
@@ -161,28 +215,32 @@ int main(void)
         printf("  rgba16  %-36s %7.1f ms  %6.1f ns/pixel\n", CASES[1].name, ms, ms * 1e6 / ((double)w * h));
     }
 
-    printf("\nhistogram (whole image reduced to 1024 px)\n");
+    printf("\nhistogram (whole image reduced to 1024 px), ms: scalar 1 thread | %s, pool\n", isa);
     {
         static uint32_t hist[4][256];
         static const size_t pick[2] = {1, 8};
         for (int i = 0; i < 2; i++) {
-            double best = 1e30;
-            for (int k = 0; k < 5; k++) {
-                t0 = now_ms();
-                if (okp_histogram(base, &params[pick[i]], hist, &err) != OKP_OK) return 1;
-                double dt = now_ms() - t0;
-                if (dt < best) best = dt;
+            double best[2] = {1e30, 1e30};
+            for (int c = 0; c < 2; c++) {
+                okp_base *hb = conf[c ? SIMD_POOL : SCALAR_1T].base;
+                for (int k = 0; k < 5; k++) {
+                    t0 = now_ms();
+                    if (okp_histogram(hb, &params[pick[i]], hist, &err) != OKP_OK) return 1;
+                    double dt = now_ms() - t0;
+                    if (dt < best[c]) best[c] = dt;
+                }
             }
-            printf("  %-44s %7.1f ms\n", CASES[pick[i]].name, best);
+            printf("  %-44s %8.1f %8.1f\n", CASES[pick[i]].name, best[0], best[1]);
         }
     }
 
     /* Each kernel on its own (stage numbers of docs/PIPELINE.md section 3). */
-    printf("\nkernels, %d-pixel rows\n", KERNEL_N);
-    {
+    for (int set = 0; set < 2; set++) {
+        const okp__kernels *k = set ? okp__render_kernels(ctx) : &okp__kernels_scalar;
+        if (set && k == &okp__kernels_scalar) break;
+        printf("\nkernels, %d-pixel rows, %s\n", KERNEL_N, set ? isa : "scalar");
         okp__plan *plan = malloc(sizeof *plan);
         if (!plan || okp__plan_build(plan, base, &params[8], &err) != OKP_OK) return 1;
-        const okp__kernels *k = okp__render_kernels(ctx);
         static uint8_t out[KERNEL_N * 8];
         okp__geom geom;
         okp__sampler s;
@@ -249,8 +307,6 @@ int main(void)
     }
 
     okp_pixels_free(px);
-    okp_base_free(base);
-    okp_close(img);
-    okp_ctx_free(ctx);
+    for (int c = 0; c < NCONF; c++) config_close(&conf[c]);
     return 0;
 }

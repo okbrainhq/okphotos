@@ -141,6 +141,10 @@ var (
 	reRenderRow = regexp.MustCompile(`^\s+(.+?)\s+([\d.]+) ms\s+[\d.]+ ns/pixel$`)
 	reJPEGRow   = regexp.MustCompile(`^(encode|resize)\s+(.+?)\s+\d+x\d+(?:\s+->\s+\d+x\d+)?\s+([\d.]+) ms`)
 	reDecodeRow = regexp.MustCompile(`^decode\s+(.+?)\s+\d+x\d+\s+(\d+) threads?\s+([\d.]+) ms`)
+	// bench_base (WP-A6): label, what, threads, kernel set, ms. Each case is printed with the
+	// scalar kernels first and the SIMD ones after, so the last line of a case wins: SIMD where
+	// the CPU has it.
+	reBaseRow   = regexp.MustCompile(`^base\s+(.+?)\s+(scale \d \([^)]*\))\s+\d+x\d+\s+(\d+) threads?\s+(\S+)\s+([\d.]+) ms`)
 	reOpen      = regexp.MustCompile(`open to first 2048 frame .*?: (\S+)$`)
 	reSlider    = regexp.MustCompile(`jpeg, slider change .*?: render (\S+), encode (\S+), server total (\S+), HTTP round trip (\S+) `)
 	reBackupRun = regexp.MustCompile(`gzip Default \(chosen\).*whole run (\S+)$`)
@@ -149,7 +153,7 @@ var (
 
 func probes() []probe {
 	return []probe{
-		{name: "core", metrics: []string{"render.c.", "jpeg.", "decode."}, run: func(c *benchCtx) (map[string]float64, error) {
+		{name: "core", metrics: []string{"render.c.", "jpeg.", "decode.", "base."}, run: func(c *benchCtx) (map[string]float64, error) {
 			m := map[string]float64{}
 			if len(c.core) == 0 {
 				return m, fmt.Errorf("no core bench binaries (CORE_BENCH_BIN)")
@@ -184,6 +188,29 @@ func probes() []probe {
 							m["jpeg.encode_preview"] = v
 						case "resize 47 MP to preview, linear light":
 							m["jpeg.resize_47mp_preview"] = v
+						}
+					}
+					if r := reBaseRow.FindStringSubmatch(l); r != nil {
+						v, _ := strconv.ParseFloat(r[5], 64)
+						body := ""
+						switch {
+						case strings.Contains(r[1], "Q2 DNG"):
+							body = "q2"
+						case strings.Contains(r[1], "A7C II ARW2"):
+							body = "a7c2"
+						}
+						mt := r[3] != "1"
+						if body != "" {
+							switch {
+							case r[2] == "scale 4 (whole)" && mt:
+								m["base."+body+"_preview_mt"] = v
+							case r[2] == "scale 4 (whole)" && r[4] == "scalar":
+								m["base."+body+"_preview_1t_scalar"] = v
+							case r[2] == "scale 1 (all tiles)" && mt:
+								m["base."+body+"_tiles_all_mt"] = v
+							case r[2] == "scale 1 (1:1 viewport)" && mt:
+								m["base."+body+"_viewport_mt"] = v
+							}
 						}
 					}
 					if r := reDecodeRow.FindStringSubmatch(l); r != nil {

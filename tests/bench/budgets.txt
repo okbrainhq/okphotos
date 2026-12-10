@@ -43,15 +43,22 @@ thumb.read_p50               5       ms    enforced             the same, p50
 
 # PLAN 7.7 "thumbnail + 2048 px preview during import <= 250 ms per photo"
 # (internal/ingest BenchmarkRenditionsQ2: Go decode of a 47 MP embedded JPEG, resize, encode).
-import.renditions_q2         250     ms    expected-fail:WP-A6  thumbnail + preview from a 47 MP JPEG (Go decode dominates)
+# Still over after WP-A6, and no package owns the fix yet. Of about 700 ms on this machine the
+# core runs only the JPEG encodes (preview and thumbnail, about 15-25 ms, SIMD DCT since
+# WP-A8a); Go's image/jpeg decode of the 47 MP JPEG (about 340 ms of one core) and the Go
+# resize (about 175 ms) are the rest. Meeting 250 ms needs a JPEG decoder that scales in the
+# DCT domain (decode the 8368 px frame at 1/4, about 2092 px, directly), which is new API and
+# new ingest code (internal/ingest/doc.go), not a faster kernel.
+import.renditions_q2         250     ms    expected-fail:unowned thumbnail + preview from a 47 MP JPEG (Go decode dominates)
 
 # PLAN 7.7 "slider change to new frame, 2048 px preview: <= 33 ms end to end, <= 16 ms in C".
-# core/tests/bench_render.c (scalar, one thread until WP-A6) and internal/develop
-# TestLatency2048 (HTTP, synthetic 47 MP base).
-render.c.preview_defaults    16      ms    expected-fail:WP-A6  okp_render 2048 px frame, default params
-render.c.preview_everything  16      ms    expected-fail:WP-A6  okp_render 2048 px frame, every stage active
-develop.slider_render        16      ms    expected-fail:WP-A6  render share of a slider change through the daemon
-develop.slider_http          33      ms    expected-fail:WP-A6  slider change, JPEG frame, HTTP round trip (end to end)
+# core/tests/bench_render.c (SIMD kernels on the context's worker pool since WP-A6; it also
+# prints the scalar and one-thread configurations) and internal/develop TestLatency2048 (HTTP,
+# synthetic 47 MP base).
+render.c.preview_defaults    16      ms    enforced             okp_render 2048 px frame, default params
+render.c.preview_everything  16      ms    enforced             okp_render 2048 px frame, every stage active
+develop.slider_render        16      ms    enforced             render share of a slider change through the daemon
+develop.slider_http          33      ms    enforced             slider change, JPEG frame, HTTP round trip (end to end)
 
 # PLAN 7.7 "open a cached 47 MP photo in Develop (preview base) <= 300 ms".
 develop.open_first_frame     300     ms    enforced             open to the first 2048 px frame (synthetic preview base until WP-A4)
@@ -59,10 +66,21 @@ decode.q2_dng_mt             300     ms    enforced             decode of a synt
 decode.a7c2_arw2_mt          300     ms    enforced             decode of a synthetic A7C II ARW2, all threads (part of the open)
 decode.q2_dng_1t             -       ms    report               the same, one thread
 decode.a7c2_arw2_1t          -       ms    report               the same, one thread
+# The preview base itself, stages 1-6 with decode (core/tests/bench_base.c, WP-A6: SIMD kernels
+# on the worker pool; the scalar one-thread figure is the WP-A4 reference, for trends).
+base.q2_preview_mt           300     ms    enforced             scale-4 base of a synthetic 47 MP Q2 DNG, all threads
+base.a7c2_preview_mt         300     ms    enforced             scale-4 base of a synthetic 33 MP A7C II ARW2, all threads
+base.q2_preview_1t_scalar    -       ms    report               the same Q2 base, scalar reference kernels, one thread
+base.a7c2_preview_1t_scalar  -       ms    report               the same A7C II base, scalar reference kernels, one thread
+base.q2_viewport_mt          -       ms    report               scale-1 tiles under a 2048 x 1366 view, cold cache (first 1:1 view)
+base.a7c2_viewport_mt        -       ms    report               the same, A7C II
 
 # PLAN 7.7 "full-resolution 47 MP export to JPEG <= 1.5 s". The whole export has no bench
-# until WP-A8b; its encode share is measured (core/tests/bench_jpeg.c).
+# until WP-A8b; its encode share is measured (core/tests/bench_jpeg.c), and so is the
+# full-resolution develop it reads from (every scale-1 tile, core/tests/bench_base.c).
 export.full_47mp             1500    ms    expected-fail:WP-A8b no export benchmark yet (okp_export)
+base.q2_tiles_all_mt         -       ms    report               every scale-1 tile of a 47 MP Q2 DNG (stages 1-6 at full resolution), all threads
+base.a7c2_tiles_all_mt       -       ms    report               the same, 33 MP A7C II ARW2
 jpeg.encode_47mp_444         1500    ms    enforced             JPEG encode share of the export: 47 MP q90 4:4:4, all threads
 jpeg.encode_47mp_420         1500    ms    enforced             the same, 4:2:0
 jpeg.resize_47mp_preview     -       ms    report               resize 47 MP to the 2048 px preview

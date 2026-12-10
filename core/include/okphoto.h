@@ -165,6 +165,9 @@ typedef struct okp_image okp_image; /* one opened file: metadata, lazily decoded
 typedef struct okp_base  okp_base;  /* slider-independent linear image at one scale  */
 
 #define OKP_CTX_NO_SIMD 0x0001u /* force the scalar reference kernels (tests, A6)              */
+/* The environment variable OKPHOTOS_SIMD=scalar, read once per process, does the same for every
+ * context. Since WP-A6 the SIMD kernels give the same bytes as the scalar ones on x86-64
+ * (docs/PIPELINE.md section 7), so either switch changes speed only there. */
 
 /* Zero in any field selects the default. A NULL opts pointer selects all defaults. */
 typedef struct okp_ctx_opts {

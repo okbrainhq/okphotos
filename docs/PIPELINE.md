@@ -238,12 +238,16 @@ upright image and the angle is 0; rotate and flip still apply.
 - **Formats**: `OKP_PIX_RGBA8` (the interactive format), `RGB8`, `RGBA16`, `RGB16`.
 - **Colour space**: sRGB in v1. `OKP_CS_DISPLAY_P3` is reserved and returns `unsupported`.
 - **Threads**: one render per base at a time (the caller serialises); renders on different bases
-  run in parallel. Internally a render may use the context's worker pool (WP-A6).
+  run in parallel. Internally a render runs on the context's worker pool, in strips of rows
+  (WP-A6; section 13).
 - **Cancellation**: a raised `okp_cancel` makes the call return `cancelled` within about 10 ms.
   The destination then holds unspecified pixels.
 - **Determinism**: the same base, params, view and format give the same bytes on one machine and
-  build. Scalar and SIMD paths may differ by at most 1 code value in 8-bit output (WP-A6 tests
-  this). The dither pattern is anchored at the top-left pixel of the *output buffer*, so two
+  build, whatever `okp_ctx_opts.threads` is (tested for 1, 2, 7 and 24 threads). Scalar and
+  SIMD paths may differ by at most 1 code value in 8-bit output; WP-A6's AVX2 and NEON kernels
+  are bit-identical to the scalar reference, so on x86-64 the two paths give the same bytes
+  (tested on the goldens and every sample; on arm64 a compiler may fuse multiply-adds in the
+  scalar files, and the 1-code bound is what holds there). The dither pattern is anchored at the top-left pixel of the *output buffer*, so two
   views of the same area with different origins can differ by one 8-bit code per channel; 16-bit
   views tile exactly (to rounding of the coordinates).
 
@@ -396,7 +400,10 @@ core/src/pipeline/          params.c, chart.c, base.c (A4); stages 7-13 (A5): st
                             curves.c, colour.c, resample.c, output.c
 core/src/geometry/          developed.c (the mapping of section 6), lens.c (A7), warp, resample
 core/src/encode/            jpeg.c (A8a), export.c, icc.c, exif_write.c, tiff.c (A8b)
-core/src/simd/              dispatch.c (A6); kernels as <name>.c (scalar), <name>_avx2.c, <name>_neon.c
+core/src/simd/              dispatch.c (A6): CPU detection, OKPHOTOS_SIMD; okp_avx2.h, okp_neon.h helpers
+                            SIMD kernels sit beside their stage: <name>.c (scalar), <name>_avx2.c,
+                            <name>_neon.c, in any directory (pipeline/, base/, simd/)
+core/src/util/pool.[ch]     the worker pool of a context (A6)
 core/src/cli/               okphotoctl.c
 core/tests/                 okp_test.h, test_*.c, bench_*.c, fuzz_*.c, corpus/<fuzz target>/,
                             golden/ (Go test over okphotoctl: reference renders of the chart)
@@ -404,8 +411,13 @@ core/tests/                 okp_test.h, test_*.c, bench_*.c, fuzz_*.c, corpus/<f
 
 `core/core.mk` finds everything by wildcard: a new `.c` file under `core/src/<dir>/` joins
 `libokphoto.a`; a new `core/tests/test_*.c` is built and run by `make test`; `bench_*.c` by
-`make bench`; `fuzz_*.c` by `make fuzz`. `*_avx2.c` files are compiled only on x86-64 (with
-`-mavx2 -mfma`), `*_neon.c` only on arm64. No package needs to edit a makefile to add a file.
+`make bench`; `fuzz_*.c` by `make fuzz`. `*_avx2.c` files, in any directory, are compiled only on
+x86-64 (with `-mavx2 -mfma -ffp-contract=off`), `*_neon.c` only on arm64 (with
+`-ffp-contract=off`); nothing else is compiled with them, so the library runs on any CPU of the
+architecture. No package needs to edit a makefile to add a file. `make core-tsan` runs the C
+tests under ThreadSanitizer; `make core-neon-check` compiles the NEON files for aarch64 with
+clang on another machine, and `make core-neon-emul` runs their tests there through a C model of
+the intrinsics (`core/tests/neon_emul/`; logic only, not an arm64 CPU).
 
 **Taking over a stub.** Each stub file is owned by one work package, named in its first comment:
 `container/open.c` (A1), `decode/decode.c` (A2), `profile/profile.c` (A3), `pipeline/base.c`
@@ -426,8 +438,16 @@ the capability. The argument checks at the top of each public function are part 
 - MIT licence. No code from GPL or LGPL projects (darktable, RawTherapee, LibRaw, rawspeed).
   Implement from specifications and papers and cite them in comments.
 - SIMD kernels with runtime dispatch: AVX2+FMA on x86-64, NEON on arm64, a scalar reference
-  always, selectable with `OKP_CTX_NO_SIMD`.
-- A pthread worker pool schedules cache-sized tiles or row strips. ARW2 rows decode in parallel.
+  always, selectable with `OKP_CTX_NO_SIMD` per context or `OKPHOTOS_SIMD=scalar` in the
+  environment for the whole process (read once). The SIMD kernels of WP-A6 compute exactly what
+  the scalar ones compute, operation for operation (no fused multiply-add; `stages.h`,
+  `base/base_simd.h`).
+- A pthread worker pool per context schedules cache-sized tiles or row strips
+  (`core/src/util/pool.h`): `okp_ctx_opts.threads - 1` workers started on first use and joined
+  by `okp_ctx_free`; the calling thread works too. Any number of calls may use one context's
+  pool at once; a piece may itself run a job on the pool (the calling thread then works on the
+  inner job and waits only for pieces that are running, so nesting cannot deadlock); the cancel
+  flag is read before every piece. ARW2 rows decode in parallel.
 - `mmap` for input files, which are always SSD copies (inbox or cache), never a file on a storage
   root. Arena allocators for per-render scratch; no per-pixel `malloc`. Pixel buffers are 64-byte
   aligned (`okp__aligned_alloc`).
@@ -436,15 +456,17 @@ the capability. The argument checks at the top of each public function are part 
 - Every parser bounds-checks against the mapped length. Fuzz targets exist for the container
   parser, each decoder and the params JSON (`core/tests/fuzz_*.c`). `make core-asan` runs the C
   tests under ASan and UBSan.
-- No global mutable state except tables initialised once (`pthread_once`). No function prints,
+- No global mutable state except tables initialised once (`pthread_once`; the instruction set
+  and `OKPHOTOS_SIMD` are read that way). No function prints,
   exits or installs signal handlers. Thread-local "last error" does not exist: every fallible
   function takes `okp_err *`.
 - Go never hands C a pointer that C keeps; C never calls back into Go.
 
 ## 13. Performance targets (PLAN 7.7)
 
-Validated by `make bench` on this machine (24 threads, AVX2) and on Apple Silicon. WP-A6 turns
-them into pass/fail budgets.
+Validated by `make bench` on this machine (24 threads, AVX2) and on Apple Silicon (not yet:
+nothing has run on an arm64 machine). `make bench-gate` enforces them as the budgets of
+`tests/bench/budgets.txt` (docs/GATES.md; best of three repetitions).
 
 | Operation | Target |
 |---|---|
@@ -454,44 +476,65 @@ them into pass/fail budgets.
 | Thumbnail + 2048 px preview during import | ≤ 250 ms per photo |
 | Grid thumbnail served from SSD | ≤ 5 ms |
 
-`make bench` (`core/tests/bench_render.c`) prints the scalar, single-threaded baseline of stages
-7–13 that WP-A6 starts from; nothing is gated yet. On this machine, for a 2048 × 1366 RGBA8
-preview from the 2092 × 1396 base of a 47 MP image: 27 ms with look `linear` and neutral params
-(resample and output transform only), 36 ms at the defaults, about 120 ms with every stage
-active (the Oklab stage is half of that). The histogram takes 12–32 ms. The benchmark also
-prints each kernel in ns per pixel.
+**Measured after WP-A6** on this machine (Intel Core Ultra 9 275HX: 8 performance and 16
+efficiency cores, AVX2), which other work loads: the best of several runs at a load average of
+2 to 5. "Pool" is the context's worker pool with its default 24 threads; the SIMD kernels are
+AVX2 and give the same bytes as the scalar ones.
 
-`core/tests/bench_base.c` (also `make bench`; give it RAW files as arguments to measure them
-too) prints the build time of the base, stages 1–6, decode included: the scalar reference
-kernels of WP-A4 on `okp__parallel_ranges`. On this machine, 1 thread / 24 threads:
+`core/tests/bench_render.c`: a 2048 × 1366 RGBA8 frame from the 2092 × 1396 base of a 47 MP
+image (the slider change "in C"), in ms:
 
-| Base | Leica Q2 DNG, 47 MP | A7C II ARW, 33 MP |
-|---|---|---|
-| scale 8 (1046 × 698 / 876 × 584) | 154 ms / 17 ms | 113 ms / 13 ms |
-| scale 4 (2092 × 1396 / 1752 × 1168) | 158 ms / 21 ms | 114 ms / 17 ms |
-| scale 2 (4184 × 2792 / 3504 × 2336) | 167 ms / 27 ms | 123 ms / 20 ms |
-| scale 1, the tiles under a 2048 × 1366 view, cold | 26 ms / 4 ms | 29 ms / 5 ms |
-| scale 1, every tile (cache bound 512 MiB) | 517 ms / 73 ms | 396 ms / 54 ms |
+| Params | scalar, 1 thread | scalar, pool | SIMD, 1 thread | SIMD, pool |
+|---|---|---|---|---|
+| look `linear`, neutral (resample and output only) | 27 | 3.4 | 12 | 1.5 |
+| defaults (look `standard`) | 35 | 4.4 | 15 | 1.8 |
+| every stage active | 112–123 | 16 | 33 | 3.9 |
+| every stage and a crop angle | 135 | 16–21 | 57 | 7.7 |
+| histogram (long edge 1024), every stage | 32 | – | – | 4–6 |
 
-The Develop view's 2048 px preview of a 47 MP photo renders from the scale-4 base, so the
-"preview base ≤ 300 ms" row is met by the scalar code on one thread (158 ms) and is about
-20 ms on this machine's threads. A preview scale costs nearly the same at 8, 4 and 2 because
-decoding and linearising every photosite dominates; WP-A6 can still gain there with SIMD.
+Through the daemon (`internal/develop` TestLatency2048, synthetic 47 MP base): a slider change
+renders in 2.6 ms (70 ms before) and the JPEG frame's HTTP round trip takes 15–18 ms (80 ms
+before), of which the JPEG encode of WP-A8a is about 13 ms. The resample of stage 12 is still
+scalar (WP-A7 owns its filter); it is about half of the SIMD one-thread time, and with a crop
+angle (the per-pixel affine sampler) most of it.
+
+`core/tests/bench_base.c` (give it RAW files as arguments to measure them too): the base build,
+stages 1–6, decode included, in ms:
+
+| Base | scalar, 1 thread | scalar, pool | SIMD, 1 thread | SIMD, pool |
+|---|---|---|---|---|
+| Leica Q2 DNG 47 MP, scale 4 (2092 × 1396) | 95–104 | 18–19 | 69 | 13 |
+| A7C II ARW 33 MP, scale 4 (1752 × 1168) | 130–150 | 21–24 | 115 | 18 |
+| Q2, scale 1, the tiles under a 2048 × 1366 view, cold | 27–30 | 3.8–4.0 | 12.6 | 2.9 |
+| Q2, scale 1, every tile (cache bound 512 MiB) | 393–438 | 74–82 | 300 | 50 |
+| A7C II, scale 1, every tile | 362–413 | 54–63 | 309 | 50 |
+
+The preview base of a 47 MP photo is therefore about 13 ms against the 300 ms target; decoding
+(`bench_decode`: 53 ms on one thread, 9 ms on the pool for the Q2 file) is now the larger part
+of it. Every full-resolution tile of a 47 MP file develops in about 50 ms, the develop share of
+the 1.5 s export (WP-A8b has the rest; its JPEG encode of 47 MP takes 85–115 ms).
+
+Not met: **thumbnail + preview during import**, about 700 ms per 47 MP photo
+(`internal/ingest` BenchmarkRenditionsQ2). The core runs only the two JPEG encodes of it (about
+15–25 ms); Go's `image/jpeg` decode of the embedded 47 MP JPEG (about 340 ms of one core) and the
+Go resize (about 175 ms) are the rest. Meeting 250 ms needs a JPEG decoder that scales in the
+DCT domain (decoding at 1/4 directly), which is new API and new ingest code, not a faster
+kernel; the budget stays `expected-fail` until a package takes it on.
 
 ## 14. What is a stub today
 
 `okp_capabilities()` after WP-00: `synthetic`, `params`. WP-A5 adds `render`, WP-A3 `profiles`,
-WP-A4 `base`.
+WP-A4 `base`, WP-A6 `simd`.
 
 | Function | State after WP-00 |
 |---|---|
 | `okp_version`, `okp_abi_version`, `okp_capabilities`, `okp_status_name`, `okp_pixfmt_bytes` | real |
-| `okp_ctx_new/free`, `okp_buf_free`, `okp_cancel_*`, `okp_pixels_alloc/free` | real (no thread pool yet) |
+| `okp_ctx_new/free`, `okp_buf_free`, `okp_cancel_*`, `okp_pixels_alloc/free` | real; the context's worker pool since WP-A6 |
 | `okp_open_synthetic`, `okp_close`, `okp_image_get_info`, `okp_meta_json` | real for synthetic images |
 | `okp_params_init/default/parse/json` | real (no image-specific defaults until A7) |
-| `okp_base_build`, `okp_base_free`, `okp_base_get_info` | real for synthetic images at all four scales and, since WP-A4, for RAW files (section 17): scales 2, 4, 8 held whole, scale 1 tile based. Still open: stage 5 and the GainMap are identity slots (A7); the kernels are scalar (A6) |
+| `okp_base_build`, `okp_base_free`, `okp_base_get_info` | real for synthetic images at all four scales and, since WP-A4, for RAW files (section 17): scales 2, 4, 8 held whole, scale 1 tile based. Since WP-A6 on the worker pool with SIMD kernels. Still open: stage 5 and the GainMap are identity slots (A7) |
 | `okp_render_size` | real |
-| `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8) and since WP-A4 for tile-based scale-1 bases (section 17.6): stages 7–13, scalar and single-threaded (section 16). Still open: `sharpen` is not applied (A8b, stage 14); `OKP_CTX_NO_SIMD` and `threads` have nothing to switch yet (A6) |
+| `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8) and since WP-A4 for tile-based scale-1 bases (section 17.6): stages 7–13 (section 16), since WP-A6 with SIMD kernels on the worker pool (`OKP_CTX_NO_SIMD` and `threads` switch them). Still open: `sharpen` is not applied (A8b, stage 14) |
 | `okp_base_wb_pick` | real (section 16.10), on tile-based scale-1 bases since WP-A4 |
 | `okp_open_path`, `okp_open_mem`, `okp_embedded_preview` | `not_implemented` (A1) |
 | `okp_jpeg_encode` | `not_implemented` (A8a) |
@@ -568,7 +611,9 @@ WP-A4 `base`.
 
 The scalar reference implementation. Code: `core/src/pipeline/`; the per-stage kernels, their
 tables and the strip driver are declared and documented in `core/src/pipeline/stages.h`, which is
-the boundary WP-A6 (SIMD, threads) and WP-A8b (export) build on. Every formula below is tested in
+the boundary WP-A6 (SIMD, threads) and WP-A8b (export) build on. WP-A6's AVX2 and NEON versions of
+every kernel but resample (`<stage>_avx2.c`, `<stage>_neon.c`) are bit-identical to the scalar
+ones, which stay the definition; `core/tests/test_simd.c` compares them. Every formula below is tested in
 `core/tests/test_stages.c`; every slider end to end in `core/tests/test_sliders.c`.
 
 A render builds a **plan** from the params (one 3 × 3 matrix and a handful of lookup tables; no
@@ -795,7 +840,9 @@ Tests: `core/tests/test_base.c`, `core/tests/golden/base_golden_test.go` with
 One driver, `okp__develop_rect(dv, scale, x, y, w, h, dst, …)`, runs stages 1–6 for any
 rectangle of the base at any scale. The preview builder calls it for bands of rows and the
 tile cache for tiles; an export can call it strip by strip. The stages are separate scalar
-kernels (one row in, one row out, `restrict`, no allocation), which WP-A6 replaces one by one:
+kernels (one row in, one row out, `restrict`, no allocation); WP-A6 added AVX2 and NEON versions
+beside each file (`linearize_avx2.c` …), bit-identical to the scalar ones, which the driver takes
+from the context (`base/base_simd.h`):
 
 | Stage | Kernel | File |
 |---|---|---|
@@ -913,7 +960,7 @@ Rec.2020, D65; dual-illuminant for the Q2). Its rows sum to 1, and the kernel us
 ### 17.6 The builder, the tile cache and rendering from tiles
 
 - **Scales 2, 4, 8**: `okp_base_build` develops the whole picture in bands of 16 raw rows on
-  the context's threads (`okp__parallel_ranges`; WP-A6 swaps in the pool). Cancel is checked
+  the context's worker pool (`util/pool.h`, since WP-A6). Cancel is checked
   per band and inside the decoder.
 - **Scale 1**: `okp_base_build` only resolves the image (levels, matrix, geometry; errors such
   as `truncated`, `unsupported` and `format` are reported here) and creates an empty cache of

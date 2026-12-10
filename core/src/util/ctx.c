@@ -1,5 +1,6 @@
 /* ctx.c - library version, capabilities and the context object. */
 #include "okp_internal.h"
+#include "util/pool.h"
 
 #include <stdlib.h>
 #include <unistd.h>
@@ -75,10 +76,18 @@ okp_ctx *okp_ctx_new(const okp_ctx_opts *opts)
     if (ctx->opts.max_file_bytes == 0) ctx->opts.max_file_bytes = (uint64_t)1 << 30;
     if (ctx->opts.max_pixels == 0) ctx->opts.max_pixels = 200000000u;
     if (ctx->opts.tile_cache_bytes == 0) ctx->opts.tile_cache_bytes = (uint64_t)512 << 20;
+    /* The pool starts its threads on first use (util/pool.h). */
+    ctx->pool = okp__pool_new(ctx->opts.threads);
+    if (!ctx->pool) {
+        free(ctx);
+        return NULL;
+    }
     return ctx;
 }
 
 void okp_ctx_free(okp_ctx *ctx)
 {
+    if (!ctx) return;
+    okp__pool_free(ctx->pool);
     free(ctx);
 }

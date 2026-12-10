@@ -5,11 +5,15 @@
 #   make -f core/core.mk core-asan    -> the same under ASan + UBSan (build/asan)
 #   make -f core/core.mk core-bench   -> build and run every core/tests/bench_*.c
 #   make -f core/core.mk core-fuzz    -> build and run every core/tests/fuzz_*.c (needs clang)
+#   make -f core/core.mk core-tsan    -> the C tests under ThreadSanitizer (build/tsan)
+#   make -f core/core.mk core-neon-check -> compile every *_neon.c for aarch64 (clang --target)
+#   make -f core/core.mk core-neon-emul  -> run the NEON kernel tests through a C model of NEON
 #
 # Sources are found by wildcard, so adding a file needs no edit here:
 #   core/src/<dir>/*.c        library sources (core/src/cli/ is the CLI, not the library)
-#   core/src/simd/*_avx2.c    compiled only on x86-64, with -mavx2 -mfma
-#   core/src/simd/*_neon.c    compiled only on arm64
+#   core/src/<dir>/*_avx2.c   compiled only on x86-64, with -mavx2 -mfma -ffp-contract=off
+#   core/src/<dir>/*_neon.c   compiled only on arm64, with -ffp-contract=off (WP-A6: SIMD
+#                             kernels are bit-identical to their scalar reference, so no FMA)
 #   core/tests/test_*.c       one unit-test program each; exit status 0 = pass
 #   core/tests/bench_*.c      one benchmark program each; exit status 0 = within budget
 #   core/tests/fuzz_*.c       one libFuzzer target each (LLVMFuzzerTestOneInput)
@@ -63,13 +67,20 @@ CORE_TEST_HDR  := $(wildcard core/tests/*.h)
 FUZZ_CC      ?= clang
 FUZZ_SECONDS ?= 30
 
-.PHONY: core core-test core-asan core-bench core-fuzz core-clean
+.PHONY: core core-test core-asan core-tsan core-neon-check core-neon-emul core-bench core-fuzz core-clean
 
 core: $(CORE_LIB) $(CORE_CLI)
 
-$(CORE_OBJDIR)/simd/%_avx2.o: core/src/simd/%_avx2.c
+# Per-ISA kernels, in any directory (the shorter stem wins over the generic rule below).
+CORE_AVX2_FLAGS := -mavx2 -mfma -ffp-contract=off
+CORE_NEON_FLAGS := -ffp-contract=off
+$(CORE_OBJDIR)/%_avx2.o: core/src/%_avx2.c
 	@mkdir -p $(@D)
-	$(CC) $(CPPFLAGS_CORE) $(CFLAGS_CORE) -mavx2 -mfma $(EXTRA_CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(CPPFLAGS_CORE) $(CFLAGS_CORE) $(CORE_AVX2_FLAGS) $(EXTRA_CFLAGS) -MMD -MP -c $< -o $@
+
+$(CORE_OBJDIR)/%_neon.o: core/src/%_neon.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS_CORE) $(CFLAGS_CORE) $(CORE_NEON_FLAGS) $(EXTRA_CFLAGS) -MMD -MP -c $< -o $@
 
 $(CORE_OBJDIR)/%.o: core/src/%.c
 	@mkdir -p $(@D)
@@ -101,6 +112,43 @@ core-asan:
 	    EXTRA_CFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer" \
 	    core-test
 
+# ThreadSanitizer build of the library and the C tests (WP-A6: the worker pool and everything
+# that runs on it), in its own build directory.
+core-tsan:
+	$(MAKE) -f core/core.mk BUILD=$(BUILD)/tsan OPT="-O1 -g" \
+	    EXTRA_CFLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+	    core-test
+
+# The NEON kernels can only run on arm64. On another machine this compiles each *_neon.c for
+# aarch64 with clang (freestanding: no aarch64 C library is needed; core/tests/neon_check/
+# stands in for <pthread.h>, which the kernel files never call), with -Werror, so a typo or a
+# wrong intrinsic in an unexecuted path still fails the build. It proves nothing about the
+# results; core/tests/test_simd.c does that on arm64.
+NEON_CHECK_CC ?= clang
+core-neon-check:
+	@command -v $(NEON_CHECK_CC) >/dev/null 2>&1 || { echo "core-neon-check: $(NEON_CHECK_CC) not found" >&2; exit 1; }
+	@mkdir -p $(BUILD)/neon-check
+	@rc=0; for f in $(CORE_NEON_SRC); do \
+	  echo "aarch64 $$f"; \
+	  $(NEON_CHECK_CC) --target=aarch64-linux-gnu -ffreestanding -isystem core/tests/neon_check \
+	      $(CPPFLAGS_CORE) $(CSTD) $(WARN) -Werror -O2 $(CORE_NEON_FLAGS) -c $$f \
+	      -o $(BUILD)/neon-check/$$(basename $$f .c).o || rc=1; \
+	done; exit $$rc
+
+# The NEON kernels EXECUTED on a machine that is not arm64: each *_neon.c is compiled against
+# core/tests/neon_emul/arm_neon.h, a C model of the intrinsics written from the Arm
+# specification, and core/tests/test_simd.c compares them with the scalar kernels bit for bit.
+# This checks the kernels' logic (lanes, blends, interleaving, tails, the order of
+# operations), not an arm64 compiler or CPU. The forward DCT of WP-A8a (fdct_neon.c) uses
+# intrinsics the model does not have and is left out.
+CORE_NEON_EMUL_SRC := $(filter-out %/fdct_neon.c,$(filter %_neon.c,$(CORE_ALL_SRC)))
+core-neon-emul: $(CORE_LIB)
+	@mkdir -p $(BUILD)/neon-emul
+	$(CC) $(CPPFLAGS_CORE) -Icore/tests/neon_emul -Icore/tests $(CFLAGS_CORE) $(CORE_NEON_FLAGS) $(EXTRA_CFLAGS) \
+	    -DOKP_TEST_NEON_EMUL core/tests/test_simd.c $(CORE_NEON_EMUL_SRC) $(CORE_LIB) $(LDLIBS_CORE) \
+	    -o $(BUILD)/neon-emul/test_simd
+	$(BUILD)/neon-emul/test_simd
+
 core-bench: $(CORE_BENCH_BIN)
 	@if [ -z "$(CORE_BENCH_BIN)" ]; then echo "core-bench: no core/tests/bench_*.c yet"; fi
 	@rc=0; for t in $(CORE_BENCH_BIN); do echo "=== $$t"; "$$t" || rc=1; done; exit $$rc
@@ -113,7 +161,7 @@ CORE_FUZZ_AVX2_SRC := $(filter $(CORE_AVX2_SRC),$(CORE_SRC))
 CORE_FUZZ_AVX2_OBJ := $(patsubst core/src/%.c,$(BUILD)/fuzz/obj/%.o,$(CORE_FUZZ_AVX2_SRC))
 $(BUILD)/fuzz/obj/%.o: core/src/%.c
 	@mkdir -p $(@D)
-	$(FUZZ_CC) $(CPPFLAGS_CORE) $(CSTD) $(WARN) -O1 -g -pthread -mavx2 -mfma -fsanitize=fuzzer-no-link \
+	$(FUZZ_CC) $(CPPFLAGS_CORE) $(CSTD) $(WARN) -O1 -g -pthread $(CORE_AVX2_FLAGS) -fsanitize=fuzzer-no-link \
 	    $(CORE_FUZZ_SAN) -c $< -o $@
 $(BUILD)/fuzz/%: core/tests/%.c $(CORE_SRC) $(CORE_FUZZ_AVX2_OBJ) $(CORE_TEST_HDR) core/include/okphoto.h core/src/okp_internal.h
 	@mkdir -p $(@D)
@@ -133,7 +181,8 @@ core-fuzz:
 	done; exit $$rc
 
 core-clean:
-	rm -rf "$(CORE_OBJDIR)" "$(CORE_LIB)" "$(CORE_CLI)" "$(BUILD)/core-tests" "$(BUILD)/fuzz" "$(BUILD)/asan"
+	rm -rf "$(CORE_OBJDIR)" "$(CORE_LIB)" "$(CORE_CLI)" "$(BUILD)/core-tests" "$(BUILD)/fuzz" "$(BUILD)/asan" \
+	    "$(BUILD)/tsan" "$(BUILD)/neon-check" "$(BUILD)/neon-emul"
 
 # Camera profiles (WP-A3): the generated table core/src/profile/profile_table.c, its stale check
 # and the profile tools.

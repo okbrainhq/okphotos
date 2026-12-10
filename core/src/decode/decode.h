@@ -91,8 +91,10 @@ uint32_t okp__decode_threads(const okp_image *img);
  * OKP_E_CANCELLED when `cancel` was raised (checked before each piece). Pieces may run in any
  * order and concurrently, so fn must only write what its own range owns.
  *
- * This is the only place the decoders create threads. WP-A6 replaces the body with the
- * context's worker pool without changing callers.
+ * Without a context to take a pool from, this runs on threads of its own per call (the WP-A2
+ * behaviour). Code that has a context uses the context's worker pool instead, with the same
+ * contract: okp__pool_ranges(okp__ctx_pool(ctx), ...) (util/pool.h, WP-A6), as the preview
+ * builder, the tile reads and okp__decode_cfa do.
  */
 typedef int (*okp__range_fn)(void *arg, uint32_t begin, uint32_t end);
 int okp__parallel_ranges(uint32_t n, uint32_t grain, uint32_t threads, okp__range_fn fn, void *arg,

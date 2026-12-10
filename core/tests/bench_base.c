@@ -1,10 +1,12 @@
 /*
- * bench_base.c - building the base image, stages 1-6 (WP-A4). Reports only; the PLAN 7.7
- * pass/fail budgets are WP-A6's. The row to watch is "Open a cached 47 MP photo in Develop
+ * bench_base.c - building the base image, stages 1-6 (WP-A4). Always exits 0; `make
+ * bench-gate` compares its lines with tests/bench/budgets.txt (base.*, WP-A6). The row to watch is "Open a cached 47 MP photo in Develop
  * (preview base) <= 300 ms": the Develop view's 2048 px preview renders from the scale-4 base
  * of a 47 MP file (docs/PIPELINE.md section 13), so that is the scale-4 line of the Q2 file.
- * These are the scalar reference kernels on okp__parallel_ranges; SIMD and the worker pool
- * are WP-A6.
+ * Since WP-A6 every case runs four times: the scalar reference kernels on one thread and on
+ * the context's worker pool, then the SIMD kernels (the CPU's best set, the same bits) on one
+ * thread and on the pool; the kernel set is named on each line. `make bench-gate` reads the
+ * SIMD lines on the pool (tests/bench/budgets.txt: base.*).
  *
  *   bench_base            synthetic files of the v1 sizes: a 47 MP packed 14-bit DNG
  *                         (8424 x 5632, Leica Q2 layout: GBRG, masked columns, default crop)
@@ -23,6 +25,7 @@
 #include "base_build.h"
 
 #include "base/base.h"
+#include "simd/okp_simd.h"
 
 #include <stdio.h>
 #include <time.h>
@@ -43,16 +46,20 @@ static uint32_t rnd32(void)
     return (uint32_t)seed;
 }
 
+static const char *g_kernels; /* the kernel set of the lines being printed */
+
 static void line(const char *label, const char *what, uint32_t w, uint32_t h, uint32_t threads, double sec, double mp)
 {
-    printf("base    %-26s %-22s %5ux%-5u %2u thread%s %8.1f ms %8.1f MP/s\n", label, what, w, h, threads,
-           threads == 1 ? " " : "s", sec * 1e3, mp / sec);
+    printf("base    %-26s %-22s %5ux%-5u %2u thread%s %-6s %8.1f ms %8.1f MP/s\n", label, what, w, h, threads,
+           threads == 1 ? " " : "s", g_kernels, sec * 1e3, mp / sec);
 }
 
-static int bench_image(const char *label, okp_image *img, uint32_t threads)
+static int bench_image(const char *label, okp_image *img, uint32_t threads, uint32_t flags)
 {
     okp_ctx_opts o = {0};
     o.threads = threads;
+    o.flags = flags;
+    g_kernels = flags & OKP_CTX_NO_SIMD ? "scalar" : okp__simd_isa_name(okp__simd_isa());
     okp_ctx *c = okp_ctx_new(&o);
     if (!c) return 1;
     okp_ctx *saved = img->ctx; /* the bench swaps the thread count of an open image */
@@ -125,6 +132,19 @@ static int bench_image(const char *label, okp_image *img, uint32_t threads)
     return rc != OKP_OK;
 }
 
+/* Scalar on one thread and on the pool, then SIMD on one thread and on the pool. */
+static int bench_all(const char *label, okp_image *img)
+{
+    int rc = 0;
+    for (int simd = 0; simd < 2; simd++) {
+        const uint32_t flags = simd ? 0 : OKP_CTX_NO_SIMD;
+        if (simd && okp__simd_isa() == OKP__ISA_SCALAR) break; /* no SIMD set here: nothing more to show */
+        rc |= bench_image(label, img, 1, flags);
+        rc |= bench_image(label, img, 0, flags);
+    }
+    return rc;
+}
+
 static int bench_mem(const char *label, okp_ctx *ctx, const uint8_t *p, size_t n)
 {
     okp_image *img = NULL;
@@ -133,8 +153,7 @@ static int bench_mem(const char *label, okp_ctx *ctx, const uint8_t *p, size_t n
         printf("%s: open: %s\n", label, err.msg);
         return 1;
     }
-    int rc = bench_image(label, img, 1);
-    rc |= bench_image(label, img, 0);
+    int rc = bench_all(label, img);
     okp_close(img);
     return rc;
 }
@@ -143,7 +162,8 @@ int main(int argc, char **argv)
 {
     okp_ctx *ctx = okp_ctx_new(NULL);
     if (!ctx) return 1;
-    printf("bench_base: %u CPUs; scalar reference kernels (WP-A6 adds SIMD and the pool)\n", ctx->opts.threads);
+    printf("bench_base: %u CPUs; kernels: scalar reference, then %s; one thread, then the worker pool\n", ctx->opts.threads,
+           okp__simd_isa_name(okp__simd_isa()));
     int rc = 0;
 
     /* 47 MP packed 14-bit DNG in the Q2's layout: mid tones with noise, a blown band at the
@@ -198,8 +218,7 @@ int main(int argc, char **argv)
         }
         const okp__container *ct = okp__image_container(img);
         snprintf(label, sizeof label, "file %d (%s)", i, okp__codec_name(ct->raw.codec) ? okp__codec_name(ct->raw.codec) : "?");
-        rc |= bench_image(label, img, 1);
-        rc |= bench_image(label, img, 0);
+        rc |= bench_all(label, img);
         okp_close(img);
     }
     okp_ctx_free(ctx);

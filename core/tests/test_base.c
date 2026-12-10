@@ -1660,20 +1660,32 @@ static void test_cancel(void)
         CHECK_EQ_INT(okp_render(base, &params, &view, OKP_PIX_RGBA8, out, (size_t)W * 4, NULL, &err), OKP_OK);
         const double full = now() - t0;
         hit = 0;
+        /* The pool builds tiles in waves of one per worker, so the moment that lands between
+         * the first finished tile and the last one moves with the machine's load (and under
+         * TSan): the delay adapts - later after a cancel that came too early, earlier after
+         * one that came too late. */
+        double frac = 0.25;
         for (int attempt = 0; attempt < 20 && !hit; attempt++) {
             okp_base_free(base); /* a fresh, empty cache */
             base = NULL;
             okp_cancel_reset(c);
             CHECK_EQ_INT(okp_base_build(f.img, 1, 0, NULL, &base, &err), OKP_OK);
             if (!base) break;
-            canceller k = {c, full * 0.25, 0.0};
+            canceller k = {c, full * frac, 0.0};
             pthread_t tid;
             pthread_create(&tid, NULL, cancel_main, &k);
             int rc = okp_render(base, &params, &view, OKP_PIX_RGBA8, out, (size_t)W * 4, c, &err);
             const double done = now();
             pthread_join(tid, NULL);
             okp__tiles_stats(base->tiles, &st);
-            if (rc == OKP_OK || st.builds == 0) continue; /* too late, or too early */
+            if (rc == OKP_OK) { /* too late */
+                frac *= 0.6;
+                continue;
+            }
+            if (st.builds == 0) { /* too early */
+                frac = frac * 1.5 > 0.9 ? 0.9 : frac * 1.5;
+                continue;
+            }
             hit = 1;
             CHECK_EQ_INT(rc, OKP_E_CANCELLED);
             CHECK_EQ_INT(err.status, OKP_E_CANCELLED);

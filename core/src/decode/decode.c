@@ -4,6 +4,7 @@
  * dng_packed.c and arw2_lossy.c.
  */
 #include "decode/decode.h"
+#include "util/pool.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -60,9 +61,10 @@ static int region_piece(void *arg, uint32_t begin, uint32_t end)
     return okp__dng_packed_rows(j->d, j->y + begin, j->y + end, j->x, j->w, dst, j->stride);
 }
 
-int okp__decode_region(const okp__container *ct, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                       uint16_t *dst, size_t dst_stride, uint32_t threads,
-                       const okp_cancel *cancel, okp_err *err)
+/* okp__decode_region on a worker pool (NULL: threads of the call's own). */
+static int decode_region_on(okp__pool *pool, const okp__container *ct, uint32_t x, uint32_t y, uint32_t w,
+                            uint32_t h, uint16_t *dst, size_t dst_stride, uint32_t threads,
+                            const okp_cancel *cancel, okp_err *err)
 {
     if (!ct || !dst) return okp__fail(err, OKP_E_INVALID, "NULL argument");
     const okp__raw *r = &ct->raw;
@@ -74,13 +76,20 @@ int okp__decode_region(const okp__container *ct, uint32_t x, uint32_t y, uint32_
     int rc = dec_init(d, ct, err);
     if (rc == OKP_OK) {
         region_job j = {d, x, y, w, dst, dst_stride};
-        rc = okp__parallel_ranges(h, ROWS_PER_PIECE, threads, region_piece, &j, cancel);
+        rc = okp__pool_ranges(pool, h, ROWS_PER_PIECE, threads, region_piece, &j, cancel);
         if (rc == OKP_E_CANCELLED) okp__fail(err, rc, "cancelled");
         else if (rc != OKP_OK) okp__fail(err, rc, "raw data does not match its strip or tile table");
         else okp__err_clear(err);
     }
     free(d);
     return rc;
+}
+
+int okp__decode_region(const okp__container *ct, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                       uint16_t *dst, size_t dst_stride, uint32_t threads,
+                       const okp_cancel *cancel, okp_err *err)
+{
+    return decode_region_on(NULL, ct, x, y, w, h, dst, dst_stride, threads, cancel, err);
 }
 
 uint32_t okp__decode_threads(const okp_image *img)
@@ -100,7 +109,8 @@ int okp__decode_cfa(const okp_image *img, const okp_cancel *cancel, okp__cfa *ou
     size_t stride = ((size_t)r->width + 31) & ~(size_t)31;
     uint16_t *px = okp__aligned_alloc(stride * r->height * sizeof *px);
     if (!px) return okp__fail(err, OKP_E_NOMEM, "out of memory for a %ux%u CFA", (unsigned)r->width, (unsigned)r->height);
-    rc = okp__decode_region(ct, 0, 0, r->width, r->height, px, stride, okp__decode_threads(img), cancel, err);
+    rc = decode_region_on(okp__ctx_pool(img->ctx), ct, 0, 0, r->width, r->height, px, stride,
+                          okp__decode_threads(img), cancel, err);
     if (rc != OKP_OK) {
         okp__aligned_free(px);
         return rc;
