@@ -70,7 +70,8 @@ func EncodeJPEG(pix []byte, w, h, stride, quality int) ([]byte, error) {
 	px.fmt = C.OKP_PIX_RGBA8
 	px.colorspace = C.OKP_CS_SRGB
 	var sink C.okpgo_sink
-	defer C.free(unsafe.Pointer(sink.p))
+	// A closure: sink.p is only set (realloc) during the call, so it must be read at return.
+	defer func() { C.free(unsafe.Pointer(sink.p)) }()
 	var cerr C.okp_err
 	if rc := C.okpgo_jpeg_encode(px, C.int(quality), &sink, &cerr); rc != C.OKP_OK {
 		return nil, newError(rc, &cerr)
