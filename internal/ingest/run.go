@@ -71,6 +71,9 @@ func (in *Ingester) Run(ctx context.Context, importID string, p Progress) (*Resu
 		r.publishImport("copy", true)
 		return nil, runErr
 	}
+	// Every file is copied and handed to the store operation: phase "store" (API.md 2) until the
+	// import is marked done. `stored` keeps counting files verified on the working root.
+	r.publishImport("store", true)
 	if err := r.stack(ctx); err != nil {
 		return nil, err
 	}

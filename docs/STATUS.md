@@ -1,0 +1,150 @@
+# OKPhotos status (2026-12-11)
+
+Where the work of PLAN.md stands after every work package of waves 0–5 merged into `main`. It
+claims only what a test or gate in this tree checks; "met on synthetic data" means the check
+runs on generated files, not on files a camera wrote. Sample tests (`TestSamples*`, `make
+test-samples`) run on the real local sample set (Leica Q2 DNG; Sony A7C II, A7 IV, RX100 VII
+ARW; docs/SAMPLES.md), which is outside git.
+
+## Run it from a clean checkout
+
+```sh
+make build                        # C core, okphotoctl, okphotosd (needs a C compiler, Go and SQLite)
+make run                          # daemon on http://127.0.0.1:8780/, STATE/CACHE in ./var (override STATE= CACHE= PORT=)
+xdg-open http://127.0.0.1:8780/   # the UI; the first screen asks for the three storage folders (Settings)
+```
+
+Checked on 2026-12-11 from `git archive` of this branch into an empty directory: build, `make
+run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: `make dist`
+(Linux tarball with a systemd user unit, packaging/linux/README).
+
+## Milestones
+
+| Milestone | State | What proves it / what does not |
+|---|---|---|
+| **M1 "Library and storage"** (wave 3) | merged; met on scratch directories and synthetic imports | storage gate (crash and fault matrices, I1–I8, end-to-end import → apply → backup → restore), C4 `TestEndToEnd` over HTTP, UI journey on the daemon. Not verified: the owner's real roots (`make test-roots` has run only on local folders), a real import into a real library |
+| **M2 "Develop"** (wave 4) | merged; met | sample tests on real files (lens geometry, export of every sample, proxies), bench gate (7.7 budgets except one, below), UI Develop passes on the daemon (synthetic DNGs) |
+| **M3 "Polish"** (wave 5) | merged; partly verified | Linux packaging: `make test-dist`. RCD and stage 9: synthetic tests plus sample comparisons. Not verified: the macOS app (never built on a Mac), A2b decoders on camera-written files |
+
+## Work packages (PLAN 11, plus the wave 5 upgrades)
+
+| Package | Done when | Verdict | Evidence |
+|---|---|---|---|
+| WP-00 | build/test/run on Linux and macOS; shell; chart through cgo | Linux met; macOS not verified | `internal/server` TestStaticShell, TestChartEndpoint; `tests/ui/smoke.mjs` |
+| WP-S0 | `make test-samples` finds the set; 7.1/7.2 answered; drive stays `ro` | met | `internal/samples` TestSamplesManifest; `tools/corpus/REPORT.md`; drive mounted `ro` on 2026-12-11 |
+| A1 | metadata of all samples; 7 truncated files reported; fuzz 10 min clean | met, except the 10-minute fuzz run (gates run 10 s per target; no 10-minute run is recorded) | `core/tests/ctinspect` TestSamplesContainerMeta; `make fuzz` |
+| A2 | CFA bit-identical to LibRaw, all four bodies | met | `core/tests/cfacheck` TestSamplesDecodeCFA, TestSamplesDecodeDamaged |
+| A2b | lossless JPEG DNG, uncompressed ARW, Sony lossless bit-exact | met on synthetic data only | `core/tests/test_lj92.c`, `cfacheck` TestOracleA2bSynthetic; `TestSamplesCFAFiles` has no input (no `$OKPHOTOS_SAMPLES/extra/`) |
+| A3 | neutral patch neutral; matrix provenance | met | `test_profile.c`; `profinspect` TestSamplesProfileColour, TestSamplesProfileProvenance |
+| A4 | golden bases; no magenta highlights | met | `basecheck` TestSamplesBaseRender, TestSamplesBaseHighlights |
+| A5 | golden renders; each slider monotonic, range-checked | met (sliders on synthetic linear input, as planned) | `test_sliders.c`, `test_stages.c`, `core/tests/golden` |
+| A6 | SIMD = scalar; 7.7 targets | AVX2 met; NEON only under emulation; one 7.7 row expected-fail | `test_simd.c`, TestSamplesSIMDvsScalar, `make core-neon-check`/`core-neon-emul`; budgets below |
+| A7 | straight lines straight; geometry within 0.5 % of the embedded preview | straight lines met on synthetic data; 0.5 % met on samples | `test_lens.c` test_warp_straightens; `lenscheck` TestSamplesLensGeometry |
+| A8a | decodes in Go and browsers; PSNR budget | met (browser: Chromium only) | `jpegcheck` TestDecodeAndPSNR; UI passes |
+| A8b | full-res export of every sample; ICC + EXIF; TIFF scans get previews | met | `exportcheck` TestSamplesExport, TestSamplesExportScans |
+| Stage 9 (PIPELINE 16.3) | halo/contrast/monotonic; 16 ms | quality met on synthetic data; speed met | `test_tone_local.c`; budgets `render.c.preview_tone_local`, `render.c.tone_grid_build` |
+| RCD (PIPELINE 21) | quality of 21.5; speed budgets | met, with the CA residual below | `test_demosaic.c`; `basecheck` TestSamplesDemosaicCompare; scale-1 sample goldens |
+| B1 | 100k fixture: page < 10 ms, facets < 50 ms; 6.13 table; I7 | met (fixture is generated, as planned) | `catalog` TestCatalogPerf100k (bench gate), TestMarksTable613, TestI7Property |
+| B2 | rules of 2.2; invisible until complete; marker; hang → offline | met on local directories; real mounts not verified | `fsx` TestPutNeverVisibleBeforeComplete, TestMarkerMissingOrForeignBlocksEverything, TestWatchdogStall |
+| B3 | caps and pins under concurrent load; I5 | met | `cache` TestConcurrentLoadCapsAndPins, TestPinsBlockEviction |
+| B4 | storage gate; I1–I4, I8; plan rules; lost write caught | met (scratch directories) | `make storage-gate`; `storage` TestStarPromotesUnstarKeepsUnpickDemotesHeld, TestLostWriteIsCaughtBeforeTheSourceIsRemoved |
+| B5 | 1,000-file SIGKILL resume; re-import adds nothing; drive: 121 flagged / 119 twins; 65 GB with 30 GB free; source unchanged | resume, re-import, source met on synthetic files; 65 GB only scaled down (MB units); the drive case (121 flagged, 119 twins) has no completed run: see the gate table | `ingest` TestResumeAfterSIGKILL, TestImportEndToEnd, TestBackPressureHoldsInboxUnderMark, TestImportDriveSlice |
+| B6 | identical round trip; I6 | met | `backup` TestRoundTripRestoresIdenticalCatalogUnderWrites, TestGateI6Kill |
+| B7 | rebuild with marks and edits; add in place | met | `reconcile` TestRebuildCatalog, TestAddInPlace |
+| C1 | foreign Host/Origin/missing header refused | met | `server` TestGuards |
+| C2 | every 8.1 parameter; bad value → 400 naming it | met | `libraryapi` TestFilterParams, TestFacets |
+| C3 | frames; cancel; no leaks under ASan | met | `develop` TestRenderFrames, TestLatestWinsCancel; `make core-asan-go` |
+| C4 | import → star → plan → apply → unstar → backup over HTTP | met | `storageapi` TestEndToEnd |
+| D1 | OKDisk look; every module by keyboard | keyboard met; look checked by hand and contrast assertions | `smoke.mjs`, `visual.smoke.mjs` |
+| D2 | 100k grid; keys; pick flag in one frame; filter < 100 ms | met (generated 100k catalog on the daemon) | `perf.smoke.mjs`, `library.smoke.mjs`; `api.*` budgets |
+| D3 | slider drag within 33 ms | met | `develop.smoke.mjs`, `perf.smoke.mjs`; `develop.slider_http` |
+| D4 | any directory to grid by keyboard | met (daemon, synthetic DNGs) | `import.smoke.mjs`, `journey.smoke.mjs` |
+| D5 | plan review/apply; restore; offline root shown, nothing attempted | met | `storage.smoke.mjs`, `backup.smoke.mjs`, `states.smoke.mjs` |
+| D6 | JPEG and TIFF with size, quality, colour space | met | `export.smoke.mjs`; `test_export.c` |
+| E1 | storage gate, test-roots, budgets | met; test-roots only on local folders | `tests/harness`, `tests/gate/invariants.txt`, `tests/bench/budgets.txt` |
+| E2 | visual and interaction pass | met (Chromium only, raw DevTools protocol) | `tests/ui/*.smoke.mjs`, `tests/ui/CHECKLIST.md` |
+| E3 | proxies for instant and offline Develop | met | `test_proxy.c`; TestSamplesProxyRoundTrip, TestSamplesDevelopProxy; `proxy.smoke.mjs` (badge) |
+| E4 | macOS app; Linux tarball, unit, desktop entry | Linux met; macOS not verified | `make test-dist`; `macos/tests` never run (`macos/README.md`) |
+
+## Gates on the final commit
+
+Run one after another on 2026-12-11 (shared machine, load 2–26). The C-only gates ran on a
+checkout of `main` (ba3e561); this branch changes no C file. Every other gate ran on this
+branch's code (the final commit adds only this file).
+
+| Gate | Result | Duration | Notes |
+|---|---|---|---|
+| `make build test` | pass | 64 s | on the final code (80 s before the proxy test fix) |
+| `make core-asan` | pass | 100 s | on `main`'s C core |
+| `make core-asan-go` | pass | 71 s | after the fix; the first run failed in `TestProxyDamagedOrStaleIsReplaced` (test race, fixed on this branch; see below) |
+| `make core-tsan` | pass | 187 s | on `main`'s C core |
+| `make core-neon-check`, `make core-neon-emul` | pass | 1 s, 3 s | aarch64 compile and the C model of the intrinsics; no arm64 CPU |
+| `make fuzz FUZZ_SECONDS=10` | pass | 179 s | 9 targets, 10 s each (A1 asks for 10 minutes; not run) |
+| `make test-ui` | pass | 278 s | 322 checks, including the new `proxy.smoke.mjs` |
+| `make test-samples STRICT=1` | pass | 233 s | against the shared goldens, none rewritten |
+| `make storage-gate` | pass | 115 s | 2338 cases in 24 tests, every invariant covered (seed 5227332837227842656), scratch peak 3.6 GiB |
+| `make bench-gate` | pass | 360 s | every enforced budget met; `import.renditions_q2` 660 ms (expected-fail) |
+| `make test-dist` | pass | 32 s | |
+| `make test-import-drive OKPHOTOS_DRIVE=/mnt/Arunoda002` | not completed | stopped after 6 min | the slice is 732 files, 90 GB; 311 of 732 files were through when it was stopped to stay within the session's time (about 15 minutes for the whole slice at that rate); the drive stayed mounted `ro` |
+| `make test-roots` | not run | – | needs the owner's three directories (below) |
+| `make test-macos`, `make macos-app` | not run | – | need a Mac |
+
+## Budgets not enforced (`tests/bench/budgets.txt`)
+
+- `import.renditions_q2` (250 ms, **expected-fail:unowned**): thumbnail + 2048 px preview from a
+  47 MP embedded JPEG takes about 700 ms; Go's `image/jpeg` decode (about 340 ms) and resize
+  (about 175 ms) dominate. Meeting it needs a JPEG decoder that decodes at 1/4 scale in the DCT
+  domain (new API and ingest code), not a faster kernel.
+- 24 rows are `report` (no PLAN target; recorded for trends): `api.deep_page_p50`,
+  `api.ids_p50`, `api.marks_1000_p50`, `api.status_p50`, the one-thread and scalar variants of
+  decode/base/export, viewport and all-tile timings, `base.q2_proxy_write_mt`,
+  `export.tiff16_47mp`, `jpeg.resize_47mp_preview`, `jpeg.encode_preview`, `backup.run_100k`,
+  `backup.restore_100k`.
+- The `decode.*` and `develop.open_first_frame` rows time synthetic Q2 / A7C II files; the
+  comment "synthetic preview base until WP-A4" on `develop.open_first_frame` is out of date.
+
+## Open items and known limits
+
+- **A2b on real files**: no camera-written lossless JPEG DNG, uncompressed ARW or Sony lossless
+  file exists; put them in `$OKPHOTOS_SAMPLES/extra/` and run `make test-samples` (SAMPLES.md).
+- **Sony M/S reduced-size raws** are not decoded (`OKP_E_UNSUPPORTED`, core/src/decode/arw_lossless.c).
+- **NEON** kernels are only compiled for aarch64 and run through a C model of the intrinsics
+  (`make core-neon-check`, `core-neon-emul`); no arm64 CPU has run them.
+- **macOS**: the build, `make macos-app` and `make test-macos` were written on Linux and never
+  run on a Mac.
+- **UI tests** run in headless Chromium only (no Safari, Firefox, HiDPI, touch); some rows of
+  tests/ui/CHECKLIST.md are checked by hand.
+- **RCD lateral CA**: 0.156 px of lateral CA remains at scale 1 (0.045 px with MHC), bounded by
+  `RCD_CA_TOL`; the cure is moving CA correction before the demosaic (PIPELINE.md 21). RCD also
+  loses 2.6 dB above 0.8 Nyquist and 2–5 % acutance on real samples (bounded).
+- **Sony vignetting** table is read but not applied (PIPELINE.md, `TestSamplesLensVignette`
+  reports only).
+- **Stage 9** sample-set measurements are not in the repository; its in-tree tests are synthetic.
+- **Import 65 GB with 30 GB free** is tested scaled down to megabytes, not with real sizes.
+- **Fuzzing**: no 10-minute run per target is recorded (A1); `make ci` has no fuzz, sanitizer or
+  NEON step.
+- **Import phase `store`**: the daemon now sends it once every file is copied and handed off
+  (`TestImportEventPhases`). The import job does not wait for the store operations, so on the
+  daemon the phase lasts only until the import is marked done.
+- `TestProxyDamagedOrStaleIsReplaced` (internal/develop), long noted as a load flake, was a test
+  race: a render answers before its handler drops its base reference, so the test helper's single
+  eviction after close missed the base and the reopen reused it without reading the original
+  (5 of 40 runs on a quiet machine). The helper now waits for the bases to go; 60 of 60 pass.
+
+## Needed from the owner (PLAN 13)
+
+1. **Three directory paths**: working, picked and backup. Then run
+   `make test-roots OKPHOTOS_TEST_ROOTS=/path/working,/path/picked,/path/backup` (scratch
+   folders on the same mounts are enough; it works only inside an `okphotos-test-<id>/` folder
+   it creates and removes, and refuses without the paths).
+2. **Where STATE and CACHE go.** The daemon's defaults are `~/.local/share/okphotos` and
+   `~/.cache/okphotos` (on `/`, 31 GB free); the plan assumes `~/data/okphotos/state` and
+   `~/data/okphotos/cache`. Start with
+   `make run STATE=~/data/okphotos/state CACHE=~/data/okphotos/cache` (or set `OKPHOTOS_STATE` /
+   `OKPHOTOS_CACHE` in `~/.config/okphotos/okphotos.env` for the installed systemd unit).
+3. First real use: in the UI, Settings → the three folders (each gets its marker), then Import
+   → a card or folder → Import; then Storage → plan → apply, and Backup → back up now.
+4. Not blocking: `Arunoda001` (most A7 IV photos) when those are imported; a look at the damaged
+   files in `Q2/2020-bass-bridges-nov-2026` and `Q2/2016-secret-events-aug-2026`;
+   `~/data/okphotos-samples/lightroom/` (466 MB) can be deleted.
+5. Camera files in the A2b formats, if a camera setting ever produces them (above).
