@@ -81,14 +81,17 @@ means identity. `curve.rgb` also accepts `null`; the identity is written `[[0,0]
 every file; which corrections a file actually has is reported by `okp_image_info.flags`
 (`OKP_IMG_LENS_*`), the metadata JSON (`lens_data`) and `capabilities.lens` in the API.
 
-**Sharpening** is output sharpening (pipeline stage 14). It is applied on export, and on Develop
-views rendered from the full-resolution base (scale 1). Preview scales 2, 4 and 8 ignore it.
-`OKP_EXPORT_NO_SHARPEN` turns it off for one export.
+**Sharpening** is output sharpening (pipeline stage 14): an unsharp mask on the luma of the
+sRGB-encoded output, `amount / 100` of the detail added back, `radius` the sigma of the Gaussian
+in pixels of the exported file, after any resize (`docs/PIPELINE.md` 19.3). Only the export
+applies it: no Develop view shows it, at any scale (`docs/PIPELINE.md` decision 29).
+`OKP_EXPORT_NO_SHARPEN` turns it off for one export; the export's `sharpen` option
+(`docs/API.md` 6.6) chooses none, this sharpening, or a stronger one for print.
 
 **What the renderer does with each key** is specified in `docs/PIPELINE.md` section 16 (stages
 7–13, WP-A5). Every key above is honoured by `okp_render` except the `lens` switches (they
 belong to the base: `okp_base_build` applies them, `docs/PIPELINE.md` section 18) and `sharpen`
-(stage 14, WP-A8b). Things worth knowing when building
+(stage 14, export only). Things worth knowing when building
 a UI on top:
 
 - `profile` takes effect in the render (stage 7), not in the base: switching it does not

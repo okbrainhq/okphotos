@@ -71,7 +71,7 @@ int okp_abi_version(void);
 #define OKP_CAP_SIMD      0x0080u /* thread pool and SIMD kernels (A6)                         */
 #define OKP_CAP_GEOMETRY  0x0100u /* lens corrections and high quality resampling (A7)         */
 #define OKP_CAP_JPEG      0x0200u /* okp_jpeg_encode (A8a)                                     */
-#define OKP_CAP_EXPORT    0x0400u /* okp_export, ICC, EXIF, TIFF (A8b)                         */
+#define OKP_CAP_EXPORT    0x0400u /* okp_export, ICC, EXIF, TIFF read and write (A8b)          */
 uint32_t okp_capabilities(void);
 /* Lower-case name of a single capability bit ("synthetic", "params", ...), or NULL. */
 const char *okp_capability_name(uint32_t bit);
@@ -453,7 +453,8 @@ int okp_render_size(const okp_base *base, const okp_params *params, uint32_t vie
  * call, see okp_base_build).
  * Real since WP-A5: every develop parameter except the lens switches and `sharpen`
  * (docs/PIPELINE.md section 16; `profile` and the camera-based white balance since WP-A3);
- * on every base, tile based ones included, since WP-A4.
+ * on every base, tile based ones included, since WP-A4. `sharpen` is stage 14, which only
+ * okp_export applies: no view shows it (docs/PIPELINE.md decision 29).
  * 8-bit formats are dithered; 16-bit formats are not.
  */
 int okp_render(okp_base *base, const okp_params *params, const okp_view *view, okp_pixfmt fmt,
@@ -586,8 +587,21 @@ typedef struct okp_export_opts {
 
 /*
  * Full-resolution develop and encode (stages 1-14) of an image with the given params, streamed
- * to `write`. Uses tiles internally; never holds the whole float image.
- * WP-00 stub: OKP_E_NOT_IMPLEMENTED (WP-A8b).
+ * to `write` in order (docs/PIPELINE.md section 19). Uses tiles internally; never holds the
+ * whole float image. The pixels are those okp_render gives for the whole developed image at
+ * 1:1 from the scale-1 base (16-bit: exactly; 8-bit: to the dither), reduced with Lanczos-3 in
+ * linear light when max_width / max_height ask for a smaller size (never enlarged), then output
+ * sharpened with params `sharpen` unless OKP_EXPORT_NO_SHARPEN. JPEG and TIFF carry an sRGB ICC
+ * profile (unless OKP_EXPORT_NO_ICC) and the source's EXIF with orientation 1 (unless
+ * OKP_EXPORT_NO_EXIF; GPS unless OKP_EXPORT_NO_GPS). A plain TIFF image (format "tiff") is
+ * written as stored: orientation applied, colour converted from its ICC profile, only `sharpen`
+ * of the params used; this is how scans get previews. Runs on the context's threads; checks
+ * opts->cancel between batches of rows.
+ * Errors: OKP_E_INVALID (NULL, unknown format, flag, subsampling or colour space value, quality
+ * outside 0..100, geometry out of range), OKP_E_PARAMS (sharpen out of range), OKP_E_UNSUPPORTED
+ * (Display P3; an image that cannot be developed; a TIFF variant the reader does not read),
+ * OKP_E_TRUNCATED, OKP_E_FORMAT, OKP_E_LIMIT, OKP_E_NOMEM, OKP_E_IO (`write` returned nonzero),
+ * OKP_E_CANCELLED. On error the bytes written so far are not a valid file.
  */
 int okp_export(okp_image *img, const okp_params *params, const okp_export_opts *opts,
                okp_write_fn write, void *user, okp_err *err);
