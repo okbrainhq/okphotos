@@ -232,6 +232,26 @@ func TestSourcesListsHome(t *testing.T) {
 	if !home {
 		t.Error("no home shortcut")
 	}
+	// SystemSources (no catalog) gives the same list without recent imports, and leaves out a
+	// root that contains the home directory.
+	sys, err := SystemSources(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sys) == 0 || sys[len(sys)-1].Kind != SourceHome {
+		t.Fatalf("SystemSources: %+v", sys)
+	}
+	hd, _ := os.UserHomeDir()
+	var rp fsx.RootPath
+	if err := rp.UnmarshalText([]byte(hd)); err != nil {
+		t.Fatal(err)
+	}
+	sys, _ = SystemSources(map[fsx.Role]fsx.RootPath{fsx.RoleWorking: rp})
+	for _, s := range sys {
+		if s.Kind == SourceHome {
+			t.Fatalf("home listed although it is a root: %+v", sys)
+		}
+	}
 }
 
 // A source inside a tier root is reported for "add in place"; roots, STATE and CACHE below a
