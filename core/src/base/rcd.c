@@ -64,7 +64,7 @@
  * NEIGHBOURHOOD. An output pixel depends on the CFA up to 10 photosites away in each direction
  * (OKP__RCD_MARGIN): step 6 reads step 5 three sites away, step 5 reads green two sites away
  * diagonally, green reads VH one site away diagonally, VH reads the CFA four sites away. The
- * driver (develop.c, rcd_rows) computes each plane on exactly the margin the next one reads,
+ * driver (develop.c, okp__rcd_rows) computes each plane on exactly the margin the next one reads,
  * from a CFA mirrored at the edge of the sensor's valid area, so a pixel's value never depends
  * on the rectangle it was computed in: tiles equal the whole image bit for bit.
  */

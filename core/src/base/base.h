@@ -140,7 +140,7 @@ void okp__k_mhc(const float *restrict m2, const float *restrict m1, const float 
 /*
  * Stage 4, scale 1, the default since wave 5: a ratio-corrected directional demosaic of the
  * RCD class. rcd.c describes the method, its provenance and what each kernel computes; the
- * driver is rcd_rows in develop.c. All planes share one geometry: `s` is the distance in
+ * driver is okp__rcd_rows in develop.c. All planes share one geometry: `s` is the distance in
  * floats between two rows, c0 / g / x / lpf / dir point at index 0 of the row being computed
  * and the kernels read the rows and columns around it:
  *
@@ -171,6 +171,20 @@ void okp__k_rcd_cross(const float *restrict c0, const float *restrict g, const f
 void okp__k_rcd_rgb(const float *restrict c0, const float *restrict g, const float *restrict x,
                     const float *restrict dir, ptrdiff_t s, float *restrict rgb, size_t n, int first_is_g,
                     int row_colour);
+
+/*
+ * The driver of those kernels (develop.c): RCD for a rectangle of rw x rh photosites whose
+ * white-balanced CFA `wbd` has OKP__RCD_MARGIN more photosites on every side (rows `vs` floats
+ * apart, vh = rh + 2 OKP__RCD_MARGIN rows; index 0 is raw photosite (vx, vy), whose parity
+ * picks the colour from cfa[4] as in okp__develop.cfa). dst receives rh rows of rw interleaved
+ * RGB pixels. `planes`: OKP__RCD_SCRATCH(vs, vh) floats of scratch. `k` is a struct
+ * okp__base_kernels (base_simd.h). Errors: OKP_E_CANCELLED.
+ */
+#define OKP__RCD_SCRATCH(vs, vh) ((4 * (size_t)(vh) + 12) * (size_t)(vs))
+struct okp__base_kernels;
+int okp__rcd_rows(const uint8_t cfa[4], const struct okp__base_kernels *k, const float *wbd, size_t vs, size_t vh,
+                  int64_t vx, int64_t vy, size_t rw, size_t rh, float *planes, float *dst, size_t dst_stride,
+                  const okp_cancel *cancel, okp_err *err);
 
 /*
  * Which demosaic scale 1 uses. Not a develop parameter (docs/PARAMS.md is frozen: the better

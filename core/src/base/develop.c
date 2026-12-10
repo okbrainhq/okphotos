@@ -8,7 +8,7 @@
  * the decoded CFA (uint16), the linear CFA with the stencil margins (one photosite for the
  * 3 x 3 highlight rule on top of the demosaic's: ten for RCD at scale 1, two for the 5 x 5
  * Malvar-He-Cutler filter, none at the preview scales) and the white-balanced CFA with the
- * demosaic margin; at scale 1 the RCD demosaic adds four planes of that size (rcd_rows).
+ * demosaic margin; at scale 1 the RCD demosaic adds four planes of that size (okp__rcd_rows).
  * About 10 bytes per photosite read, 26 at scale 1: 2.0 MB for a tile of 256 x 256 (276 x 276
  * photosites read), 1.5 MB for a band of the preview builder. Scratch blocks are
  * kept in a small pool on the okp__develop and reused, so developing costs no allocation per
@@ -306,9 +306,10 @@ static inline void gain_map_slot(const okp__develop *dv, int64_t x0, int64_t y0,
 
 /*
  * Stage 4 at scale 1: the RCD demosaic (rcd.c) of the rectangle whose white-balanced CFA is
- * `wbd`: rows `vs` floats apart, the rectangle's first photosite at row and column
- * OKP__RCD_MARGIN, raw photosite (vx, vy) at index 0. `planes` is scratch: four planes of the
- * geometry of wbd and twelve more rows.
+ * `wbd`: rows `vs` floats apart, vh = rh + 2 OKP__RCD_MARGIN of them, the rectangle's first
+ * photosite at row and column OKP__RCD_MARGIN, raw photosite (vx, vy) at index 0 (`cfa` is
+ * okp__develop.cfa: the colour by the parity of raw coordinates). `planes` is scratch:
+ * OKP__RCD_SCRATCH(vs, vh) floats, four planes of the geometry of wbd and twelve more rows.
  *
  * Each plane is computed on the rectangle plus the margin the next step reads (in photosites
  * around the rectangle; the kernels' reach is in base.h):
@@ -325,9 +326,9 @@ static inline void gain_map_slot(const okp__develop *dv, int64_t x0, int64_t y0,
  * Every value is a function of the mirrored CFA around its own site only, so it is the same
  * in whatever rectangle it is computed: tiles equal the whole image bit for bit.
  */
-static int rcd_rows(const okp__develop *dv, const okp__base_kernels *k, const float *wbd, size_t vs, size_t vh,
-                    int64_t vx, int64_t vy, size_t rw, size_t rh, float *planes, float *dst, size_t dst_stride,
-                    const okp_cancel *cancel, okp_err *err)
+int okp__rcd_rows(const uint8_t cfa[4], const okp__base_kernels *k, const float *wbd, size_t vs, size_t vh,
+                  int64_t vx, int64_t vy, size_t rw, size_t rh, float *planes, float *dst, size_t dst_stride,
+                  const okp_cancel *cancel, okp_err *err)
 {
     enum { M = OKP__RCD_MARGIN };
     const ptrdiff_t s = (ptrdiff_t)vs;
@@ -336,7 +337,8 @@ static int rcd_rows(const okp__develop *dv, const okp__base_kernels *k, const fl
     float *cross = low;
 #define RCD_CANCELLED(j) ((j) % CANCEL_ROWS == 0 && okp__cancelled(cancel))
 #define RING(plane, y)   (ring + ((size_t)(plane) * 3 + (size_t)(y) % 3) * vs)
-#define IS_G(i, j)       (site_colour(dv, vx + (int64_t)(i), vy + (int64_t)(j)) == OKP__CFA_G)
+#define COLOUR(i, j)     (cfa[((vx + (int64_t)(i)) & 1) + 2 * ((vy + (int64_t)(j)) & 1)])
+#define IS_G(i, j)       (COLOUR(i, j) == OKP__CFA_G)
 
     /* Steps 1 and 2: the energies of row j, then the maps of row j - 1. */
     for (size_t j = M - 7; j < M + rh + 7; j++) {
@@ -374,11 +376,12 @@ static int rcd_rows(const okp__develop *dv, const okp__base_kernels *k, const fl
         if (RCD_CANCELLED(j)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
         const size_t o = (j + M) * vs + M;
         k->rcd_rgb(wbd + o, green + o, cross + o, vhmap + o, s, dst + j * dst_stride, rw, IS_G(M, j + M),
-                   row_colour(dv, vy + (int64_t)j + M));
+                   IS_G(M, j + M) ? COLOUR(M + 1, j + M) : COLOUR(M, j + M));
     }
 #undef RCD_CANCELLED
 #undef RING
 #undef IS_G
+#undef COLOUR
     return OKP_OK;
 }
 
@@ -406,8 +409,8 @@ int okp__develop_camera_rect(okp__develop *dv, uint32_t scale, uint32_t x, uint3
     const size_t half = pad16(rw / 2 * 3), quarter = pad16(rw / 4 * 3);
     const size_t reduce = scale > 2 ? (scale / 2) * half + 2 * quarter : 0;
     const size_t cfa_bytes = (cfa_stride * lh * sizeof(uint16_t) + 63u) & ~(size_t)63u;
-    /* RCD: four planes like wbd and twelve rows (rcd_rows). */
-    const size_t rcd_floats = rcd ? (4 * vh + 12) * vstride : 0;
+    /* RCD: four planes like wbd and twelve rows (okp__rcd_rows). */
+    const size_t rcd_floats = rcd ? OKP__RCD_SCRATCH(vstride, vh) : 0;
     const size_t bytes = cfa_bytes + (lstride * lh + vstride * vh + reduce + rcd_floats) * sizeof(float);
 
     size_t got = 0;
@@ -439,7 +442,7 @@ int okp__develop_camera_rect(okp__develop *dv, uint32_t scale, uint32_t x, uint3
 
     /* Stage 4. */
     if (rcd) {
-        rc = rcd_rows(dv, k, wbd, vstride, vh, vx, vy, rw, rh, rcd_planes, dst, dst_stride, cancel, err);
+        rc = okp__rcd_rows(dv->cfa, k, wbd, vstride, vh, vx, vy, rw, rh, rcd_planes, dst, dst_stride, cancel, err);
     } else if (scale == 1) {
         for (size_t j = 0; j < rh; j++) {
             if (j % CANCEL_ROWS == 0 && okp__cancelled(cancel)) {
