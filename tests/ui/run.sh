@@ -6,7 +6,8 @@
 #    and a walk over every endpoint of the docs/API.md index against the mock.
 # 2. A browser smoke pass (tests/ui/smoke.mjs) through headless Chromium and the DevTools
 #    protocol: the shell on the mock and on the daemon, keyboard reachability, cheat sheet,
-#    dialogs, toasts, and no exceptions, console errors or CSP violations.
+#    dialogs, toasts, and no exceptions, console errors or CSP violations; then every module
+#    pass tests/ui/*.smoke.mjs (library.smoke.mjs: grid scrolling, marks, filters, views).
 #
 # Needs Node 22 or later (built-in test runner, WebSocket) and, for step 2, a Chromium: $CHROME,
 # Playwright's cached headless shell, or chromium/google-chrome in the usual places. No npm
@@ -36,3 +37,9 @@ if [ -n "${UI_SHOTS:-}" ]; then
 else
   node tests/ui/smoke.mjs --daemon "$daemon"
 fi
+# Module passes (tests/ui/<module>.smoke.mjs, e.g. library.smoke.mjs of WP-D2), same arguments.
+for f in tests/ui/*.smoke.mjs; do
+  [ -e "$f" ] || continue
+  echo "test-ui: $(basename "$f" .smoke.mjs) pass"
+  if [ -n "${UI_SHOTS:-}" ]; then node "$f" --daemon "$daemon" --shots "$UI_SHOTS"; else node "$f" --daemon "$daemon"; fi
+done

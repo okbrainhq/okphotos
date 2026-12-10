@@ -76,10 +76,10 @@ try {
     await page.goto(`${base}/?mock=1&mock_speed=10`);
     await check("shell boots on the mock with 100,000 assets", async () => {
       await page.waitFor("document.documentElement.dataset.backend === 'mock' && document.querySelectorAll('.module-tab').length === 6", {timeout: 20000, what: "mock backend and six module tabs"});
-      await page.waitFor("!!document.querySelector('section.module[data-module=library] dl.kv')", {timeout: 20000, what: "library placeholder facts"});
-      const text = await page.eval("document.querySelector('section.module[data-module=library] dl.kv').textContent");
-      const photos = Number((/Photos([\d,]+)/.exec(text) || [])[1]?.replace(/,/g, ""));
-      assert(photos > 95000 && photos <= 100000, `library facts do not show a ~100,000-photo library (non-trashed): ${text}`);
+      // The Library (WP-D2) shows the shown/total count of its grid (stacks collapsed).
+      await page.waitFor("Number(document.querySelector('section.module[data-module=library] .lib-count')?.dataset.total) > 0", {timeout: 20000, what: "library count"});
+      const photos = await page.eval("Number(document.querySelector('section.module[data-module=library] .lib-count').dataset.total)");
+      assert(photos > 95000 && photos <= 100000, `the Library does not show a ~100,000-photo library: ${photos}`);
       console.log(`       (ready in ${Date.now() - t0} ms)`);
     });
     await check("status area is fed by the event stream", async () => {
@@ -90,7 +90,7 @@ try {
     await check("every module is reachable with Mod+Alt+1..6", async () => {
       for (let i = 0; i < MODULES.length; i++) {
         await page.press(String(i + 1), {mods: [MOD, "Alt"]});
-        await page.waitFor(`location.hash === '#${MODULES[i]}' && !!document.querySelector('section.module[data-module=${MODULES[i]}] .page-head')`, {what: `module ${MODULES[i]}`});
+        await page.waitFor(`location.hash === '#${MODULES[i]}' && !!document.querySelector('section.module[data-module=${MODULES[i]}] :is(.page-head, .lib)')`, {what: `module ${MODULES[i]}`});
         assert(await page.eval(`document.querySelector('.module-tab[aria-current]')?.dataset.module === '${MODULES[i]}'`), `tab for ${MODULES[i]} not current`);
         assert(!(await page.eval("document.querySelector('section.module')?.textContent.includes('failed to load')")), `${MODULES[i]} failed to load`);
       }
@@ -108,9 +108,16 @@ try {
       await page.press("g");
       await page.waitFor("location.hash === '#library/grid' && globalThis.okphotos?.keyboard.module === 'library'");
     });
-    await check("a reserved Library key says which package implements it", async () => {
-      await page.press("p");
-      await page.waitFor("[...document.querySelectorAll('.toast')].some((t) => /reserved/i.test(t.textContent) && /D2/.test(t.textContent))", {what: "reserved-key toast"});
+    await check("a reserved key says which package implements it", async () => {
+      // Any reservation no module has replaced yet (WP-D2 implements every Library key).
+      const r = await page.eval("(() => { const e = okphotos.keyboard.list().find((b) => b.reserved && !b.shadowed && b.scope.startsWith('module:') && /^[a-z]$/.test(b.combos[0])); return e ? {module: e.scope.slice(7), key: e.combos[0], owner: e.owner} : null; })()");
+      if (!r) { console.log("       (no reserved single-letter key left: skipped)"); return; }
+      await page.eval(`location.hash = '#${r.module}'`);
+      await page.waitFor(`globalThis.okphotos?.keyboard.module === '${r.module}'`);
+      await page.press(r.key);
+      await page.waitFor(`[...document.querySelectorAll('.toast')].some((t) => /reserved/i.test(t.textContent) && t.textContent.includes('${r.owner}'))`, {what: "reserved-key toast"});
+      await page.press("g");
+      await page.waitFor("location.hash.startsWith('#library/grid')");
     });
     await check("cheat sheet opens with ?, lists registered and reserved keys, closes with Esc", async () => {
       await page.press("?", {mods: ["Shift"]});
@@ -210,7 +217,7 @@ try {
     await check("every module mounts against the daemon", async () => {
       for (let i = 0; i < MODULES.length; i++) {
         await page.press(String(i + 1), {mods: [MOD, "Alt"]});
-        await page.waitFor(`location.hash === '#${MODULES[i]}' && !!document.querySelector('section.module[data-module=${MODULES[i]}] .page-head')`, {what: `module ${MODULES[i]}`});
+        await page.waitFor(`location.hash === '#${MODULES[i]}' && !!document.querySelector('section.module[data-module=${MODULES[i]}] :is(.page-head, .lib)')`, {what: `module ${MODULES[i]}`});
       }
     });
     await check("the synthetic chart arrives through cgo", async () => {
@@ -240,7 +247,7 @@ try {
     await page.goto(`${base}/`);
     await check("auto mode picks a backend and boots", async () => {
       const mode = await page.waitFor("document.documentElement.dataset.backend", {timeout: 20000, what: "backend chosen"});
-      await page.waitFor("!!document.querySelector('section.module .page-head')", {timeout: 20000});
+      await page.waitFor("!!document.querySelector('section.module :is(.page-head, .lib)')", {timeout: 20000});
       const folders = await fetch(`${base}/api/folders`).then((r) => r.status);
       assert(mode === (folders === 501 ? "mock" : "real"), `auto mode chose ${mode} while /api/folders answers ${folders}`);
       console.log(`       (backend: ${mode}; /api/folders answers ${folders})`);

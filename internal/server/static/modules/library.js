@@ -1,23 +1,860 @@
-// modules/library.js - D1 placeholder for the Library module (WP-D2 replaces this file).
-import {placeholderPage, liveCard, kv} from "./placeholder.js";
-import {count} from "../lib/format.js";
+// modules/library.js - the Library module (WP-D2): folder tree, collections and saved filters on
+// the left; the virtualised grid, loupe, compare and survey views with a filmstrip in the middle;
+// metadata and keywords on the right; the three-row filter bar; marks with Lightroom's keys.
+//
+// Route: #library/<view>?<filter>&filters=off&lock=1&id=N, with view grid|loupe|compare|survey
+// and the filter parameters named as in docs/API.md section 3, so a reload, Back and a shared
+// link keep the view, the filter and the active photo. `#library` (no parameters, as the module
+// tab links) comes back to the last state of this session.
+//
+// The pure parts (state, route, marks prediction, selection, geometry) are in library/model.js,
+// the data cache in library/data.js; the views are library/grid.js, views.js, panels.js and
+// filterbar.js. Styles: modules/library.css.
+import {el, setText} from "../lib/dom.js";
+import {icon} from "../lib/icons.js";
+import {sidebar, iconButton, segmented, select, setTip, emptyState} from "../lib/components.js";
+import {count, plural} from "../lib/format.js";
+import * as M from "./library/model.js";
+import {AssetSource} from "./library/data.js";
+import {createGrid} from "./library/grid.js";
+import {createFilmstrip, createViewer} from "./library/views.js";
+import {createLeftPanel, createRightPanel} from "./library/panels.js";
+import {createFilterBar} from "./library/filterbar.js";
+import {starClick, flagClick} from "./library/cells.js";
+
+const CSS = "./static/modules/library.css";
+const PREFS_KEY = "okphotos.library.prefs";
+const MARK_CHUNK = 50000; // API.md 4.5: 1 to 50,000 ids or items per request
+const SORTS = [
+  {value: "captured_at:asc", label: "Capture time ↑"}, {value: "captured_at:desc", label: "Capture time ↓"},
+  {value: "name:asc", label: "File name ↑"}, {value: "name:desc", label: "File name ↓"},
+  {value: "rating:desc", label: "Stars ↓"}, {value: "rating:asc", label: "Stars ↑"},
+  {value: "imported_at:desc", label: "Imported ↓"}, {value: "imported_at:asc", label: "Imported ↑"},
+];
+
+// Survives leaving and re-entering the module (an ES module is loaded once).
+const kept = {state: null, selection: null, undo: new M.MarkHistory()};
+let instance = null;
 
 export default {
   async mount(root, ctx) {
-    const facts = liveCard("Library", async () => {
-      const [folders, page] = await Promise.all([
-        ctx.api.get("/api/folders", {quiet: true, signal: ctx.signal}),
-        ctx.api.get("/api/assets?limit=1", {quiet: true, signal: ctx.signal}),
-      ]);
-      return kv([
-        ["Photos", count(folders.total)],
-        ["Folders", count(folders.folders.length)],
-        ["Listed", `${count(page.matched)} of ${count(page.total)} (default scope)`],
-        ["View", ctx.route.path || "grid"],
-      ]);
-    }, {description: "Live from GET /api/folders and GET /api/assets."});
-    root.append(placeholderPage("library", {extra: [facts]}));
-    ctx.events.on("folders", () => facts.reload());
-    ctx.events.on("reconnect", () => facts.reload());
+    instance = createLibrary(root, ctx);
+    await instance.start();
   },
+  unmount() {
+    instance?.dispose();
+    instance = null;
+  },
+  onRoute(route) { instance?.onRoute(route); },
 };
+
+function loadPrefs() {
+  try { return {size: 180, bar: false, left: true, right: true, ...JSON.parse(localStorage.getItem(PREFS_KEY) || "{}")}; } catch { return {size: 180, bar: false, left: true, right: true}; }
+}
+
+function cssReady(href) {
+  const link = [...document.querySelectorAll("link[rel=stylesheet]")].find((l) => l.getAttribute("href") === href);
+  if (!link || link.sheet) return Promise.resolve();
+  return new Promise((resolve) => { link.addEventListener("load", resolve, {once: true}); link.addEventListener("error", resolve, {once: true}); setTimeout(resolve, 3000); });
+}
+
+function createLibrary(root, ctx) {
+  const api = ctx.api;
+  const prefs = loadPrefs();
+  const savePrefs = () => { try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* private mode */ } };
+  const fmt = (k) => ctx.keys.format(k);
+
+  // ---- state -------------------------------------------------------------------------------------
+  let state = initialState(ctx.route);
+  const selection = kept.selection || new M.Selection();
+  kept.selection = selection;
+  const undoStack = kept.undo;
+  const browserHistory = globalThis.history;
+  const isMac = fmt("Mod+A").startsWith("⌘");
+  let lastHash = null;
+  let lastActiveIndex = 0;
+  let disposed = false;
+  let compare = {select: null, candidate: null};
+  let folders = {folders: [], total: 0};
+  let savedFilters = [];
+  let collections = [];
+  let keywords = [];
+  let loadError = null;
+  const metrics = {filter: [], marks: [], lastRepaint: null};
+
+  function initialState(route) {
+    const hasParams = route?.params && [...route.params.keys()].length > 0;
+    if (!hasParams && kept.state) {
+      const s = M.cloneState(kept.state);
+      const v = String(route?.path || "").split("/")[0];
+      if (M.VIEWS.includes(v)) s.view = v;
+      return s;
+    }
+    return M.stateFromRoute(route);
+  }
+
+  // ---- data --------------------------------------------------------------------------------------
+  const source = new AssetSource(api, {onItems: (changed) => {
+    grid.repaint(changed);
+    film.repaint(changed);
+    if (state.view !== "grid") showView();
+    if (selection.active != null && changed.has(selection.active)) paintStatus();
+    checkReady();
+  }});
+
+  const thumbURL = (a) => api.thumbURL(a);
+  const previewURL = (a) => api.previewURL(a);
+
+  // ---- DOM ---------------------------------------------------------------------------------------
+  const grid = createGrid({
+    source, selection, thumbURL,
+    onClick: (id, index, e) => clickPhoto(id, e),
+    onOpen: (id) => { selection.single(id); setView("loupe"); },
+    onAct: (id, act, n) => cellAct(id, act, n),
+    onContext: (id, e) => cellMenu(id, e),
+  });
+  const film = createFilmstrip({
+    source, selection, thumbURL,
+    onClick: (id, index, e) => clickPhoto(id, e),
+    onOpen: (id) => { selection.single(id); setView("loupe"); },
+    onAct: (id, act, n) => cellAct(id, act, n),
+  });
+  const viewer = createViewer({
+    source, selection, thumbURL, previewURL,
+    onAct: (id, act, n) => cellAct(id, act, n),
+    onPick: (id, role) => {
+      if (state.view === "compare") compare.focus = role;
+      selection.active = id;
+      if (state.view !== "survey") selection.ids.add(id);
+      afterMove({reveal: false});
+    },
+  });
+
+  const bar = createFilterBar({
+    onChange: (patch) => setFilter(patch),
+    onText: (q) => setFilter({q: q.trim()}),
+    onToggleOff: () => toggleOff(),
+    onToggleLock: () => toggleLock(),
+    onClear: () => setFilter(M.emptyFilter()),
+    onSave: () => saveCurrentFilter(),
+  });
+
+  const left = createLeftPanel({
+    onSource: (src) => setSource(src),
+    onRecursive: (on) => apply({...M.cloneState(state), recursive: on}),
+    onSaved: (f) => applySaved(f),
+    onSaveCurrent: () => saveCurrentFilter(),
+    onSavedMenu: (f, at) => savedMenu(f, at),
+    onCollectionMenu: (c, e) => collectionMenu(c, e),
+  });
+  const right = createRightPanel({
+    onAddKeyword: (name) => keywordsChange({add: [name]}),
+    onRemoveKeyword: (id) => keywordsChange({remove: [id]}),
+    onKeywordFilter: (id) => setFilter({keyword: M.toggleValue(state.filter.keyword, id)}),
+    onFolder: (id) => setSource({folder: id, collection: null}),
+  });
+
+  const leftPanel = sidebar(left.node, {side: "left", width: 250, min: 190, max: 440, storageKey: "okphotos.library.left", label: "Folders and collections"});
+  const rightPanel = sidebar(right.node, {side: "right", width: 290, min: 220, max: 480, storageKey: "okphotos.library.right", label: "Metadata and keywords"});
+
+  const viewSeg = segmented(M.VIEWS.map((v) => ({value: v, label: {grid: "Grid", loupe: "Loupe", compare: "Compare", survey: "Survey"}[v], glyph: v, keys: {grid: "G", loupe: "E", compare: "C", survey: "N"}[v]})),
+    {value: state.view, label: "View", iconsOnly: true, onChange: (v) => setView(v)});
+  const sortSel = select(SORTS, {value: state.sort, label: "Sort order", onChange: (v) => apply({...M.cloneState(state), sort: v})});
+  sortSel.classList.add("lib-sort");
+  const sizeRange = el("input.lib-size", {type: "range", min: "90", max: "420", step: "10", "aria-label": "Thumbnail size"});
+  sizeRange.value = String(prefs.size);
+  setTip(sizeRange, "Thumbnail size", "- / =");
+  sizeRange.addEventListener("input", () => setThumbSize(Number(sizeRange.value)));
+  const countNode = el("span.lib-count", {"aria-live": "polite"});
+  const selNode = el("span.lib-selcount");
+  const filterBtn = iconButton("filter", "Filter bar", () => toggleBar(), {cls: "small lib-filter-toggle", keys: "\\", pressed: prefs.bar});
+  const filterBadge = el("span.lib-filter-badge");
+  filterBtn.append(filterBadge);
+  const leftBtn = iconButton("menu", "Left panel", () => togglePanel("left"), {cls: "small", keys: "F7", pressed: prefs.left});
+  const rightBtn = iconButton("info", "Right panel", () => togglePanel("right"), {cls: "small", keys: "F8", pressed: prefs.right});
+  const toolbar = el("div.lib-toolbar", leftBtn, viewSeg, el("span.lib-tsep"), sortSel, el("span.lib-size-wrap", icon("grid"), sizeRange),
+    el("span.lib-spacer"), selNode, countNode, filterBtn, rightBtn);
+
+  const stage = el("div.lib-stage", grid.node, viewer.node);
+  const errorNode = el("div.lib-error", {hidden: true});
+  const center = el("div.lib-center", bar.node, errorNode, stage, film.node);
+  const body = el("div.lib-body", leftPanel, center, rightPanel);
+  const node = el("div.lib", {dataset: {view: state.view}}, toolbar, body);
+
+  // ---- route ---------------------------------------------------------------------------------------
+
+  function writeHash({push = false} = {}) {
+    const s = {...state, id: selection.active};
+    const hash = M.routeHash(s);
+    kept.state = M.cloneState(s);
+    // "#library" (the module tab) is the default grid: no need to rewrite it.
+    const here = location.hash === "#library" ? "#library/grid" : location.hash;
+    if (hash === here || disposed) { lastHash = location.hash; return; }
+    lastHash = hash;
+    if (push) browserHistory.pushState(null, "", hash); else browserHistory.replaceState(null, "", hash);
+  }
+  let hashTimer = 0;
+  const writeHashSoon = () => { clearTimeout(hashTimer); hashTimer = setTimeout(() => writeHash(), 150); };
+
+  function onRoute(route) {
+    if (route.hash === lastHash) return;
+    const next = initialState(route);
+    if (next.id != null && next.id !== selection.active) selection.single(next.id);
+    apply(next, {fromRoute: true});
+  }
+
+  // Moves to a new state: reloads the list when the query changed, switches the view, writes the URL.
+  function apply(next, {fromRoute = false, push = false, t0 = performance.now(), keepActive = true} = {}) {
+    const prev = state;
+    state = next;
+    const queryChanged = M.apiQuery(prev) !== M.apiQuery(next) || !source.query;
+    paintChrome();
+    if (prev.view !== next.view) showView();
+    if (!fromRoute || location.hash !== M.routeHash({...state, id: selection.active})) writeHash({push: push && !fromRoute});
+    if (queryChanged) {
+      // The grid first: facet counts are asked for once the cells in view are painted.
+      clearTimeout(facetsTimer);
+      facetsAfterReady = true;
+      reload({keep: false, t0, keepActive});
+    }
+  }
+
+  // ---- loading -------------------------------------------------------------------------------------
+
+  let readyWait = null; // {t0, query, keep}: a list change waiting for its cells to be painted
+  async function reload({keep = true, t0 = performance.now(), keepActive = true} = {}) {
+    const query = M.apiQuery(state);
+    let r;
+    try {
+      r = await source.fetchIds(query, {quiet: true});
+    } catch (err) {
+      if (err?.name === "AbortError" || disposed) return;
+      facetsAfterReady = false;
+      showError(err);
+      return;
+    }
+    if (disposed) return;
+    // Where the view is now (the user may have scrolled while the list was loading).
+    const anchor = keep ? grid.anchor() : null;
+    source.commit(r);
+    showError(null);
+    // On a refresh, a photo that left the list hands the active role to the one now in its place.
+    const fallbackIdx = keep && selection.active != null ? Math.min(lastActiveIndex, source.count - 1) : -1;
+    selection.retain((id) => source.has(id), fallbackIdx >= 0 ? source.ids[fallbackIdx] : null);
+    if (state.view !== "grid" && selection.active == null && source.count) selection.single(source.ids[0]);
+    if (keep) {
+      grid.reset(anchor);
+    } else {
+      const idx = keepActive && selection.active != null ? source.indexOf(selection.active) : -1;
+      grid.reset(null, {top: true});
+      if (idx >= 0) grid.scrollToIndex(idx, {center: true});
+    }
+    paintEmpty();
+    film.reset();
+    if (selection.active != null) film.reveal(source.indexOf(selection.active));
+    paintStatus();
+    showView();
+    readyWait = {t0, query, keep};
+    checkReady();
+  }
+
+  // The repaint is complete when every cell in view has its summary painted.
+  function checkReady() {
+    if (!readyWait) return;
+    const g = grid.geometry;
+    const top = grid.node.scrollTop;
+    const r = M.visibleRange(top, grid.node.clientHeight, g, 0);
+    for (let i = r.first; i <= r.last; i++) if (!source.get(source.ids[i])) return;
+    const w = readyWait;
+    readyWait = null;
+    requestAnimationFrame(() => {
+      const ms = performance.now() - w.t0;
+      metrics.lastRepaint = {ms, query: w.query, matched: source.matched, keep: w.keep};
+      if (!w.keep) { metrics.filter.push(metrics.lastRepaint); if (metrics.filter.length > 50) metrics.filter.shift(); }
+      node.dataset.repaintMs = ms.toFixed(1);
+      node.dataset.ready = String(Date.now());
+      if (facetsAfterReady) { facetsAfterReady = false; loadFacetsSoon(); }
+    });
+  }
+
+  function showError(err) {
+    loadError = err;
+    errorNode.hidden = !err;
+    if (!err) return;
+    const notYet = err.code === "not_implemented";
+    errorNode.replaceChildren(emptyState(notYet ? "pending" : "error",
+      notYet ? "The Library endpoints are not available yet" : err.code === "no_library" ? "No library yet" : "The photo list could not be loaded",
+      notYet ? `The daemon answers 501 for the library (work package ${err.data?.owner || "C2"}). Use ?mock=1 to work with the mock catalog.` : err.message));
+    grid.node.hidden = true;
+    countNode.textContent = "–";
+  }
+
+  let facetsTimer = 0;
+  let facetsCtl = null;
+  let facetsAfterReady = false;
+  function loadFacetsSoon() {
+    clearTimeout(facetsTimer);
+    if (!prefs.bar) return;
+    facetsTimer = setTimeout(loadFacets, 120);
+  }
+  async function loadFacets() {
+    facetsCtl?.abort();
+    const ctl = new AbortController();
+    facetsCtl = ctl;
+    try {
+      // Facets use the filter even while it is switched off, so the bar still shows its counts.
+      const r = await api.get(`/api/assets/facets${M.apiQuery({...state, off: false}, {sort: false})}`, {signal: ctl.signal, quiet: true});
+      if (!ctl.signal.aborted && !disposed) bar.setFacets(r);
+    } catch (err) {
+      if (err?.name !== "AbortError" && !disposed) bar.setFacets(null);
+    }
+  }
+
+  async function loadFolders() {
+    try {
+      folders = await api.get("/api/folders", {quiet: true, signal: ctx.signal});
+      left.setFolders(folders);
+      if (state.folder != null) left.reveal(state.folder);
+    } catch (err) { if (err?.name !== "AbortError") left.setFolders({folders: [], total: null}); }
+  }
+  async function loadSaved() {
+    try { savedFilters = (await api.get("/api/filters", {quiet: true, signal: ctx.signal})).filters; } catch { savedFilters = []; }
+    paintChrome();
+  }
+  async function loadCollections() {
+    try { collections = (await api.get("/api/collections", {quiet: true, signal: ctx.signal})).collections; } catch { collections = []; }
+    left.setCollections(collections);
+  }
+  async function loadKeywords() {
+    try { keywords = (await api.get("/api/keywords", {quiet: true, signal: ctx.signal})).keywords; } catch { keywords = []; }
+    right.setKeywords(keywords, state.filter.keyword);
+  }
+
+  // Metadata of the active photo (detail form), fetched after the selection settles.
+  let detailTimer = 0;
+  let detailCtl = null;
+  let detailId = null;
+  function loadDetailSoon(force = false) {
+    clearTimeout(detailTimer);
+    const id = selection.active;
+    if (!force && id === detailId) return;
+    detailTimer = setTimeout(() => loadDetail(id), 120);
+  }
+  async function loadDetail(id) {
+    detailCtl?.abort();
+    detailId = id;
+    if (id == null) { right.setAsset(null); return; }
+    const ctl = new AbortController();
+    detailCtl = ctl;
+    try {
+      const r = await api.get(`/api/assets/${id}`, {signal: ctl.signal, quiet: true});
+      if (!ctl.signal.aborted && !disposed) right.setAsset(r.asset, {targets: markTargets().length});
+    } catch (err) {
+      if (err?.name !== "AbortError" && !disposed) right.setAsset(null);
+    }
+  }
+
+  // ---- painting ------------------------------------------------------------------------------------
+
+  function paintChrome() {
+    node.dataset.view = state.view;
+    viewSeg.set(state.view);
+    sortSel.value = state.sort;
+    bar.set({filter: state.filter, off: state.off, lock: state.lock});
+    const n = M.filterCount(state.filter);
+    setText(filterBadge, n ? String(n) : "");
+    filterBtn.classList.toggle("has-filter", n > 0);
+    filterBtn.classList.toggle("filters-off", state.off && n > 0);
+    const normal = M.normalQuery(state);
+    const savedId = savedFilters.find((f) => M.normalQuery(f.query) === normal && (M.filterActive(state.filter) || state.sort !== M.DEFAULT_SORT))?.id ?? null;
+    left.setCurrent({folder: state.folder, collection: state.collection, recursive: state.recursive, savedId});
+    left.setSaved(savedFilters);
+    right.setKeywords(keywords, state.filter.keyword);
+    paintStatus();
+  }
+
+  function paintStatus() {
+    if (loadError) return;
+    const shown = source.matched;
+    const total = source.total;
+    countNode.replaceChildren(
+      el("strong", count(shown)), el("span.muted", " of "), el("span", count(total)),
+      el("span.muted", state.off && M.filterActive(state.filter) ? " · filters off" : shown !== total ? " shown" : ""));
+    countNode.dataset.shown = String(shown ?? "");
+    countNode.dataset.total = String(total ?? "");
+    setTip(countNode, `${count(shown)} photos shown of ${count(total)} in ${sourceName()}${source.truncated ? " (list truncated at 1,000,000)" : ""}`);
+    const n = selection.size;
+    setText(selNode, n > 1 ? `${count(n)} selected` : "");
+    if (selection.active != null) lastActiveIndex = Math.max(0, source.indexOf(selection.active));
+    node.dataset.active = selection.active ?? "";
+  }
+
+  function paintEmpty() {
+    const filtered = M.filterActive(state.filter) && !state.off;
+    grid.setEmpty(emptyState(filtered ? "filter" : "image", filtered ? "No photos match the filter" : "No photos here",
+      filtered ? `${count(source.total)} photos in ${sourceName()}; the filter hides all of them.` : "Import photos or choose another folder."));
+  }
+
+  function sourceName() {
+    if (state.folder != null) return folders.folders.find((f) => f.id === state.folder)?.path || `folder ${state.folder}`;
+    if (state.collection != null) return `collection ${collections.find((c) => c.id === state.collection)?.name || state.collection}`;
+    return "the library";
+  }
+
+  function compareIds() {
+    const ids = source.ids;
+    if (compare.select == null || !source.has(compare.select)) compare.select = selection.active ?? ids[0] ?? null;
+    if (compare.candidate == null || !source.has(compare.candidate) || compare.candidate === compare.select) {
+      const others = [...selection.ids].filter((x) => x !== compare.select).sort((a, b) => source.indexOf(a) - source.indexOf(b));
+      const i = source.indexOf(compare.select);
+      compare.candidate = others[0] ?? ids[i + 1] ?? ids[i - 1] ?? null;
+    }
+    return [compare.select, compare.candidate];
+  }
+
+  function surveyIds() {
+    let ids = [...selection.ids].filter((id) => source.has(id)).sort((a, b) => source.indexOf(a) - source.indexOf(b));
+    if (ids.length < 2) {
+      const i = Math.max(0, source.indexOf(selection.active));
+      ids = source.ids.slice(i, i + 4);
+    }
+    return ids.slice(0, 48);
+  }
+
+  function showView() {
+    const v = state.view;
+    node.dataset.view = v;
+    grid.node.hidden = v !== "grid" || !!loadError;
+    viewer.node.hidden = v === "grid";
+    film.node.hidden = v === "grid";
+    if (v === "grid") { grid.update(); return; }
+    if (selection.active == null && source.count) selection.single(source.ids[0]);
+    if (v === "loupe") viewer.show("loupe", [selection.active], selection.active);
+    else if (v === "compare") viewer.show("compare", compareIds(), selection.active);
+    else viewer.show("survey", surveyIds(), selection.active);
+  }
+
+  function setView(v, {push = true} = {}) {
+    if (!M.VIEWS.includes(v)) return;
+    if (v === "compare") { compare = {select: selection.active, candidate: null, focus: "select"}; }
+    if (v === state.view) { showView(); return; }
+    viewer.reset();
+    apply({...M.cloneState(state), view: v}, {push});
+    requestAnimationFrame(() => {
+      if (v === "grid" && selection.active != null) grid.scrollToIndex(source.indexOf(selection.active));
+      else film.reveal(source.indexOf(selection.active));
+    });
+    (v === "grid" ? grid.node : viewer.node).focus({preventScroll: true});
+  }
+
+  // ---- selection and navigation -------------------------------------------------------------------
+
+  function clickPhoto(id, e) {
+    selection.click(id, {shift: e.shiftKey, mod: isMac ? e.metaKey : e.ctrlKey}, source.ids, (x) => source.indexOf(x));
+    if (state.view === "compare") { compare.candidate = id === compare.select ? compare.candidate : id; }
+    afterMove({reveal: false});
+  }
+
+  function afterMove({reveal = true} = {}) {
+    grid.repaintSelection();
+    film.repaint();
+    const idx = source.indexOf(selection.active);
+    if (reveal) {
+      if (state.view === "grid") grid.scrollToIndex(idx);
+      film.reveal(idx);
+    }
+    if (state.view !== "grid") showView();
+    paintStatus();
+    loadDetailSoon();
+    writeHashSoon();
+  }
+
+  function move(delta, {extend = false} = {}) {
+    const n = source.count;
+    if (!n) return;
+    if (state.view === "compare") return compareMove(delta);
+    if (state.view === "survey") {
+      const ids = surveyIds();
+      const i = ids.indexOf(selection.active);
+      const next = ids[Math.max(0, Math.min(ids.length - 1, (i < 0 ? 0 : i) + delta))];
+      selection.active = next;
+      return afterMove({reveal: false});
+    }
+    const cur = selection.active != null ? source.indexOf(selection.active) : -1;
+    const idx = cur < 0 ? 0 : Math.max(0, Math.min(n - 1, cur + delta));
+    selection.moveTo(source.ids[idx], {extend}, source.ids, (x) => source.indexOf(x));
+    afterMove();
+  }
+
+  function compareMove(delta) {
+    compareIds();
+    const ids = source.ids;
+    let i = source.indexOf(compare.candidate);
+    do { i += delta; } while (ids[i] === compare.select);
+    if (i < 0 || i >= ids.length) return;
+    compare.candidate = ids[i];
+    selection.active = compare.candidate;
+    selection.ids = new Set([compare.select, compare.candidate]);
+    afterMove();
+  }
+  function compareSwap(promote) {
+    compareIds();
+    if (compare.candidate == null) return;
+    const {select: s, candidate: c} = compare;
+    if (promote) {
+      compare.select = c;
+      const i = source.indexOf(c);
+      compare.candidate = source.ids[i + 1] ?? source.ids[i - 1] ?? null;
+    } else {
+      compare.select = c;
+      compare.candidate = s;
+    }
+    selection.active = compare.select;
+    selection.ids = new Set([compare.select, compare.candidate].filter((x) => x != null));
+    afterMove();
+  }
+
+  function selectAll() {
+    selection.all(source.ids);
+    afterMove({reveal: false});
+    ctx.ui.toast({kind: "info", id: "lib-select", title: `${count(source.count)} photos selected`, timeout: 1500});
+  }
+
+  // ---- marks ----------------------------------------------------------------------------------------
+
+  let markQueue = Promise.resolve();
+
+  function markTargets() { return selection.targets(state.view); }
+
+  const MARK_FIELDS = ["rating", "flag", "label", "want_tier", "pending", "meta_rev", "tier", "damaged"];
+  const pickFields = (a) => Object.fromEntries(MARK_FIELDS.filter((k) => a[k] !== undefined).map((k) => [k, a[k]]));
+
+  function repaintMarks(ids) {
+    const set = new Set(ids);
+    grid.repaint(set);
+    film.repaint(set);
+    if (state.view !== "grid") viewer.repaint();
+  }
+
+  // Applies a marks write to `ids` at once (prediction), then sends it and reconciles with the
+  // server's answer. Requests go out one after another, so undo and predictions stay in order.
+  function mark(write, {ids = markTargets(), advance = false, undo = false} = {}) {
+    if (!ids.length) { ctx.ui.toast({kind: "info", id: "lib-nothing", title: "No photo selected", timeout: 1500}); return Promise.resolve(); }
+    const t0 = performance.now();
+    const before = new Map();
+    const writes = undo ? new Map(write.map((it) => [it.id, it])) : null;
+    for (const id of (undo ? [...writes.keys()] : ids)) {
+      const a = source.get(id);
+      if (!a) continue;
+      before.set(id, pickFields(a));
+      const w = undo ? writes.get(id) : write;
+      source.override(id, M.predictMarks(a, w));
+    }
+    repaintMarks(undo ? [...writes.keys()] : ids);
+    metrics.marks.push({paintMs: performance.now() - t0});
+    if (metrics.marks.length > 50) metrics.marks.shift();
+    if (advance && ctx.keys.capsLock && ids.length === 1 && !undo) move(1);
+    const job = markQueue.then(async () => {
+      const list = undo ? write : ids;
+      const entry = {items: []};
+      let failed = false;
+      for (let k = 0; k < list.length; k += MARK_CHUNK) {
+        const chunk = list.slice(k, k + MARK_CHUNK);
+        const body = undo ? {items: chunk} : {ids: chunk, ...write};
+        try {
+          const r = await api.post("/api/assets/marks", body);
+          for (const a of r.assets) { source.settle(a.id, pickFields(a)); before.delete(a.id); }
+          entry.items.push(...M.undoItems(r));
+        } catch (err) {
+          failed = true;
+          for (const it of chunk) { const id = undo ? it.id : it; if (before.has(id)) { source.settle(id, before.get(id)); before.delete(id); } }
+        }
+      }
+      for (const [id, f] of before) source.settle(id, f); // ids the server did not list
+      if (!undo && entry.items.length) undoStack.push(entry);
+      repaintMarks(undo ? write.map((it) => it.id) : ids);
+      if (selection.active != null && (undo ? writes.has(selection.active) : ids.includes(selection.active))) loadDetailSoon(true);
+      return !failed;
+    });
+    markQueue = job.catch(() => false);
+    return job;
+  }
+
+  async function undo() {
+    await markQueue;
+    const e = undoStack.pop();
+    if (!e) { ctx.ui.toast({kind: "info", id: "lib-undo", title: "Nothing to undo", timeout: 1800}); return; }
+    const ok = await mark(e.items, {undo: true, ids: e.items.map((it) => it.id)});
+    if (ok) ctx.ui.toast({kind: "info", id: "lib-undo", title: `Undid the last mark on ${count(e.items.length)} ${plural(e.items.length, "photo")}`, timeout: 2200});
+  }
+
+  function cellAct(id, act, n) {
+    const a = source.get(id);
+    if (!a) return;
+    if (act === "star") mark({rating: starClick(a, n)}, {ids: [id]});
+    else if (act === "flag") mark({flag: flagClick(a)}, {ids: [id]});
+  }
+
+  function labelKey(color) {
+    const ids = markTargets();
+    const assets = ids.map((id) => source.get(id)).filter(Boolean);
+    mark({label: M.labelToggle(assets, color)}, {ids, advance: true});
+  }
+
+  // ---- filters --------------------------------------------------------------------------------------
+
+  function setFilter(patch) {
+    const t0 = performance.now();
+    const s = M.cloneState(state);
+    s.filter = {...s.filter, ...patch};
+    if (patch.rating !== undefined) s.filter.rating = patch.rating;
+    // Changing a condition while filters are off switches them on (what you see is what you set).
+    s.off = false;
+    apply(s, {t0});
+  }
+
+  function setSource({folder = null, collection = null}) {
+    const s = M.changeSource(state, {folder, collection});
+    apply(s, {keepActive: false});
+    if (folder != null) left.reveal(folder);
+  }
+
+  function toggleOff() {
+    apply({...M.cloneState(state), off: !state.off});
+    ctx.ui.toast({kind: "info", id: "lib-filters", title: state.off ? "Filters off" : "Filters on", message: state.off ? `${fmt("Mod+L")} turns them back on.` : "", timeout: 1600});
+  }
+  function toggleLock() {
+    apply({...M.cloneState(state), lock: !state.lock});
+  }
+
+  function toggleBar(show = !prefs.bar) {
+    prefs.bar = show;
+    savePrefs();
+    bar.node.hidden = !show;
+    filterBtn.setAttribute("aria-pressed", String(show));
+    if (show) loadFacetsSoon();
+    requestAnimationFrame(() => grid.layout());
+  }
+
+  function togglePanel(side, show = !prefs[side]) {
+    prefs[side] = show;
+    savePrefs();
+    (side === "left" ? leftPanel : rightPanel).hidden = !show;
+    (side === "left" ? leftBtn : rightBtn).setAttribute("aria-pressed", String(show));
+  }
+
+  function setThumbSize(px) {
+    prefs.size = grid.setSize(px);
+    sizeRange.value = String(prefs.size);
+    savePrefs();
+    if (selection.active != null) grid.scrollToIndex(source.indexOf(selection.active));
+  }
+
+  function applySaved(f) {
+    const s = M.stateFromQuery(f.query, state);
+    s.view = state.view;
+    s.lock = state.lock;
+    s.off = false;
+    apply(s, {keepActive: false});
+  }
+
+  async function saveCurrentFilter() {
+    if (!M.filterActive(state.filter) && state.sort === M.DEFAULT_SORT) {
+      ctx.ui.toast({kind: "info", id: "lib-save", title: "Nothing to save", message: "Set a filter or a sort order first.", timeout: 2500});
+      return;
+    }
+    const query = M.savedQuery(state);
+    const name = await ctx.ui.prompt({
+      title: "Save filter", label: "Name", message: `Saves ${query || "the sort order"} as a saved filter (library-wide).`, confirmLabel: "Save",
+      validate: (v) => (!v.trim() ? "Enter a name." : [...v.trim()].length > 100 ? "At most 100 characters." : null),
+      submit: async (v) => { await api.post("/api/filters", {name: v.trim(), query}, {quiet: true}); },
+    });
+    if (name == null) return;
+    await loadSaved();
+    ctx.ui.toast({kind: "success", id: "lib-save", title: `Saved filter “${name.trim()}”`, timeout: 2200});
+  }
+
+  function savedMenu(f, at) {
+    ctx.ui.contextMenu(at, [
+      {label: "Apply", glyph: "filter", run: () => applySaved(f)},
+      {label: "Update with the current filter", glyph: "refresh", run: async () => {
+        await api.post("/api/filters", {id: f.id, name: f.name, query: M.savedQuery(state)});
+        await loadSaved();
+      }},
+      {label: "Rename…", glyph: "edit", run: async () => {
+        const name = await ctx.ui.prompt({title: "Rename saved filter", label: "Name", value: f.name, confirmLabel: "Rename",
+          validate: (v) => (!v.trim() ? "Enter a name." : null),
+          submit: async (v) => { await api.post("/api/filters", {id: f.id, name: v.trim(), query: f.query}, {quiet: true}); }});
+        if (name != null) await loadSaved();
+      }},
+      "-",
+      {label: "Delete…", glyph: "trash", danger: true, run: async () => {
+        if (!(await ctx.ui.confirm({title: "Delete saved filter?", message: `“${f.name}” is removed. Photos are not affected.`, confirmLabel: "Delete", destructive: true}))) return;
+        await api.del(`/api/filters/${f.id}`);
+        await loadSaved();
+      }},
+    ], {label: `Saved filter ${f.name}`});
+  }
+
+  function collectionMenu(c, e) {
+    const ids = selection.targets("grid");
+    ctx.ui.contextMenu(e, [
+      {label: "Show", glyph: "collection", run: () => setSource({collection: c.id})},
+      {label: `Add ${count(ids.length)} selected`, glyph: "plus", disabled: !ids.length, run: () => collectionAssets(c, {add: ids})},
+      {label: `Remove ${count(ids.length)} selected`, glyph: "minus", disabled: !ids.length, run: () => collectionAssets(c, {remove: ids})},
+    ], {label: `Collection ${c.name}`});
+  }
+  async function collectionAssets(c, body) {
+    const r = await api.post(`/api/collections/${c.id}/assets`, body);
+    ctx.ui.toast({kind: "success", title: `${c.name}: ${r.added ? `${count(r.added)} added` : `${count(r.removed)} removed`}`, timeout: 2200});
+    loadCollections();
+  }
+
+  async function keywordsChange(body) {
+    const ids = markTargets();
+    if (!ids.length) return;
+    await api.post("/api/assets/keywords", {ids, ...body});
+    loadDetailSoon(true);
+    loadKeywords();
+  }
+
+  function cellMenu(id, e) {
+    if (!selection.has(id)) { selection.single(id); afterMove({reveal: false}); }
+    const a = source.get(id);
+    const ids = markTargets();
+    ctx.ui.contextMenu(e, [
+      {label: "Open in loupe", glyph: "loupe", keys: "E", run: () => setView("loupe")},
+      {label: "Open in Develop", glyph: "develop", keys: "D", disabled: a?.develop && !a.develop.ok, run: () => openDevelop()},
+      "-",
+      {label: "Flag as pick", glyph: "flag", keys: "P", run: () => mark({flag: "pick"}, {ids})},
+      {label: "Flag as reject", glyph: "reject", keys: "X", run: () => mark({flag: "reject"}, {ids})},
+      {label: "Remove flag", glyph: "dot", keys: "U", run: () => mark({flag: "none"}, {ids})},
+      "-",
+      ...collections.slice(0, 8).map((c) => ({label: `Add to ${c.name}`, glyph: "collection", run: () => collectionAssets(c, {add: ids})})),
+      {label: "Show its folder", glyph: "folder", disabled: !a, run: () => setSource({folder: a.folder_id})},
+    ], {label: "Photo"});
+  }
+
+  function openDevelop() {
+    const id = selection.active;
+    if (id == null) return;
+    ctx.navigate(`#develop?id=${id}`);
+  }
+
+  // ---- keys ------------------------------------------------------------------------------------------
+
+  const reg = (keys, label, group, run, extra = {}) => ctx.keys.register({keys, label, group, run, ...extra});
+  reg("G", "Grid view", "Views", () => setView("grid"));
+  reg("E", "Loupe view", "Views", () => setView("loupe"));
+  reg("C", "Compare view", "Views", () => setView("compare"));
+  reg("N", "Survey view", "Views", () => setView("survey"));
+  reg("Enter", "Loupe ↔ grid", "Views", () => setView(state.view === "grid" ? "loupe" : "grid"));
+  reg("Esc", "Back to the grid", "Views", () => setView("grid"), {when: () => state.view !== "grid"});
+  reg("D", "Open the photo in Develop", "Views", () => openDevelop());
+  reg("P", "Flag as pick", "Marks", () => mark({flag: "pick"}, {advance: true}));
+  reg("X", "Flag as reject", "Marks", () => mark({flag: "reject"}, {advance: true}));
+  reg("U", "Remove flag", "Marks", () => mark({flag: "none"}, {advance: true}));
+  reg("0", "Clear stars (the pick stays)", "Marks", () => mark({rating: 0}, {advance: true}));
+  reg(["1", "2", "3", "4", "5"], "Set 1–5 stars (picks)", "Marks", (e, combo) => mark({rating: Number(combo)}, {advance: true}));
+  reg("[", "Lower stars by one", "Marks", () => mark({rating_delta: -1}, {advance: true}));
+  reg("]", "Raise stars by one (picks)", "Marks", () => mark({rating_delta: 1}, {advance: true}));
+  reg(["6", "7", "8", "9"], "Label red, yellow, green, blue (again: clear)", "Marks", (e, combo) => labelKey(M.LABEL_KEYS[combo]));
+  reg("Mod+Z", "Undo the last mark", "Marks", () => { undo(); });
+  reg("\\", "Show or hide the filter bar", "Filters", () => toggleBar());
+  reg("Mod+L", "Filters on or off", "Filters", () => toggleOff(), {allowInInput: true});
+  reg("Mod+F", "Text search", "Filters", () => { toggleBar(true); bar.focusText(); }, {allowInInput: true});
+  reg("Left", "Previous photo", "Navigation", () => move(-1));
+  reg("Right", "Next photo", "Navigation", () => move(1));
+  reg("Up", "Row up (compare: candidate becomes select)", "Navigation", () => (state.view === "grid" ? move(-grid.cols) : state.view === "compare" ? compareSwap(true) : move(-1)));
+  reg("Down", "Row down (compare: swap)", "Navigation", () => (state.view === "grid" ? move(grid.cols) : state.view === "compare" ? compareSwap(false) : move(1)));
+  reg("Shift+Left", "Extend the selection left", "Navigation", () => move(-1, {extend: state.view === "grid"}));
+  reg("Shift+Right", "Extend the selection right", "Navigation", () => move(1, {extend: state.view === "grid"}));
+  reg("Shift+Up", "Extend the selection up", "Navigation", () => move(-grid.cols, {extend: true}), {when: () => state.view === "grid"});
+  reg("Shift+Down", "Extend the selection down", "Navigation", () => move(grid.cols, {extend: true}), {when: () => state.view === "grid"});
+  reg("Home", "First photo", "Navigation", () => move(-source.count));
+  reg("End", "Last photo", "Navigation", () => move(source.count));
+  reg("PageUp", "Page up", "Navigation", () => move(-grid.cols * grid.rowsPerPage));
+  reg("PageDown", "Page down", "Navigation", () => move(grid.cols * grid.rowsPerPage));
+  reg("Mod+A", "Select all", "Selection", () => selectAll());
+  reg(["Mod+D", "Mod+Shift+A"], "Select none (keep the active photo)", "Selection", () => { selection.single(selection.active); afterMove({reveal: false}); });
+  reg(["=", "+"], "Larger thumbnails", "View", () => setThumbSize(grid.size + 30));
+  reg("-", "Smaller thumbnails", "View", () => setThumbSize(grid.size - 30));
+  reg("F7", "Show or hide the left panel", "View", () => togglePanel("left"));
+  reg("F8", "Show or hide the right panel", "View", () => togglePanel("right"));
+
+  // ---- events ----------------------------------------------------------------------------------------
+
+  let refreshTimer = 0;
+  let refreshFolders = false;
+  function refreshSoon({foldersToo = false} = {}) {
+    refreshFolders ||= foldersToo;
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      const f = refreshFolders;
+      refreshFolders = false;
+      reload({keep: true});
+      loadFacetsSoon();
+      if (f) loadFolders();
+      loadDetailSoon(true);
+    }, 250);
+  }
+  ctx.events.on("assets", (d) => {
+    if (Array.isArray(d.ids)) source.invalidate(d.ids); else source.invalidateAll();
+    if (d.reason === "keywords") loadKeywords();
+    if (d.reason === "collections") loadCollections();
+    refreshSoon({foldersToo: ["import", "trash", "move", "restore"].includes(d.reason)});
+  });
+  let foldersTimer = 0;
+  ctx.events.on("folders", () => { clearTimeout(foldersTimer); foldersTimer = setTimeout(loadFolders, 300); });
+  ctx.events.on("reconnect", () => {
+    source.invalidateAll();
+    refreshSoon({foldersToo: true});
+    loadSaved();
+    loadCollections();
+    loadKeywords();
+  });
+
+  // ---- lifecycle -------------------------------------------------------------------------------------
+
+  async function start() {
+    ctx.css(CSS);
+    await cssReady(CSS);
+    root.append(node);
+    ctx.setTitle("Library");
+    bar.node.hidden = !prefs.bar;
+    leftPanel.hidden = !prefs.left;
+    rightPanel.hidden = !prefs.right;
+    grid.setSize(prefs.size);
+    if (state.id != null && !selection.has(state.id)) selection.single(state.id);
+    paintChrome();
+    showView();
+    writeHash();
+    await Promise.all([loadFolders(), loadSaved(), loadCollections(), loadKeywords(), reload({keep: false})]);
+    if (disposed) return;
+    loadFacetsSoon();
+    loadDetailSoon(true);
+    (state.view === "grid" ? grid.node : viewer.node).focus({preventScroll: true});
+    // Test and debug hook (tests/ui/library.smoke.mjs).
+    globalThis.okphotosLibrary = {
+      get state() { return M.cloneState(state); }, selection, source, grid, film, metrics,
+      get undoDepth() { return undoStack.size; }, markQueue: () => markQueue,
+    };
+  }
+
+  function dispose() {
+    disposed = true;
+    kept.state = M.cloneState({...state, id: selection.active});
+    clearTimeout(hashTimer);
+    clearTimeout(refreshTimer);
+    clearTimeout(foldersTimer);
+    clearTimeout(facetsTimer);
+    clearTimeout(detailTimer);
+    facetsCtl?.abort();
+    detailCtl?.abort();
+    source.dispose();
+    grid.dispose();
+    if (globalThis.okphotosLibrary?.source === source) delete globalThis.okphotosLibrary;
+  }
+
+  return {start, dispose, onRoute};
+}
