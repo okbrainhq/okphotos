@@ -47,7 +47,10 @@ const COUNTERS = `(() => {
   const ES = window.EventSource;
   const streams = new Set();
   window.EventSource = class extends ES { constructor(...a) { super(...a); streams.add(this); } };
-  window.__count = {urls: () => live.size, streams: () => [...streams].filter((s) => s.readyState !== 2).length};
+  let inflight = 0;
+  const f = window.fetch.bind(window);
+  window.fetch = (...a) => { inflight++; const p = f(...a); p.then(() => {}, () => {}).finally(() => { setTimeout(() => inflight--, 0); }); return p; };
+  window.__count = {urls: () => live.size, streams: () => [...streams].filter((s) => s.readyState !== 2).length, inflight: () => inflight};
 })()`;
 
 try {
@@ -163,10 +166,24 @@ try {
 
   await h.check("nothing leaks across 50 module switches (DOM nodes, listeners, object URLs, event streams)", async () => {
     const modules = ["library", "develop", "import", "storage", "backup", "settings"];
+    // Read once the page has settled: no request in flight (the Library fills panels and facets
+    // from a timer after it reports ready) and the same node and listener counts on three reads in a row. Once,
+    // at load 24, a baseline taken earlier counted 2,234 nodes against 3,323 after 50 switches,
+    // with the same attached DOM: the counter includes nodes created for content still arriving.
     const counters = async () => {
       await page.send("HeapProfiler.enable", {});
-      await page.send("HeapProfiler.collectGarbage", {});
-      const c = await page.send("Memory.getDOMCounters", {});
+      let last = null, same = 0, c = null;
+      for (let k = 0; k < 40 && same < 2; k++) {
+        await page.waitFor("window.__count.inflight() === 0", {timeout: 30000, what: "no request in flight"});
+        await page.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))");
+        // Several collections: one leaves detached nodes the next one frees (the counter counts them).
+        for (let g = 0; g < 4; g++) await page.send("HeapProfiler.collectGarbage", {});
+        c = await page.send("Memory.getDOMCounters", {});
+        if (process.env.E2_DEBUG_NODES) h.note(`read ${k}: ${c.nodes}/${c.jsEventListeners}, attached ${await page.eval("document.getElementsByTagName('*').length")}`);
+        const key = `${c.nodes}/${c.jsEventListeners}`;
+        same = key === last ? same + 1 : 0;
+        last = key;
+      }
       return {nodes: c.nodes, listeners: c.jsEventListeners, documents: c.documents, urls: await page.eval("window.__count.urls()"), streams: await page.eval("window.__count.streams()")};
     };
     const visit = async (m) => {
@@ -176,16 +193,22 @@ try {
     // One round to load every module, then a baseline, then 50 switches.
     for (const m of modules) await visit(m);
     await visit("library");
+    // Counted at the Library after 0, 25 and 50 switches. The last is compared with the larger
+    // of the first two: a Library still loading a panel at one count cannot fail it, while a
+    // leak grows each count and shows over the last 25 switches.
     const before = await counters();
-    for (let i = 0; i < 50; i++) await visit(modules[(i + 1) % modules.length]);
-    await visit("library");
+    const switches = async (n) => { for (let i = 0; i < n; i++) await visit(modules[(i + 1) % modules.length]); await visit("library"); };
+    await switches(25);
+    const mid = await counters();
+    await switches(25);
     const after = await counters();
-    report.leaks = {before, after};
-    h.note(`before ${JSON.stringify(before)}; after 50 switches ${JSON.stringify(after)}`);
+    report.leaks = {before, mid, after};
+    h.note(`before ${JSON.stringify(before)}; after 25 switches ${JSON.stringify(mid)}; after 50 ${JSON.stringify(after)}`);
+    const base = (k) => Math.max(before[k], mid[k]);
     assert(after.streams === 1, `${after.streams} event streams open`);
-    assert(after.nodes <= before.nodes * 1.1 + 200, `DOM nodes grew ${before.nodes} → ${after.nodes}`);
-    assert(after.listeners <= before.listeners * 1.1 + 50, `listeners grew ${before.listeners} → ${after.listeners}`);
-    assert(after.urls <= before.urls + 20, `live object URLs grew ${before.urls} → ${after.urls}`);
+    assert(after.nodes <= base("nodes") * 1.1 + 200, `DOM nodes grew ${before.nodes} → ${mid.nodes} → ${after.nodes}`);
+    assert(after.listeners <= base("listeners") * 1.1 + 50, `listeners grew ${before.listeners} → ${mid.listeners} → ${after.listeners}`);
+    assert(after.urls <= base("urls") + 20, `live object URLs grew ${before.urls} → ${mid.urls} → ${after.urls}`);
   });
   await h.clean(page, "perf Library", {allow});
   await page.close();
