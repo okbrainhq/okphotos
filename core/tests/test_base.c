@@ -26,6 +26,8 @@
 #include <time.h>
 
 #define REF_TOL 1e-5
+#define RCD_SMOOTH_TOL 5e-4 /* RCD against Malvar-He-Cutler's filters on a smooth scene: test_pipeline_reference */
+#define RCD_BORDER_TOL 5e-3 /* the same where the base touches the mirrored edge of the CFA */
 
 static uint64_t rng_state = 0x9E3779B97F4A7C15ull;
 static uint32_t rnd(void)
@@ -738,7 +740,19 @@ static void test_pipeline_reference(void)
             CHECK_EQ_INT(info.width, ref.rect[2]);
             CHECK_EQ_INT(info.height, ref.rect[3]);
 
-            for (uint32_t scale = 1; scale <= 8; scale *= 2) {
+            /* Scale 1 twice: Malvar-He-Cutler (the compare path, OKP__DEMOSAIC_MHC) against its
+             * printed filters to REF_TOL, and RCD, the default, against the same reference to
+             * RCD_SMOOTH_TOL: on this smooth scene (fastest period about 370 photosites) any
+             * correct demosaic returns the scene, so the two agree to 2e-4 at worst, borders
+             * included, while a wrong Bayer phase, a swapped red and blue or a wrong mirror
+             * would be off by 0.1 and more. */
+            for (uint32_t pass = 0; pass < 5; pass++) {
+                const uint32_t scale = pass == 0 ? 1 : 1u << (pass - 1);
+                const int rcd = pass == 1;
+                /* Where the base ends at the edge of the valid CFA (geometries 0 and 1) the two
+                 * see the mirrored margin differently: 0.0033 at worst in the last rows and columns. */
+                const double tol = rcd ? (geo < 2 ? RCD_BORDER_TOL : RCD_SMOOTH_TOL) : REF_TOL;
+                okp__demosaic_set_default(rcd || scale > 1 ? OKP__DEMOSAIC_RCD : OKP__DEMOSAIC_MHC);
                 uint32_t w, h;
                 size_t stride;
                 float *px = develop_whole(&f, scale, &w, &h, &stride);
@@ -746,6 +760,16 @@ static void test_pipeline_reference(void)
                 if (!px) continue;
                 CHECK_EQ_INT(w, ref.rect[2] / scale);
                 CHECK_EQ_INT(h, ref.rect[3] / scale);
+                if (scale > 1) {
+                    /* The preview scales do not know which demosaic scale 1 uses. */
+                    uint32_t w2, h2;
+                    size_t stride2;
+                    okp__demosaic_set_default(OKP__DEMOSAIC_MHC);
+                    float *other = develop_whole(&f, scale, &w2, &h2, &stride2);
+                    okp__demosaic_set_default(OKP__DEMOSAIC_RCD);
+                    CHECK(other && w2 == w && h2 == h && rows_equal(other, stride2, px, stride, w, h));
+                    okp__aligned_free(other);
+                }
                 double worst = 0.0;
                 for (uint32_t j = 0; j < h; j++)
                     for (uint32_t i = 0; i < w; i++) {
@@ -756,8 +780,9 @@ static void test_pipeline_reference(void)
                             if (d > worst) worst = d;
                         }
                     }
-                CHECK(worst <= REF_TOL);
-                if (worst > REF_TOL) fprintf(stderr, "pattern %d geometry %d scale %u: worst %.3g\n", pat, geo, scale, worst);
+                CHECK(worst <= tol);
+                if (worst > tol) fprintf(stderr, "pattern %d geometry %d scale %u%s: worst %.3g\n", pat, geo, scale, rcd ? " (RCD)" : "", worst);
+                if (rcd) CHECK(worst > 0.0); /* and it is not Malvar-He-Cutler under another name */
 
                 /* The public builder gives the same pixels. */
                 okp_base *base = NULL;
@@ -776,6 +801,7 @@ static void test_pipeline_reference(void)
                 }
                 okp__aligned_free(px);
             }
+            okp__demosaic_set_default(OKP__DEMOSAIC_RCD);
             close_file(&f);
         }
 }
@@ -805,7 +831,15 @@ static void test_margin_is_read(void)
     CHECK(px[0] && px[1]);
     if (px[0] && px[1]) {
         CHECK(px[0][6 * stride] != px[1][6 * stride]);              /* base pixel (0, 6): its neighbour changed */
-        CHECK(rows_equal(px[0] + 3 * 4, stride, px[1] + 3 * 4, stride, w - 4, h)); /* four pixels in: no effect */
+        /* OKP__RCD_MARGIN (10) and the highlight rule's one: the photosite is read by the
+         * base pixels up to 10 columns in, and by none further. */
+        uint32_t furthest = 0;
+        for (uint32_t j = 0; j < h; j++)
+            for (uint32_t i = 0; i < 11; i++)
+                if (i > furthest && memcmp(px[0] + j * stride + 3 * i, px[1] + j * stride + 3 * i, 3 * sizeof(float)) != 0) furthest = i;
+        CHECK(furthest >= 5); /* wider than the 5 x 5 filter it replaced (which reached base column 1) */
+        printf("     a photosite one column left of the base changes base columns up to %u\n", furthest);
+        CHECK(rows_equal(px[0] + 3 * 11, stride, px[1] + 3 * 11, stride, w - 11, h)); /* eleven pixels in: no effect */
     }
     okp__aligned_free(px[0]);
     okp__aligned_free(px[1]);
@@ -1004,7 +1038,8 @@ static void test_scale_consistency(void)
     }
     /*
      * SCALE_TOL. Scale 2 (binning: each colour from its own photosites of the quad) against
-     * the 2 x 2 box reduction of scale 1 (Malvar-He-Cutler). They are different estimates of
+     * the 2 x 2 box reduction of scale 1 (RCD since wave 5: worst 0.0033, mean 0.0007; with
+     * Malvar-He-Cutler it was within 0.003). They are different estimates of
      * the same block: binning samples red and blue at one corner of the quad, the reduction
      * averages interpolated values over all of it. On this scene, whose fastest component
      * has a period of about 370 photosites, the two agree within 0.003 at worst and 0.0008 on
@@ -1024,7 +1059,7 @@ static void test_scale_consistency(void)
                     sum += d;
                     count++;
                 }
-        CHECK(worst <= 0.003);
+        CHECK(worst <= 0.004);
         CHECK(sum / (double)count <= 0.0008);
         printf("     scale 2 against box-reduced scale 1: worst %.5f, mean %.5f\n", worst, sum / (double)count);
     }
@@ -1559,9 +1594,10 @@ static void test_tile_cache_bound(void)
     CHECK_EQ_INT(open_blown(&f, 600, 560, 0, &co), OKP_OK);
     CHECK_EQ_INT(okp_base_build(f.img, 1, 0, NULL, &base, &err), OKP_OK);
     if (base) {
-        float *buf = okp__aligned_alloc((size_t)591 * 3 * 552 * sizeof(float));
-        CHECK_EQ_INT(okp__base_read_rect(base, 0, 0, 591, 552, buf, (size_t)591 * 3, 1, NULL, &err), OKP_OK);
-        CHECK(rows_equal(buf, (size_t)591 * 3, whole, stride, 591, 552)); /* same scene, same top-left */
+        /* 580 x 540: further than the demosaic's reach (11 photosites) from this base's edges. */
+        float *buf = okp__aligned_alloc((size_t)580 * 3 * 540 * sizeof(float));
+        CHECK_EQ_INT(okp__base_read_rect(base, 0, 0, 580, 540, buf, (size_t)580 * 3, 1, NULL, &err), OKP_OK);
+        CHECK(rows_equal(buf, (size_t)580 * 3, whole, stride, 580, 540)); /* same scene, same top-left */
         okp__tiles_stats(base->tiles, &st);
         CHECK(st.peak <= st.tile_bytes);
         CHECK_EQ_INT(st.bytes, 0); /* nothing is kept once the reader lets go */
@@ -1826,6 +1862,8 @@ static void test_linearization_table_in_file(void)
     CHECK_EQ_INT(open_cfa(&f, cfa, W, H, &o, NULL), OKP_OK);
     refctx ref;
     ref_init(&ref, &f);
+    /* Stage 2 is what is tested here: scale 1 against the printed Malvar-He-Cutler filters. */
+    okp__demosaic_set_default(OKP__DEMOSAIC_MHC);
     for (uint32_t scale = 1; scale <= 2; scale++) {
         uint32_t w, h;
         size_t stride;
@@ -1842,6 +1880,7 @@ static void test_linearization_table_in_file(void)
         CHECK(worst <= REF_TOL);
         okp__aligned_free(px);
     }
+    okp__demosaic_set_default(OKP__DEMOSAIC_RCD);
     close_file(&f);
 }
 
