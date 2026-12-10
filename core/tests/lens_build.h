@@ -26,6 +26,8 @@ typedef struct lb_list {
 typedef struct lb_ops {
     lb_list  list[3];       /* OpcodeList1, 2, 3 */
     uint32_t orientation;   /* 0: no Orientation tag */
+    int      has_user_crop; /* DefaultUserCrop (a Leica Q2 crop mode) */
+    int32_t  user_crop[8];  /* top, left, bottom, right as numerator / denominator pairs */
 } lb_ops;
 
 static inline void lb_be_float(uint8_t *q, float f)
@@ -117,6 +119,7 @@ static inline void lb_extra(tb_file *f, int ifd0, void *arg)
     for (int i = 0; i < 3; i++)
         if (ops->list[i].len) tb_bytes(f, ifd0, tags[i], 7, ops->list[i].len, ops->list[i].b);
     if (ops->orientation) tb_u16(f, ifd0, 0x0112, 1, (uint16_t[]){(uint16_t)ops->orientation});
+    if (ops->has_user_crop) tb_rat(f, ifd0, 0xC7B5, 5, 4, ops->user_crop);
 }
 
 /* Sony lens tags of the raw IFD. A table with n == 0 is not written; status < 0 neither. */

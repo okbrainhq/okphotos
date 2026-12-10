@@ -328,7 +328,9 @@ typedef struct okp__container {
     int              has_user_crop;
     uint32_t         lens_flags;       /* OKP_IMG_LENS_*                                 */
     uint32_t         flags;            /* OKP_IMG_* (developable, truncated, preview, lens) */
-    const char      *reason;           /* NULL when developable                          */
+    const char      *reason;           /* NULL when developable; else "truncated",
+                                          "unsupported_compression", "unsupported_camera",
+                                          "unsupported_opcode", "not_raw"                */
     uint32_t         tiff_width, tiff_height; /* plain TIFF: IFD0 image size             */
 } okp__container;
 
@@ -352,6 +354,9 @@ double okp__raw_black_at(const okp__raw *r, uint32_t x, uint32_t y);
 /* The 2 x 2 CFA at raw pixel (x, y) as a string such as "RGGB"; "" when not an RGB Bayer CFA. */
 void   okp__raw_cfa_string(const okp__raw *r, uint32_t x, uint32_t y, char out[5]);
 
+/* The camera-recorded crop as x, y, w, h fractions of the UPRIGHT image ({0, 0, 1, 1} when
+ * none): "default_crop" of the metadata JSON and the image-default crop of the params. */
+void okp__container_default_crop(const okp__container *ct, double out[4]);
 /* The public metadata JSON (docs/PIPELINE.md section 8). */
 int okp__container_meta_json(const okp__container *ct, okp_buf *out);
 /* Everything the container holds, as JSON, for tests and debugging (not a contract). */
