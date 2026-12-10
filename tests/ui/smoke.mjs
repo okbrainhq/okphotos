@@ -120,13 +120,14 @@ try {
       if (!reg.some(Boolean)) {
         console.log(`       (${r.module} implements ${r.key}: no reserved single-letter key left, skipped)`);
         await page.press("g");
-        await page.waitFor("location.hash.startsWith('#library/grid')");
+        // From the Library itself G may leave the hash at '#library' (the grid already shows).
+        await page.waitFor("location.hash.startsWith('#library') && globalThis.okphotos?.keyboard.module === 'library'", {what: "back in the Library"});
         return;
       }
       await page.press(r.key);
       await page.waitFor(`[...document.querySelectorAll('.toast')].some((t) => /reserved/i.test(t.textContent) && t.textContent.includes('${r.owner}'))`, {what: "reserved-key toast"});
       await page.press("g");
-      await page.waitFor("location.hash.startsWith('#library/grid')");
+      await page.waitFor("location.hash.startsWith('#library') && globalThis.okphotos?.keyboard.module === 'library'", {what: "back in the Library"});
     });
     await check("cheat sheet opens with ?, lists registered and reserved keys, closes with Esc", async () => {
       await page.press("?", {mods: ["Shift"]});
@@ -136,8 +137,10 @@ try {
       const kbds = await page.eval("document.querySelectorAll('dialog.cheat-dialog kbd').length");
       assert(kbds >= 40, `only ${kbds} keys listed`);
       // While it is open, module keys do not fire.
+      const before = await hash(page);
+      assert(before.startsWith("#library"), `cheat sheet opened on ${before}`);
       await page.press("d");
-      assert((await hash(page)) === "#library/grid", "a key reached the module behind the dialog");
+      assert((await hash(page)) === before, "a key reached the module behind the dialog");
       // Focus trap: Tab never leaves the dialog.
       for (let i = 0; i < 6; i++) {
         await page.press("Tab");
