@@ -22,14 +22,19 @@ func TestMain(m *testing.M) {
 		os.Setenv("XDG_CACHE_HOME", dir+"/cache")
 		code := m.Run()
 		os.RemoveAll(dir)
+		if templateDir != "" {
+			os.RemoveAll(templateDir)
+		}
 		os.Exit(code)
 	}
 	os.Exit(m.Run())
 }
 
+const testTimeout = 60 * time.Second
+
 func ctxT(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	t.Cleanup(cancel)
 	return ctx
 }

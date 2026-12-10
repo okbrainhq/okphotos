@@ -160,29 +160,56 @@ func Gained(before, after map[string]FileInfo) []string {
 	return out
 }
 
+// verifiedCopy looks for the hash-verified copy of an asset where the catalog says it is: in
+// the inbox while it is not stored, otherwise on its tier root at stored_path. One window is
+// part of the contract (STORAGE.md 8.4, 8.5): a move or trash renames the file first and
+// commits stored_path after, so while such an operation is unfinished the copy may already be
+// at the operation's destination on the same root.
+func (l *Lib) verifiedCopy(a AssetRow, ops []OpRow) (where string, err error) {
+	check := func(path string) error {
+		sum, n, err := HashFile(path)
+		if err != nil {
+			return err
+		}
+		if sum != a.SHA || n != a.Size {
+			return fmt.Errorf("it has %d bytes and hash %.12s, want %d and %.12s", n, sum, a.Size, a.SHA)
+		}
+		return nil
+	}
+	if a.Tier == "" {
+		return "inbox", check(storage.InboxFile(l.StateDir(), a.ImportID, a.SHA, a.Name))
+	}
+	where = a.Tier + ":" + a.StoredPath
+	err = check(l.abs(a.Tier, a.StoredPath))
+	if err == nil {
+		return where, nil
+	}
+	for _, o := range ops {
+		if o.Asset == a.ID && o.Live() && (o.Kind == storage.KindMove || o.Kind == storage.KindTrash) &&
+			o.DstRoot == a.Tier && o.Src == a.StoredPath {
+			if check(l.abs(o.DstRoot, o.Dst)) == nil {
+				return o.DstRoot + ":" + o.Dst, nil
+			}
+		}
+	}
+	return where, err
+}
+
 // CheckI1: every asset has at least one hash-verified copy, on the tier root the catalog
-// records (at stored_path) or, while it is not stored yet, in the inbox.
+// records or, while it is not stored yet, in the inbox.
 func (l *Lib) CheckI1(ctx context.Context) []string {
 	assets, err := l.Assets(ctx)
 	if err != nil {
 		return []string{"I1: " + err.Error()}
 	}
+	ops, err := l.Ops(ctx)
+	if err != nil {
+		return []string{"I1: " + err.Error()}
+	}
 	var bad []string
 	for _, a := range assets {
-		var path, where string
-		if a.Tier == "" {
-			path = storage.InboxFile(l.StateDir(), a.ImportID, a.SHA, a.Name)
-			where = "inbox"
-		} else {
-			path = l.abs(a.Tier, a.StoredPath)
-			where = a.Tier + ":" + a.StoredPath
-		}
-		sum, n, err := HashFile(path)
-		switch {
-		case err != nil:
-			bad = append(bad, fmt.Sprintf("I1: asset %d (%s) has no copy at %s: %v", a.ID, a.Name, where, err))
-		case sum != a.SHA || n != a.Size:
-			bad = append(bad, fmt.Sprintf("I1: asset %d (%s): the copy at %s has %d bytes and hash %.12s, want %d and %.12s", a.ID, a.Name, where, n, sum, a.Size, a.SHA))
+		if where, err := l.verifiedCopy(a, ops); err != nil {
+			bad = append(bad, fmt.Sprintf("I1: asset %d (%s) has no verified copy at %s: %v", a.ID, a.Name, where, err))
 		}
 	}
 	return bad
@@ -244,8 +271,8 @@ func (l *Lib) CheckI2(ctx context.Context) []string {
 		if len(copying[o.Batch]) > 0 {
 			bad = append(bad, fmt.Sprintf("I2: op %d (%s): the source was released while operations %v of batch %d are still copying", o.ID, o.Kind, copying[o.Batch], o.Batch))
 		}
-		if sum, _, err := HashFile(l.abs(a.Tier, a.StoredPath)); err != nil || sum != a.SHA {
-			bad = append(bad, fmt.Sprintf("I2: op %d (%s): the source is gone and the copy at %s:%s does not verify (%v)", o.ID, o.Kind, a.Tier, a.StoredPath, err))
+		if where, err := l.verifiedCopy(a, ops); err != nil {
+			bad = append(bad, fmt.Sprintf("I2: op %d (%s): the source is gone and the copy at %s does not verify (%v)", o.ID, o.Kind, where, err))
 		}
 	}
 	return bad
@@ -431,6 +458,12 @@ func (l *Lib) CheckFiles(ctx context.Context, rules FileRules) []string {
 // wanted (or in the trash when it is trashed) with its sidecar up to date, the files on the
 // roots are exactly those (CheckFiles, Final), and the inbox holds no copy of a stored asset.
 func (l *Lib) CheckConverged(ctx context.Context, before map[string]map[string]FileInfo) []string {
+	return l.CheckConvergedRules(ctx, FileRules{Before: before})
+}
+
+// CheckConvergedRules is CheckConverged with file rules (Final is implied).
+func (l *Lib) CheckConvergedRules(ctx context.Context, rules FileRules) []string {
+	rules.Final = true
 	var bad []string
 	assets, err := l.Assets(ctx)
 	if err != nil {
@@ -482,7 +515,7 @@ func (l *Lib) CheckConverged(ctx context.Context, before map[string]map[string]F
 			bad = append(bad, fmt.Sprintf("I3: the plan is not empty: %+v, in flight %+v", p.Groups, p.InFlight))
 		}
 	}
-	bad = append(bad, l.CheckFiles(ctx, FileRules{Final: true, Before: before})...)
+	bad = append(bad, l.CheckFiles(ctx, rules)...)
 	return bad
 }
 

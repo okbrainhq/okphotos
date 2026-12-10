@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"okphotos/internal/cache"
@@ -479,4 +480,105 @@ func (l *Lib) query(ctx context.Context, sql string, fn func(r *sqlite.Rows), ar
 		}
 		return rows.Err()
 	})
+}
+
+// Quiesce waits until the engine has nothing in flight, nothing that could start, and nothing
+// waiting for a retry: what is left is done, failed, blocked, or waiting behind a blocked
+// operation. With faults in play that is "the engine did all it can for now".
+func (l *Lib) Quiesce(ctx context.Context) error {
+	for {
+		if err := l.Eng.WaitSettled(ctx); err != nil {
+			return err
+		}
+		c, err := l.Eng.OpCounts(ctx)
+		if err != nil {
+			return err
+		}
+		if c[storage.StateRetrying] == 0 && c[storage.StateRunning] == 0 {
+			// Settled twice in a row with nothing retrying: a retry that was due in between
+			// would have shown as running or retrying.
+			if err := l.Eng.WaitSettled(ctx); err != nil {
+				return err
+			}
+			if c2, _ := l.Eng.OpCounts(ctx); c2[storage.StateRetrying] == 0 && c2[storage.StateRunning] == 0 {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// OpLog collects the `op` events of an engine: which states every operation went through and
+// with which error codes. Pass it as Options.Events.
+type OpLog struct {
+	mu     sync.Mutex
+	states map[int64][]string // op id → states, in order, without repeats
+	codes  map[string]int     // "state/code" → count
+	kinds  map[int64]string
+}
+
+// NewOpLog returns an empty log.
+func NewOpLog() *OpLog {
+	return &OpLog{states: map[int64][]string{}, codes: map[string]int{}, kinds: map[int64]string{}}
+}
+
+// Publish implements events.Publisher.
+func (o *OpLog) Publish(ev events.Event) {
+	if ev.Name != events.NameOp {
+		return
+	}
+	b, err := json.Marshal(ev.Data)
+	if err != nil {
+		return
+	}
+	var v struct {
+		Op storage.Op `json:"op"`
+	}
+	if json.Unmarshal(b, &v) != nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	st := o.states[v.Op.ID]
+	if len(st) == 0 || st[len(st)-1] != v.Op.State {
+		o.states[v.Op.ID] = append(st, v.Op.State)
+		code := ""
+		if v.Op.LastError != nil {
+			code = v.Op.LastError.Code
+		}
+		o.codes[v.Op.State+"/"+code]++
+	}
+	o.kinds[v.Op.ID] = v.Op.Kind
+}
+
+// Saw reports how many times an operation entered state with the given error code ("" for
+// none; "*" for any).
+func (o *OpLog) Saw(state, code string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if code != "*" {
+		return o.codes[state+"/"+code]
+	}
+	n := 0
+	for k, c := range o.codes {
+		if strings.HasPrefix(k, state+"/") {
+			n += c
+		}
+	}
+	return n
+}
+
+// Codes returns every "state/code" seen, for messages.
+func (o *OpLog) Codes() map[string]int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := map[string]int{}
+	for k, v := range o.codes {
+		out[k] = v
+	}
+	return out
 }

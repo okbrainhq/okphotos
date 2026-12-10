@@ -88,6 +88,7 @@ type TraceLine struct {
 	Role    string `json:"role,omitempty"`
 	Method  string `json:"method,omitempty"`
 	FsxStep string `json:"fsx_step,omitempty"`
+	Rel     string `json:"rel,omitempty"` // the rel of the root call
 	Nth     int    `json:"nth"`
 }
 
@@ -150,7 +151,7 @@ func runWorker(cfg WorkerConfig) error {
 			for _, ff := range all[fired[role]:] {
 				k := "fsx|" + role + "|" + ff.Method + "|" + ff.Step
 				counts[k]++
-				appendLine(cfg.Trace, TraceLine{Kind: kind, Step: step, Role: role, Method: ff.Method, FsxStep: ff.Step, Nth: counts[k]})
+				appendLine(cfg.Trace, TraceLine{Kind: kind, Step: step, Role: role, Method: ff.Method, FsxStep: ff.Step, Rel: ff.Rel, Nth: counts[k]})
 			}
 			fired[role] = len(all)
 		}

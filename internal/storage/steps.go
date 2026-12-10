@@ -616,10 +616,23 @@ func renameOriginal(root fsx.Volume, src, dst string, a *asset) error {
 	switch {
 	case err == nil:
 		err = root.Rename(src, dst)
+		if err == nil {
+			return nil
+		}
 		if errors.Is(err, fsx.ErrExists) {
 			return permanent(CodeDestExists, "%s:%s exists while the source %s also exists; nothing is overwritten", root.Role(), dst, src)
 		}
-		return err
+		if fsx.Classify(err) != fsx.ClassPermanent {
+			return err
+		}
+		// A rename that reports failure may still have happened behind a network mount.
+		// Look before calling it refused: with the source still there it was refused (a
+		// permanent error, reported as it is); with the source gone the checks below decide.
+		if _, _, serr := root.Stat(src); serr == nil {
+			return err
+		} else if !errors.Is(serr, fsx.ErrNotExist) {
+			return serr
+		}
 	case !errors.Is(err, fsx.ErrNotExist):
 		return err
 	}
@@ -669,10 +682,10 @@ func (e *Engine) stepMove(op *Op, a *asset) error {
 		if err := renameOriginal(root, src, dst, a); err != nil {
 			return err
 		}
-		return e.advance(op, StepRenameSidecar, func(n *Op) { n.detail.Renamed = true }, nil)
+		return e.recordRename(op, a)
 	case StepRenameSidecar:
 		if err := renameSidecar(root, SidecarName(src), SidecarName(dst)); err != nil {
-			return err
+			return e.sidecarLeftBehind(op, a, root, err)
 		}
 		return e.advance(op, StepCommit, nil, nil)
 	case StepCommit:
@@ -681,7 +694,42 @@ func (e *Engine) stepMove(op *Op, a *asset) error {
 	return permanent(CodeInternal, "move has no step %q", op.Step)
 }
 
-// commitPath is the commit point of move and trash: stored_path = ops.dst.
+// recordRename records the result of the `rename` step of a move or trash. The original is at
+// ops.dst from now on, so the catalog says so in this same transaction: stored_path follows
+// the file at once, not only when the sidecar has followed too. (The `commit` step then finds
+// it recorded and ends the operation.) Whatever happens to the sidecar rename afterwards, a
+// root that goes away, a refusal, a cancel, the catalog never points at a place the original
+// has left.
+func (e *Engine) recordRename(op *Op, a *asset) error {
+	return e.advance(op, StepRenameSidecar, func(n *Op) { n.detail.Renamed = true }, func(tx *catalog.Tx, _ *Op) error {
+		return tx.Conn().Exec("UPDATE assets SET stored_path = ? WHERE id = ? AND stored_path = ?", op.dstPath(), a.ID, op.srcPath())
+	})
+}
+
+// sidecarLeftBehind handles an error of the `rename_sidecar` step. A retryable or offline
+// error is returned as it is. A permanent one (the root refuses the rename) ends the operation
+// as failed, reported, but the original has moved and the catalog already says so; what is
+// left to repair is the sidecar. It is derived from the catalog, so it is not chased: the
+// stale one is removed where it was (best effort) and sidecar_rev_stored goes to 0, which puts
+// a sidecar_put for the new place into the next plan.
+func (e *Engine) sidecarLeftBehind(op *Op, a *asset, root fsx.Volume, err error) error {
+	class, oerr := classify(err)
+	if class != fsx.ClassPermanent {
+		return err
+	}
+	_ = root.Remove(SidecarName(op.srcPath()))
+	n := *op
+	n.Step, n.State, n.NextTryAt = StepCommit, StateFailed, nil
+	oerr.Message = "the original was moved, its sidecar was not: " + oerr.Message
+	n.LastError = oerr
+	return e.save(op, n, func(tx *catalog.Tx, _ *Op) error {
+		return tx.Conn().Exec("UPDATE assets SET sidecar_rev_stored = 0 WHERE id = ? AND stored_path = ?", a.ID, op.dstPath())
+	})
+}
+
+// commitPath is the commit point of move and trash: stored_path = ops.dst. The transaction of
+// the rename step has normally recorded it already (recordRename); this makes sure and ends
+// the operation.
 func (e *Engine) commitPath(op *Op, a *asset, reason string) error {
 	err := e.advance(op, StepCommit, func(n *Op) { n.State = StateDone }, func(tx *catalog.Tx, _ *Op) error {
 		return tx.Conn().Exec("UPDATE assets SET stored_path = ? WHERE id = ? AND stored_path = ?", op.dstPath(), a.ID, op.srcPath())
@@ -717,10 +765,10 @@ func (e *Engine) stepTrash(op *Op, a *asset) error {
 		if err := renameOriginal(root, src, dst, a); err != nil {
 			return err
 		}
-		return e.advance(op, StepRenameSidecar, func(n *Op) { n.detail.Renamed = true }, nil)
+		return e.recordRename(op, a)
 	case StepRenameSidecar:
 		if err := renameSidecar(root, SidecarName(src), SidecarName(dst)); err != nil {
-			return err
+			return e.sidecarLeftBehind(op, a, root, err)
 		}
 		return e.advance(op, StepCommit, nil, nil)
 	case StepCommit:
