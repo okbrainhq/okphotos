@@ -7,6 +7,8 @@
  *                           content (smooth shading, edges, fine texture, sensor noise, a blown
  *                           sky band); default params, so stage 14 sharpens (amount 40)
  *   bench_export FILE...    real files as well (named by index only: sample names stay private)
+ *   bench_export --rss N FILE   one export of FILE with N threads (0 = every CPU), then the
+ *                           process's peak resident memory (VmHWM: the mapped file included)
  *
  * Per source: the whole export (decode, stages 1-14, JPEG q90 4:2:0, the API's defaults)
  * into a sink that only counts bytes, best of 3, with all threads and with one; then the
@@ -90,8 +92,48 @@ static int bench(const char *label, okp_image *img, uint32_t format)
     return rc != OKP_OK;
 }
 
+static long vm_hwm_kb(void)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    char line[256];
+    long kb = -1;
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "VmHWM: %ld kB", &kb) == 1) break;
+    if (f) fclose(f);
+    return kb;
+}
+
+/* One export in a fresh process, for its peak memory. */
+static int rss_once(uint32_t threads, const char *path)
+{
+    okp_ctx_opts o = {0};
+    o.threads = threads;
+    okp_ctx *c = okp_ctx_new(&o);
+    okp_image *img = NULL;
+    okp_err err;
+    if (!c || okp_open_path(c, path, &img, &err) != OKP_OK) return 1;
+    okp_params p;
+    okp_params_init(&p);
+    okp_export_opts eo = {0};
+    eo.format = OKP_EXPORT_JPEG;
+    eo.jpeg_quality = 90;
+    eo.jpeg_subsampling = OKP_SS_420;
+    okp__export_times t;
+    size_t n = 0;
+    int rc = okp__export_ex(img, &p, &eo, count_bytes, &n, &t, &err);
+    if (rc == OKP_OK)
+        printf("export  one file, %u thread%s: %.1f ms, peak resident memory %.0f MiB (the mapped file included)\n",
+               (unsigned)t.threads, t.threads == 1 ? "" : "s", t.total * 1e3, vm_hwm_kb() / 1024.0);
+    else
+        printf("error %s: %s\n", okp_status_name(rc), err.msg);
+    okp_close(img);
+    okp_ctx_free(c);
+    return rc != OKP_OK;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && strcmp(argv[1], "--rss") == 0) return rss_once((uint32_t)atoi(argv[2]), argv[3]);
     okp_ctx *ctx = okp_ctx_new(NULL);
     if (!ctx) return 1;
     printf("bench_export: %u CPUs\n", ctx->opts.threads);
