@@ -4,7 +4,7 @@
 //   toaster.job(jobId, {title})   follows a job from the store (SSE `job` events) until it ends
 //
 // kinds: info, success, warn, error. Timeouts default by kind; 0 keeps the toast until closed.
-// A timer pauses while the pointer or the focus is on the toast. `id` replaces an open toast
+// A timer pauses while the pointer moves over the toast or the focus is in it. `id` replaces an open toast
 // with the same id (used to collapse repeated errors).
 import {el, setText} from "./dom.js";
 import {icon} from "./icons.js";
@@ -48,7 +48,9 @@ export function createToaster(root, {store = null, cancelJob = null} = {}) {
       if (remaining > 0) { started = Date.now(); timer = setTimeout(() => handle.close(), remaining); }
     };
     const pause = () => { if (timer) { clearTimeout(timer); timer = 0; remaining -= Date.now() - started; } };
-    node.addEventListener("pointerenter", pause);
+    // Pause on a pointer that moves over the toast, not on pointerenter: a toast that appears
+    // under a resting pointer (a slider at the bottom right of Develop) must still time out.
+    node.addEventListener("pointermove", pause);
     node.addEventListener("pointerleave", arm);
     node.addEventListener("focusin", pause);
     node.addEventListener("focusout", arm);

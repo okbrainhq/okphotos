@@ -36,8 +36,10 @@ button.status-chip { font-weight: 500; }
 .root-pip.tone-good { background: var(--green); }
 .root-pip.tone-error { background: var(--red); }
 .root-pip.tone-attention { background: var(--amber); }
-.root-pip.tone-dim { background: var(--panel); color: var(--dim); }
+.root-pip.tone-dim { background: var(--panel); color: var(--muted); }
 .status-conn .dot.attention-dot { background: var(--amber); }
+.status-conn .dot.good { background: var(--green); }
+.status-conn .dot.error { background: var(--red); }
 .mode-badge { text-transform: uppercase; letter-spacing: .08em; }
 .status-area .icon-button { width: 32px; min-height: 30px; }
 

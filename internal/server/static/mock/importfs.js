@@ -462,6 +462,8 @@ export class Importer {
           ctx.progress(k + 1, undefined, it.name);
           if (Date.now() - lastEvent >= 500) { progressEvent("copy"); flushAssets(); }
         }
+        // Every file copied: phase "store" while they wait for the working root (API.md 2).
+        if (result.imported) { flushAssets(); progressEvent("store"); await ctx.sleep(100); }
       } finally {
         flushAssets();
         if (this.m.inboxPaused) { this.m.inboxPaused = false; this.m.cacheChanged(); }

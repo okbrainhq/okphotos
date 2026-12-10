@@ -194,6 +194,8 @@ export function createVirtualList({fetchPage, total = null, renderRow, key = (x)
     scrollToIndex(i) { node.scrollTop = i * rowHeight; schedule(); },
     loadAll: () => loadUntil(Infinity),
     stats: () => ({rows: byIndex.size, inDom: node.querySelectorAll(".st-vrow").length, loaded: items.length, total: count(), done, ...metrics}),
+    // Paint timings start again (tests measure a pass as best of several under load).
+    resetTimings: () => { metrics.renders = 0; metrics.renderMsMax = 0; metrics.renderMsTotal = 0; },
     dispose() { gen++; ctl?.abort(); cancelAnimationFrame(frame); },
   };
   return api;

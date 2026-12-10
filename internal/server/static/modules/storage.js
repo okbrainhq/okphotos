@@ -96,7 +96,8 @@ function createStorage(root, ctx) {
     } catch (err) {
       if (err?.name === "AbortError") return;
       hasLibrary = false;
-      render(gate, unavailableState(err, {what: "Storage", retry: () => refreshAll()}));
+      const unset = ["working", "picked"].find((r) => roots.get(r)?.state === "unset") || null;
+      render(gate, unavailableState(err, {what: "Storage", retry: () => refreshAll(), unset}));
     }
     gate.hidden = hasLibrary;
     tabset.node.hidden = !hasLibrary;

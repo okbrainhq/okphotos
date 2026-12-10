@@ -100,17 +100,30 @@ export class ScanItems {
 
 // ---- session -------------------------------------------------------------------------------------
 
-// {source, dest, scanId, scanJob, importJob, importId, inPlaceJob, inPlaceFolder, exclude, at}
-export function loadSession() {
+// {source, dest, scanId, scanJob, importJob, importId, inPlaceJob, inPlaceFolder, exclude, at, owner}
+//
+// `owner` names the backend and library the session was made against ("real:<library_id>",
+// "mock:<library_id>"). A session of another owner (the mock's, a library since restored or
+// replaced, another daemon's STATE on the same origin) names scans, jobs and paths this server
+// does not know: it is dropped rather than replayed against the wrong server.
+export function loadSession(owner = null) {
   try {
     const s = JSON.parse(localStorage.getItem(SESSION_KEY) || "null");
-    return s && typeof s === "object" ? s : null;
+    if (!s || typeof s !== "object") return null;
+    if (owner != null && s.owner !== owner) {
+      localStorage.removeItem(SESSION_KEY);
+      return null;
+    }
+    return s;
   } catch { return null; }
 }
 
-export function saveSession(s) {
+export function saveSession(s, owner = null) {
   try {
-    if (s) localStorage.setItem(SESSION_KEY, JSON.stringify({...s, at: new Date().toISOString()}));
+    if (s) localStorage.setItem(SESSION_KEY, JSON.stringify({...s, owner: owner ?? s.owner ?? null, at: new Date().toISOString()}));
     else localStorage.removeItem(SESSION_KEY);
   } catch { /* private mode or full: the session is a convenience */ }
 }
+
+// The owner string of the session for a backend mode and a GET /api/status body.
+export const sessionOwner = (mode, status) => `${mode}:${status?.library?.library_id || "-"}`;

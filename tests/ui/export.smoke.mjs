@@ -144,9 +144,28 @@ async function reinstall(page, ready) {
 }
 const pressMod = (page, key, extra = []) => page.press(key, {mods: [MOD, ...extra]});
 async function openDialog(page) {
+  // A check that failed may have left its dialog open; the next one starts from a closed one.
+  if (await page.q("!!window.__x.dlg()")) await closeDialog(page);
   await page.eval("document.activeElement?.blur?.(); true");
+  // Which keys reached the page (once seen at load 50 after a reload: no dialog, cause unknown).
+  await page.eval("if (!window.__keysSeen) { window.__keysSeen = []; addEventListener('keydown', (e) => window.__keysSeen.push(`${e.ctrlKey ? 'C-' : ''}${e.metaKey ? 'M-' : ''}${e.shiftKey ? 'S-' : ''}${e.key}${e.defaultPrevented ? '!' : ''}`), {capture: true}); } true");
   await pressMod(page, "E", ["Shift"]);
-  await page.waitFor("!!window.__x.dlg() && window.__x.phase() !== 'loading'", {what: "export dialog"});
+  // Generous: after a reload the dialog asks the daemon about the remembered jobs while that
+  // daemon renders full-size exports on a shared machine.
+  try {
+    try {
+      await page.waitFor("!!window.__x.dlg()", {what: "export dialog element", timeout: 10000});
+    } catch {
+      // No dialog at all: the key is pressed once more (it focuses an open dialog, so a second
+      // press cannot close or duplicate one); the keys the page saw are in the note.
+      note(`no export dialog 10 s after the key; keys the page saw: ${await page.q("JSON.stringify(window.__keysSeen.slice(-6))")}; pressing again`);
+      await pressMod(page, "E", ["Shift"]);
+    }
+    await page.waitFor("!!window.__x.dlg() && window.__x.phase() !== 'loading'", {what: "export dialog", timeout: 30000});
+  } catch (err) {
+    const why = await page.q("JSON.stringify({keys: window.__keysSeen?.slice(-6), hash: location.hash, phase: document.querySelector('dialog.exp-dialog')?.dataset.phase ?? null, open: [...document.querySelectorAll('dialog[open]')].map((d) => d.className), active: document.activeElement?.tagName + '.' + document.activeElement?.className, focus: document.hasFocus(), ready: !!document.querySelector('.lib[data-ready]')})").catch((e) => e.message);
+    throw new Error(`${err.message}; ${why}`);
+  }
   return page.q("window.__x.phase()");
 }
 async function closeDialog(page) {
@@ -543,23 +562,27 @@ try {
         const id = await page.q("document.querySelector('.exp-progress').dataset.job");
         await page.eval("location.reload(); true");
         await reinstall(page, "!!document.querySelector('.lib[data-ready]') && !!globalThis.okphotosLibrary");
-        const state_ = (await page.q(`window.__x.api('GET', '/api/jobs/${id}')`)).data.job.state;
         const phase = await openDialog(page);
-        if (state_ === "running" || state_ === "queued") {
+        // The job may end between the reload and the dialog opening (a loaded machine, or a
+        // faster exporter): then the result is right, and it is the result of this job.
+        const state_ = (await page.q(`window.__x.api('GET', '/api/jobs/${id}')`)).data.job.state;
+        if (phase === "progress" || state_ === "running" || state_ === "queued") {
           assert(phase === "progress" && await page.q(`document.querySelector('.exp-progress').dataset.job === ${JSON.stringify(id)}`), `re-attached: ${phase}`);
           // Let a few files be written first (full-size renders of the synthetic chart).
           await page.waitFor("+document.querySelector('.exp-progress')?.dataset.done >= 3 || window.__x.phase() === 'result'", {what: "some progress", timeout: 90000});
-          await page.eval("document.querySelector('.exp-cancel')?.click(); true");
-          await page.waitFor("!!document.querySelector('dialog.size-sm[open]')", {what: "confirmation"});
-          await pressMod(page, "Enter");
-          await page.waitFor("window.__x.phase() === 'result'", {what: "ended", timeout: 60000});
+          if (await page.q("window.__x.phase() === 'progress'")) {
+            await page.eval("document.querySelector('.exp-cancel')?.click(); true");
+            await page.waitFor("!!document.querySelector('dialog.size-sm[open]') || window.__x.phase() === 'result'", {what: "confirmation"});
+            if (await page.q("!!document.querySelector('dialog.size-sm[open]')")) await pressMod(page, "Enter");
+            await page.waitFor("window.__x.phase() === 'result'", {what: "ended", timeout: 60000});
+          }
           const r = await page.q("(() => { const r = document.querySelector('.exp-result'); return {state: r.dataset.state, exported: +r.dataset.exported}; })()");
           assert(r.state === "cancelled" || r.state === "done", `ended ${JSON.stringify(r)}`);
           assert(listOut(join(outDir, "full")).filter((f) => !f.startsWith(".")).length === r.exported, "files written match the partial result");
           assert(listOut(join(outDir, "full")).every((f) => !f.startsWith(".okp-export-")), "no temporary file left");
           note(`${r.state} with ${r.exported} written`);
         } else {
-          assert(phase === "result", `the export ended before the reload finished; phase ${phase}`);
+          assert(phase === "result" && await page.q(`document.querySelector('.exp-result').dataset.job === ${JSON.stringify(id)}`), `the export ended (${state_}) before the dialog opened; phase ${phase}`);
           note("the export ended before the page came back: the result was shown instead (re-attach to a running job not exercised)");
         }
         await closeDialog(page);

@@ -95,14 +95,22 @@ function photoFrame(cls = "") {
   const note = el("span.lib-photo-note");
   const node = el("div.lib-photo", {class: cls || null}, thumb, full, note);
   let cur = null;
-  full.addEventListener("load", () => node.classList.add("full"));
-  full.addEventListener("error", () => { if (!thumb.getAttribute("src")) note.textContent = "No preview"; });
+  // A rendition that fails (404 no_preview, 503 while its root is offline) is hidden, never the
+  // browser's broken-image glyph; with neither the thumbnail nor the preview the frame says so.
+  const failed = {thumb: false, full: false};
+  const noPreview = () => { if (failed.full && (failed.thumb || !thumb.getAttribute("src"))) note.textContent = "No preview"; };
+  full.addEventListener("load", () => { full.hidden = false; node.classList.add("full"); });
+  full.addEventListener("error", () => { if (!full.getAttribute("src")) return; full.hidden = true; failed.full = true; noPreview(); });
+  thumb.addEventListener("load", () => { thumb.hidden = false; });
+  thumb.addEventListener("error", () => { if (!thumb.getAttribute("src")) return; thumb.hidden = true; failed.thumb = true; noPreview(); });
   node.show = (a, {thumbURL, previewURL}) => {
     const key = a ? `${a.id}:${a.edit_rev}` : null;
     if (key === cur) return;
     cur = key;
     node.classList.remove("full");
     note.textContent = "";
+    failed.thumb = failed.full = false;
+    thumb.hidden = full.hidden = false;
     full.removeAttribute("src"); // abandons a preview still loading
     const t = a ? thumbURL(a) : null;
     const p = a ? previewURL(a) : null;
