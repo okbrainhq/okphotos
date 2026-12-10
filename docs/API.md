@@ -1555,14 +1555,17 @@ Snapshot object:
  "sha256": "c0ffee…", "schema": 1, "assets": 33634, "state": "ok", "latest": true}
 ```
 
-`state`: `ok` (listed in the backup root and verified when written), `local` (staged under STATE,
-not yet on the backup root), `missing` (recorded in the catalog but not found on the root),
+`state`: `ok` (listed in the backup root and verified when written), `local` (staged under STATE
+by a running backup, not yet verified on the backup root), `missing` (recorded in the catalog but
+not found on the root),
 `unverified` (found on the root without a catalog record). `GET /api/backup` reads only the
 catalog and reports `ok`, `local` and `missing` (`missing` once a listing of the root found the
 file gone; these are the values of `backups.state`, STORAGE.md 10). `GET /api/backup/snapshots`
 reads the root and reports `ok`, `missing` and `unverified`; with no library every snapshot it
 finds is `unverified`, and restore checks it. `latest` marks the one `catalog/latest.json` points
-at. `schema` and `assets` are the manifest's `schema_version` and `asset_count`.
+at. `schema` and `assets` are the manifest's `schema_version` and `asset_count`. `sha256`,
+`schema` and `assets` are `null` for an `unverified` snapshot that neither the catalog nor the
+manifest describes (the listing does not read snapshot files).
 
 **GET /api/backup**
 
@@ -1586,8 +1589,10 @@ catalog's `backups` table and does not touch the backup root.
 
 **POST /api/backup/run** (no body, or `{}`) → `202 {"job_id": "…"}` (job kind `backup`). Job
 result: `{"snapshot": Snapshot, "pruned": ["okphotos-20261101T030000Z.db.gz"]}`. If the backup
-root is not online the snapshot is still taken and staged (`state: "local"`), the job ends
-`failed` with `root_offline`, and the upload is retried at the next trigger. `409 job_running`.
+root is not online nothing is taken or staged: the job ends `failed` with `root_offline`, and the
+backup is retried (with the retry backoff of STORAGE.md 5.1, and at the next trigger) with a fresh
+snapshot. Scheduled backups skipped this way start no job; `GET /api/backup` and the `backup`
+event report them as `failed` with `root_offline`. `409 job_running`.
 
 **GET /api/backup/snapshots** `?root=` → `{"root": PATH, "library_id": ID|null, "snapshots": [Snapshot…]}`
 read from the backup root itself (its `latest.json` and directory listing). `root` is an absolute
