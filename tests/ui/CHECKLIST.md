@@ -43,7 +43,7 @@ only visible elements and every one shows a focus ring, no console errors or fai
 | `Mod+Z` undo mark (rating and flag together) | M library.test.mjs, library.smoke.mjs; E2 journey (daemon agrees) |
 | Undo toast text ("on 1 1 photo" fixed) | hand (string fix in library.js) |
 | Filter bar (`\`), three rows, facet counts ignoring their own field, lock, `Mod+L`, `Mod+F` | M library.smoke.mjs; E2 journey (daemon), visual (narrow: rows wrap) |
-| Filter change repaints under 100 ms | M library.smoke.mjs (best of 3 now); E2 perf (daemon, best of 3) |
+| Filter change repaints under 100 ms | M library.smoke.mjs (best of 3, confirmed up to 8 under load); E2 perf (daemon, best of 3, confirmed up to 8) |
 | A refresh during a filter change keeps it a filter change (scroll to top, counted) | E2 perf (found as a flake; fixed in library.js reload) |
 | Saved filters: save, apply, rename, delete | M library.smoke.mjs; E2 journey (save on the daemon) |
 | Shown / total count always visible | M library.smoke.mjs; E2 journey |
@@ -82,6 +82,7 @@ only visible elements and every one shows a focus ring, no console errors or fai
 | Progress, back-pressure pause and reason, cancel, failed import | M import.smoke.mjs |
 | Phase `store` shown ("all files copied; storing…") | E2 e2.test (mock sends it now); hand (the daemon does not send it yet) |
 | Reload during an import, resumed import recognised by `refs.import_id` | M import.smoke.mjs; E2 import.test (pickAttach with refs) |
+| An import started in another tab stays "An import is running" (its second event used to make it ours) | E2 import.smoke.mjs (a second event is sent; found as a load-only flake; fixed in import.js) |
 | Saved session dropped when another backend or library made it | E2 e2.test; the daemon passes no longer request the mock's scans (`cdp.mjs` gives every page its own storage) |
 | Add in place | M import.smoke.mjs |
 | No library: notice with Settings and Restore; Scan does not send a request | E2 states |

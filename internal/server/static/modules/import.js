@@ -544,7 +544,9 @@ function createImport(root, ctx) {
       if (!resumed && phase !== "setup" && phase !== "done") return;
       attachJob({id: d.job_id, kind: "import", state: "running", progress: {done: d.files_done, total: d.files_total, unit: "files", message: ""}}, {own: same});
     }
-    if (!importId) importId = d.import_id;
+    // Only our own import's id is kept: adopting a foreign one (another tab's) made its next event
+    // look "same" and relabelled it as ours ("Importing 32 files" instead of "An import is running").
+    if (!importId && importOwn) importId = d.import_id;
     if (same && !importOwn) { importOwn = true; restoreContext(); }
     importEvt = d;
     rate.add(performance.now(), d.files_done, d.bytes_done);
