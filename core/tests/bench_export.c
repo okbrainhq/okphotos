@@ -12,10 +12,13 @@
  *
  * Per source: the whole export (decode, stages 1-14, JPEG q90 4:2:0, the API's defaults)
  * into a sink that only counts bytes, best of 3, with all threads and with one; then the
- * breakdown of the best run (okp__export_ex), and the same export to 16-bit TIFF. The
- * harness (tests/harness/bench.go) reads the line "export 47 MP Q2 DNG ... auto threads".
+ * breakdown of the best run (okp__export_ex), and the same export to 16-bit TIFF. Then the
+ * same synthetic file with the lens data a real Q2 file carries (a WarpRectilinear of three
+ * planes, WP-A7's bench_base values; "47 MP Q2 DNG + warp"): every real Q2 export pays stage 5.
+ * The harness (tests/harness/bench.go) reads the lines "export 47 MP Q2 DNG[ + warp] ...".
  */
 #include "base_build.h"
+#include "lens_build.h"
 
 #include "encode/okp_export.h"
 
@@ -169,20 +172,36 @@ int main(int argc, char **argv)
         o.crop[3] = 5584;
         o.neutral[0] = 4780;
         o.neutral[2] = 5640;
-        size_t n;
-        uint8_t *p = bb_dng(cfa, W, H, &o, &n);
-        free(cfa);
-        okp_image *img = NULL;
-        okp_err err;
-        if (!p || okp_open_mem(ctx, p, n, &img, &err) != OKP_OK) {
-            printf("synthetic Q2 DNG: cannot open\n");
-            rc = 1;
-        } else {
-            rc |= bench("47 MP Q2 DNG", img, OKP_EXPORT_JPEG);
-            rc |= bench("47 MP Q2 DNG", img, OKP_EXPORT_TIFF16);
+        /* The second pass adds the lens data of a real Q2 file (the coefficients of a sample
+         * file rounded, as core/tests/bench_base.c): the difference is the cost of stage 5. */
+        static const double kr[3][4] = {{0.99968, -0.04821, -0.09764, 0.05515},
+                                        {0.99925, -0.04721, -0.09856, 0.05532},
+                                        {0.99913, -0.04582, -0.09974, 0.05549}};
+        static const double kt[3][2] = {{0, 0}, {0, 0}, {0, 0}};
+        static lb_ops ops;
+        for (int warp = 0; warp <= 1; warp++) {
+            if (warp) {
+                lb_warp(&ops.list[2], 0, 3, kr, kt, 0.5, 0.5);
+                o.extra = lb_extra;
+                o.extra_arg = &ops;
+            }
+            size_t n;
+            uint8_t *p = bb_dng(cfa, W, H, &o, &n);
+            okp_image *img = NULL;
+            okp_err err;
+            if (!p || okp_open_mem(ctx, p, n, &img, &err) != OKP_OK) {
+                printf("synthetic Q2 DNG: cannot open\n");
+                rc = 1;
+            } else if (!warp) {
+                rc |= bench("47 MP Q2 DNG", img, OKP_EXPORT_JPEG);
+                rc |= bench("47 MP Q2 DNG", img, OKP_EXPORT_TIFF16);
+            } else {
+                rc |= bench("47 MP Q2 DNG + warp", img, OKP_EXPORT_JPEG);
+            }
+            okp_close(img);
+            free(p);
         }
-        okp_close(img);
-        free(p);
+        free(cfa);
     }
     for (int i = 1; i < argc; i++) {
         okp_image *img = NULL;

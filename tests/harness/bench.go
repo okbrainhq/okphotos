@@ -140,7 +140,7 @@ var (
 	reCatRow    = regexp.MustCompile(`^(\S.*?)\s+(\S+ms|-)\s+(\S+ms|-)\s+(\S+ms|-)\s+(\S+ms|-)\s+(\S+ms|-)\s+(\d+)$`)
 	reRenderRow = regexp.MustCompile(`^\s+(.+?)\s+([\d.]+) ms\s+[\d.]+ ns/pixel$`)
 	reJPEGRow   = regexp.MustCompile(`^(encode|resize)\s+(.+?)\s+\d+x\d+(?:\s+->\s+\d+x\d+)?\s+([\d.]+) ms`)
-	reExportRow = regexp.MustCompile(`^export\s+47 MP Q2 DNG\s+(.+?)\s+\d+x\d+\s+([\d.]+) ms`)
+	reExportRow = regexp.MustCompile(`^export\s+47 MP Q2 DNG( \+ warp)?\s+(.+?)\s+\d+x\d+\s+([\d.]+) ms`)
 	reDecodeRow = regexp.MustCompile(`^decode\s+(.+?)\s+\d+x\d+\s+(\d+) threads?\s+([\d.]+) ms`)
 	// bench_base (WP-A6): label, what, threads, kernel set, ms. Each case is printed with the
 	// scalar kernels first and the SIMD ones after, so the last line of a case wins: SIMD where
@@ -228,14 +228,18 @@ func probes() []probe {
 						}
 					}
 					if r := reExportRow.FindStringSubmatch(l); r != nil {
-						v, _ := strconv.ParseFloat(r[2], 64)
-						switch r[1] {
+						v, _ := strconv.ParseFloat(r[3], 64)
+						lens := ""
+						if r[1] != "" {
+							lens = "_lens"
+						}
+						switch r[2] {
 						case "q90 4:2:0, auto threads":
-							m["export.full_47mp"] = v
+							m["export.full_47mp"+lens] = v
 						case "q90 4:2:0, 1 thread":
-							m["export.full_47mp_1t"] = v
+							m["export.full_47mp"+lens+"_1t"] = v
 						case "tiff16, auto threads":
-							m["export.tiff16_47mp"] = v
+							m["export.tiff16_47mp"+lens] = v
 						}
 					}
 					if r := reDecodeRow.FindStringSubmatch(l); r != nil {
