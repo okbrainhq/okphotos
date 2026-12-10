@@ -225,7 +225,7 @@ enum { OKP__TILE_ABSENT = 0, OKP__TILE_BUILDING = 1, OKP__TILE_READY = 2 };
 /* Counters of a tile cache, for tests and benches. */
 typedef struct okp__tile_stats {
     uint64_t limit;      /* the bound (okp_ctx_opts.tile_cache_bytes)                          */
-    uint64_t bytes;      /* pixel bytes resident or being built now                             */
+    uint64_t bytes;      /* pixel bytes resident or being built now: tiles and the overview     */
     uint64_t peak;       /* the largest value `bytes` ever had                                  */
     uint64_t tile_bytes; /* bytes of the first tile (a full-size one unless the image is small) */
     uint64_t builds;     /* tiles developed                                                     */
@@ -240,7 +240,8 @@ typedef struct okp__tile_stats {
  * built at that moment)). A reader pins one tile at a time (okp__base_read_rect copies out of
  * it and lets go), so with T reading threads the cache holds at most max(limit, T tiles), and
  * the whole float image is never resident unless the limit allows it. Room for a new tile is
- * made BEFORE it is allocated, by dropping the least recently used unpinned tiles.
+ * made BEFORE it is allocated, by dropping the least recently used unpinned tiles. The
+ * scale-8 overview (below) is charged to the same budget once a render asks for it.
  *
  * Thread-safe: any number of threads may acquire, read and release at once. A tile that is
  * being built by one thread is waited for by the others, not built twice.
@@ -254,7 +255,10 @@ typedef struct okp__tiles {
     pthread_cond_t  cv;              /* a build finished (or failed)                           */
     int32_t         lru_head, lru_tail; /* most / least recently used READY tile               */
     okp__tile_stats st;
-    /* wb.mode "auto" needs a look at the whole picture: a scale-8 base, built on first use. */
+    /* wb.mode "auto" needs a look at the whole picture: a scale-8 base, built on first use and
+       charged to the same budget as the tiles (st.bytes), so that the base as a whole stays
+       inside the bound. A bound smaller than the overview plus the pinned tiles cannot be
+       kept: the cache then holds the overview and the tiles in use, nothing more. */
     okp_base       *proxy;
     int             proxy_failed;
 } okp__tiles;

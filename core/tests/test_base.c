@@ -1354,6 +1354,24 @@ static void test_render_tiled_equals_whole(void)
              * render of the whole base under the gains of that overview. */
             const okp_base *overview = okp__base_overview(tiled);
             CHECK(overview && overview->px && overview->scale == 8);
+            /* The overview is memory the base holds: it is counted in the budget of the tile
+             * cache, so the base as a whole stays inside okp_ctx_opts.tile_cache_bytes (what
+             * internal/imaging accounts a scale-1 base at). */
+            if (overview && overview->px) {
+                const uint64_t held = (uint64_t)overview->stride * overview->height * sizeof(float);
+                okp__tile_stats st0;
+                okp__tiles_stats(tiled->tiles, &st0);
+                CHECK(st0.bytes >= held);
+                CHECK(st0.bytes <= st0.limit && st0.peak <= st0.limit);
+                /* A second "auto" render does not build or charge it again. */
+                CHECK_EQ_INT(okp_render(tiled, &params, view, cases[k].fmt, a, stride, NULL, &err), OKP_OK);
+                okp__tile_stats st1;
+                okp__tiles_stats(tiled->tiles, &st1);
+                CHECK(okp__base_overview(tiled) == overview);
+                CHECK(st1.bytes == st0.bytes);
+                /* A preview base holds stride * height floats, rows padded to 16 floats. */
+                CHECK(overview->stride == (((size_t)overview->width * 3 + 15u) & ~(size_t)15u));
+            }
             okp__plan *pa = malloc(sizeof *pa), *pb = malloc(sizeof *pb);
             CHECK_EQ_INT(okp__plan_build(pa, tiled, &params, &err), OKP_OK);
             CHECK_EQ_INT(okp__plan_build(pb, overview, &params, &err), OKP_OK);

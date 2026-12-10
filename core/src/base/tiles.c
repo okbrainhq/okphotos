@@ -382,6 +382,13 @@ int okp__base_prefetch(const okp_base *base, const uint32_t (*rects)[4], size_t 
     return rc;
 }
 
+/* Bytes of the scale-8 overview of a base of w x h pixels (pipeline/base.c lays it out). */
+static uint64_t overview_bytes(uint32_t w, uint32_t h)
+{
+    const uint64_t ow = w / 8 ? w / 8 : 1, oh = h / 8 ? h / 8 : 1;
+    return ((ow * 3 + 15u) & ~(uint64_t)15u) * oh * sizeof(float);
+}
+
 const okp_base *okp__base_overview(const okp_base *base)
 {
     if (!base) return NULL;
@@ -390,22 +397,38 @@ const okp_base *okp__base_overview(const okp_base *base)
     if (!t) return NULL;
     /* Built once, by whichever render asks first, outside the lock (tile readers are not held
      * up). Two renders cannot run on one base at the same time (okphoto.h); should two threads
-     * get here together anyway, both build and one result is dropped. */
+     * get here together anyway, both build and one result is dropped.
+     *
+     * The overview is memory this base holds for as long as it lives, so it is charged to the
+     * budget of the tile cache like a tile: room is made before it is built, and the base as a
+     * whole stays inside okp_ctx_opts.tile_cache_bytes (what a caller accounts a scale-1 base
+     * at). 1/64 of the float image: 9 MB of the 512 MiB default for a 47 MP file. */
+    const uint64_t bytes = overview_bytes(t->width, t->height);
     pthread_mutex_lock(&t->mu);
     const okp_base *proxy = t->proxy;
     const int failed = t->proxy_failed;
+    if (!proxy && !failed) {
+        t->st.bytes += bytes;
+        evict(t);
+        if (t->st.bytes > t->st.peak) t->st.peak = t->st.bytes;
+    }
     pthread_mutex_unlock(&t->mu);
     if (proxy || failed) return proxy;
     okp_base *built = NULL;
     int rc = okp_base_build(base->img, 8, base->lens, NULL, &built, NULL);
     pthread_mutex_lock(&t->mu);
     if (t->proxy) { /* another thread was faster */
+        t->st.bytes -= bytes;
         pthread_mutex_unlock(&t->mu);
         okp_base_free(built);
         return t->proxy;
     }
-    if (rc == OKP_OK) t->proxy = built;
-    else t->proxy_failed = 1;
+    if (rc == OKP_OK) {
+        t->proxy = built;
+    } else {
+        t->proxy_failed = 1;
+        t->st.bytes -= bytes;
+    }
     proxy = t->proxy;
     pthread_mutex_unlock(&t->mu);
     return proxy;
