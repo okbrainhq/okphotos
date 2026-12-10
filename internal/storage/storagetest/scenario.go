@@ -34,13 +34,20 @@ func BuildScenario(ctx context.Context, dir string) (Layout, error) {
 	if err != nil {
 		return layout, err
 	}
-	lib, err := layout.Open(Options{})
+	return layout, BuildScenarioIn(ctx, layout, Options{})
+}
+
+// BuildScenarioIn builds the scenario of BuildScenario in a new, empty scratch library made
+// by Create or CreateWithRoots, opened with o, and closes it. `make test-roots` builds it on
+// the real mounts (with the production watchdog time in o).
+func BuildScenarioIn(ctx context.Context, layout Layout, o Options) error {
+	lib, err := layout.Open(o)
 	if err != nil {
-		return layout, err
+		return err
 	}
 	defer lib.Close()
 	if err := lib.Eng.Start(ctx); err != nil {
-		return layout, err
+		return err
 	}
 	names := []string{"promo1", "promo2", "demo1", "move1", "move2", "side1", "side2", "side3", "trash1", "trash2", "restore1", "keep1", "keep2"}
 	var photos []Photo
@@ -53,7 +60,7 @@ func BuildScenario(ctx context.Context, dir string) (Layout, error) {
 	}
 	ids, err := lib.ImportStored(ctx, photos...)
 	if err != nil {
-		return layout, err
+		return err
 	}
 	id := map[string]int64{}
 	for i, n := range names {
@@ -80,23 +87,23 @@ func BuildScenario(ctx context.Context, dir string) (Layout, error) {
 		lib.Flag(ctx, id["trash2"], "pick"),
 		lib.Label(ctx, id["restore1"], "red"),
 	); err != nil {
-		return layout, err
+		return err
 	}
 	if _, err := lib.ApplyAll(ctx); err != nil {
-		return layout, err
+		return err
 	}
 	if err := lib.Trash(ctx, true, id["restore1"]); err != nil {
-		return layout, err
+		return err
 	}
 	if _, err := lib.ApplyAll(ctx); err != nil {
-		return layout, err
+		return err
 	}
 	if bad := lib.CheckConverged(ctx, nil); len(bad) > 0 {
-		return layout, fmt.Errorf("the base state of the scenario did not converge: %v", bad)
+		return fmt.Errorf("the base state of the scenario did not converge: %v", bad)
 	}
 	// What the owner did since: the desired state the gate's batch has to reach.
 	if _, _, err := lib.Cat.UpdateAssetKeywords(ctx, []int64{id["promo1"]}, []string{"kyoto", "temple"}, nil); err != nil {
-		return layout, err
+		return err
 	}
 	if err := step(
 		lib.Rate(ctx, id["promo1"], 4),
@@ -111,20 +118,20 @@ func BuildScenario(ctx context.Context, dir string) (Layout, error) {
 		lib.Trash(ctx, true, id["trash1"], id["trash2"]),
 		lib.Trash(ctx, false, id["restore1"]),
 	); err != nil {
-		return layout, err
+		return err
 	}
 	// Two files fresh from an import, in the inbox.
 	if _, err := lib.Import(ctx, Photo{Folder: GateFolder, Name: "new1.DNG", Data: Content(201, 50000)}); err != nil {
-		return layout, err
+		return err
 	}
 	n2, err := lib.Import(ctx, Photo{Folder: GateFolder, Name: "new2.DNG", Data: Content(202, 12345), Damaged: true})
 	if err != nil {
-		return layout, err
+		return err
 	}
 	if err := lib.Flag(ctx, n2, "pick"); err != nil {
-		return layout, err
+		return err
 	}
-	return layout, lib.Close()
+	return lib.Close()
 }
 
 const fsxBlock = 1 << 20

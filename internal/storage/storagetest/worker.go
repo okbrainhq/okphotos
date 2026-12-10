@@ -75,6 +75,9 @@ type WorkerConfig struct {
 	EmptyTrash bool `json:"empty_trash,omitempty"`
 	// TimeoutMS bounds the whole script (default 60 s).
 	TimeoutMS int `json:"timeout_ms,omitempty"`
+	// StallMS is the fsx watchdog time of the roots (default: Options' 2 s). `make
+	// test-roots` runs the worker on real mounts with the production 30 s.
+	StallMS int `json:"stall_ms,omitempty"`
 }
 
 // TraceLine is one line of a trace: an executor step (Exec true: Kind, Step, When) or a root
@@ -180,8 +183,9 @@ func runWorker(cfg WorkerConfig) error {
 		Workers: cfg.Workers, FromEnv: true, StepHook: hook,
 		// One marker read per root and then only the fresh reads of writes: the sequence of
 		// root steps is the same in every run of the same script.
-		MarkerTTL: time.Hour,
-		Logf:      func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) },
+		MarkerTTL:    time.Hour,
+		StallTimeout: time.Duration(cfg.StallMS) * time.Millisecond,
+		Logf:         func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) },
 	})
 	if err != nil {
 		return err
