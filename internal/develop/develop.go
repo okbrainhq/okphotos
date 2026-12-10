@@ -43,8 +43,9 @@
 //
 // # Seams
 //
-//   - The catalog comes from Options.Catalog (C2 owns opening it). Before a library exists the
-//     server's no_library gate answers for every endpoint here.
+//   - The catalog comes from Options.Catalog (libraryapi.Library.Use: C2 owns opening it and
+//     swapping it on restore). Before a library exists the server's no_library gate answers for
+//     every endpoint here. Edit writes call Options.EditsChanged (libraryapi.API.PlanChanged).
 //   - Originals come from Options.Source. SyntheticSource (every asset is the test chart at the
 //     asset's size) is what renders today; CacheSource reads originals from internal/cache and
 //     pins them while a session lives, and renders once WP-A4 delivers real bases.
@@ -68,14 +69,19 @@ import (
 	"okphotos/internal/server/events"
 )
 
-// CatalogProvider returns the open catalog, or an error: server.ErrNoLibrary (or an
-// *server.HTTPError) when there is none.
-type CatalogProvider func() (*catalog.Catalog, error)
+// CatalogProvider runs fn with the open catalog, like libraryapi.Library.Use: the catalog stays
+// open until fn returns and fn must not keep it (a restore swaps the catalog between calls). When
+// there is no catalog it returns server.ErrNoLibrary, or an *server.HTTPError such as the 503 of
+// a restore in progress, without calling fn; otherwise it returns fn's error.
+type CatalogProvider func(fn func(*catalog.Catalog) error) error
 
 // Options configure the module. Zero values select the defaults.
 type Options struct {
 	// Catalog is required.
 	Catalog CatalogProvider
+	// EditsChanged, when set, is called after a write changed edits (PUT edit, paste); the
+	// daemon wires it to libraryapi.API.PlanChanged (sidecars are out of date). Must not block.
+	EditsChanged func()
 	// Source resolves originals. Default SyntheticSource{}.
 	Source Source
 	// ImageDefaults returns the full image-default params of an asset that is not open in a

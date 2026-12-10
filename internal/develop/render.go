@@ -16,6 +16,7 @@ import (
 	"okphotos/internal/catalog"
 	"okphotos/internal/imaging"
 	"okphotos/internal/server"
+	"okphotos/internal/sqlite"
 )
 
 // MaxOutDim is the API's limit on view.out_w and view.out_h (API.md 6.3).
@@ -83,15 +84,37 @@ func rawOrNull(b []byte) json.RawMessage {
 	return json.RawMessage(b)
 }
 
-func (m *Module) catalog() (*catalog.Catalog, *server.HTTPError) {
-	cat, err := m.opts.Catalog()
-	if err != nil {
-		return nil, catalogError(err)
+// useCatalog runs fn with the catalog (Options.Catalog). fn must not keep it.
+func (m *Module) useCatalog(fn func(cat *catalog.Catalog) error) error {
+	called := false
+	err := m.opts.Catalog(func(cat *catalog.Catalog) error {
+		called = true
+		if cat == nil {
+			return server.ErrNoLibrary
+		}
+		return fn(cat)
+	})
+	if err == nil && !called {
+		err = server.ErrNoLibrary
 	}
-	if cat == nil {
-		return nil, catalogError(server.ErrNoLibrary)
+	return err
+}
+
+// catalogView runs fn in a read transaction of the catalog.
+func (m *Module) catalogView(ctx context.Context, fn func(conn *sqlite.Conn) error) error {
+	return m.useCatalog(func(cat *catalog.Catalog) error { return cat.View(ctx, fn) })
+}
+
+// catalogUpdate runs fn in a write transaction of the catalog.
+func (m *Module) catalogUpdate(ctx context.Context, fn func(tx *catalog.Tx) error) error {
+	return m.useCatalog(func(cat *catalog.Catalog) error { return cat.Update(ctx, fn) })
+}
+
+// editsChanged tells Options.EditsChanged that edits were written.
+func (m *Module) editsChanged() {
+	if m.opts.EditsChanged != nil {
+		m.opts.EditsChanged()
 	}
-	return cat, nil
 }
 
 // POST /api/develop/open {"id": N}
@@ -107,18 +130,17 @@ func (m *Module) handleOpen(w http.ResponseWriter, r *http.Request, _ server.Par
 		server.WriteError(w, server.BadRequest("id", "id is required"))
 		return
 	}
-	cat, herr := m.catalog()
-	if herr != nil {
-		server.WriteError(w, herr)
-		return
-	}
 	ctx := r.Context()
-	a, err := cat.Asset(ctx, *req.ID)
-	if err != nil {
-		server.WriteError(w, catalogError(err))
-		return
-	}
-	edit, err := cat.GetEdit(ctx, a.ID)
+	var a catalog.Asset
+	var edit catalog.Edit
+	err := m.useCatalog(func(cat *catalog.Catalog) error {
+		var err error
+		if a, err = cat.Asset(ctx, *req.ID); err != nil {
+			return err
+		}
+		edit, err = cat.GetEdit(ctx, a.ID)
+		return err
+	})
 	if err != nil {
 		server.WriteError(w, catalogError(err))
 		return
@@ -433,11 +455,12 @@ func paramsBody(raw json.RawMessage) (*imaging.Params, *server.HTTPError) {
 
 // storedParams returns the asset's stored edit, or its image defaults when it has none.
 func (m *Module) storedParams(ctx context.Context, s *session, src *sourceEntry) (*imaging.Params, *server.HTTPError) {
-	cat, herr := m.catalog()
-	if herr != nil {
-		return nil, herr
-	}
-	edit, err := cat.GetEdit(ctx, s.asset.ID)
+	var edit catalog.Edit
+	err := m.useCatalog(func(cat *catalog.Catalog) error {
+		var err error
+		edit, err = cat.GetEdit(ctx, s.asset.ID)
+		return err
+	})
 	if err != nil {
 		return nil, catalogError(err)
 	}

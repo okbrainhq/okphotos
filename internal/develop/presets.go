@@ -40,13 +40,8 @@ func (m *Module) handleListPresets(w http.ResponseWriter, r *http.Request, _ ser
 		server.WriteError(w, herr)
 		return
 	}
-	cat, herr := m.catalog()
-	if herr != nil {
-		server.WriteError(w, herr)
-		return
-	}
 	out := []presetJSON{}
-	err := cat.View(r.Context(), func(conn *sqlite.Conn) error {
+	err := m.catalogView(r.Context(), func(conn *sqlite.Conn) error {
 		rows := conn.Query("SELECT " + presetCols + " FROM presets ORDER BY name_fold, id")
 		defer rows.Close()
 		for rows.Next() {
@@ -104,14 +99,9 @@ func (m *Module) handleSavePreset(w http.ResponseWriter, r *http.Request, _ serv
 		return
 	}
 	groupsJSON, _ := json.Marshal(groups)
-	cat, herr := m.catalog()
-	if herr != nil {
-		server.WriteError(w, herr)
-		return
-	}
 	name := *req.Name
 	var out presetJSON
-	err = cat.Update(r.Context(), func(tx *catalog.Tx) error {
+	err = m.catalogUpdate(r.Context(), func(tx *catalog.Tx) error {
 		conn := tx.Conn()
 		now := catalog.FormatTime(tx.Now())
 		id := int64(0)
@@ -170,13 +160,8 @@ func (m *Module) handleDeletePreset(w http.ResponseWriter, r *http.Request, p se
 		server.WriteError(w, errPresetNotFound())
 		return
 	}
-	cat, herr := m.catalog()
-	if herr != nil {
-		server.WriteError(w, herr)
-		return
-	}
 	var n int64
-	err = cat.Update(r.Context(), func(tx *catalog.Tx) error {
+	err = m.catalogUpdate(r.Context(), func(tx *catalog.Tx) error {
 		var err error
 		n, err = tx.Conn().ExecChanges("DELETE FROM presets WHERE id = ?", id)
 		return err

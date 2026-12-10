@@ -2,7 +2,6 @@ package main
 
 import (
 	"okphotos/internal/cache"
-	"okphotos/internal/catalog"
 	"okphotos/internal/develop"
 	"okphotos/internal/server"
 	"okphotos/internal/server/libraryapi"
@@ -36,17 +35,18 @@ func registerModules(srv *server.Server) error {
 	if err != nil {
 		return err
 	}
-	libraryapi.Register(srv, lib, libraryapi.Options{Cache: ssd})
+	library := libraryapi.Register(srv, lib, libraryapi.Options{Cache: ssd})
 
-	// C3. The catalog provider reports "no library" until C2's catalog holder is wired in
-	// here; the server's no_library gate answers first anyway while srv.Library() is nil.
-	// Originals come from the synthetic chart until WP-A4 builds real bases; then switch to
-	// develop.CacheSource over the daemon's SSD cache (C4 opens it and provides Fetch).
+	// C3: Develop. The catalog through lib.Use (never held across a restore); edit writes ask
+	// for a plan event. Originals come from the synthetic chart until WP-A4 builds real bases;
+	// then switch Source to develop.CacheSource{Cache: ssd, Fetch: …} (Fetch from C4). Develop
+	// does not install renditions (library.SetRenditions): thumbnails and previews are B5's.
+	// Registered after the library so its shutdown hook (sessions, bases) runs before the
+	// catalog closes.
 	develop.Register(srv, develop.Options{
-		Catalog: noCatalog,
-		Source:  develop.SyntheticSource{},
+		Catalog:      lib.Use,
+		EditsChanged: library.PlanChanged,
+		Source:       develop.SyntheticSource{},
 	})
 	return nil
 }
-
-func noCatalog() (*catalog.Catalog, error) { return nil, server.ErrNoLibrary }

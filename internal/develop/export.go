@@ -111,21 +111,20 @@ func (m *Module) handleExport(w http.ResponseWriter, r *http.Request, _ server.P
 		}
 		filter = f
 	}
-	cat, herr := m.catalog()
-	if herr != nil {
-		server.WriteError(w, herr)
-		return
-	}
 	ctx := r.Context()
 	ids := dedupe(req.IDs)
-	if filter != nil {
-		list, err := cat.AssetIDs(ctx, filter)
-		if err != nil {
-			server.WriteError(w, catalogError(err))
-			return
+	var missing []int64
+	err := m.useCatalog(func(cat *catalog.Catalog) error {
+		if filter != nil {
+			list, err := cat.AssetIDs(ctx, filter)
+			ids = list.IDs
+			return err
 		}
-		ids = list.IDs
-	} else if missing, err := missingAssets(ctx, cat, ids); err != nil {
+		var err error
+		missing, err = missingAssets(ctx, cat, ids)
+		return err
+	})
+	if err != nil {
 		server.WriteError(w, catalogError(err))
 		return
 	} else if len(missing) > 0 {
@@ -141,7 +140,7 @@ func (m *Module) handleExport(w http.ResponseWriter, r *http.Request, _ server.P
 		return
 	}
 	job, herr := m.jobs.StartJob(jobs.KindExport, func(ctx context.Context, t *jobs.Task) (any, error) {
-		return m.runExport(ctx, t, cat, ids, o)
+		return m.runExport(ctx, t, ids, o)
 	})
 	if herr != nil {
 		server.WriteError(w, herr)
@@ -287,8 +286,10 @@ func makeDest(dest string) *server.HTTPError {
 	return server.NewError(http.StatusForbidden, "fs_denied", "cannot create "+dest+": "+err.Error())
 }
 
-// runExport is the export job: one asset after the other, progress per asset.
-func (m *Module) runExport(ctx context.Context, t *jobs.Task, cat *catalog.Catalog, ids []int64, o exportOpts) (any, error) {
+// runExport is the export job: one asset after the other, progress per asset. Each asset and its
+// edit are read in a short use of the catalog, never held across a render (a restore may swap
+// the catalog while the job runs).
+func (m *Module) runExport(ctx context.Context, t *jobs.Task, ids []int64, o exportOpts) (any, error) {
 	t.SetUnit(jobs.UnitAssets)
 	res := &exportResult{Dest: o.dest, Skipped: []pasteSkipped{}, Failed: []exportFailed{}, Files: []string{}}
 	total := int64(len(ids))
@@ -298,7 +299,16 @@ func (m *Module) runExport(ctx context.Context, t *jobs.Task, cat *catalog.Catal
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
-		a, err := cat.Asset(ctx, id)
+		var a catalog.Asset
+		var edit catalog.Edit
+		err := m.useCatalog(func(cat *catalog.Catalog) error {
+			var err error
+			if a, err = cat.Asset(ctx, id); err != nil {
+				return err
+			}
+			edit, err = cat.GetEdit(ctx, id)
+			return err
+		})
 		if err != nil {
 			if ctx.Err() != nil {
 				return res, ctx.Err()
@@ -320,7 +330,7 @@ func (m *Module) runExport(ctx context.Context, t *jobs.Task, cat *catalog.Catal
 			t.Progress(int64(i+1), total, a.Name)
 			continue
 		}
-		fallback, err := m.exportOne(ctx, cat, &a, o, name)
+		fallback, err := m.exportOne(ctx, &a, edit.Params, o, name)
 		if fallback && !warned {
 			warned = true
 			t.Warnf("the C core has no exporter yet (WP-A8b): JPEG files are rendered without ICC profile, EXIF or output sharpening")
@@ -372,7 +382,7 @@ func outputName(o exportOpts, assetName string) (name string, skip bool) {
 
 // exportOne writes one file: to a hidden temporary name in dest, then renamed into place.
 // fallback reports that the core's exporter was missing and the render path was used.
-func (m *Module) exportOne(ctx context.Context, cat *catalog.Catalog, a *catalog.Asset, o exportOpts, name string) (fallback bool, err error) {
+func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte, o exportOpts, name string) (fallback bool, err error) {
 	src := m.sources.get(m.opts.Source.Key(a), func(ctx context.Context) (Original, error) {
 		return m.opts.Source.Acquire(ctx, a)
 	})
@@ -380,11 +390,7 @@ func (m *Module) exportOne(ctx context.Context, cat *catalog.Catalog, a *catalog
 	if err := src.wait(ctx); err != nil {
 		return false, err
 	}
-	edit, err := cat.GetEdit(ctx, a.ID)
-	if err != nil {
-		return false, err
-	}
-	doc := []byte(edit.Params)
+	doc := params
 	if doc == nil {
 		doc = src.defaults
 	}

@@ -2,15 +2,21 @@ package develop
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"okphotos/internal/catalog"
 	"okphotos/internal/imaging"
+	"okphotos/internal/server"
+	"okphotos/internal/server/libraryapi"
 )
 
 // Every PARAMS.md key but "v" is in exactly one group (API.md 6.5).
@@ -144,7 +150,7 @@ func TestEditRoundTrip(t *testing.T) {
 	}
 }
 
-// Without a catalog every endpoint answers no_library (the daemon before C2 is wired).
+// Without a catalog every endpoint answers no_library (the daemon before the first library).
 func TestNoLibrary(t *testing.T) {
 	e := newEnv(t, Options{Catalog: noCatalogForTest})
 	e.apiErr("GET", "/api/assets/1/edit", nil, 409, "no_library")
@@ -320,4 +326,53 @@ func TestPresets(t *testing.T) {
 	if len(list.Presets) != 2 {
 		t.Fatalf("after delete %d", len(list.Presets))
 	}
+}
+
+// The daemon's wiring: the catalog through C2's libraryapi.Library (scoped Use), edit writes
+// asking for a plan event, and the 503 of a provider that is swapping the catalog.
+func TestLibraryProvider(t *testing.T) {
+	lib, err := libraryapi.OpenLibrary(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lib.Close() })
+	if err := lib.Create(context.Background(), strings.Repeat("ab", 16)); err != nil {
+		t.Fatal(err)
+	}
+	var planKicks atomic.Int64
+	e := newEnv(t, Options{Catalog: lib.Use, EditsChanged: func() { planKicks.Add(1) }})
+	// Seed through the library's catalog (a test may look inside; handlers never keep it).
+	_ = lib.Use(func(c *catalog.Catalog) error {
+		e.cat = c
+		return c.Update(context.Background(), func(tx *catalog.Tx) error {
+			f, err := tx.EnsureFolderPath("2026/library")
+			e.folder = f.ID
+			return err
+		})
+	})
+	a, b := e.asset(600, 400, ""), e.asset(600, 400, "")
+	e.cat = nil
+
+	var put editResp
+	e.ok("PUT", fmt.Sprintf("/api/assets/%d/edit", a), map[string]any{"params": map[string]any{"exposure": 0.5}}, 200, &put)
+	if put.EditRev != 1 || planKicks.Load() != 1 {
+		t.Fatalf("put %+v, plan kicks %d", put, planKicks.Load())
+	}
+	if got := e.editOf(a); got.EditRev != 1 {
+		t.Fatalf("get %+v", got)
+	}
+	var pr pasteResp
+	e.ok("POST", "/api/edits/paste", map[string]any{"from": a, "to": []int64{b}, "groups": []string{"tone"}}, 200, &pr)
+	if len(pr.Updated) != 1 || planKicks.Load() != 2 {
+		t.Fatalf("paste %+v, plan kicks %d", pr, planKicks.Load())
+	}
+	e.apiErr("GET", "/api/assets/999999/edit", nil, 404, "asset_not_found")
+
+	// A provider in the middle of a restore answers its own error, unchanged.
+	swapping := newEnv(t, Options{Catalog: func(func(*catalog.Catalog) error) error {
+		return server.NewError(http.StatusServiceUnavailable, "unavailable", "restore in progress")
+	}})
+	swapping.apiErr("GET", "/api/assets/1/edit", nil, 503, "unavailable")
+	swapping.apiErr("POST", "/api/develop/open", map[string]any{"id": 1}, 503, "unavailable")
+	swapping.apiErr("POST", "/api/export", map[string]any{"ids": []int64{1}, "dest": t.TempDir(), "format": "jpeg"}, 503, "unavailable")
 }

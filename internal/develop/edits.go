@@ -53,12 +53,12 @@ func (m *Module) handleGetEdit(w http.ResponseWriter, r *http.Request, p server.
 		server.WriteError(w, herr)
 		return
 	}
-	cat, herr := m.catalog()
-	if herr != nil {
-		server.WriteError(w, herr)
-		return
-	}
-	e, err := cat.GetEdit(r.Context(), id)
+	var e catalog.Edit
+	err := m.useCatalog(func(cat *catalog.Catalog) error {
+		var err error
+		e, err = cat.GetEdit(r.Context(), id)
+		return err
+	})
 	if err != nil {
 		server.WriteError(w, catalogError(err))
 		return
@@ -107,22 +107,26 @@ func (m *Module) handlePutEdit(w http.ResponseWriter, r *http.Request, p server.
 			return
 		}
 	}
-	cat, herr := m.catalog()
-	if herr != nil {
-		server.WriteError(w, herr)
-		return
-	}
 	ctx := r.Context()
-	a, err := cat.Asset(ctx, id)
-	if err != nil {
-		server.WriteError(w, catalogError(err))
-		return
-	}
-	if a.DevelopReason != "" {
+	var a catalog.Asset
+	var e catalog.Edit
+	var changed bool
+	errUnsupported := errors.New("unsupported")
+	err := m.useCatalog(func(cat *catalog.Catalog) error {
+		var err error
+		if a, err = cat.Asset(ctx, id); err != nil {
+			return err
+		}
+		if a.DevelopReason != "" {
+			return errUnsupported
+		}
+		e, changed, err = cat.PutEdit(ctx, id, catalog.EditWrite{Params: canonical, BaseRev: req.BaseRev, Label: label})
+		return err
+	})
+	if err == errUnsupported {
 		server.WriteError(w, errUnsupportedFile(a.DevelopReason))
 		return
 	}
-	e, changed, err := cat.PutEdit(ctx, id, catalog.EditWrite{Params: canonical, BaseRev: req.BaseRev, Label: label})
 	var conflict *catalog.EditConflictError
 	if errors.As(err, &conflict) {
 		server.WriteError(w, server.NewError(http.StatusConflict, "edit_conflict",
@@ -136,6 +140,7 @@ func (m *Module) handlePutEdit(w http.ResponseWriter, r *http.Request, p server.
 	}
 	if changed {
 		m.pub.Publish(events.Assets(events.ReasonEdit, []int64{id}, []int64{a.FolderID}))
+		m.editsChanged()
 	}
 	server.WriteJSON(w, http.StatusOK, toEditJSON(e))
 }
@@ -156,12 +161,12 @@ func (m *Module) handleHistory(w http.ResponseWriter, r *http.Request, p server.
 		server.WriteError(w, herr)
 		return
 	}
-	cat, herr := m.catalog()
-	if herr != nil {
-		server.WriteError(w, herr)
-		return
-	}
-	items, err := cat.EditHistory(r.Context(), id, limit)
+	var items []catalog.EditHistoryItem
+	err := m.useCatalog(func(cat *catalog.Catalog) error {
+		var err error
+		items, err = cat.EditHistory(r.Context(), id, limit)
+		return err
+	})
 	if err != nil {
 		server.WriteError(w, catalogError(err))
 		return
@@ -222,11 +227,6 @@ func (m *Module) handlePaste(w http.ResponseWriter, r *http.Request, _ server.Pa
 		return
 	}
 	fields := fieldsOf(groups)
-	cat, herr := m.catalog()
-	if herr != nil {
-		server.WriteError(w, herr)
-		return
-	}
 	ctx := r.Context()
 	var source []byte // full params document
 	if hasParams {
@@ -237,7 +237,12 @@ func (m *Module) handlePaste(w http.ResponseWriter, r *http.Request, _ server.Pa
 		}
 		source, _ = pp.JSON(true)
 	} else {
-		e, err := cat.GetEdit(ctx, *req.From)
+		var e catalog.Edit
+		err := m.useCatalog(func(cat *catalog.Catalog) error {
+			var err error
+			e, err = cat.GetEdit(ctx, *req.From)
+			return err
+		})
 		if err != nil {
 			server.WriteError(w, catalogError(err))
 			return
@@ -254,7 +259,12 @@ func (m *Module) handlePaste(w http.ResponseWriter, r *http.Request, _ server.Pa
 			return
 		}
 	}
-	res, err := m.paste(ctx, cat, req.To, source, fields)
+	var res pasteResult
+	err := m.useCatalog(func(cat *catalog.Catalog) error {
+		var err error
+		res, err = m.paste(ctx, cat, req.To, source, fields)
+		return err
+	})
 	if err != nil {
 		var ce *imaging.Error
 		if errors.As(err, &ce) {
@@ -365,6 +375,7 @@ func (m *Module) paste(ctx context.Context, cat *catalog.Catalog, to []int64, so
 			f = append(f, id)
 		}
 		m.pub.Publish(events.Assets(events.ReasonEdit, updatedIDs, f))
+		m.editsChanged()
 	}
 	return res, nil
 }

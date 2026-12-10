@@ -99,7 +99,7 @@ func newEnv(t *testing.T, opts Options) *env {
 	e.cat, e.srv = cat, srv
 	srv.SetLibrary(readyLibrary{})
 	if opts.Catalog == nil {
-		opts.Catalog = func() (*catalog.Catalog, error) { return cat, nil }
+		opts.Catalog = func(fn func(*catalog.Catalog) error) error { return fn(cat) }
 	}
 	opts.Logf = log.New(e.log, "", 0).Printf
 	e.m = Register(srv, opts)
@@ -271,4 +271,4 @@ func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
 	}
 }
 
-func noCatalogForTest() (*catalog.Catalog, error) { return nil, server.ErrNoLibrary }
+func noCatalogForTest(func(*catalog.Catalog) error) error { return server.ErrNoLibrary }
