@@ -18,20 +18,30 @@
  *    the working space, so m b is neutral (D65) exactly when the light's white is
  *    Bradford(D65 -> as-shot) applied to the XYZ of b.
  *
- * Reads the base the way the renderer does (base->px; tile-based bases are WP-A4's) and maps
- * the point with the renderer's geometry (okp__geom_*), so the picked pixel is the one the user
- * sees. Pure function of its inputs; no allocation.
+ * Reads the base through okp__base_read_rect (base/base.h), which serves bases held whole and
+ * the tile-based scale-1 base of a file alike, and maps the point with the renderer's geometry
+ * (okp__geom_*), so the picked pixel is the one the user sees. Pure function of its inputs; no
+ * allocation of its own (a tile that is not resident is developed into the tile cache).
  */
 #include "okp_internal.h"
+#include "base/base.h"
 #include "profile/profile.h"
 
 #include <math.h>
 #include <string.h>
 
-/* A pixel is clipped when a channel of its camera RGB reaches this fraction of the level at
-   which the sensor clips. The margin covers averaging next to clipped photosites (binning,
-   demosaic) and the last bit of non-linearity below linear_max. */
+/* A pixel of a base without a camera (the synthetic chart) is clipped when a channel reaches
+   this fraction of 1.0, the white level. */
 #define WB_PICK_CLIP_FRACTION 0.98
+/* A pixel of a file's base is clipped when a channel of its camera RGB reaches the knee of
+   the highlight rule of stage 3 (OKP__HL_KNEE of the level at which the sensor may clip,
+   base/base.h, docs/PIPELINE.md 17.3). From the knee on stage 3 may have put an estimate from
+   the other two colours in the place of what the sensor measured, and an estimate made with
+   the as-shot multipliers says nothing about the light. Below the knee a photosite is exactly
+   what was measured. (Measured on the overexposed samples, WP-A4: with 0.98 of the clip level
+   here, the rule had moved R/G or B/G of accepted scale-2 samples by up to 3 %. A preview
+   base cannot show a few clipped photosites inside a block: docs/PIPELINE.md 16.10.) */
+#define WB_PICK_KNEE ((double)OKP__HL_KNEE)
 /* The sample is too dark when a channel of its mean camera RGB is below this, in units of the
    white level: ten stops down, where noise and black-level error dominate the colour. */
 #define WB_PICK_DARK (1.0 / 1024.0)
@@ -47,7 +57,7 @@ typedef struct pick_model {
     double                ref_temp, ref_tint; /* generic: the light the base counts as shot at */
     double                raw[9];      /* base pixel -> camera RGB before the as-shot multipliers,
                                           in units of the white level (generic: identity)      */
-    double                clip;        /* camera RGB level at which the sensor clips           */
+    double                limit;       /* a camera RGB channel at or above it: clipped         */
     double                neutral[9];  /* base pixel -> camera neutral of the light the stage 7
                                           matrix of the chosen profile makes it neutral under   */
     const okp__cam_color *cam;         /* camera model of the chosen profile                    */
@@ -61,7 +71,7 @@ static void make_generic(pick_model *pm)
     pm->ref_tint = OKP__WB_DEFAULT_TINT;
     okp__m3_identity(pm->raw);
     okp__m3_identity(pm->neutral);
-    pm->clip = 1.0;
+    pm->limit = WB_PICK_CLIP_FRACTION;
 }
 
 /* Mirrors okp__image_stage7 case by case, so that the pick is the inverse of what renders. */
@@ -91,8 +101,9 @@ static void model_init(pick_model *pm, const okp_image *img, const char *profile
     for (int i = 0; i < 4; i++)
         if (base->levels.black[i] > black) black = base->levels.black[i];
     const okp__levels *lv = &base->levels;
-    pm->clip = lv->white > black && lv->linear_max > black ? (lv->linear_max - black) / (lv->white - black) : 1.0;
-    if (!(pm->clip > 0.0 && pm->clip <= 1.0)) pm->clip = 1.0;
+    double clip = lv->white > black && lv->linear_max > black ? (lv->linear_max - black) / (lv->white - black) : 1.0;
+    if (!(clip > 0.0 && clip <= 1.0)) clip = 1.0;
+    pm->limit = WB_PICK_KNEE * clip;
 
     const okp__profile *named = NULL;
     if (profile_id && *profile_id && strcmp(profile_id, "auto") != 0) named = okp__profile_find_id(profile_id);
@@ -148,7 +159,6 @@ int okp_base_wb_pick(okp_base *base, const okp_params *params, double x, double 
     okp__geom g;
     int rc = okp__geom_init(&g, base->width, base->height, base->img->orientation, params, view_flags, err);
     if (rc != OKP_OK) return rc;
-    if (!base->px) return okp__fail(err, OKP_E_NOT_IMPLEMENTED, "tile-based bases are not implemented yet (WP-A4)");
 
     okp_wb_pick res = {OKP_WB_PICK_TOO_DARK, 0.0f, 0.0f};
     x = clampd(x, 0.0, 1.0);
@@ -177,13 +187,19 @@ int okp_base_wb_pick(okp_base *base, const okp_params *params, double x, double 
     okp__img_color ic_base, ic_other;
     model_init(&pm, base->img, params->profile, &ic_base, &ic_other);
 
-    const double clip = WB_PICK_CLIP_FRACTION * pm.clip;
+    const double clip = pm.limit;
     double sum[3] = {0, 0, 0};
     int clipped = 0;
+    /* The window, copied out: a base held whole or the tiles of a scale-1 base (WP-A4), which
+     * are developed here when they are not resident, so the decoder's errors can surface. */
+    float win[OKP_WB_PICK_SIZE * OKP_WB_PICK_SIZE * 3];
+    const uint32_t ww = (uint32_t)(x1 - x0 + 1), wh = (uint32_t)(y1 - y0 + 1);
+    rc = okp__base_read_rect(base, (uint32_t)x0, (uint32_t)y0, ww, wh, win, (size_t)OKP_WB_PICK_SIZE * 3, 1, NULL, err);
+    if (rc != OKP_OK) return rc;
     for (long j = y0; j <= y1; j++) {
-        const float *row = base->px + (size_t)j * base->stride;
+        const float *row = win + (size_t)(j - y0) * OKP_WB_PICK_SIZE * 3;
         for (long i = x0; i <= x1; i++) {
-            const float *p = row + (size_t)i * 3;
+            const float *p = row + (size_t)(i - x0) * 3;
             double v[3] = {p[0], p[1], p[2]}, c[3];
             okp__m3_vec(pm.raw, v, c);
             /* NaN reads as no light (below), +Inf as clipped. */

@@ -19,6 +19,7 @@
  *    tint 0.
  */
 #include "pipeline/stages.h"
+#include "base/base.h"
 #include "profile/profile.h"
 
 #include <math.h>
@@ -47,7 +48,9 @@ static void identity(double m[3][3])
 static int auto_matrix(const okp_base *base, double m[3][3])
 {
     identity(m);
-    if (!base->px) return 1; /* tile-based base: WP-A4/A3 supply the estimate */
+    /* A tile-based base estimates from its scale-8 overview (base/base.h, WP-A4). */
+    base = okp__base_overview(base);
+    if (!base || !base->px) return 1;
     uint32_t longest = base->width > base->height ? base->width : base->height;
     uint32_t step = (longest + 255u) / 256u;
     if (step == 0) step = 1;

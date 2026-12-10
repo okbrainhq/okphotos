@@ -363,8 +363,14 @@ uint32_t okp_params_lens_flags(const okp_params *params);
  * info.height / scale), rounded down, at least 1 x 1.
  * Scale 1 is tile based and decoded on demand; the other scales are held whole.
  * Errors: OKP_E_INVALID (bad scale or unknown lens flag), OKP_E_UNSUPPORTED or OKP_E_TRUNCATED
- * (image is not developable), OKP_E_CANCELLED, OKP_E_NOMEM, OKP_E_LIMIT.
- * WP-00 stub: works for synthetic images only; other images give OKP_E_NOT_IMPLEMENTED.
+ * (image is not developable), OKP_E_FORMAT (black, white or white-balance levels or an image
+ * area that make no picture; raw data that does not match its strip table), OKP_E_CANCELLED,
+ * OKP_E_NOMEM, OKP_E_LIMIT.
+ * Real since WP-A4 for RAW files (docs/PIPELINE.md section 17): scales 2, 4 and 8 decode and
+ * develop the whole picture in this call, on the context's threads. Scale 1 of a file returns
+ * at once: tiles are developed when okp_render first needs them and kept in a cache bounded by
+ * okp_ctx_opts.tile_cache_bytes, so a decoder error of a scale-1 base surfaces from okp_render.
+ * The lens flags are recorded in the base; applying them (stage 5) is WP-A7.
  */
 int okp_base_build(okp_image *img, int scale /* 1,2,4,8 */, uint32_t lens,
                    const okp_cancel *cancel, okp_base **out, okp_err *err);
@@ -437,10 +443,12 @@ int okp_render_size(const okp_base *base, const okp_params *params, uint32_t vie
  * at least stride * view->out_h bytes, stride >= out_w * okp_pixfmt_bytes(fmt). Rows are written
  * top-down; bytes of a row beyond out_w pixels are not touched. Any alignment is accepted; a
  * 64-byte aligned buffer from okp_pixels_alloc is fastest. `dst` is not kept.
- * Errors: OKP_E_INVALID, OKP_E_UNSUPPORTED (colour space), OKP_E_CANCELLED, OKP_E_NOMEM,
- * OKP_E_NOT_IMPLEMENTED (a tile-based scale-1 base, until WP-A4 lands).
+ * Errors: OKP_E_INVALID, OKP_E_UNSUPPORTED (colour space), OKP_E_CANCELLED, OKP_E_NOMEM, and
+ * for a scale-1 base of a file OKP_E_FORMAT (the tiles under the view are decoded by this
+ * call, see okp_base_build).
  * Real since WP-A5: every develop parameter except the lens switches and `sharpen`
- * (docs/PIPELINE.md section 16; `profile` and the camera-based white balance since WP-A3).
+ * (docs/PIPELINE.md section 16; `profile` and the camera-based white balance since WP-A3);
+ * on every base, tile based ones included, since WP-A4.
  * 8-bit formats are dithered; 16-bit formats are not.
  */
 int okp_render(okp_base *base, const okp_params *params, const okp_view *view, okp_pixfmt fmt,
@@ -458,7 +466,7 @@ int okp_histogram(okp_base *base, const okp_params *params, uint32_t hist[4][256
 /* Outcome of the white-balance picker (okp_wb_pick.status). */
 typedef enum okp_wb_pick_status {
     OKP_WB_PICK_OK       = 0, /* temp and tint are valid                                       */
-    OKP_WB_PICK_CLIPPED  = 1, /* a channel of a sampled pixel is at the white level            */
+    OKP_WB_PICK_CLIPPED  = 1, /* a channel of a sampled pixel is at or near the clip level     */
     OKP_WB_PICK_TOO_DARK = 2  /* too little light in some channel to measure (or outside the
                                  base: a point the crop angle shows as black)                  */
 } okp_wb_pick_status;
@@ -489,7 +497,8 @@ typedef struct okp_wb_pick {
  * tint are float32 values within the docs/PARAMS.md ranges (a sample whose light lies outside
  * them comes back clamped, and is then only as neutral as the clamped light makes it).
  * Errors: OKP_E_INVALID (NULL, x or y not finite or outside 0..1, unknown view flag, geometry
- * out of range), OKP_E_NOT_IMPLEMENTED (a tile-based scale-1 base, until WP-A4 lands).
+ * out of range), and for a scale-1 base of a file OKP_E_FORMAT (the tiles under the sample
+ * are decoded by this call when they are not resident, see okp_base_build).
  * Counts as a render for the one-render-per-base rule.
  */
 int okp_base_wb_pick(okp_base *base, const okp_params *params, double x, double y,

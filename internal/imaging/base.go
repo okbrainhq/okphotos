@@ -277,9 +277,10 @@ func (w WBPick) OK() bool { return w.Reason == "" }
 // WBPick runs the white-balance picker (okp_base_wb_pick, docs/PIPELINE.md 16.10): the mean of
 // the 5 x 5 base pixels under the point (x, y) of the developed image (normalised; p's geometry
 // and noCrop as in a View) turned into temperature and tint with the profile p names. Only p's
-// geometry and profile are used. Bad arguments give an *Error with Code "invalid"; a tile-based
-// scale-1 base gives Code "not_implemented" until WP-A4. It counts as a render: it waits for
-// the base's render slot, and ctx bounds that wait (the call itself takes microseconds).
+// geometry and profile are used. Bad arguments give an *Error with Code "invalid"; on a
+// tile-based scale-1 base the tiles under the sample are developed by this call when they are
+// not resident, which can give Code "format". It counts as a render: it waits for the base's
+// render slot, and ctx bounds that wait (on a base held whole the call takes microseconds).
 func (b *Base) WBPick(ctx context.Context, p *Params, x, y float64, noCrop bool) (WBPick, error) {
 	if err := b.use(ctx); err != nil {
 		return WBPick{}, err

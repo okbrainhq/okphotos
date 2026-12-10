@@ -279,11 +279,31 @@ typedef struct okp__sampler {
     float    *col_w;          /* [out_w * col_span] the weights; each column's sum to 1                  */
     int       col_exact;      /* col_span == 1: every column is one base position with weight 1          */
     size_t    tmp_floats;     /* scratch the resample kernel needs for one row (0 for AFFINE)            */
+    /*
+     * Where the pixels are (WP-A4). Base pixel (x, y) is px[(y - win_y) * px_stride + (x - win_x) * 3].
+     * A base held whole: its own buffer, window origin (0, 0); okp__sampler_init sets that.
+     * A tile-based base (scale 1 of a file): px is NULL after okp__sampler_init, and
+     * okp__render_tiled gives each strip of output rows a copy of the sampler that points at a
+     * window of the base it has read for that strip; the kernel reads inside the rectangle
+     * okp__sampler_footprint reports and nowhere else.
+     */
+    const float *px;
+    size_t    px_stride;      /* floats per row of px                                                    */
+    uint32_t  win_x, win_y;   /* base pixel at px[0]                                                     */
+    uint32_t  x_begin;        /* AFFINE: the output column r[0], g[0], b[0] belong to (a strip may be
+                                 resampled in column segments); 0 otherwise                              */
 } okp__sampler;
 
 int  okp__sampler_init(okp__sampler *s, const okp_base *base, const okp__geom *g, const okp_view *view,
                        okp_err *err);
 void okp__sampler_free(okp__sampler *s);
+/*
+ * The base pixels the resample kernel reads for output rows [y0, y1) (AFFINE: and output
+ * columns [x0, x1); the axis-aligned modes always read whole rows): rect = x, y, w, h, clipped
+ * to the base. w == 0 or h == 0 when nothing is read (the rows lie outside the image).
+ */
+void okp__sampler_footprint(const okp__sampler *s, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1,
+                            uint32_t rect[4]);
 
 /* ---- stage 13 helpers (output.c) ---- */
 
@@ -358,5 +378,13 @@ size_t okp__render_scratch_floats(const okp__sampler *s);
 int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float *scratch);
 /* The kernel set for a context (scalar until WP-A6 adds dispatch). */
 const okp__kernels *okp__render_kernels(const okp_ctx *ctx);
+/*
+ * okp__render_rows for a tile-based base (base/render_tiled.c, WP-A4): for one strip of output
+ * rows after the other it reads the window of the base the resampler needs (developing tiles
+ * on the context's threads), points a copy of the sampler at it and renders the strip. Same
+ * pixels as a render from the same base held whole. Returns OKP_OK or an error with `err`
+ * filled (OKP_E_CANCELLED, OKP_E_NOMEM, a decoder error).
+ */
+int okp__render_tiled(const okp__render_job *job, uint32_t out_h, float *scratch, okp_err *err);
 
 #endif /* OKP_PIPELINE_STAGES_H */

@@ -128,8 +128,10 @@ struct okp_image {
  * Rows are `stride` floats apart (stride >= 3 * width, a multiple of 16 floats so every row
  * starts 64-byte aligned). Sensor orientation: EXIF orientation is NOT applied here.
  *
- * Scale 1 is tile based (A4 defines the tile cache next to this struct); `px` is then NULL.
+ * Scale 1 of a file-backed image is tile based: `px` is NULL and `tiles` is the tile cache
+ * (base/base.h, WP-A4). Read such a base with okp__base_read_rect, which works for both kinds.
  */
+struct okp__tiles;
 struct okp_base {
     okp_image *img;
     uint32_t   scale;
@@ -137,13 +139,15 @@ struct okp_base {
     uint32_t   width, height;
     size_t     stride; /* floats per row */
     float     *px;     /* okp__aligned_alloc; NULL for tile-based bases */
+    struct okp__tiles *tiles; /* the scale-1 tile cache of a file-backed image, else NULL */
 };
 
 /* ---- file-backed images (container/open.c, WP-A1) ---- */
 void okp__file_close(okp_image *img);
 int  okp__file_meta_json(okp_image *img, okp_buf *out, okp_err *err);
 int  okp__file_embedded_preview(okp_image *img, const uint8_t **jpeg, size_t *len, okp_err *err);
-/* Stages 1-6 for a file-backed image (pipeline/base.c, WP-A4). */
+/* Stages 1-6 for a file-backed image (pipeline/base.c, WP-A4): fills base->px for the preview
+ * scales, creates base->tiles for scale 1. */
 int  okp__file_base_build(okp_image *img, int scale, uint32_t lens, const okp_cancel *cancel,
                           okp_base *base, okp_err *err);
 
