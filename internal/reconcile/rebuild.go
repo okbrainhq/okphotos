@@ -178,16 +178,10 @@ func Rebuild(ctx context.Context, cfg RebuildConfig, t Progress) (*RebuildReport
 	type found struct {
 		f  *fetched
 		sr sidecarRead
+		n  catalog.NewAsset // described while the local copy is certainly there
 	}
 	bySHA := map[[32]byte][]*found{}
 	var order [][32]byte
-	defer func() {
-		for _, list := range bySHA {
-			for _, x := range list {
-				x.f.release()
-			}
-		}
-	}()
 	for i, f := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -222,10 +216,21 @@ func Rebuild(ctx context.Context, cfg RebuildConfig, t Progress) (*RebuildReport
 			rep.Failed = append(rep.Failed, RebuildFile{Root: f.role, Path: f.rel, Reason: "reading its sidecar: " + err.Error()})
 			continue
 		}
+		_, name := splitRel(f.rel)
+		n, err := cl.describeFile(ctx, fe, name)
+		fe.release() // the cache keeps its copy (or evicts it under its cap); a temp copy goes
+		fe.local = ""
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			rep.Failed = append(rep.Failed, RebuildFile{Root: f.role, Path: f.rel, Reason: "describing it: " + err.Error()})
+			continue
+		}
 		if _, ok := bySHA[fe.sha]; !ok {
 			order = append(order, fe.sha)
 		}
-		bySHA[fe.sha] = append(bySHA[fe.sha], &found{fe, sr})
+		bySHA[fe.sha] = append(bySHA[fe.sha], &found{fe, sr, n})
 	}
 
 	// 3. One asset per hash: the copy in the tier its (sidecar's) flag asks for, else the one
@@ -273,7 +278,7 @@ func Rebuild(ctx context.Context, cfg RebuildConfig, t Progress) (*RebuildReport
 			final = strings.TrimSuffix(name, ext) + fmt.Sprintf("-%d", k) + ext
 		}
 		taken[catalog.Fold(dir+"/"+final)] = true
-		out, err := cl.insert(ctx, x.f, final, x.sr)
+		out, err := cl.insertDescribed(ctx, x.f, x.n, final, x.sr)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

@@ -283,6 +283,13 @@ func (c *cataloguer) insert(ctx context.Context, f *fetched, name string, sr sid
 	if err != nil {
 		return outcome{}, err
 	}
+	return c.insertDescribed(ctx, f, n, name, sr)
+}
+
+// insertDescribed is insert with the description already made (the rebuild describes each file
+// as soon as it is read, before the cache may evict its copy).
+func (c *cataloguer) insertDescribed(ctx context.Context, f *fetched, n catalog.NewAsset, name string, sr sidecarRead) (outcome, error) {
+	n.Name = name
 	m := metaFor(f.role, sr)
 	dir, _ := splitRel(f.rel)
 	n.Tier, n.StoredPath, n.StoredVerifiedAt = f.role, f.rel, c.now()
@@ -300,7 +307,7 @@ func (c *cataloguer) insert(ctx context.Context, f *fetched, name string, sr sid
 	}
 	n.ImportID, n.SourcePath = "", ""
 	out := outcome{sidecar: sr, damaged: n.Damaged}
-	err = c.cat.Update(ctx, func(tx *catalog.Tx) error {
+	err := c.cat.Update(ctx, func(tx *catalog.Tx) error {
 		out.status, out.assetID, out.newFold = "", 0, false
 		conn := tx.Conn()
 		if id, err := knownAt(conn, f.role, f.rel); err != nil || id != 0 {

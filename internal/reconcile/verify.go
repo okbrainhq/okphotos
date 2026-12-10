@@ -935,11 +935,6 @@ func (v *verifier) hashPhase(ctx context.Context) (done bool, err error) {
 		}
 		var f *finding
 		ok := false
-		if n < 0 {
-			if err := v.r.confirmOnline(ctx, a.tier); err != nil {
-				return false, err
-			}
-		}
 		switch {
 		case n < 0:
 			x := v.badCopy(FindMissing, a, "no file at the recorded place")
@@ -1085,6 +1080,47 @@ func (v *verifier) advance(ctx context.Context, a *arow, f *finding, n int64, ok
 	return nil
 }
 
+// recheckMissing drops the missing findings of the hash phase whose file is there after all.
+func (v *verifier) recheckMissing(ctx context.Context) error {
+	type miss struct {
+		seq          int64
+		root, stored string
+		size         int64
+	}
+	var list []miss
+	err := v.r.cat.View(ctx, func(conn *sqlite.Conn) error {
+		rows := conn.Query(`SELECT f.seq, a.tier, a.stored_path, a.size FROM verify_findings f JOIN assets a ON a.id = f.asset_id
+			WHERE f.run_id = ? AND f.phase = 'hash' AND f.finding = 'missing'`, v.run)
+		defer rows.Close()
+		for rows.Next() {
+			list = append(list, miss{rows.Int64(0), rows.Text(1), rows.Text(2), rows.Int64(3)})
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return err
+	}
+	for _, m := range list {
+		vol, ok := v.r.roots[m.root]
+		if !ok {
+			continue
+		}
+		size, _, err := vol.Stat(m.stored)
+		if errors.Is(err, fsx.ErrNotExist) || (err == nil && size != m.size) {
+			continue
+		}
+		if err != nil {
+			return rootErr(m.root, err)
+		}
+		if err := v.r.cat.Update(ctx, func(tx *catalog.Tx) error {
+			return tx.Conn().Exec("DELETE FROM verify_findings WHERE run_id = ? AND seq = ?", v.run, m.seq)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // deepHook, when set, is called after each file's result is durable (tests: kill points).
 var deepHook func(rel string)
 
@@ -1094,8 +1130,13 @@ var deepHook func(rel string)
 // both tier roots clears the reconcile flag of a restore.
 func (v *verifier) finish(ctx context.Context) error {
 	if v.depth == DepthDeep {
-		// The hash phase may have run for hours: the roots must still be there.
+		// The hash phase may have run for hours: the roots must still be there. A copy the
+		// hash phase found missing is looked at once more now that the markers are known to be
+		// fresh, so that a root that went away and came back leaves no false finding.
 		if err := v.r.confirmOnline(ctx, v.roles...); err != nil {
+			return err
+		}
+		if err := v.recheckMissing(ctx); err != nil {
 			return err
 		}
 	}
