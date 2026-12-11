@@ -197,16 +197,36 @@ export function createSource({api, signal, onChoose, onListing, onSubmitted, onL
     if (!error.hidden) showError("");
   });
 
+  // Mounts can change without a library event. Poll only while Import is visible,
+  // scheduling after each response so a slow drive never backs up requests.
+  let shortcutTimer = 0;
+  let loadingShortcuts = false;
+  let shortcutSnapshot = null;
+  document.addEventListener("visibilitychange", loadShortcuts, {signal});
+  window.addEventListener("focus", loadShortcuts, {signal});
+  signal?.addEventListener("abort", () => clearTimeout(shortcutTimer), {once: true});
+
   async function loadShortcuts() {
+    clearTimeout(shortcutTimer);
+    if (loadingShortcuts || signal?.aborted || document.hidden) return;
+    loadingShortcuts = true;
     try {
       const r = await api.get("/api/import/sources", {quiet: true, signal});
-      shortcuts = r.sources || [];
+      const next = r.sources || [];
+      const snapshot = JSON.stringify(next);
+      if (signal?.aborted || snapshot === shortcutSnapshot) return;
+      shortcuts = next;
+      shortcutSnapshot = snapshot;
     } catch (err) {
-      if (err?.name === "AbortError") return;
-      shortcuts = [];
+      // Keep the last good list during a transient failure. The next poll retries.
+      if (err?.name === "AbortError" || shortcutSnapshot !== null) return;
       shortcutList.replaceChildren(el("p.muted", `Shortcuts unavailable: ${err.message}`));
       return;
+    } finally {
+      loadingShortcuts = false;
+      if (!signal?.aborted && !document.hidden) shortcutTimer = setTimeout(loadShortcuts, 1000);
     }
+    const focused = shortcutList.contains(document.activeElement) ? document.activeElement.dataset : null;
     shortcutList.replaceChildren(...shortcuts.map((s, i) => {
       const n = i < 9 ? String(i + 1) : null;
       const b = el("button.imp-shortcut", {type: "button", role: "listitem", dataset: {path: s.path, kind: s.kind}},
@@ -222,6 +242,10 @@ export function createSource({api, signal, onChoose, onListing, onSubmitted, onL
     }));
     if (!shortcuts.length) shortcutList.append(el("p.muted", "No cards or drives are mounted."));
     markChosen();
+    if (focused) {
+      const i = shortcuts.findIndex((s) => s.path === focused.path && s.kind === focused.kind);
+      (shortcutList.children[i] || input).focus({preventScroll: true});
+    }
   }
 
   function useShortcut(i, {focusList = false} = {}) {
