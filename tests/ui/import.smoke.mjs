@@ -129,6 +129,24 @@ try {
   console.log(`import smoke: mock pass (${URL1})`);
   await openImport(page, URL1);
 
+  await check("mounted drives and cards disappear and reappear while Import stays open", async () => {
+    // Temporarily hide both removable volumes from the mock endpoint, not the UI.
+    try {
+      await imp(`(() => {
+        const home = I.src.shortcuts.find(s => s.kind === 'home');
+        T.importer().sources = () => ({sources: [home]});
+        I.src.shortcutList.querySelector('[data-kind=home]').focus();
+      })()`);
+      await waitImp("I.src.shortcutList.querySelectorAll('.imp-shortcut').length === 1", {timeout: 3000, what: "unmounted shortcuts removed"});
+      assert(await imp("document.activeElement.dataset.kind === 'home'"), "Home keeps focus after removal");
+    } finally {
+      await imp("delete T.importer().sources");
+    }
+    await waitImp("I.src.shortcutList.querySelector('[data-kind=card] kbd')?.textContent === '1' && I.src.shortcutList.querySelector('[data-kind=drive] kbd')?.textContent === '2'", {timeout: 3000, what: "card and drive mounted with shortcut keys"});
+    assert(await imp("document.activeElement.dataset.kind === 'home' && !I.src.chosen && !I.src.input.value"), "mounting preserves focus and does not choose a source");
+    await imp("I.src.list.focus()");
+  });
+
   let destFolderId = null;
   await check("keyboard only: typed path → destination → scan → deselect → import → Library grid", async () => {
     assert(/imp-dirlist/.test(await imp("T.focus()")), `the folder list has the focus at start (${await imp("T.focus()")})`);
