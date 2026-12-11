@@ -34,6 +34,7 @@ type exportOpts struct {
 	sharpen     string // none, screen, print
 	metadata    string // all, no_gps, none
 	onConflict  string // suffix, skip, replace
+	reencode    bool   // opt out of automatic camera JPEG extraction
 }
 
 type exportFailed struct {
@@ -77,6 +78,7 @@ func (m *Module) handleExport(w http.ResponseWriter, r *http.Request, _ server.P
 		Sharpen     *string `json:"sharpen"`
 		Metadata    *string `json:"metadata"`
 		OnConflict  *string `json:"on_conflict"`
+		Reencode    bool    `json:"reencode"`
 	}
 	if herr := decode(r, &req); herr != nil {
 		server.WriteError(w, herr)
@@ -92,6 +94,7 @@ func (m *Module) handleExport(w http.ResponseWriter, r *http.Request, _ server.P
 	}
 	o, herr := m.exportOptions(req.Dest, req.Format, req.Quality, req.Subsampling, req.LongEdge, req.Colorspace,
 		req.Sharpen, req.Metadata, req.OnConflict)
+	o.reencode = req.Reencode
 	if herr != nil {
 		server.WriteError(w, herr)
 		return
@@ -399,8 +402,8 @@ const (
 	printRadius = 1.5 // times the edit's radius, at most 3 output pixels
 )
 
-// exportOne writes one file through the core's exporter (okp_export: stages 1-14, ICC profile,
-// EXIF): to a hidden temporary name in dest, then renamed into place.
+// exportOne writes a camera JPEG or a rendered image to a hidden temporary file,
+// then renames it into place. Both paths share conflict handling and permissions.
 func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte, o exportOpts, name string) (err error) {
 	src := m.sources.get(m.opts.Source.Key(a), func(ctx context.Context) (Original, error) {
 		return m.opts.Source.Acquire(ctx, a)
@@ -437,7 +440,19 @@ func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte,
 	if err = m.pool.acquire(ctx); err != nil {
 		return err
 	}
-	err = src.img.Export(ctx, p, eo, bw)
+	// Only an absent edit means untouched. In particular, {"v":1} is an explicit
+	// RAW colour edit. Never bypass privacy, resize, crop or orientation requests.
+	if params == nil && p.LensFlags() == imaging.CameraJPEG && !o.reencode &&
+		o.format == imaging.ExportJPEG && o.longEdge == 0 && o.metadata == "all" && o.sharpen != "print" &&
+		src.info.Orientation == 1 && p.Geometry() == (imaging.Geometry{CropW: 1, CropH: 1}) {
+		var jpeg []byte
+		jpeg, err = src.img.EmbeddedPreview()
+		if err == nil {
+			_, err = bw.Write(jpeg)
+		}
+	} else {
+		err = src.img.Export(ctx, p, eo, bw)
+	}
 	m.pool.release()
 	if err != nil {
 		return err

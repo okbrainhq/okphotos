@@ -20,7 +20,7 @@ import {icon} from "../lib/icons.js";
 import {iconButton, segmented, sidebar, setTip, spinner, contextMenu} from "../lib/components.js";
 import {
   PARAM, GROUPS, GROUP_NAMES, GROUP_LABELS, clone, fullParams, canonical, getPath, setPath, wbValues, pasteGroups, changedGroups,
-  beforeParams, check, sameTreatment, withTreatment,
+  beforeParams, check, sameParams, sameTreatment, withTreatment,
 } from "./develop/schema.js";
 import * as G from "./develop/geometry.js";
 import {createHistory} from "./develop/history.js";
@@ -110,7 +110,7 @@ function createDevelop(root, ctx) {
       if (S.mode !== "edit" || sameTreatment(S.params, source)) return;
       if (S.before) setBefore(false);
       S.params = withTreatment(S.params, source);
-      S.reset = false;
+      S.reset = sameParams(S.params, S.defaults);
       commit(label);
     },
     onPickWB: () => togglePicker(),

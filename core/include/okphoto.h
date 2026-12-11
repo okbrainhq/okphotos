@@ -317,8 +317,8 @@ void okp_params_init(okp_params *p);
 /*
  * Writes the default parameters for an image as a full JSON object (every key present). `img`
  * may be NULL for the generic defaults. With an image the result can differ from the generic
- * defaults for a camera crop and for a Leica Q2 monochrome preview (saturation and master
- * curve). Lens switches stay on; a switch whose data the file does not carry is
+ * defaults for a camera crop and for Leica Q2 previews (camera JPEG or monochrome RAW
+ * fallback). Lens switches stay on; a switch whose data the file does not carry is
  * a no-op (see OKP_IMG_LENS_*).
  */
 int okp_params_default(okp_image *img, okp_buf *json_out, okp_err *err);
@@ -351,9 +351,11 @@ int okp_params_json(const okp_params *p, uint32_t flags, okp_buf *out, okp_err *
 #define OKP_LENS_VIGNETTE   0x0002u
 #define OKP_LENS_CA         0x0004u
 #define OKP_LENS_ALL        0x0007u
+/* Alternative to RAW lens flags: a camera JPEG already has its lens corrections. */
+#define OKP_BASE_CAMERA_JPEG 0x0100u
 
 /*
- * The OKP_LENS_* flags that correspond to the lens switches of a params struct. Lens corrections
+ * OKP_BASE_CAMERA_JPEG for leica-original, otherwise the OKP_LENS_* flags. Lens corrections
  * are the one part of the params that belongs to the base, not to the render: build the base
  * with okp_params_lens_flags(params), and rebuild it when the value changes.
  */
@@ -362,7 +364,8 @@ uint32_t okp_params_lens_flags(const okp_params *params);
 /*
  * Builds the slider-independent base image (pipeline stages 1-6) at `scale` 1, 2, 4 or 8: the
  * linear, scene-referred image in the working space, in sensor orientation, with the lens
- * corrections named by `lens` (OKP_LENS_* flags) applied. A flag for a correction the file has
+ * corrections named by `lens` (OKP_LENS_* flags) applied, or with OKP_BASE_CAMERA_JPEG
+ * the full-frame Leica Q2 JPEG instead. A flag for a correction the file has
  * no data for is a no-op (see OKP_IMG_LENS_*). The size is (info.width / scale,
  * info.height / scale), rounded down, at least 1 x 1.
  * Scale 1 is tile based and decoded on demand; the other scales are held whole.

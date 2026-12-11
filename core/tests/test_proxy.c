@@ -310,12 +310,14 @@ static void test_path_and_rejects(void)
     CHECK(all_rejected);
     /* Version, core revision, data past the end. */
     memcpy(copy, m.p, m.n);
-    CHECK_EQ_INT(copy[8], 2);
+    CHECK_EQ_INT(copy[8], 3);
     /* An older Q2 proxy has no way to distinguish a monochrome preview. Its version
      * is outside the checksum, and the old reserved word was 0, as in this fixture. */
     copy[8] = 1;
     CHECK_EQ_INT(okp_open_proxy_mem(ctx, copy, m.n, NULL, &x, &err), OKP_E_UNSUPPORTED);
-    copy[8] = 3;
+    copy[8] = 2;
+    CHECK_EQ_INT(okp_open_proxy_mem(ctx, copy, m.n, NULL, &x, &err), OKP_E_UNSUPPORTED);
+    copy[8] = 4;
     CHECK_EQ_INT(okp_open_proxy_mem(ctx, copy, m.n, NULL, &x, &err), OKP_E_UNSUPPORTED);
     memcpy(copy, m.p, m.n);
     copy[56] ^= 0x40;

@@ -35,6 +35,26 @@ int okp__is_q2(const okp__container *ct)
     return ct->format == OKP__FMT_DNG && ct->raw.present && strcmp(ct->exif.model, "LEICA Q2") == 0;
 }
 
+/* Only use the camera JPEG when it covers the same frame as the RAW. Check the actual
+ * decoder dimensions, not just the TIFF tags. Otherwise keep the regular RAW defaults. */
+int okp__q2_original(const okp__container *ct)
+{
+    if (!ct || !okp__is_q2(ct) || !(ct->flags & OKP_IMG_DEVELOPABLE)) return 0;
+    if (ct->flags & OKP_IMG_PROXY) return ct->proxy_original;
+    if (ct->best_preview < 0) return 0;
+    const okp__preview *pv = &ct->preview[ct->best_preview];
+    okp_jpeg_info info;
+    if (!pv->complete || pv->len > 64u * 1024u * 1024u) return 0;
+    const uint8_t *jpeg = ct->p + pv->off;
+    if (okp_jpeg_read_info(jpeg, (size_t)pv->len, &info, NULL) != OKP_OK ||
+        info.width != ct->img_rect[2] || info.height != ct->img_rect[3]) return 0;
+    /* A complete TIFF range alone doesn't mean the JPEG was finished. The Q2
+     * pads the strip after EOI, so the last two bytes aren't necessarily FF D9. */
+    for (size_t end = (size_t)pv->len; end >= 2 && pv->len - end < 4096; end--)
+        if (jpeg[end - 2] == 0xff && jpeg[end - 1] == 0xd9) return 1;
+    return 0;
+}
+
 /* The Q2 writes even a black-and-white preview as a three-component JPEG. Use the small
  * companion (720 x 480 on camera files), never the 47 MP JPEG. Check the decoder's actual
  * dimensions before providing the output buffer: preview[] can have fallback TIFF sizes.

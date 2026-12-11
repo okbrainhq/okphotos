@@ -198,14 +198,24 @@ function roundDeep(v) {
 
 const sameJSON = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-// Camera B&W and RAW colour change only the three controls that define the starting
-// treatment. Keep exposure, WB, channel curves, crop and all other adjustments intact.
+// Camera B&W is the calibrated RAW approximation, not another pass over the JPEG.
+export const CAMERA_BW = fullParams({saturation: -100, curve: {rgb:
+  [[0, 0], [0.06, 0.087], [0.25, 0.39], [0.5, 0.65], [0.75, 0.84], [1, 1]],
+}});
+export const isOriginal = (p) => p.profile === "leica-original";
+
 export function sameTreatment(p, source) {
-  return p.look === source.look && p.saturation === source.saturation && sameJSON(p.curve.rgb, source.curve.rgb);
+  return p.profile === source.profile && p.look === source.look && p.saturation === source.saturation && sameJSON(p.curve.rgb, source.curve.rgb);
 }
 
 export function withTreatment(p, source) {
-  return {...p, look: source.look, saturation: source.saturation, curve: {...p.curve, rgb: clone(source.curve.rgb)}};
+  // Preserve manual sharpening, but don't sharpen the finished JPEG a second time.
+  const sharpen = {...p.sharpen};
+  if (isOriginal(p) !== isOriginal(source) && sharpen.amount === (isOriginal(p) ? 0 : 40)) {
+    sharpen.amount = source.sharpen.amount;
+  }
+  return {...p, profile: source.profile, look: source.look, saturation: source.saturation, sharpen,
+    curve: {...p.curve, rgb: clone(source.curve.rgb)}};
 }
 
 // Canonical form (PARAMS.md 5): keys in section-1 order, top-level scalars at their generic
@@ -239,6 +249,7 @@ export function diffKeys(a, b) {
 export function pasteGroups(target, source, groups) {
   const out = clone(fullParams(target));
   const src = fullParams(source);
+  if (isOriginal(src) && !isOriginal(out)) { src.profile = out.profile; src.look = out.look; }
   const list = groups.includes("all") ? GROUP_NAMES : groups;
   for (const g of list) for (const k of GROUPS[g] || []) out[k] = clone(src[k]);
   return normaliseFull(out);

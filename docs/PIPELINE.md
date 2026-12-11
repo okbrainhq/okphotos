@@ -696,7 +696,7 @@ WP-A4 `base`, WP-A6 `simd`, WP-A7 `geometry`.
 | `okp_version`, `okp_abi_version`, `okp_capabilities`, `okp_status_name`, `okp_pixfmt_bytes` | real |
 | `okp_ctx_new/free`, `okp_buf_free`, `okp_cancel_*`, `okp_pixels_alloc/free` | real; the context's worker pool since WP-A6 |
 | `okp_open_synthetic`, `okp_close`, `okp_image_get_info`, `okp_meta_json` | real for synthetic images |
-| `okp_params_init/default/parse/json` | real; `okp_params_default(img)` carries camera crop and Q2 monochrome preview settings (PARAMS.md section 7) |
+| `okp_params_init/default/parse/json` | real; `okp_params_default(img)` carries camera crop and Q2 camera preview settings (PARAMS.md section 7) |
 | `okp_base_build`, `okp_base_free`, `okp_base_get_info` | real for synthetic images at all four scales and, since WP-A4, for RAW files (section 17): scales 2, 4, 8 held whole, scale 1 tile based. Since WP-A6 on the worker pool with SIMD kernels. Since WP-A7 with the lens corrections of section 18 (stage 5, the gains of stage 3) |
 | `okp_render_size` | real |
 | `okp_render`, `okp_histogram` | real since WP-A5 for bases held whole (every synthetic base, preview scales 2, 4, 8) and since WP-A4 for tile-based scale-1 bases (section 17.6): stages 7–13 (section 16), since WP-A6 with SIMD kernels on the worker pool (`OKP_CTX_NO_SIMD` and `threads` switch them). `sharpen` is stage 14, which only `okp_export` runs (section 19.3) |
@@ -1688,16 +1688,23 @@ model; the file's colour matrices, calibration, analog balance, as-shot neutral 
 baseline exposure; the camera crop) from a container that the proxy rebuilds with exactly those
 fields of the original's (`okp__proxy_container`).
 
-Image defaults include the Q2 monochrome treatment (PARAMS.md 7). The original checks the
+Leica Original uses the Q2's largest complete JPEG when its supported header dimensions match
+those of the full RAW base (at most 64 MiB, EOI in the final 4 KiB). The base key is
+`OKP_BASE_CAMERA_JPEG` instead of RAW lens flags. Decode at preview scale, undo the sRGB
+transfer and convert to linear Rec.2020, then run stages 7 onward. At 1:1 retain RGB8 and a
+scale-8 overview, converting windows as requested rather than allocating a full float base.
+Unedited JPEG export may bypass rendering entirely (API.md 6.6).
+
+For the monochrome RAW fallback (PARAMS.md 7), the original checks the
 largest small, complete JPEG (64–1024 px wide, 48–1024 px high, at most 1 MiB; normally the
 720 × 480 companion), never decompressing the full-size preview. At 1/8 decode every RGB
 triple must have identical channels and the range must span at least eight levels. Colour,
 flat, missing and undecodable thumbnails retain the generic colour settings. This check runs
 for defaults and proxy creation, not on slider changes. The proxy stores the result because it
-has no JPEG. Version 1 proxies still work except for Q2 DNGs, which must rebuild from the
+has no JPEG. Version 1 and 2 proxies still work except for Q2 DNGs, which must rebuild from the
 original once rather than silently reverting to colour.
 
-### 20.2 The format, version 2
+### 20.2 The format, version 3
 
 All integers little-endian. Pixels are float32 in little-endian byte order (the format is only
 written and read on little-endian machines: x86-64, arm64).
@@ -1705,16 +1712,16 @@ written and read on little-endian machines: x86-64, arm64).
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `89 4F 4B 50 58 0D 0A 1A` (`\x89OKPX\r\n\x1a`) |
-| 8 | 4 | format version, 2 |
+| 8 | 4 | format version, 3 |
 | 12 | 4 | header size, 256 |
 | 16 | 8 | checksum: XXH64 (seed 0) of bytes 24 to the end of the file |
 | 24 | 8 | file size |
 | 32 | 24 | core version (`OKP_VERSION_STRING`, NUL padded) |
 | 56 | 4 | base revision (`OKP__BASE_REVISION`, `core/src/base/base.h`) |
-| 60 | 4 | Q2 monochrome preview: 0 or 1 (reserved zero in version 1) |
+| 60 | 4 | Q2 flags: bit 0 monochrome, bit 1 full-frame JPEG |
 | 64 | 32 | key: SHA-256 of the original |
 | 96 | 4 | key: scale, 2, 4 or 8 |
-| 100 | 4 | key: lens flags (`OKP_LENS_*`) masked with the file's lens data |
+| 100 | 4 | key: RAW lens flags masked with the file's lens data, or `OKP_BASE_CAMERA_JPEG` |
 | 104 | 4 | the original's `OKP_IMG_DEVELOPABLE` and `OKP_IMG_LENS_*` flags |
 | 108 | 12 | full width, full height (the scale-1 base), orientation 1–8 |
 | 120 | 8 | base width, base height (`full / scale` rounded down, at least 1) |

@@ -612,3 +612,17 @@ test("Camera B&W is an editable starting point, not a replacement for saved adju
   assert.ok(!S.sameTreatment(mono, camera));
   assert.equal(camera.curve.rgb[1][1], 0.65);
 });
+
+test("Leica Original carries the JPEG source through edits, not into unrelated RAW presets", () => {
+  const original = S.fullParams({profile: "leica-original", look: "linear", sharpen: {amount: 0}});
+  const edited = {...original, exposure: -0.5};
+  const raw = S.withTreatment(edited, S.GENERIC_DEFAULTS);
+  assert.equal(raw.profile, "auto");
+  assert.equal(raw.sharpen.amount, 40);
+  assert.deepEqual(S.canonical(raw), {v: 1, exposure: -0.5});
+  const bw = S.withTreatment(raw, S.CAMERA_BW);
+  assert.equal(bw.saturation, -100);
+  assert.deepEqual(S.withTreatment(bw, original), edited);
+  assert.deepEqual(S.fullParams(S.canonical(edited)), edited);
+  assert.equal(S.pasteGroups(raw, edited, ["all"]).profile, "auto");
+});

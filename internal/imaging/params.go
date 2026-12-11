@@ -63,7 +63,10 @@ func (p *Params) JSON(full bool) ([]byte, error) {
 	return C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len)), nil
 }
 
-// LensFlags returns the OKP_LENS_* flags of the lens switches. Lens corrections belong to the
+// CameraJPEG selects the embedded image instead of the sensor data.
+const CameraJPEG uint32 = C.OKP_BASE_CAMERA_JPEG
+
+// LensFlags returns the RAW lens switches or CameraJPEG. Both choices belong to the
 // base: two params with equal flags can share a base, different flags need different bases.
 func (p *Params) LensFlags() uint32 { return uint32(C.okp_params_lens_flags(&p.c)) }
 

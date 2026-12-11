@@ -253,10 +253,15 @@ func TestCameraCropIsTheImageDefault(t *testing.T) {
 // A second IFD with a three-component preview, even for the monochrome picture.
 func previewDNG(t *testing.T, kind string) []byte {
 	t.Helper()
-	raw := cropDNG(true)
-	im := image.NewRGBA(image.Rect(0, 0, 96, 64))
-	for y := 0; y < 64; y++ {
-		for x := 0; x < 96; x++ {
+	full := kind == "full"
+	raw := cropDNG(!full)
+	w, h := 96, 64
+	if full {
+		w, h = 240, 160
+	}
+	im := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
 			v := byte(2*x + 30)
 			if kind == "flat" {
 				v = 75
@@ -351,5 +356,84 @@ func TestQ2PreviewDefaults(t *testing.T) {
 				t.Fatal("reset lost camera defaults")
 			}
 		})
+	}
+}
+
+func TestLeicaOriginal(t *testing.T) {
+	pe := newProxyEnv(t, nil)
+	raw := previewDNG(t, "full")
+	if err := os.WriteFile(pe.dng, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	id := pe.newAsset()
+	o := pe.open(id)
+	if !bytes.Contains(o.Defaults, []byte(`"profile":"leica-original"`)) || !bytes.Contains(o.Defaults, []byte(`"look":"linear"`)) || string(o.Params) != "null" {
+		t.Fatalf("expected clean camera defaults: %+v", o)
+	}
+	export := func(opts map[string]any) []byte {
+		t.Helper()
+		dir := t.TempDir()
+		opts["ids"] = []int64{id}
+		opts["dest"] = dir
+		job := pe.waitJob(pe.startExport(opts))
+		var result exportResult
+		if json.Unmarshal(job.Job.Result, &result) != nil || result.Exported != 1 {
+			t.Fatalf("export: %+v %s", job.Job.Error, job.Job.Result)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, result.Files[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	orig := export(map[string]any{})
+	if !bytes.Equal(raw[bytes.Index(raw, []byte{255, 216, 255}):], orig) {
+		t.Fatal("camera JPEG was not preserved byte-for-byte")
+	}
+	for _, opts := range []map[string]any{{"metadata": "none"}, {"metadata": "no_gps"}, {"reencode": true}, {"long_edge": 120}, {"format": "tiff16"}} {
+		if bytes.Equal(export(opts), orig) {
+			t.Fatalf("export ignored %v", opts)
+		}
+	}
+	frame := func(s string, params any) []byte {
+		st, _, b := pe.frame(s, params, view(0, 0, 1, 1, 60, 40))
+		if st != 200 {
+			t.Fatalf("frame %d %.200s", st, b)
+		}
+		return b
+	}
+	live := frame(*o.Session, nil)
+	if pe.waitProxy(t).Lens != imaging.CameraJPEG {
+		t.Fatal("wrong proxy key")
+	}
+	pe.close(*o.Session)
+	pe.src.offline.Store(true)
+	proxy := pe.open(id)
+	if !bytes.Equal(proxy.Defaults, o.Defaults) || !bytes.Equal(frame(*proxy.Session, nil), live) {
+		t.Fatal("proxy lost JPEG pixels or defaults")
+	}
+	pe.src.offline.Store(false)
+	url := fmt.Sprintf("/api/assets/%d/edit", id)
+	edit := func(p any) { pe.ok("PUT", url, map[string]any{"params": p}, 200, nil) }
+	edit(map[string]any{"v": 1, "profile": "leica-original", "look": "linear", "exposure": -1, "shadows": 5})
+	darker := export(map[string]any{})
+	if bytes.Equal(darker, orig) || bytes.Equal(frame(*proxy.Session, nil), live) {
+		t.Fatal("camera edit ignored")
+	}
+	im, err := jpeg.Decode(bytes.NewReader(darker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, g, b, _ := im.At(50, 50).RGBA()
+	if r != g || g != b || r >= 120*257 {
+		t.Fatalf("expected darker camera grey: %d,%d,%d", r, g, b)
+	}
+	edit(map[string]int{"v": 1})
+	if bytes.Equal(export(map[string]any{}), orig) || bytes.Equal(frame(*proxy.Session, nil), live) {
+		t.Fatal("explicit RAW edit ignored")
+	}
+	edit(nil)
+	if !bytes.Equal(export(map[string]any{}), orig) {
+		t.Fatal("reset did not restore untouched export")
 	}
 }

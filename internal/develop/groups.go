@@ -81,6 +81,12 @@ func mergeGroups(target, source []byte, fields map[string]bool) ([]byte, error) 
 	if err := json.Unmarshal(source, &s); err != nil {
 		return nil, err
 	}
+	// The embedded JPEG is asset-specific. Don't install an unusable source via a
+	// preset or a paste over a different RAW file. Leave its profile and look alone.
+	if string(s["profile"]) == `"leica-original"` && string(t["profile"]) != `"leica-original"` {
+		delete(s, "profile")
+		delete(s, "look")
+	}
 	for f := range fields {
 		if v, ok := s[f]; ok {
 			t[f] = v

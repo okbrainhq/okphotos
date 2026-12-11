@@ -36,6 +36,7 @@ void okp_params_init(okp_params *p)
 uint32_t okp_params_lens_flags(const okp_params *params)
 {
     if (!params) return 0;
+    if (strncmp(params->profile, "leica-original", sizeof params->profile) == 0) return OKP_BASE_CAMERA_JPEG;
     return (params->lens_distortion ? OKP_LENS_DISTORTION : 0u) | (params->lens_vignette ? OKP_LENS_VIGNETTE : 0u) |
            (params->lens_ca ? OKP_LENS_CA : 0u);
 }
@@ -485,7 +486,11 @@ int okp_params_default(okp_image *img, okp_buf *json_out, okp_err *err)
     okp_params p;
     okp_params_init(&p);
     const okp__container *ct = okp__image_container(img);
-    if (ct && okp__q2_monochrome(ct)) {
+    if (okp__q2_original(ct)) {
+        strcpy(p.profile, "leica-original");
+        p.look = OKP_LOOK_LINEAR;
+        p.sharpen_amount = 0;
+    } else if (ct && okp__q2_monochrome(ct)) {
         /* Approximate the Q2's brighter B&W midtones with ordinary, editable parameters.
          * Knots sample the median JPEG grey at each Standard RAW grey (PARAMS.md 7).
          * No JPEG pixels in the base, no change to the meaning of an existing edit. */

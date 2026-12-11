@@ -89,7 +89,7 @@ int okp__wb_matrix(const okp_base *base, const okp_params *params, double m[3][3
     double temp = 0.0, tint = 0.0;
     int as_shot = 0;
     switch (params->wb_mode) {
-    case OKP_WB_AUTO:        return auto_matrix(base, m);
+    case OKP_WB_AUTO:        return auto_matrix(base->camera_overview ? base->camera_overview : base, m);
     case OKP_WB_CUSTOM:      temp = params->wb_temp; tint = params->wb_tint; break;
     /* The presets of docs/PARAMS.md section 3. */
     case OKP_WB_DAYLIGHT:    temp = 5500.0; tint = 10.0; break;

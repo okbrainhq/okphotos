@@ -309,6 +309,7 @@ int okp__base_read_rect(const okp_base *base, uint32_t x, uint32_t y, uint32_t w
     if (w == 0 || h == 0 || (uint64_t)x + w > base->width || (uint64_t)y + h > base->height || dst_stride < (size_t)w * 3)
         return okp__fail(err, OKP_E_INVALID, "rectangle %u,%u %ux%u is not inside the %ux%u base", (unsigned)x,
                          (unsigned)y, (unsigned)w, (unsigned)h, (unsigned)base->width, (unsigned)base->height);
+    if (base->camera_rgb) return okp__camera_rect(base, x, y, w, h, dst, dst_stride, cancel, err);
     if (base->px) {
         for (uint32_t j = 0; j < h; j++)
             memcpy(dst + (size_t)j * dst_stride, base->px + (size_t)(y + j) * base->stride + (size_t)x * 3,
@@ -393,6 +394,7 @@ static uint64_t overview_bytes(uint32_t w, uint32_t h)
 const okp_base *okp__base_overview(const okp_base *base)
 {
     if (!base) return NULL;
+    if (base->camera_overview) return base->camera_overview;
     if (base->px) return base;
     okp__tiles *t = base->tiles;
     if (!t) return NULL;

@@ -124,8 +124,11 @@ func (s *session) warm(params []byte) {
 		}
 	}
 	// A proxy of the preview base (WP-E3): ready without the original.
-	if src := m.openProxy(s.ctx, &a, lens); src != nil {
+	if src := m.openProxy(s.ctx, &a, lens, params == nil); src != nil {
 		defer m.sources.release(src)
+		if params == nil {
+			lens = src.proxy.Lens
+		}
 		if s.warmFromProxy(src, lens) {
 			return
 		}
