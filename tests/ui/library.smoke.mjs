@@ -279,6 +279,7 @@ try {
     await lib("document.querySelector('.lib-grid').focus()");
     // Select all and none.
     await page.press("a", {mods: [MOD]}); assert(await lib("L.selection.size === L.source.count"), "Mod+A");
+    assert(await page.eval("getSelection().isCollapsed"), "Mod+A should select photos, not text");
     await page.press("d", {mods: [MOD]}); assert(await lib("L.selection.size === 1"), "Mod+D");
     // Thumbnail size and panels.
     const s0 = await lib("L.grid.size");
@@ -321,6 +322,19 @@ try {
     const i = await lib("T.plainIndex(8)");
     const r = await lib(`(async () => { const c = T.cellAt(${i}); T.click(c.querySelector('.lib-star[data-star="2"]')); await T.settle(); const a = T.asset(L.source.ids[${i}]); const one = [a.rating, a.flag].join(); T.click(c.querySelector('.lib-flag')); await T.settle(); const b = T.asset(L.source.ids[${i}]); return [one, [b.rating, b.flag].join(), L.selection.size]; })()`);
     assert(r[0] === "2,pick" && r[1] === "2,none" && r[2] === 4, `cell clicks: ${r}`);
+  });
+
+  await check("dragging across a photo caption does not select text", async () => {
+    await page.press("e");
+    const {x, y, width, height} = await page.eval(`document.querySelector('.lib-info-name').getBoundingClientRect().toJSON()`);
+    assert(width > 10 && height > 0, "visible filename");
+    const mouse = (type, x) => page.send("Input.dispatchMouseEvent", {type, x, y: y + height / 2, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1});
+    await mouse("mousePressed", x + 2);
+    await mouse("mouseMoved", x + width - 2);
+    await mouse("mouseReleased", x + width - 2);
+    const selected = await page.eval("getSelection().toString()");
+    await page.press("g");
+    assert(!selected, `drag selected caption text: ${selected}`);
   });
 
   await check("loupe, compare and survey: arrows navigate", async () => {
