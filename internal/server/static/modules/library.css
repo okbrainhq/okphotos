@@ -25,6 +25,7 @@
 /* ---- body ---------------------------------------------------------------------------------- */
 .lib-body { flex: 1; display: flex; min-height: 0; min-width: 0; }
 .lib-center { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.lib-stage, .lib-film { -webkit-user-select: none; user-select: none; }
 .lib-stage { flex: 1; min-height: 0; display: flex; position: relative; }
 .lib-error { padding: 24px; }
 
@@ -37,7 +38,7 @@
 .lib-cell {
   position: absolute; top: 0; left: 0; width: var(--cell-w, 180px); height: var(--cell-h, 192px);
   display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--soft-line);
-  contain: strict; user-select: none; cursor: default;
+  contain: strict; cursor: default;
 }
 .lib-cell:hover { border-color: var(--border); }
 .lib-cell.selected { background: #323232; border-color: var(--border-hi); }
@@ -99,7 +100,7 @@
 /* ---- filmstrip ------------------------------------------------------------------------------------ */
 .lib-film { flex: none; height: 118px; position: relative; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; background: var(--field); border-top: 1px solid var(--border); contain: strict; }
 .lib-film-sizer { height: 1px; }
-.lib-fcell { position: absolute; top: 4px; left: 0; width: 100px; height: 100px; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--soft-line); user-select: none; }
+.lib-fcell { position: absolute; top: 4px; left: 0; width: 100px; height: 100px; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--soft-line); }
 .lib-fcell.selected { background: #323232; border-color: var(--border-hi); }
 .lib-fcell.active { outline: 2px solid var(--bright); outline-offset: -2px; }
 .lib-fcell-img { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 4px; }
