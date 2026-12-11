@@ -142,11 +142,15 @@ struct okp_base {
     uint32_t   width, height;
     size_t     stride; /* floats per row */
     float     *px;     /* okp__aligned_alloc; NULL for tile-based bases */
+    uint8_t   *camera_rgb; /* scale 1: compact sRGB; convert only requested windows */
+    okp_base  *camera_overview; /* for local tone and automatic WB at scale 1 */
     struct okp__tiles *tiles; /* the scale-1 tile cache of a file-backed image, else NULL */
     struct okp__tone_grid *tone_grid; /* stage 9's luminance grid of a base held whole, built by the
                                          first render that needs it (pipeline/tone_local.c) */
 };
 struct okp__tone_grid;
+int okp__camera_rect(const okp_base *base, uint32_t x, uint32_t y, uint32_t w, uint32_t h, float *dst,
+                     size_t stride, const okp_cancel *cancel, okp_err *err);
 void okp__tone_grid_free(struct okp__tone_grid *g); /* pipeline/tone_local.c; NULL is fine */
 
 /* ---- file-backed images (container/open.c, WP-A1) ---- */

@@ -1,10 +1,14 @@
 package develop
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"math"
 	"os"
 	"path/filepath"
@@ -244,4 +248,192 @@ func TestCameraCropIsTheImageDefault(t *testing.T) {
 	}
 	// The originals opened for these answers are closed again: newEnv's cleanup checks that
 	// no source is left after shutdown.
+}
+
+// A second IFD with a three-component preview, even for the monochrome picture.
+func previewDNG(t *testing.T, kind string) []byte {
+	t.Helper()
+	full := kind == "full"
+	raw := cropDNG(!full)
+	w, h := 96, 64
+	if full {
+		w, h = 240, 160
+	}
+	im := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			v := byte(2*x + 30)
+			if kind == "flat" {
+				v = 75
+			}
+			c := color.RGBA{v, v, v, 255}
+			if kind == "colour" && x < 16 {
+				c.B += 12
+			}
+			im.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, im, nil); err != nil {
+		t.Fatal(err)
+	}
+	jpg := buf.Bytes()
+	if kind == "broken" {
+		jpg = jpg[:len(jpg)/2]
+	}
+	le := binary.LittleEndian
+	next := 10 + 12*int(le.Uint16(raw[8:]))
+	le.PutUint32(raw[next:], uint32(len(raw)))
+	off := uint32(len(raw) + 2 + 12*2 + 4)
+	raw = le.AppendUint16(raw, 2)
+	for i, v := range []uint32{off, uint32(len(jpg))} {
+		raw = le.AppendUint16(raw, 0x0201+uint16(i)) // JPEGInterchangeFormat, ...Length
+		raw = le.AppendUint16(raw, 4)
+		raw = le.AppendUint32(raw, 1)
+		raw = le.AppendUint32(raw, v)
+	}
+	return append(le.AppendUint32(raw, 0), jpg...)
+}
+
+func TestQ2PreviewDefaults(t *testing.T) {
+	for _, kind := range []string{"mono", "colour", "flat", "broken", "missing"} {
+		t.Run(kind, func(t *testing.T) {
+			pe := newProxyEnv(t, nil)
+			if kind != "missing" {
+				if err := os.WriteFile(pe.dng, previewDNG(t, kind), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			id := pe.newAsset()
+			o := pe.open(id)
+			var p struct {
+				Saturation float64
+				Curve      struct{ RGB [][2]float64 }
+			}
+			if err := json.Unmarshal(o.Defaults, &p); err != nil {
+				t.Fatal(err)
+			}
+			if o.EditRev != 0 || string(o.Params) != "null" || !cropOf(t, o.Defaults).near(0.1, 0.1, 0.8, 0.8) {
+				t.Fatalf("unexpected edit or lost crop: %+v", o)
+			}
+			if kind != "mono" {
+				if p.Saturation != 0 || len(p.Curve.RGB) != 2 {
+					t.Fatalf("unexpected treatment: %s", o.Defaults)
+				}
+				return
+			}
+			if p.Saturation != -100 || len(p.Curve.RGB) <= 2 {
+				t.Fatalf("missing camera defaults: %s", o.Defaults)
+			}
+			frame := func(s string) []byte {
+				st, _, b := pe.frame(s, nil, view(0, 0, 1, 1, 48, 32))
+				if st != 200 || len(b) != 48*32*4 {
+					t.Fatalf("frame: %d %.100s", st, b)
+				}
+				return b
+			}
+			live := frame(*o.Session)
+			for i := 0; i < len(live); i += 4 {
+				if live[i] != live[i+1] || live[i] != live[i+2] {
+					t.Fatalf("not monochrome at %d: %v", i, live[i:i+3])
+				}
+			}
+			pe.waitProxy(t)
+			pe.close(*o.Session)
+			pe.src.offline.Store(true)
+			proxy := pe.open(id)
+			if !bytes.Equal(proxy.Defaults, o.Defaults) || !bytes.Equal(frame(*proxy.Session), live) {
+				t.Fatal("offline proxy lost camera defaults")
+			}
+			// An explicit generic edit stays colour. Reset restores the camera treatment.
+			url := fmt.Sprintf("/api/assets/%d/edit", id)
+			pe.ok("PUT", url, map[string]any{"params": map[string]int{"v": 1}}, 200, nil)
+			if bytes.Equal(frame(*proxy.Session), live) {
+				t.Fatal("stored edit ignored")
+			}
+			pe.ok("PUT", url, map[string]any{"params": nil}, 200, nil)
+			if !bytes.Equal(frame(*proxy.Session), live) {
+				t.Fatal("reset lost camera defaults")
+			}
+		})
+	}
+}
+
+func TestLeicaOriginal(t *testing.T) {
+	pe := newProxyEnv(t, nil)
+	raw := previewDNG(t, "full")
+	if err := os.WriteFile(pe.dng, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	id := pe.newAsset()
+	o := pe.open(id)
+	if !bytes.Contains(o.Defaults, []byte(`"profile":"leica-original"`)) || !bytes.Contains(o.Defaults, []byte(`"look":"linear"`)) || string(o.Params) != "null" {
+		t.Fatalf("expected clean camera defaults: %+v", o)
+	}
+	export := func(opts map[string]any) []byte {
+		t.Helper()
+		dir := t.TempDir()
+		opts["ids"] = []int64{id}
+		opts["dest"] = dir
+		job := pe.waitJob(pe.startExport(opts))
+		var result exportResult
+		if json.Unmarshal(job.Job.Result, &result) != nil || result.Exported != 1 {
+			t.Fatalf("export: %+v %s", job.Job.Error, job.Job.Result)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, result.Files[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	orig := export(map[string]any{})
+	if !bytes.Equal(raw[bytes.Index(raw, []byte{255, 216, 255}):], orig) {
+		t.Fatal("camera JPEG was not preserved byte-for-byte")
+	}
+	for _, opts := range []map[string]any{{"metadata": "none"}, {"metadata": "no_gps"}, {"reencode": true}, {"long_edge": 120}, {"format": "tiff16"}} {
+		if bytes.Equal(export(opts), orig) {
+			t.Fatalf("export ignored %v", opts)
+		}
+	}
+	frame := func(s string, params any) []byte {
+		st, _, b := pe.frame(s, params, view(0, 0, 1, 1, 60, 40))
+		if st != 200 {
+			t.Fatalf("frame %d %.200s", st, b)
+		}
+		return b
+	}
+	live := frame(*o.Session, nil)
+	if pe.waitProxy(t).Lens != imaging.CameraJPEG {
+		t.Fatal("wrong proxy key")
+	}
+	pe.close(*o.Session)
+	pe.src.offline.Store(true)
+	proxy := pe.open(id)
+	if !bytes.Equal(proxy.Defaults, o.Defaults) || !bytes.Equal(frame(*proxy.Session, nil), live) {
+		t.Fatal("proxy lost JPEG pixels or defaults")
+	}
+	pe.src.offline.Store(false)
+	url := fmt.Sprintf("/api/assets/%d/edit", id)
+	edit := func(p any) { pe.ok("PUT", url, map[string]any{"params": p}, 200, nil) }
+	edit(map[string]any{"v": 1, "profile": "leica-original", "look": "linear", "exposure": -1, "shadows": 5})
+	darker := export(map[string]any{})
+	if bytes.Equal(darker, orig) || bytes.Equal(frame(*proxy.Session, nil), live) {
+		t.Fatal("camera edit ignored")
+	}
+	im, err := jpeg.Decode(bytes.NewReader(darker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, g, b, _ := im.At(50, 50).RGBA()
+	if r != g || g != b || r >= 120*257 {
+		t.Fatalf("expected darker camera grey: %d,%d,%d", r, g, b)
+	}
+	edit(map[string]int{"v": 1})
+	if bytes.Equal(export(map[string]any{}), orig) || bytes.Equal(frame(*proxy.Session, nil), live) {
+		t.Fatal("explicit RAW edit ignored")
+	}
+	edit(nil)
+	if !bytes.Equal(export(map[string]any{}), orig) {
+		t.Fatal("reset did not restore untouched export")
+	}
 }

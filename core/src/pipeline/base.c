@@ -12,6 +12,8 @@
  */
 #include "base/base.h"
 #include "decode/decode.h"
+#include "container/container.h"
+#include <math.h>
 #include "geometry/lens.h"
 #include "util/pool.h"
 
@@ -86,6 +88,63 @@ int okp__file_base_build(okp_image *img, int scale, uint32_t lens, const okp_can
     return rc;
 }
 
+/* Inverse sRGB transfer and primaries only. Do not run camera colour conversion,
+ * demosaic or lens corrections again on a finished picture. */
+static float camera_linear[256];
+static pthread_once_t camera_once = PTHREAD_ONCE_INIT;
+
+static void camera_lut(void)
+{
+    for (int i = 0; i < 256; i++) {
+        double v = i / 255.0;
+        camera_linear[i] = (float)(v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4));
+    }
+}
+
+int okp__camera_rect(const okp_base *base, uint32_t x, uint32_t y, uint32_t w, uint32_t h, float *dst,
+                     size_t stride, const okp_cancel *cancel, okp_err *err)
+{
+    pthread_once(&camera_once, camera_lut);
+    const size_t width = (base->img->width + base->scale - 1) / base->scale;
+    for (uint32_t j = 0; j < h; j++) {
+        if (okp__cancelled(cancel)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
+        const uint8_t *s = base->camera_rgb + ((y + j) * width + x) * 3;
+        float *d = dst + j * stride;
+        for (uint32_t i = 0; i < w; i++, s += 3, d += 3) {
+            float r = camera_linear[s[0]], g = camera_linear[s[1]], b = camera_linear[s[2]];
+            for (int c = 0; c < 3; c++) {
+                const float *m = okp__srgb_to_rec2020[c];
+                d[c] = m[0] * r + m[1] * g + m[2] * b;
+            }
+        }
+    }
+    return OKP_OK;
+}
+
+static int camera_base(okp_base *base, const okp_cancel *cancel, okp_err *err)
+{
+    okp_image *img = base->img;
+    const okp__container *ct = okp__image_container(img);
+    if (!okp__q2_original(ct)) return okp__fail(err, OKP_E_UNSUPPORTED, "no full-size Leica JPEG");
+    const okp__preview *pv = &ct->preview[ct->best_preview];
+    uint32_t scale = base->scale;
+    /* JPEG reduced IDCT rounds up, unlike the RAW base dimensions. */
+    size_t stride = 3 * ((img->width + scale - 1) / scale);
+    base->camera_rgb = malloc(stride * ((img->height + scale - 1) / scale));
+    if (!base->camera_rgb) return okp__fail(err, OKP_E_NOMEM, "out of memory for camera JPEG");
+    int rc = okp_jpeg_decode(ct->p + pv->off, (size_t)pv->len, (int)scale, OKP_PIX_RGB8,
+                             base->camera_rgb, stride, cancel, err);
+    if (rc != OKP_OK) return rc;
+    if (scale == 1)
+        return okp_base_build(img, 8, base->lens, cancel, &base->camera_overview, err);
+    base->px = okp__aligned_alloc(base->stride * base->height * sizeof(float));
+    if (!base->px) return okp__fail(err, OKP_E_NOMEM, "out of memory for camera preview");
+    rc = okp__camera_rect(base, 0, 0, base->width, base->height, base->px, base->stride, cancel, err);
+    free(base->camera_rgb);
+    base->camera_rgb = NULL;
+    return rc;
+}
+
 int okp_base_build(okp_image *img, int scale, uint32_t lens, const okp_cancel *cancel, okp_base **out,
                    okp_err *err)
 {
@@ -93,7 +152,7 @@ int okp_base_build(okp_image *img, int scale, uint32_t lens, const okp_cancel *c
     if (!img || !out) return okp__fail(err, OKP_E_INVALID, "okp_base_build: NULL argument");
     if (scale != 1 && scale != 2 && scale != 4 && scale != 8)
         return okp__fail(err, OKP_E_INVALID, "okp_base_build: scale must be 1, 2, 4 or 8 (got %d)", scale);
-    if (lens & ~(uint32_t)OKP_LENS_ALL)
+    if (lens != OKP_BASE_CAMERA_JPEG && (lens & ~(uint32_t)OKP_LENS_ALL))
         return okp__fail(err, OKP_E_INVALID, "okp_base_build: unknown lens flag 0x%x", (unsigned)lens);
     if (img->flags & OKP_IMG_TRUNCATED) return okp__fail(err, OKP_E_TRUNCATED, "the file is truncated");
     if (!(img->flags & OKP_IMG_DEVELOPABLE)) return okp__fail(err, OKP_E_UNSUPPORTED, "the image cannot be developed");
@@ -108,7 +167,9 @@ int okp_base_build(okp_image *img, int scale, uint32_t lens, const okp_cancel *c
     base->stride = ((size_t)base->width * 3 + 15u) & ~(size_t)15u;
 
     int rc;
-    if (img->kind == OKP__IMAGE_SYNTHETIC) {
+    if (lens == OKP_BASE_CAMERA_JPEG && img->kind != OKP__IMAGE_PROXY) {
+        rc = camera_base(base, cancel, err);
+    } else if (img->kind == OKP__IMAGE_SYNTHETIC) {
         /* The chart is cheap, so even scale 1 is held whole. */
         base->px = okp__aligned_alloc(base->stride * base->height * sizeof(float));
         if (!base->px) {
@@ -133,6 +194,8 @@ int okp_base_build(okp_image *img, int scale, uint32_t lens, const okp_cancel *c
 void okp_base_free(okp_base *base)
 {
     if (!base) return;
+    free(base->camera_rgb);
+    okp_base_free(base->camera_overview);
     okp__tiles_free(base->tiles);
     okp__tone_grid_free(base->tone_grid);
     okp__aligned_free(base->px);

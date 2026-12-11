@@ -183,7 +183,7 @@ int okp__sampler_init(okp__sampler *s, const okp_base *base, const okp__geom *g,
                       okp_err *err)
 {
     memset(s, 0, sizeof *s);
-    if (!base->px && !base->tiles) return okp__fail(err, OKP_E_INVALID, "the base has no pixels");
+    if (!base->px && !base->tiles && !base->camera_rgb) return okp__fail(err, OKP_E_INVALID, "the base has no pixels");
     s->base = base;
     s->px = base->px; /* NULL for a tile-based base: okp__render_tiled supplies windows */
     s->px_stride = base->stride;

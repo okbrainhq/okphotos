@@ -100,7 +100,7 @@ func (m *Module) writeProxy(ctx context.Context, e *baseEntry) error {
 	if _, err := hex.Decode(sum[:], []byte(sha)); err != nil {
 		return err
 	}
-	want := imaging.ProxyKey{SHA256: sum, Scale: e.key.scale, Lens: e.key.lens & e.src.info.LensMask()}
+	want := imaging.ProxyKey{SHA256: sum, Scale: e.key.scale, Lens: e.key.lens & (e.src.info.LensMask() | imaging.CameraJPEG)}
 	key := cache.Key{SHA: sha}
 	if h, err := m.opts.Proxies.Get(cache.Proxies, key); err == nil {
 		img, err := m.core.OpenProxy(h.Path(), &want)
@@ -142,7 +142,7 @@ type ProxyEvent struct {
 // openProxy opens the asset's proxy as a referenced source entry when it holds the preview
 // base the session needs (lens: the edit's flags, unmasked), or returns nil. A proxy that does
 // not open (damaged, another core version) is removed from the cache.
-func (m *Module) openProxy(ctx context.Context, a *catalog.Asset, lens uint32) *sourceEntry {
+func (m *Module) openProxy(ctx context.Context, a *catalog.Asset, lens uint32, useDefaults bool) *sourceEntry {
 	if m.opts.Proxies == nil || a.DevelopReason != "" {
 		return nil
 	}
@@ -172,9 +172,18 @@ func (m *Module) openProxy(ctx context.Context, a *catalog.Asset, lens uint32) *
 		}
 		return nil
 	}
+	// A clean photo can default to JPEG even when its last saved proxy was RAW.
+	if useDefaults {
+		flags, err := imaging.LensFlags(src.defaults)
+		if err != nil {
+			m.sources.release(src)
+			return nil
+		}
+		lens = flags
+	}
 	k := src.proxy
 	if hex.EncodeToString(k.SHA256[:]) != sha || k.Scale != m.firstPreviewScale(src) ||
-		k.Lens != lens&src.info.LensMask() {
+		!proxyLensOK(src, lens) {
 		m.sources.release(src)
 		return nil
 	}
@@ -183,7 +192,7 @@ func (m *Module) openProxy(ctx context.Context, a *catalog.Asset, lens uint32) *
 
 // proxyLensOK reports whether the proxy source src holds the base for lens (unmasked).
 func proxyLensOK(src *sourceEntry, lens uint32) bool {
-	return src.proxy != nil && src.proxy.Lens == lens&src.info.LensMask()
+	return src.proxy != nil && src.proxy.Lens == lens&(src.info.LensMask()|imaging.CameraJPEG)
 }
 
 // original returns a referenced entry of the session's original, opening it (and fetching it

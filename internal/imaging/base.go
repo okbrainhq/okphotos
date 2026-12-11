@@ -71,7 +71,7 @@ func (m *Image) newBase(ptr *C.okp_base) (*Base, error) {
 		Width: int(ci.width), Height: int(ci.height), FullWidth: int(ci.full_width), FullHeight: int(ci.full_height),
 		Scale: int(ci.scale), Orientation: int(ci.orientation), Lens: uint32(ci.lens),
 	}}
-	b.bytes = m.BaseBytes(b.info.Scale)
+	b.bytes = m.BaseBytesFor(b.info.Scale, b.info.Lens)
 	b.h = newHandle(func() {
 		C.okp_base_free(ptr)
 		ih.release()

@@ -20,7 +20,7 @@ import {icon} from "../lib/icons.js";
 import {iconButton, segmented, sidebar, setTip, spinner, contextMenu} from "../lib/components.js";
 import {
   PARAM, GROUPS, GROUP_NAMES, GROUP_LABELS, clone, fullParams, canonical, getPath, setPath, wbValues, pasteGroups, changedGroups,
-  beforeParams, check,
+  beforeParams, check, sameParams, sameTreatment, withTreatment,
 } from "./develop/schema.js";
 import * as G from "./develop/geometry.js";
 import {createHistory} from "./develop/history.js";
@@ -106,6 +106,13 @@ function createDevelop(root, ctx) {
     defaults: () => S.defaults || fullParams(null),
     onParam: (key, value, o) => onParam(key, value, o),
     onPanelReset: (panel, keys, title) => resetPanel(panel, keys, title),
+    onTreatment(source, label) {
+      if (S.mode !== "edit" || sameTreatment(S.params, source)) return;
+      if (S.before) setBefore(false);
+      S.params = withTreatment(S.params, source);
+      S.reset = sameParams(S.params, S.defaults);
+      commit(label);
+    },
     onPickWB: () => togglePicker(),
     crop: {
       toggle: () => toggleCrop(),
@@ -814,7 +821,19 @@ function createDevelop(root, ctx) {
     let open;
     try {
       open = await api.post("/api/develop/open", {id}, {quiet: true});
+      // While a remote original is in flight the defaults are placeholders. Open joins
+      // the same session and waits for its source; don't start an edit with generic colour
+      // (or the wrong crop) just because the first request timed out waiting for it.
+      const deadline = now() + 30000;
+      while (open.base?.state === "fetching" && token === S.loadToken && !S.stopped) {
+        if (now() >= deadline) throw new Error("Still fetching the original. Try opening this photo again.");
+        setText(stageMsg.lastChild, "Fetching the original…");
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        if (token !== S.loadToken || S.stopped) break;
+        open = await api.post("/api/develop/open", {id}, {quiet: true});
+      }
     } catch (err) {
+      if (open?.session) api.post("/api/develop/close", {session: open.session}, {quiet: true}).catch(() => {});
       if (token !== S.loadToken) return;
       const asset = await detailP;
       if (!asset.error) setAsset(asset);

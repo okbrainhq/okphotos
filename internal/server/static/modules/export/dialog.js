@@ -15,7 +15,7 @@
 // folder.js; styles in export.css.
 import {el, render, setText, uid} from "../../lib/dom.js";
 import {icon} from "../../lib/icons.js";
-import {progressBar, badge, button} from "../../lib/components.js";
+import {progressBar, badge, button, checkbox} from "../../lib/components.js";
 import * as M from "./model.js";
 import {chooseFolder} from "./folder.js";
 
@@ -246,14 +246,20 @@ function createDialog(ctx, target, attachId) {
     const fallbackHint = caps.exporter ? null : "Not applied by this build of the core.";
 
     const note = caps.note ? el("div.notice.exp-caps", {dataset: {exporter: String(caps.exporter)}}, icon("info"), el("span", caps.note)) : null;
-    form = {destInput, formatSel, quality, subSel, sizeSel, longEdge, csSel, sharpenSel, metaSel, conflictSel, jpegBox};
+    const keepCamera = checkbox("Copy unedited Leica Q2 JPEGs without recompressing", {checked: true});
+    const cameraRow = el("div.exp-camera", keepCamera,
+      el("small.muted", "When no crop or rotation is needed, keep the camera JPEG as stored, including its own metadata. Quality and subsampling apply only to rendered photos."));
+    form = {keepCamera, destInput, formatSel, quality, subSel, sizeSel, longEdge, csSel, sharpenSel, metaSel, conflictSel, jpegBox};
     const paintDeps = () => {
       const jpeg = formatSel.value === "jpeg";
       jpegBox.hidden = !jpeg;
+      cameraRow.hidden = !jpeg || sizeSel.value !== "full" || metaSel.value !== "all" || sharpenSel.value === "print";
       longEdge.disabled = sizeSel.value !== "long_edge";
       fields.long_edge.node.classList.toggle("disabled", longEdge.disabled);
       if (longEdge.disabled) setFieldError("long_edge", "");
     };
+    metaSel.addEventListener("change", paintDeps);
+    sharpenSel.addEventListener("change", paintDeps);
     formatSel.addEventListener("change", () => { setFieldError("format", ""); paintDeps(); });
     sizeSel.addEventListener("change", () => { paintDeps(); if (!longEdge.disabled) longEdge.focus(); });
 
@@ -264,7 +270,7 @@ function createDialog(ctx, target, attachId) {
       el("div.exp-grid",
         fieldRow("format", "Format", formatSel),
         fieldRow("colorspace", "Colour space", csSel)),
-      jpegBox,
+      jpegBox, cameraRow,
       el("div.exp-grid",
         fieldRow("size", "Size", sizeSel),
         fieldRow("long_edge", "Long edge (px)", longEdge, {hint: "16 to 65535; never enlarges"})),
@@ -329,6 +335,7 @@ function createDialog(ctx, target, attachId) {
       return;
     }
     const body = M.buildRequest(tgt, s, {home});
+    if (!form.keepCamera.input.checked && body.format === "jpeg") body.reencode = true;
     submitting = true;
     d.setBusy(true);
     for (const b of footer.querySelectorAll("button")) b.disabled = true;

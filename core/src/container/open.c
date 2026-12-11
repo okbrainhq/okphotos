@@ -30,6 +30,66 @@ const okp__container *okp__image_container(const okp_image *img)
     return &((const okp__file_image *)img)->ct;
 }
 
+int okp__is_q2(const okp__container *ct)
+{
+    return ct->format == OKP__FMT_DNG && ct->raw.present && strcmp(ct->exif.model, "LEICA Q2") == 0;
+}
+
+/* Only use the camera JPEG when it covers the same frame as the RAW. Check the actual
+ * decoder dimensions, not just the TIFF tags. Otherwise keep the regular RAW defaults. */
+int okp__q2_original(const okp__container *ct)
+{
+    if (!ct || !okp__is_q2(ct) || !(ct->flags & OKP_IMG_DEVELOPABLE)) return 0;
+    if (ct->flags & OKP_IMG_PROXY) return ct->proxy_original;
+    if (ct->best_preview < 0) return 0;
+    const okp__preview *pv = &ct->preview[ct->best_preview];
+    okp_jpeg_info info;
+    if (!pv->complete || pv->len > 64u * 1024u * 1024u) return 0;
+    const uint8_t *jpeg = ct->p + pv->off;
+    if (okp_jpeg_read_info(jpeg, (size_t)pv->len, &info, NULL) != OKP_OK ||
+        info.width != ct->img_rect[2] || info.height != ct->img_rect[3]) return 0;
+    /* A complete TIFF range alone doesn't mean the JPEG was finished. The Q2
+     * pads the strip after EOI, so the last two bytes aren't necessarily FF D9. */
+    for (size_t end = (size_t)pv->len; end >= 2 && pv->len - end < 4096; end--)
+        if (jpeg[end - 2] == 0xff && jpeg[end - 1] == 0xd9) return 1;
+    return 0;
+}
+
+/* The Q2 writes even a black-and-white preview as a three-component JPEG. Use the small
+ * companion (720 x 480 on camera files), never the 47 MP JPEG. Check the decoder's actual
+ * dimensions before providing the output buffer: preview[] can have fallback TIFF sizes.
+ * Only an exactly neutral, non-flat picture qualifies, not a low-saturation colour scene. */
+int okp__q2_monochrome(const okp__container *ct)
+{
+    if (!okp__is_q2(ct) || !(ct->flags & OKP_IMG_DEVELOPABLE)) return 0;
+    if (ct->flags & OKP_IMG_PROXY) return ct->proxy_mono;
+
+    const okp__preview *small = NULL;
+    for (uint32_t i = 0; i < ct->npreview; i++) {
+        const okp__preview *pv = &ct->preview[i];
+        if (!pv->complete || pv->len > 1024 * 1024 || pv->width < 64 || pv->height < 48 ||
+            pv->width > 1024 || pv->height > 1024) continue;
+        if (!small || pv->width * pv->height > small->width * small->height) small = pv;
+    }
+    if (!small) return 0;
+    const uint8_t *jpeg = ct->p + small->off;
+    size_t len = (size_t)small->len;
+    okp_jpeg_info info;
+    if (okp_jpeg_read_info(jpeg, len, &info, NULL) != OKP_OK ||
+        info.width != small->width || info.height != small->height) return 0;
+    size_t stride = 3 * ((info.width + 7) / 8), rows = (info.height + 7) / 8;
+    uint8_t rgb[128 * 128 * 3];
+    if (okp_jpeg_decode(jpeg, len, 8, OKP_PIX_RGB8, rgb, stride, NULL, NULL) != OKP_OK) return 0;
+    int lo = 255, hi = 0;
+    for (size_t i = 0; i < rows * stride; i += 3) {
+        int v = rgb[i];
+        if (v != rgb[i + 1] || v != rgb[i + 2]) return 0;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    return hi - lo >= 8;
+}
+
 static int open_bytes(okp_ctx *ctx, const uint8_t *p, size_t n, int owns_map, okp_image **out, okp_err *err)
 {
     if ((uint64_t)n > ctx->opts.max_file_bytes)

@@ -311,6 +311,8 @@ typedef struct okp__container {
     okp__preview     preview[OKP__CT_MAX_PREVIEWS];
     uint32_t         npreview;
     int              best_preview;     /* largest complete preview, -1 when none         */
+    int              proxy_original;   /* Q2 has a full-size camera JPEG */
+    int              proxy_mono;       /* proxy only: Q2 preview was monochrome          */
     int              preview_cut;      /* a larger preview exists but is cut off         */
 
     /*
@@ -355,6 +357,11 @@ void okp__container_free(okp__container *ct);
  * crop, size and flags (no TIFF structure, raw.ifd = -1). */
 const okp__container *okp__image_container(const okp_image *img);
 const okp__container *okp__proxy_container(const okp_image *img);
+
+/* Query only for image defaults and proxy write, not on the metadata/import path. */
+int okp__is_q2(const okp__container *ct);
+int okp__q2_original(const okp__container *ct);
+int okp__q2_monochrome(const okp__container *ct);
 
 /* CFA colour (OKP__CFA_*) of stored raw pixel (x, y); OKP__CFA_OTHER without a pattern. */
 int    okp__raw_cfa_color(const okp__raw *r, uint32_t x, uint32_t y);

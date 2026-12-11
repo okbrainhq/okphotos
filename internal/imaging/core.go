@@ -267,7 +267,7 @@ func (m *Image) EmbeddedPreview() ([]byte, error) {
 }
 
 // DefaultParams returns this image's default params as a full JSON document
-// (okp_params_default): the generic defaults plus a camera-recorded crop.
+// (okp_params_default): generic defaults plus camera crop and Q2 preview settings.
 func (m *Image) DefaultParams() ([]byte, error) {
 	if err := m.h.acquire(); err != nil {
 		return nil, err
@@ -304,6 +304,15 @@ func (m *Image) BaseBytes(s int) int64 {
 	w, h := m.info.BaseSize(s)
 	stride := (int64(w)*3 + 15) &^ 15
 	return stride*int64(h)*4 + 4096
+}
+
+// BaseBytesFor includes the compact camera RGB buffer and its scale-8 overview in
+// place of the RAW tile cache for full-resolution Leica Original renders.
+func (m *Image) BaseBytesFor(scale int, flags uint32) int64 {
+	if scale == 1 && flags == CameraJPEG {
+		return int64(m.info.Width)*int64(m.info.Height)*3 + m.BaseBytes(8)
+	}
+	return m.BaseBytes(scale)
 }
 
 // Build runs pipeline stages 1-6 at scale 1, 2, 4 or 8 with the given OKP_LENS_* flags
