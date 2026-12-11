@@ -14,6 +14,9 @@ static void test_defaults(void)
     CHECK_EQ_INT(p.version, 1);
     CHECK_STR(p.profile, "auto");
     CHECK_EQ_INT(p.look, OKP_LOOK_STANDARD);
+    /* Camera monochrome defaults belong to the image only, never to an omitted key. */
+    CHECK_NEAR(p.saturation, 0, 0);
+    CHECK_EQ_INT(p.curve_rgb.n, 0);
     CHECK_EQ_INT(p.wb_mode, OKP_WB_AS_SHOT);
     CHECK_NEAR(p.wb_temp, 5500, 0);
     CHECK_NEAR(p.crop_w, 1, 0);

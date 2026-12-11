@@ -170,7 +170,7 @@ func (m *Module) imageDefaults(ctx context.Context, a *catalog.Asset) ([]byte, e
 }
 
 // fileDefaults asks the core for the image defaults of an asset's original
-// (okp_params_default: the generic defaults with the crop the camera recorded, WP-A7). An
+// (okp_params_default: generic defaults with camera crop and Q2 monochrome settings). An
 // original a session already has open is shared; otherwise it is opened for the question when
 // it is at hand without a fetch (LocalSource: the inbox copy or the SSD cache), under a key of
 // its own, so that an original that is not at hand never becomes a session's failed open. An

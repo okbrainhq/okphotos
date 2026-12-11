@@ -7,7 +7,7 @@
 // module pushes state back with sync(params, caps). Dragged sliders are never touched by sync.
 import {el, setText} from "../../lib/dom.js";
 import {panelSection, segmented, select, checkbox, iconButton, button, tabs} from "../../lib/components.js";
-import {PARAMS, PANELS, WB_MODES, WB_LABELS, HSL_BANDS, HSL_SWATCH, getPath, wbValues} from "./schema.js";
+import {GENERIC_DEFAULTS, sameTreatment, PARAMS, PANELS, WB_MODES, WB_LABELS, HSL_BANDS, HSL_SWATCH, getPath, wbValues} from "./schema.js";
 import {devSlider} from "./slider.js";
 import {curveEditor} from "./curve-editor.js";
 import {ASPECTS} from "./geometry.js";
@@ -19,7 +19,7 @@ const LENS_NOTE = {
 };
 
 // handlers: onParam(key, value, {final, t0, index, label}), defaults() → image defaults (full),
-// onPanelReset(panelId, keys), crop: {toggle, done, cancel, rotate(dir), flip, aspect(id),
+// onPanelReset(panelId, keys), onTreatment(source, label), crop: {toggle, done, cancel, rotate(dir), flip, aspect(id),
 // portrait(), reset()}, onPickWB().
 export function buildPanels(h) {
   const sliders = new Map();   // "key" or "key[i]" → slider
@@ -141,7 +141,21 @@ export function buildPanels(h) {
     if (panel.id === "basic") {
       const prof = el("span.profile-readout.muted");
       updaters.push((p) => setText(prof, `Profile: ${p.profile}`));
-      content.querySelector(".dev-subsection")?.append(prof);
+      const camera = button("Camera B&W", () => h.onTreatment(h.defaults(), "Camera B&W"), {
+        cls: "small grow", title: "Match the monochrome preview using Look, Saturation and the RGB curve",
+      });
+      const colour = button("RAW colour", () => h.onTreatment(GENERIC_DEFAULTS, "RAW colour"), {
+        cls: "small grow", title: "Return Look, Saturation and the RGB curve to standard colour",
+      });
+      const treatments = el("div.dev-row", {hidden: true}, camera, colour);
+      updaters.push((p) => {
+        const defaults = h.defaults();
+        treatments.hidden = defaults.saturation !== -100;
+        if (treatments.hidden) return;
+        camera.setAttribute("aria-pressed", String(sameTreatment(p, defaults)));
+        colour.setAttribute("aria-pressed", String(sameTreatment(p, GENERIC_DEFAULTS)));
+      });
+      content.querySelector(".dev-subsection")?.append(treatments, prof);
     }
     const resetBtn = iconButton("refresh", `Reset ${panel.title}`, () => h.onPanelReset(panel.id, rows.map((r) => r.key), panel.title));
     resetBtn.dataset.panelReset = panel.id;

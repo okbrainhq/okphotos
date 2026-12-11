@@ -1,10 +1,14 @@
 package develop
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"math"
 	"os"
 	"path/filepath"
@@ -244,4 +248,108 @@ func TestCameraCropIsTheImageDefault(t *testing.T) {
 	}
 	// The originals opened for these answers are closed again: newEnv's cleanup checks that
 	// no source is left after shutdown.
+}
+
+// A second IFD with a three-component preview, even for the monochrome picture.
+func previewDNG(t *testing.T, kind string) []byte {
+	t.Helper()
+	raw := cropDNG(true)
+	im := image.NewRGBA(image.Rect(0, 0, 96, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 96; x++ {
+			v := byte(2*x + 30)
+			if kind == "flat" {
+				v = 75
+			}
+			c := color.RGBA{v, v, v, 255}
+			if kind == "colour" && x < 16 {
+				c.B += 12
+			}
+			im.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, im, nil); err != nil {
+		t.Fatal(err)
+	}
+	jpg := buf.Bytes()
+	if kind == "broken" {
+		jpg = jpg[:len(jpg)/2]
+	}
+	le := binary.LittleEndian
+	next := 10 + 12*int(le.Uint16(raw[8:]))
+	le.PutUint32(raw[next:], uint32(len(raw)))
+	off := uint32(len(raw) + 2 + 12*2 + 4)
+	raw = le.AppendUint16(raw, 2)
+	for i, v := range []uint32{off, uint32(len(jpg))} {
+		raw = le.AppendUint16(raw, 0x0201+uint16(i)) // JPEGInterchangeFormat, ...Length
+		raw = le.AppendUint16(raw, 4)
+		raw = le.AppendUint32(raw, 1)
+		raw = le.AppendUint32(raw, v)
+	}
+	return append(le.AppendUint32(raw, 0), jpg...)
+}
+
+func TestQ2PreviewDefaults(t *testing.T) {
+	for _, kind := range []string{"mono", "colour", "flat", "broken", "missing"} {
+		t.Run(kind, func(t *testing.T) {
+			pe := newProxyEnv(t, nil)
+			if kind != "missing" {
+				if err := os.WriteFile(pe.dng, previewDNG(t, kind), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			id := pe.newAsset()
+			o := pe.open(id)
+			var p struct {
+				Saturation float64
+				Curve      struct{ RGB [][2]float64 }
+			}
+			if err := json.Unmarshal(o.Defaults, &p); err != nil {
+				t.Fatal(err)
+			}
+			if o.EditRev != 0 || string(o.Params) != "null" || !cropOf(t, o.Defaults).near(0.1, 0.1, 0.8, 0.8) {
+				t.Fatalf("unexpected edit or lost crop: %+v", o)
+			}
+			if kind != "mono" {
+				if p.Saturation != 0 || len(p.Curve.RGB) != 2 {
+					t.Fatalf("unexpected treatment: %s", o.Defaults)
+				}
+				return
+			}
+			if p.Saturation != -100 || len(p.Curve.RGB) <= 2 {
+				t.Fatalf("missing camera defaults: %s", o.Defaults)
+			}
+			frame := func(s string) []byte {
+				st, _, b := pe.frame(s, nil, view(0, 0, 1, 1, 48, 32))
+				if st != 200 || len(b) != 48*32*4 {
+					t.Fatalf("frame: %d %.100s", st, b)
+				}
+				return b
+			}
+			live := frame(*o.Session)
+			for i := 0; i < len(live); i += 4 {
+				if live[i] != live[i+1] || live[i] != live[i+2] {
+					t.Fatalf("not monochrome at %d: %v", i, live[i:i+3])
+				}
+			}
+			pe.waitProxy(t)
+			pe.close(*o.Session)
+			pe.src.offline.Store(true)
+			proxy := pe.open(id)
+			if !bytes.Equal(proxy.Defaults, o.Defaults) || !bytes.Equal(frame(*proxy.Session), live) {
+				t.Fatal("offline proxy lost camera defaults")
+			}
+			// An explicit generic edit stays colour. Reset restores the camera treatment.
+			url := fmt.Sprintf("/api/assets/%d/edit", id)
+			pe.ok("PUT", url, map[string]any{"params": map[string]int{"v": 1}}, 200, nil)
+			if bytes.Equal(frame(*proxy.Session), live) {
+				t.Fatal("stored edit ignored")
+			}
+			pe.ok("PUT", url, map[string]any{"params": nil}, 200, nil)
+			if !bytes.Equal(frame(*proxy.Session), live) {
+				t.Fatal("reset lost camera defaults")
+			}
+		})
+	}
 }

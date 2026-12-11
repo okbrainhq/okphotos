@@ -224,21 +224,29 @@ rectangles in render requests are fractions of the developed image.
 
 - **Generic defaults** are the values of section 1. They are what an omitted key means, always.
 - **Image defaults** are what a photo with no edit is rendered with: `okp_params_default(img)`,
-  `defaults` in `POST /api/develop/open`. They equal the generic defaults except for one thing: a
-  **crop recorded by the camera** (Leica Q2 crop modes, Sony in-camera aspect or APS-C crop)
+  `defaults` in `POST /api/develop/open`. Two camera settings can differ from the generic defaults:
+  a **crop recorded by the camera** (Leica Q2 crop modes, Sony in-camera aspect or APS-C crop)
   is the initial `crop`, with `angle` 0. It is `default_crop` of the metadata JSON. The base
   covers the whole picture, so setting `crop` back to `{0, 0, 1, 1}` shows all of it; that is
   an ordinary stored edit.
+- **Leica Q2 monochrome preview.** A developable `LEICA Q2` DNG with a confirmed monochrome
+  thumbnail starts with `saturation: -100` and the editable Standard-look master curve
+  `[[0,0],[0.06,0.087],[0.25,0.39],[0.5,0.65],[0.75,0.84],[1,1]]`. The curve approximates
+  the camera's midtone lift, not a pixel match or a proprietary film-style decoder. The knots
+  approximate median preview greys at the corresponding grey levels in desaturated Standard RAW
+  renders of Q2 photos. No preview pixels enter the base or the export. In Develop, **Camera B&W**
+  and **RAW colour** set just `look`, `saturation` and `curve.rgb`; either can be adjusted further.
+  The two buttons appear only on photos with this monochrome image default.
 - **A photo has a stored edit or it has none.** No edit: `edit_json` is NULL in the catalog,
   `edit` is `null` in the sidecar, `params` is `null` in the API, and the photo renders with its
   image defaults. Reset removes the stored edit.
 - **A stored edit is absolute.** It is the complete canonical document relative to the *generic*
   defaults; it does not refer to the image defaults. The UI starts editing from the image
   defaults and sends complete documents, so for a Q2 crop-mode shot the first stored edit carries
-  the camera's crop explicitly. A later change to how image defaults are computed can therefore
-  never change the meaning of an existing edit or sidecar.
+  the camera's crop explicitly, and likewise for monochrome saturation and curve. A later change
+  to how image defaults are computed can never change the meaning of an existing edit or sidecar.
 - `{"v":1}` is a valid stored edit ("generic defaults, on purpose"). It differs from "no edit"
-  only for a photo with a camera-recorded crop, where it means "uncropped".
+  when the image has a camera crop or monochrome default: it means uncropped and in colour.
 
 ## 8. Compatibility
 

@@ -49,8 +49,8 @@
 //   - Originals come from Options.Source. SyntheticSource (every asset is the test chart at the
 //     asset's size) is what renders today; CacheSource reads originals from internal/cache and
 //     pins them while a session lives, and renders once WP-A4 delivers real bases.
-//   - Image defaults are the core's (okp_params_default: the generic defaults with the crop the
-//     camera recorded, WP-A7). An open session has them from its opened original. For an asset
+//   - Image defaults are the core's (okp_params_default: camera crop and Q2 monochrome look).
+//     An open session has them from its original or proxy. For an asset
 //     that is not open (paste from or onto an asset without a stored edit) the module opens
 //     the original when it is at hand without a fetch (inbox or SSD cache) and asks the core;
 //     an original that would have to be fetched from a root gets the generic defaults.

@@ -797,8 +797,8 @@ canonical form (generic defaults omitted, PARAMS.md section 5).
 
 An asset either has a **stored edit** or it has none (`params: null`, `edited: false`). With no
 stored edit it is rendered with its **image defaults** (`defaults` in 6.2), which differ from the
-generic defaults only when the camera recorded a crop. The client starts every edit from the image
-defaults and always sends the complete params.
+generic defaults for a camera crop or a Leica Q2 monochrome preview (PARAMS.md 7). The client
+starts every new edit from the image defaults and always sends the complete params.
 
 ### 6.1 Stored edit
 
@@ -818,7 +818,7 @@ For an asset with no stored edit, `params` and `updated_at` are `null`.
 
 | Field | Meaning |
 |---|---|
-| `params` | required; the **complete** new edit (not a patch), or `null` to remove the stored edit (Reset: the asset goes back to its image defaults and `edited` becomes false). `{"v": 1}` is a stored edit that equals the generic defaults; it differs from `null` only for an image with a camera-recorded crop |
+| `params` | required; the **complete** new edit (not a patch), or `null` to remove the stored edit (Reset: the asset goes back to its image defaults and `edited` becomes false). `{"v": 1}` is a stored edit that equals the generic defaults; it overrides both camera crop and camera monochrome defaults |
 | `base_rev` | optional; if present and not equal to the current `edit_rev`: `409 edit_conflict` with `edit_rev` and `params` of the stored edit |
 | `label` | optional history label, at most 60 characters (for example the control that changed); default `"Edit"` |
 
@@ -862,7 +862,7 @@ and starts warming its preview base image.
 |---|---|
 | `session` | id for render and histogram calls; `null` when `capabilities.develop` is false |
 | `params` | the stored edit (as 6.1), or `null` when there is none |
-| `defaults` | the full default params for this image, nothing omitted (`okp_params_default`) |
+| `defaults` | the full default params for this image, nothing omitted (`okp_params_default`); provisional while `base.state` is `fetching` — repeat open for the same asset before starting an edit |
 | `size` | the **developed** size in pixels at full resolution with the stored edit: after orientation, rotate, flip and crop. A view rectangle `w` of 1 covers `size.width` pixels at 1:1. The client recomputes it from `full` and the crop while the crop changes |
 | `full` | the developed size ignoring `crop` (rectangle and angle): what a `no_crop` view covers |
 | `base.scale` | downscale factor of the preview base: 1, 2, 4 or 8 |

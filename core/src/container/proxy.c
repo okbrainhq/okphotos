@@ -9,20 +9,20 @@
  * container (profile/profile.c: the camera model selects the profile, the file's colour tags,
  * as-shot white balance and baseline exposure refine it); the proxy keeps exactly those
  * container fields and gives the image a container holding them, so the same code computes the
- * same matrices. Orientation, the camera crop (okp_params_default) and the metadata JSON come
+ * same matrices. Orientation, camera defaults and the metadata JSON come
  * from the original too (the JSON is stored as the original wrote it).
  *
  * Layout (all integers little-endian; the pixels are float32 in the byte order of the machine
  * that wrote them, which the format fixes as little-endian: x86-64 and arm64):
  *
  *   0    8  magic 0x89 'O' 'K' 'P' 'X' '\r' '\n' 0x1A
- *   8    4  format version (1)
+ *   8    4  format version (2)
  *   12   4  header size (256)
  *   16   8  checksum: XXH64, seed 0, of bytes [24, file size)
  *   24   8  file size
  *   32  24  core version (OKP_VERSION_STRING, NUL padded)
  *   56   4  base revision (OKP__BASE_REVISION)
- *   60   4  0
+ *   60   4  Q2 monochrome preview (0 or 1; reserved zero in version 1)
  *   64  32  key: SHA-256 of the original
  *   96   4  key: scale (2, 4, 8)
  *   100  4  key: lens flags (OKP_LENS_*), masked with the lens data
@@ -49,7 +49,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define PX_VERSION      1u
+#define PX_VERSION      2u
 #define PX_HEADER       256u
 #define PX_CORE_LEN     24u
 #define PX_META_MAX     (1u << 20)
@@ -436,9 +436,8 @@ static int open_bytes(okp_ctx *ctx, const uint8_t *p, size_t n, int owns_map, co
         return okp__fail(err, OKP_E_FORMAT, "not a proxy file (no .okpx magic)");
     if (n < 16) return okp__fail(err, OKP_E_TRUNCATED, "the proxy header is cut off");
     uint32_t version = rd32(p + 8), hsize = rd32(p + 12);
-    if (version != PX_VERSION)
-        return okp__fail(err, OKP_E_UNSUPPORTED, "proxy format version %u (this core reads %u)", (unsigned)version,
-                         PX_VERSION);
+    if (version != 1 && version != PX_VERSION)
+        return okp__fail(err, OKP_E_UNSUPPORTED, "unsupported proxy format version %u", (unsigned)version);
     if (hsize != PX_HEADER) return okp__fail(err, OKP_E_FORMAT, "proxy header size %u", (unsigned)hsize);
     if (n < PX_HEADER) return okp__fail(err, OKP_E_TRUNCATED, "the proxy header is cut off");
     uint64_t fsize = rd64(p + 24);
@@ -472,9 +471,10 @@ static int open_bytes(okp_ctx *ctx, const uint8_t *p, size_t n, int owns_map, co
     if (pi->key.scale == 2 || pi->key.scale == 4 || pi->key.scale == 8)
         okp__base_size(fw, fh, pi->key.scale, &bw, &bh);
     int zero_tail = 1;
-    for (uint32_t i = 60; i < 64; i++) zero_tail &= p[i] == 0;
+    uint32_t mono = rd32(p + 60);
     for (uint32_t i = 160; i < PX_HEADER; i++) zero_tail &= p[i] == 0;
     if (!(pi->key.scale == 2 || pi->key.scale == 4 || pi->key.scale == 8)) why = "bad scale";
+    else if (mono > 1 || (version == 1 && mono)) why = "bad monochrome flag";
     else if ((flags & ~keep) || !(flags & OKP_IMG_DEVELOPABLE)) why = "bad image flags";
     else if (pi->key.lens & ~lens_data_of(flags)) why = "lens flags outside the lens data";
     else if (fw == 0 || fh == 0 || (uint64_t)fw * fh > ctx->opts.max_pixels) why = "bad full size";
@@ -545,6 +545,18 @@ static int open_bytes(okp_ctx *ctx, const uint8_t *p, size_t n, int owns_map, co
     pi->pixels = p + px_off;
 
     okp__container *ct = &pi->ct;
+    /* A pre-detection Q2 proxy cannot tell colour from monochrome. Rebuild only those;
+     * other cameras' old proxies are still usable offline. */
+    if (version == 1 && okp__is_q2(ct)) {
+        why = "Q2 proxy predates camera preview defaults";
+        rc = OKP_E_UNSUPPORTED;
+        goto fail;
+    }
+    if (mono && !okp__is_q2(ct)) {
+        why = "monochrome flag on a non-Q2 proxy";
+        goto fail;
+    }
+    ct->proxy_mono = (int)mono;
     ct->p = p;
     ct->n = n;
     ct->raw.ifd = -1;
@@ -705,7 +717,7 @@ int okp_proxy_write(okp_base *base, const uint8_t sha256[32], okp_write_fn write
     strncpy(core, OKP_VERSION_STRING, sizeof core - 1);
     w_bytes(&w, core, sizeof core);
     w_u32(&w, OKP__BASE_REVISION);
-    w_u32(&w, 0);
+    w_u32(&w, (uint32_t)okp__q2_monochrome(ct));
     w_bytes(&w, sha256, 32);
     w_u32(&w, base->scale);
     w_u32(&w, base->lens & lens_data_of(img->flags));

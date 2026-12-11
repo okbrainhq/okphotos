@@ -317,8 +317,8 @@ void okp_params_init(okp_params *p);
 /*
  * Writes the default parameters for an image as a full JSON object (every key present). `img`
  * may be NULL for the generic defaults. With an image the result can differ from the generic
- * defaults in one place: an initial crop recorded by the camera (Leica Q2 crop modes, Sony
- * in-camera aspect crop). Lens switches stay on; a switch whose data the file does not carry is
+ * defaults for a camera crop and for a Leica Q2 monochrome preview (saturation and master
+ * curve). Lens switches stay on; a switch whose data the file does not carry is
  * a no-op (see OKP_IMG_LENS_*).
  */
 int okp_params_default(okp_image *img, okp_buf *json_out, okp_err *err);
@@ -522,7 +522,7 @@ void     okp_pixels_free(uint8_t *p); /* NULL is allowed */
 /*
  * A proxy is one preview base (scale 2, 4 or 8) of a RAW file, saved with everything a render
  * needs except the RAW: the camera profile identity and colour data, the as-shot white
- * balance, orientation, the camera crop, the lens data flags, the full-resolution size and the
+ * balance, orientation, camera defaults, the lens data flags, the full-resolution size and the
  * metadata JSON. An image opened from a proxy renders, makes histograms and picks white
  * balance exactly as the file it came from at that scale and with those lens corrections:
  * the bytes are the same (tested).

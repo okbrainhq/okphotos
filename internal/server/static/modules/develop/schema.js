@@ -198,6 +198,16 @@ function roundDeep(v) {
 
 const sameJSON = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+// Camera B&W and RAW colour change only the three controls that define the starting
+// treatment. Keep exposure, WB, channel curves, crop and all other adjustments intact.
+export function sameTreatment(p, source) {
+  return p.look === source.look && p.saturation === source.saturation && sameJSON(p.curve.rgb, source.curve.rgb);
+}
+
+export function withTreatment(p, source) {
+  return {...p, look: source.look, saturation: source.saturation, curve: {...p.curve, rgb: clone(source.curve.rgb)}};
+}
+
 // Canonical form (PARAMS.md 5): keys in section-1 order, top-level scalars at their generic
 // default omitted, nested objects omitted when entirely default and otherwise written whole.
 export function canonical(full) {

@@ -267,7 +267,7 @@ func (m *Image) EmbeddedPreview() ([]byte, error) {
 }
 
 // DefaultParams returns this image's default params as a full JSON document
-// (okp_params_default): the generic defaults plus a camera-recorded crop.
+// (okp_params_default): generic defaults plus camera crop and Q2 monochrome settings.
 func (m *Image) DefaultParams() ([]byte, error) {
 	if err := m.h.acquire(); err != nil {
 		return nil, err

@@ -598,3 +598,17 @@ test("saver: failures are retried with a backoff; bad_params is not; flush waits
   assert.equal(await f, "saved");
   s3.close();
 });
+
+test("Camera B&W is an editable starting point, not a replacement for saved adjustments", () => {
+  const camera = S.fullParams({saturation: -100, curve: {rgb: [[0, 0], [0.5, 0.65], [1, 1]]}});
+  const edited = S.fullParams({exposure: 0.5, curve: {r: [[0, 0], [0.3, 0.55], [1, 1]]}});
+  const mono = S.withTreatment(edited, camera);
+  assert.ok(S.sameTreatment(mono, camera));
+  assert.equal(mono.exposure, 0.5);
+  assert.deepEqual(mono.curve.r, edited.curve.r);
+  assert.equal(S.canonical(mono).saturation, -100);
+  assert.deepEqual(S.withTreatment(mono, S.GENERIC_DEFAULTS), edited);
+  mono.curve.rgb[1][1] = 0.45;
+  assert.ok(!S.sameTreatment(mono, camera));
+  assert.equal(camera.curve.rgb[1][1], 0.65);
+});
