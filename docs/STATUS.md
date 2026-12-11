@@ -23,7 +23,7 @@ run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: 
 | Milestone | State | What proves it / what does not |
 |---|---|---|
 | **M1 "Library and storage"** (wave 3) | merged; met on scratch directories and synthetic imports | storage gate (crash and fault matrices, I1–I8, end-to-end import → apply → backup → restore), C4 `TestEndToEnd` over HTTP, UI journey on the daemon. Not verified: the owner's real roots (`make test-roots` has run only on local folders), a real import into a real library |
-| **M2 "Develop"** (wave 4) | merged; met | sample tests on real files (lens geometry, export of every sample, proxies), bench gate (7.7 budgets except one, below), UI Develop passes on the daemon (synthetic DNGs) |
+| **M2 "Develop"** (wave 4) | merged; met | sample tests on real files (lens geometry, export of every sample, proxies), bench gate (every 7.7 budget enforced and met, below), UI Develop passes on the daemon (synthetic DNGs) |
 | **M3 "Polish"** (wave 5) | merged; partly verified | Linux packaging: `make test-dist`. RCD and stage 9: synthetic tests plus sample comparisons. Not verified: the macOS app (never built on a Mac), A2b decoders on camera-written files |
 
 ## Work packages (PLAN 11, plus the wave 5 upgrades)
@@ -32,7 +32,7 @@ run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: 
 |---|---|---|---|
 | WP-00 | build/test/run on Linux and macOS; shell; chart through cgo | Linux met; macOS not verified | `internal/server` TestStaticShell, TestChartEndpoint; `tests/ui/smoke.mjs` |
 | WP-S0 | `make test-samples` finds the set; 7.1/7.2 answered; drive stays `ro` | met | `internal/samples` TestSamplesManifest; `tools/corpus/REPORT.md`; drive mounted `ro` on 2026-12-11 |
-| A1 | metadata of all samples; 7 truncated files reported; fuzz 10 min clean | met; fuzz 10 min clean on all 9 targets (2026-12-11, gate table) | `core/tests/ctinspect` TestSamplesContainerMeta; `make fuzz FUZZ_SECONDS=600` |
+| A1 | metadata of all samples; 7 truncated files reported; fuzz 10 min clean | met; fuzz 10 min clean on all 10 targets (2026-12-11, gate table) | `core/tests/ctinspect` TestSamplesContainerMeta; `make fuzz FUZZ_SECONDS=600` |
 | A2 | CFA bit-identical to LibRaw, all four bodies | met | `core/tests/cfacheck` TestSamplesDecodeCFA, TestSamplesDecodeDamaged |
 | A2b | lossless JPEG DNG, uncompressed ARW, Sony lossless bit-exact | met on synthetic data only | `core/tests/test_lj92.c`, `cfacheck` TestOracleA2bSynthetic; `TestSamplesCFAFiles` has no input (no `$OKPHOTOS_SAMPLES/extra/`) |
 | A3 | neutral patch neutral; matrix provenance | met | `test_profile.c`; `profinspect` TestSamplesProfileColour, TestSamplesProfileProvenance |
@@ -70,21 +70,24 @@ run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: 
 
 Run one after another on 2026-12-11 (shared machine, load 2–26). The C-only gates ran on a
 checkout of `main` (ba3e561); this branch changes no C file. Every other gate ran on this
-branch's code (the final commit adds only this file).
+branch's code (the final commit adds only this file). After the JPEG decoder merged, the rows
+that say "re-run" and the 10-minute `fuzz_jpegdec` run were repeated on `main` b3435f4; the other
+rows predate it.
 
 | Gate | Result | Duration | Notes |
 |---|---|---|---|
-| `make build test` | pass | 64 s | on the final code (80 s before the proxy test fix) |
+| `make build test` | pass | 95 s | re-run on `main` b3435f4 (with the JPEG decoder), fresh worktree build included; 64 s on the code before it |
 | `make core-asan` | pass | 100 s | on `main`'s C core |
 | `make core-asan-go` | pass | 71 s | after the fix; the first run failed in `TestProxyDamagedOrStaleIsReplaced` (test race, fixed on this branch; see below) |
 | `make core-tsan` | pass | 187 s | on `main`'s C core |
 | `make core-neon-check`, `make core-neon-emul` | pass | 1 s, 3 s | aarch64 compile and the C model of the intrinsics; no arm64 CPU |
-| `make fuzz FUZZ_SECONDS=10` | pass | 179 s | 9 targets, 10 s each |
+| `make fuzz FUZZ_SECONDS=10` | pass | 199 s | re-run on `main` b3435f4: 10 targets (with `fuzz_jpegdec`), 10 s each |
 | fuzz 10 min per target (A1, PLAN 7.6) | pass | 30 min | 2026-12-11 on `main` 7e6bb1a: the 9 `make fuzz` binaries (ASan + UBSan) run directly, 600 s each, three at a time under `nice`, seeds from `core/tests/corpus/`; no crash, leak, timeout or sanitizer report. Executions / final coverage / corpus: base 469,954 / 2077 / 1083; container 5,977,579 / 1850 / 1137; decode 2,372,959 / 1790 / 1516; lens 37,330 / 2055 / 682; lj92 301,475 / 1500 / 1203; params 69,344,350 / 486 / 516; proxy 347,452 / 1285 / 427; render 3,254,972 / 1316 / 1204; tiffrgb 91,058 / 1503 / 865 |
+| fuzz 10 min, `fuzz_jpegdec` (A1, PLAN 7.6) | pass | 600 s | 2026-12-11 on `main` b3435f4: the `make fuzz` binary (ASan + UBSan) run directly, alone, seeds from `core/tests/corpus/fuzz_jpegdec/` (13 files), grown corpus and artifacts in a scratch directory outside the repository; no crash, leak, timeout or sanitizer report. Executions / final coverage / corpus: jpegdec 730,025 / 484 / 563 |
 | `make test-ui` | pass | 278 s | 322 checks, including the new `proxy.smoke.mjs` |
 | `make test-samples STRICT=1` | pass | 233 s | against the shared goldens, none rewritten |
 | `make storage-gate` | pass | 115 s | 2338 cases in 24 tests, every invariant covered (seed 5227332837227842656), scratch peak 3.6 GiB |
-| `make bench-gate` | pass | 360 s | every enforced budget met; `import.renditions_q2` 660 ms (expected-fail) |
+| `make bench-gate` | pass | 348 s | re-run alone on `main` b3435f4 (load 2.1 before, 1.8 after): every row enforced or report, none expected-fail; all 26 enforced budgets met; `import.renditions_q2` 160 ms (budget 250 ms; reps 160/172/172) |
 | `make test-dist` | pass | 32 s | |
 | `make test-import-drive OKPHOTOS_DRIVE=/mnt/Arunoda002` | pass | 8 min 25 s (test 486 s) | 2026-12-11 on `main` 7e6bb1a, run alone: 5 folders, 1,568 files imported, 90.0 GB in 7 min 56 s (189 MB/s). Damaged folder: 848 files, 62.1 GB (the earlier "732 files" was its import count), 732 imported, 121 flagged (116 empty, 5 truncated), 119 intact twins imported, 0 failed, a second scan adds nothing; Q2 74, A7C II 263, RX100 VII 49, A7 IV film scans 450 (+1 damaged) files, 0 failed. Drive `ro` before and after (`findmnt`), its listing unchanged; scratch library under `~/data` removed |
 | `make test-roots` | not run | – | needs the owner's three directories (below) |
@@ -99,7 +102,7 @@ branch's code (the final commit adds only this file).
   sample set take 66 ms (Q2), 75 ms (A7C II), 107 ms (A7 IV) and 29 ms (RX100 VII) on a quiet
   machine. Progressive, arithmetic-coded, 12-bit, CMYK and RGB JPEGs still go through Go's
   `image/jpeg` at the old speed (no file of the sample set is one).
-- 24 rows are `report` (no PLAN target; recorded for trends): `api.deep_page_p50`,
+- 23 rows are `report` (no PLAN target; recorded for trends): `api.deep_page_p50`,
   `api.ids_p50`, `api.marks_1000_p50`, `api.status_p50`, the one-thread and scalar variants of
   decode/base/export, viewport and all-tile timings, `base.q2_proxy_write_mt`,
   `export.tiff16_47mp`, `jpeg.resize_47mp_preview`, `jpeg.encode_preview`, `backup.run_100k`,
@@ -125,8 +128,9 @@ branch's code (the final commit adds only this file).
   reports only).
 - **Stage 9** sample-set measurements are not in the repository; its in-tree tests are synthetic.
 - **Import 65 GB with 30 GB free** is tested scaled down to megabytes, not with real sizes.
-- **Fuzzing**: each of the 9 targets ran 10 minutes clean on 2026-12-11 (A1; gate table); `make
-  fuzz` runs them one after another (90 min at `FUZZ_SECONDS=600`). `make ci` has no fuzz,
+- **Fuzzing**: each of the 10 targets ran 10 minutes clean on 2026-12-11 (A1; gate table; the
+  tenth, `fuzz_jpegdec`, on `main` b3435f4); `make fuzz` runs them one after another (100 min at
+  `FUZZ_SECONDS=600`). `make ci` has no fuzz,
   sanitizer or NEON step.
 - **Drive import** (B5): the slice import passed on 2026-12-11 (121 flagged, 119 twins). It
   covers one folder per body, not the whole drive, and imports into a stand-in store, not the
