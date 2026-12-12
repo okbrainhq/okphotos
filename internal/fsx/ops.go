@@ -139,7 +139,7 @@ func (d *Dir) put(c *call, rel, tok string, src io.Reader, size int64, mtime tim
 	if n, _ := io.ReadFull(src, one[:]); n > 0 {
 		return c.stepErr("put.write", fmt.Errorf("%w: the source is longer than %d bytes", ErrShortWrite, size))
 	}
-	if err := c.step("put.sync", partAbs, func(inject) error { return f.Sync() }); err != nil {
+	if err := c.step("put.sync", partAbs, func(inject) error { return syncFile(f) }); err != nil {
 		return err
 	}
 	closed = true

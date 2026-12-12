@@ -30,7 +30,7 @@ func syncDir(dir string) error {
 		return err
 	}
 	defer f.Close()
-	return f.Sync()
+	return syncFile(f)
 }
 
 // writable reports whether the process may write into dir.
