@@ -1375,6 +1375,7 @@ and `reason`:
 |---|---|
 | `not_absolute` | absolute, clean path |
 | `not_found`, `not_dir`, `not_writable` | an existing, writable directory |
+| `marker_unreadable` | an existing marker must be readable and parse as a supported marker |
 | `overlap` | the three paths are different and none contains another |
 | `inside_state` | not inside STATE or CACHE, and neither of those inside a root |
 
@@ -1393,7 +1394,10 @@ Markers:
 - A path that is the same as the configured one is not checked again (its root may be offline
   right now); only new or changed paths must exist, be writable and carry or get the marker.
 - Errors are reported in this order: `400` (`bad_request`, `root_invalid`), then
-  `409 root_foreign`, `409 root_in_use`, `409 marker_missing`; nothing is written on any error.
+  `409 root_foreign`, `409 root_in_use`, `409 marker_missing`; nothing is written on these validation errors.
+- If marker creation fails after confirmation, `500 internal_error` names the role in `param`.
+  The daemon logs the path and underlying error. The configured paths are unchanged; retrying
+  reuses the library ID and any matching markers already created.
 
 Response: as `GET`, plus `"probe_jobs": [{"role": "working", "job_id": "j_00045"}]`. A `root`
 event follows for each changed root. For every root whose path was set or changed and that is

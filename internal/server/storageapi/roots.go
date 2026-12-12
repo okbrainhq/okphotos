@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"okphotos/internal/catalog"
@@ -142,10 +143,31 @@ func checkMarker(path fsx.RootPath, id string, role fsx.Role) (markerState, erro
 		return markerMatches, nil
 	case errors.Is(err, fsx.ErrMarkerMissing):
 		return markerNone, nil
-	case errors.Is(err, fsx.ErrStalled):
-		return markerNone, err
+	case d.State().Status == fsx.StatusForeign:
+		return markerForeign, nil
 	}
-	return markerForeign, nil
+	return markerNone, err
+}
+
+// markerFailure keeps absolute paths and raw marker contents out of the response.
+// The daemon log has the full cause; Settings gets the failed step and OS reason.
+func (s *Service) markerFailure(role fsx.Role, path fsx.RootPath, action string, err error) string {
+	s.logf("PUT /api/storage/roots: %s %s marker at %s: %q", action, role, path, err)
+	msg := "Cannot " + action + " " + fsx.MarkerRel + " in the " + string(role) + " folder"
+	var fe *fsx.Error
+	if errors.As(err, &fe) && fe.Step != "" {
+		msg += " (" + fe.Step + ")"
+	}
+	var errno syscall.Errno
+	switch {
+	case errors.As(err, &errno):
+		msg += ": " + errno.Error()
+	case errors.Is(err, fsx.ErrStalled):
+		msg += ": storage stopped responding"
+	case errors.Is(err, fsx.ErrExists):
+		msg += ": file already exists"
+	}
+	return msg + ". See the daemon log."
 }
 
 // PUT /api/storage/roots {working, picked, backup, create_markers} (docs/API.md 8.1). The first
@@ -246,7 +268,8 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 		}
 		st, err := checkMarker(paths[role], libID, role)
 		if err != nil {
-			server.WriteError(w, rootInvalid(role, fsx.ReasonNotFound, "the "+string(role)+" path cannot be read: "+err.Error()))
+			msg := s.markerFailure(role, paths[role], "read", err)
+			server.WriteError(w, rootInvalid(role, "marker_unreadable", msg))
 			return
 		}
 		switch st {
@@ -290,7 +313,8 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 		for _, role := range missing {
 			rp := paths[fsx.Role(role)]
 			if _, err := fsx.InitRoot(fsx.Config{Path: rp, LibraryID: libID, Role: fsx.Role(role)}); err != nil {
-				s.fail(w, r, err)
+				msg := s.markerFailure(fsx.Role(role), rp, "create", err)
+				server.WriteError(w, server.NewError(http.StatusInternalServerError, "internal_error", msg).With("param", role))
 				return
 			}
 		}

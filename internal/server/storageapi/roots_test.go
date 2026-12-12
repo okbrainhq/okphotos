@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -137,6 +139,7 @@ func TestPutRootsErrors(t *testing.T) {
 	if len(body["probe_jobs"].([]any)) != 1 {
 		t.Fatalf("probe after a move: %v", body)
 	}
+	e.waitDone(body["probe_jobs"].([]any)[0].(map[string]any)["job_id"].(string))
 	e.roots["working"] = moved
 	if st := e.ok(200, "GET", "/api/storage/roots", nil)["roots"].([]any)[0].(map[string]any); st["state"] != "online" ||
 		st["assets"].(float64) != 1 || st["path"] != moved {
@@ -145,7 +148,11 @@ func TestPutRootsErrors(t *testing.T) {
 	// The backup root may move to an empty folder (no assets are stored there).
 	nb := filepath.Join(e.dir, "newbackup")
 	os.MkdirAll(nb, 0o700)
-	e.ok(200, "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"backup": nb, "create_markers": true}))
+	body = e.ok(200, "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"backup": nb, "create_markers": true}))
+	// The probe writes under .okphotos. Finish it before removing the scratch root.
+	for _, pj := range body["probe_jobs"].([]any) {
+		e.waitDone(pj.(map[string]any)["job_id"].(string))
+	}
 	if _, err := os.Stat(filepath.Join(nb, ".okphotos", "root.json")); err != nil {
 		t.Fatal(err)
 	}
@@ -155,6 +162,57 @@ func TestPutRootsErrors(t *testing.T) {
 	json.Unmarshal(cfg, &f)
 	if f.Roots["backup"] != nb || f.Roots["working"] != moved {
 		t.Fatalf("config.json roots: %v", f.Roots)
+	}
+}
+
+func TestPutRootsMarkerWriteFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write a read-only directory")
+	}
+	e := newEnv(t, envOpt{})
+	// The root itself passes the writable check, but creating the temp file fails.
+	dir := filepath.Join(e.roots["working"], fsx.MarkerDir)
+	if err := os.Mkdir(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	m := e.fails(500, "internal_error", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"create_markers": true}))
+	wantParam(t, m, "working")
+	msg := m["message"].(string)
+	logs := e.logs.String()
+	if !strings.Contains(msg, "put.create") || !strings.Contains(msg, syscall.EACCES.Error()) || strings.Contains(msg, e.dir) {
+		t.Fatalf("marker write message: %s", msg)
+	}
+	if !strings.Contains(logs, dir) || !strings.Contains(logs, "init working:.okphotos/root.json [put.create]") ||
+		!strings.Contains(logs, syscall.EACCES.Error()) || strings.Contains(logs, "root offline: marker missing") {
+		t.Fatalf("marker write log: %s", logs)
+	}
+	before := e.ok(200, "GET", "/api/storage/roots", nil)
+	for _, r := range before["roots"].([]any) {
+		if r.(map[string]any)["state"] != "unset" {
+			t.Fatalf("paths saved after failed init: %v", r)
+		}
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.setRoots()["library_id"]; got != before["library_id"] {
+		t.Fatalf("retry changed the library ID: %v -> %v", before["library_id"], got)
+	}
+}
+
+func TestPutRootsUnreadableMarker(t *testing.T) {
+	e := newEnv(t, envOpt{})
+	bad := filepath.Join(e.roots["picked"], fsx.MarkerRel)
+	if err := os.MkdirAll(bad, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m := e.fails(400, "root_invalid", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"create_markers": true}))
+	wantParam(t, m, "picked")
+	if m["reason"] != "marker_unreadable" || !strings.Contains(e.logs.String(), bad) {
+		t.Fatalf("marker read failure: %v, log: %s", m, e.logs.String())
+	}
+	if e.ok(200, "GET", "/api/storage/roots", nil)["library_id"] != nil {
+		t.Fatal("created a library despite an unreadable marker")
 	}
 }
 
