@@ -1,6 +1,8 @@
 package fsx
 
 import (
+	"errors"
+	"os"
 	"syscall"
 	"time"
 	"unsafe"
@@ -46,4 +48,47 @@ func statfsFree(path string) (int64, error) {
 func stopSelf() {
 	syscall.Kill(syscall.Getpid(), syscall.SIGSTOP)
 	time.Sleep(100 * time.Millisecond)
+}
+
+// syncFile flushes f to stable storage. On macOS, (*os.File).Sync calls fcntl(F_FULLFSYNC) and
+// only falls back to fsync(2) on ENOTSUP; mounts such as webdavfs refuse F_FULLFSYNC with
+// ENOTTY (or EINVAL/EOPNOTSUPP), so fall back to plain fsync(2) in those cases.
+func syncFile(f *os.File) error {
+	return syncFileWith(f.Sync, func() error {
+		return fsyncFD(f)
+	})
+}
+
+func syncFileWith(primary, fallback func() error) error {
+	err := primary()
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, syscall.ENOTTY) && !errors.Is(err, syscall.EINVAL) &&
+		!errors.Is(err, syscall.ENOTSUP) && !errors.Is(err, syscall.EOPNOTSUPP) {
+		return err
+	}
+	return fallback()
+}
+
+func fsyncFD(f *os.File) error {
+	raw, err := f.SyscallConn()
+	if err != nil {
+		return &os.PathError{Op: "sync", Path: f.Name(), Err: err}
+	}
+	var serr error
+	if err := raw.Control(func(fd uintptr) {
+		for {
+			serr = syscall.Fsync(int(fd))
+			if serr != syscall.EINTR {
+				return
+			}
+		}
+	}); err != nil {
+		return &os.PathError{Op: "sync", Path: f.Name(), Err: err}
+	}
+	if serr != nil {
+		return &os.PathError{Op: "sync", Path: f.Name(), Err: serr}
+	}
+	return nil
 }

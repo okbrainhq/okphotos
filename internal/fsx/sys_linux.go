@@ -1,6 +1,7 @@
 package fsx
 
 import (
+	"os"
 	"runtime"
 	"syscall"
 	"unsafe"
@@ -48,4 +49,9 @@ func stopSelf() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	syscall.Tgkill(syscall.Getpid(), syscall.Gettid(), syscall.SIGSTOP)
+}
+
+// syncFile flushes f to stable storage.
+func syncFile(f *os.File) error {
+	return f.Sync()
 }
