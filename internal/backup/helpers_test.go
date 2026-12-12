@@ -285,14 +285,27 @@ func checkStagingEmpty(t testing.TB, state string) {
 	}
 }
 
+// Like DB.openReader, permit SQLite to create temporary WAL sidecars but
+// never change the rows. The macOS SQLite cannot open a checkpointed WAL
+// catalog with SQLITE_OPEN_READONLY when the sidecars have gone away.
+func openTestReader(t testing.TB, path string) *sqlite.Conn {
+	t.Helper()
+	conn, err := sqlite.OpenConn(path, sqlite.OpenReadWriteExisting, 5000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Exec("PRAGMA query_only=ON"); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	return conn
+}
+
 // dumpDB returns every row of every table (except SQLite's statistics) as text, keyed by
 // table, in primary-key order.
 func dumpDB(t testing.TB, path string) map[string][]string {
 	t.Helper()
-	conn, err := sqlite.OpenConn(path, sqlite.OpenReadOnly, 5000)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := openTestReader(t, path)
 	defer conn.Close()
 	var tables []string
 	rows := conn.Query("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")

@@ -306,7 +306,7 @@ func TestImportEndToEnd(t *testing.T) {
 
 func TestExcludeAndCollisionChain(t *testing.T) {
 	e := newEnv(t)
-	for _, n := range []string{"a/x.bin", "a/X.BIN", "a/x-2.bin", "b/y.bin", "b/sub/z.bin"} {
+	for _, n := range []string{"a/x.bin", "a/ X.BIN", "a/x-2.bin", "b/y.bin", "b/sub/z.bin"} {
 		e.write(n, []byte("content of "+n))
 	}
 	s := e.scan("D", HashAlways)
@@ -314,9 +314,10 @@ func TestExcludeAndCollisionChain(t *testing.T) {
 	for _, it := range s.Items() {
 		names[it.Rel] = it.DestName
 	}
-	// Byte order is a/X.BIN, a/x-2.bin, a/x.bin: X.BIN keeps its name, x-2.bin too, and x.bin
+	// The leading space keeps both files distinct on case-insensitive volumes.
+	// After cleaning, X.BIN sorts first and keeps its name, x-2.bin too, and x.bin
 	// clashes (case-folded) with X.BIN, finds x-2.bin taken and gets x-3.bin.
-	if names["a/X.BIN"] != "X.BIN" || names["a/x.bin"] != "x-3.bin" || names["a/x-2.bin"] != "x-2.bin" {
+	if names["a/ X.BIN"] != "X.BIN" || names["a/x.bin"] != "x-3.bin" || names["a/x-2.bin"] != "x-2.bin" {
 		t.Errorf("names %v", names)
 	}
 	if _, err := e.in.Prepare(context.Background(), s, []string{"nope"}); err == nil {

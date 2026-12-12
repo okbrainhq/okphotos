@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -367,11 +368,17 @@ func TestFaultyStopSubprocess(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	}()
 	var ws syscall.WaitStatus
 	if _, err := syscall.Wait4(cmd.Process.Pid, &ws, syscall.WUNTRACED, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !ws.Stopped() {
+	// Go's BSD WaitStatus treats a SIGSTOP (17 on Darwin) as continued.
+	// We requested only stops, never WCONTINUED. Check the native status.
+	if !ws.Stopped() && !(runtime.GOOS == "darwin" && ws == syscall.WaitStatus(syscall.SIGSTOP<<8|0x7f)) {
 		t.Fatalf("not stopped: %v", ws)
 	}
 	if !exists(filepath.Join(root, "a/.photo.dng.part-7")) || exists(filepath.Join(root, "a/photo.dng")) {
@@ -380,6 +387,4 @@ func TestFaultyStopSubprocess(t *testing.T) {
 	if fired := readFired(t, log); len(fired) != 1 || fired[0].Kind != FaultStop {
 		t.Fatal(fired)
 	}
-	cmd.Process.Kill()
-	syscall.Wait4(cmd.Process.Pid, &ws, 0, nil)
 }

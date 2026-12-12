@@ -135,7 +135,9 @@ export async function launch(executable, {width = 1440, height = 900} = {}) {
         const c = code || keyCode(key);
         const vk = virtualKey(key, c);
         const text = key.length === 1 && !(modifiers & 7) ? key : undefined;
-        await s("Input.dispatchKeyEvent", {type: text ? "keyDown" : "rawKeyDown", key, code: c, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers, text, unmodifiedText: text});
+        // CDP bypasses AppKit, which normally supplies the editing command for Cmd+A.
+        const commands = process.platform === "darwin" && modifiers === 4 && c === "KeyA" ? ["selectAll"] : undefined;
+        await s("Input.dispatchKeyEvent", {commands, type: text ? "keyDown" : "rawKeyDown", key, code: c, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers, text, unmodifiedText: text});
         await s("Input.dispatchKeyEvent", {type: "keyUp", key, code: c, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers});
       },
       async type(text) { for (const ch of text) await page.press(ch); },
@@ -163,7 +165,8 @@ export async function launch(executable, {width = 1440, height = 900} = {}) {
     try { ws.close(); } catch { /* ignore */ }
     proc.kill("SIGKILL");
     await new Promise((r) => proc.once("exit", r).once("error", r));
-    rmSync(profile, {recursive: true, force: true});
+    // Chrome helpers on macOS can finish writing after the browser exits.
+    rmSync(profile, {recursive: true, force: true, maxRetries: 5});
   }
   return {newPage, close};
 }

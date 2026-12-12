@@ -25,6 +25,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <sys/resource.h>
 
 static int count_bytes(void *user, const uint8_t *data, size_t len)
 {
@@ -155,13 +156,13 @@ static int check_gpu(const char *label, okp_image *img)
 
 static long vm_hwm_kb(void)
 {
-    FILE *f = fopen("/proc/self/status", "r");
-    char line[256];
-    long kb = -1;
-    while (f && fgets(line, sizeof line, f))
-        if (sscanf(line, "VmHWM: %ld kB", &kb) == 1) break;
-    if (f) fclose(f);
-    return kb;
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage)) return -1;
+#ifdef __APPLE__
+    return usage.ru_maxrss / 1024; /* Darwin reports bytes, Linux KiB. */
+#else
+    return usage.ru_maxrss;
+#endif
 }
 
 /* One export in a fresh process, for its peak memory. */

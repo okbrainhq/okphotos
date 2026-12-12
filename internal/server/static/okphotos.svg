@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- OKPhotos application icon (WP-E4). The camera is the UI's own "brand" mark
+     (internal/server/static/lib/icons.js), amber on the theme's charcoal (theme.css). -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 24 24">
+  <rect x="0.5" y="0.5" width="23" height="23" fill="#191919" stroke="#3a3a3a" stroke-width="0.25"/>
+  <g transform="translate(1.8 1.6) scale(0.85)" fill="none" stroke="#e8c76c" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter">
+    <path d="M3 7h4l2-3h6l2 3h4v13H3zm9 3.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 1 0 0-7z"/>
+  </g>
+</svg>

@@ -185,7 +185,12 @@ func (c *call) checkAbsent(step, rel, skip string) error {
 	dir, name := splitRel(rel)
 	return c.step(step, d.abs(rel), func(inject) error {
 		if _, err := os.Lstat(d.abs(rel)); err == nil {
-			return fmt.Errorf("%w: %s", ErrExists, name)
+			// On case-insensitive volumes Lstat also finds the source of a
+			// case-only rename. Check the actual directory entries below;
+			// a distinct entry (even a hard link) is still a collision.
+			if skip == "" || skip == name || !SameName(skip, name) {
+				return fmt.Errorf("%w: %s", ErrExists, name)
+			}
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}

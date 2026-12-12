@@ -309,7 +309,7 @@ func TestDevelopEditsBecomeSidecars(t *testing.T) {
 	sc := d.scan(filepath.Join(dir, "src"), "Dev")
 	imp := d.ok(202, "POST", "/api/import", map[string]any{"scan_id": sc})
 	d.waitJob(imp["job_id"].(string))
-	d.eventually("stored", 30*time.Second, func() bool { return d.status()["inbox"].(map[string]any)["count"].(float64) == 0 })
+	d.waitStored()
 	ids := d.ok(200, "GET", "/api/assets/ids?recursive=1", nil)["ids"].([]any)
 	id := ids[0].(float64)
 	// A generated JPEG is not developable (develop_reason "jpeg"); a RAW fixture would need the
@@ -419,9 +419,7 @@ func TestRestartMidImport(t *testing.T) {
 	if j["state"] != "done" || res["import_id"] != importID || res["imported"].(float64) != n {
 		t.Fatalf("resumed import: %v", j)
 	}
-	d2.eventually("every file stored", 30*time.Second, func() bool {
-		return d2.status()["inbox"].(map[string]any)["count"].(float64) == 0
-	})
+	d2.waitStored()
 	if st := d2.status(); st["assets"].(float64) != n {
 		t.Fatalf("assets after the resumed import: %v", st)
 	}
@@ -441,7 +439,7 @@ func TestRestartMidApply(t *testing.T) {
 	writeJPEGs(t, filepath.Join(dir, "src", "a"), 3)
 	sc := d.scan(filepath.Join(dir, "src"), "A")
 	d.waitJob(d.ok(202, "POST", "/api/import", map[string]any{"scan_id": sc})["job_id"].(string))
-	d.eventually("stored", 30*time.Second, func() bool { return d.status()["inbox"].(map[string]any)["count"].(float64) == 0 })
+	d.waitStored()
 	d.kill()
 
 	plan := fmt.Sprintf(`{"faults":[{"kind":"kill","step":"put.rename","role":"picked","nth":2,"when":"after"}],"log":%q}`,

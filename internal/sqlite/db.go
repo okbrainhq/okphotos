@@ -171,6 +171,11 @@ func withInterrupt(ctx context.Context, c *Conn, fn func() error) error {
 	if ctx.Done() == nil {
 		return fn()
 	}
+	// Opening a reader can outlast a deadline. An interrupt delivered before
+	// SQLite starts a statement has no effect on that statement.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fired := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		c.Interrupt()

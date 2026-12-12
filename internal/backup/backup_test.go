@@ -298,10 +298,7 @@ func TestRestoreRefusesWithoutReplaceAndKeepsOldCatalog(t *testing.T) {
 	if !strings.HasPrefix(filepath.Base(res.Replaced), "okphotos.db.replaced-") {
 		t.Fatalf("replaced %s", res.Replaced)
 	}
-	old, err := sqlite.OpenConn(res.Replaced, sqlite.OpenReadOnly, 1000)
-	if err != nil {
-		t.Fatal(err)
-	}
+	old := openTestReader(t, res.Replaced)
 	if v, err := old.QueryText("SELECT value FROM settings WHERE key = 'test.after'"); err != nil || v != "1" {
 		t.Fatalf("replaced catalog: %q %v", v, err)
 	}

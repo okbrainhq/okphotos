@@ -231,6 +231,10 @@ void okp__k_warp_row(const float *restrict src, size_t stride, const int32_t win
                      const float *restrict xy, int planes, float *restrict dst, size_t n);
 void okp__k_gain_row(float *restrict rgb, const float *restrict gain, size_t n, float cap);
 
+/* Float XY pairs computed in double at absolute positions, shared by the
+ * source window, the scalar sampler and Metal (which has no double). */
+void okp__lens_row_coords(const okp__lens *L, uint32_t scale, uint32_t x0, uint32_t y, uint32_t n, float *xy);
+
 /* Floats of scratch okp__lens_window and okp__lens_rows need for rows of w pixels. */
 size_t okp__lens_scratch_floats(const okp__lens *L, uint32_t w);
 /*
