@@ -47,7 +47,7 @@ int okp_go_jpeg_encode(const uint8_t *data, uint32_t width, uint32_t height, siz
 
 int okp_go_export(okp_image *img, const okp_params *params, uint32_t format, uint32_t max_width,
                   uint32_t max_height, int32_t quality, uint32_t subsampling, uint32_t flags,
-                  const okp_cancel *cancel, uintptr_t sink, okp_err *err)
+                  const okp_cancel *cancel, uintptr_t sink, uint32_t *gpu_tiles, okp_err *err)
 {
     okp_export_opts o;
     memset(&o, 0, sizeof o);
@@ -59,7 +59,7 @@ int okp_go_export(okp_image *img, const okp_params *params, uint32_t format, uin
     o.colorspace = OKP_CS_SRGB;
     o.flags = flags;
     o.cancel = cancel;
-    return okp_export(img, params, &o, okp_go_write, (void *)sink, err);
+    return okp_export_report(img, params, &o, okp_go_write, (void *)sink, gpu_tiles, err);
 }
 
 /* okp_proxy_write to the Go sink (WP-E3). */

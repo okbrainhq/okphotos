@@ -39,7 +39,7 @@ test("remembered settings: defaults, valid values kept, invalid ones dropped", (
   assert.deepEqual(M.normaliseSettings(null), {...M.DEFAULTS});
   assert.deepEqual(M.normaliseSettings("junk"), {...M.DEFAULTS});
   const s = M.normaliseSettings({dest: "/x", format: "tiff16", quality: 75, subsampling: "444", size: "long_edge", long_edge: 3000, sharpen: "print", metadata: "no_gps", on_conflict: "skip", extra: 1});
-  assert.deepEqual(s, {dest: "/x", format: "tiff16", quality: 75, subsampling: "444", size: "long_edge", long_edge: 3000, colorspace: "srgb", sharpen: "print", metadata: "no_gps", on_conflict: "skip"});
+  assert.deepEqual(s, {dest: "/x", format: "tiff16", gpu: true, reencode: false, quality: 75, subsampling: "444", size: "long_edge", long_edge: 3000, colorspace: "srgb", sharpen: "print", metadata: "no_gps", on_conflict: "skip"});
   const bad = M.normaliseSettings({format: "png", quality: 101, long_edge: 15, colorspace: "adobe", sharpen: "max", metadata: 1, on_conflict: "rename", dest: 7});
   assert.deepEqual(bad, {...M.DEFAULTS});
   assert.equal(M.normaliseSettings({quality: 50.5}).quality, 90);
@@ -114,7 +114,7 @@ test("validation mirrors the ranges of API.md 6.6", () => {
 test("the request: ids or filter, tidied dest, JPEG-only fields, long edge 0 for full size", () => {
   const s = {...M.DEFAULTS, dest: " /home/me//out/ ", quality: 80, subsampling: "444", size: "long_edge", long_edge: 3000, sharpen: "none", metadata: "no_gps", on_conflict: "replace"};
   assert.deepEqual(M.buildRequest({scope: "ids", ids: [3, 1, 3]}, s), {
-    ids: [3, 1], dest: "/home/me/out", format: "jpeg", quality: 80, subsampling: "444", long_edge: 3000,
+    ids: [3, 1], dest: "/home/me/out", format: "jpeg", gpu: true, quality: 80, subsampling: "444", long_edge: 3000,
     colorspace: "srgb", sharpen: "none", metadata: "no_gps", on_conflict: "replace",
   });
   const f = M.buildRequest({scope: "filter", filter: "?folder=3&rating=ge:3", count: 10}, {...s, format: "tiff16", size: "full"});
@@ -308,4 +308,17 @@ test("mock export: cancel ends with a partial result; dest and request errors as
   } finally {
     mock.control.dispose();
   }
+});
+
+test("GPU preference is JPEG-only and results show actual use", () => {
+  const t = {scope: "ids", ids: [1]};
+  const s = M.normaliseSettings({gpu: false, reencode: true, dest: "/out"});
+  assert.equal(M.buildRequest(t, s).gpu, false);
+  assert.equal(M.buildRequest(t, s).reencode, true);
+  assert.equal("gpu" in M.buildRequest(t, {...s, format: "tiff8"}), false);
+  assert.equal(M.performanceLine({}), "");
+  const r = {elapsed_ms: 439, exported: 1, gpu_requested: true};
+  assert.equal(M.performanceLine(r), "439 ms · 1 CPU-only · GPU not used");
+  assert.equal(M.performanceLine({...r, copied: 1}), "439 ms · 1 copied without rendering");
+  assert.equal(M.performanceLine({...r, elapsed_ms: 2030, exported: 3, gpu_accelerated: 2}), "2.03 s · 2 GPU-assisted · 1 CPU-only");
 });

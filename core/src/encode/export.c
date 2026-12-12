@@ -30,6 +30,7 @@
 #include "encode/okp_resize.h"
 
 #include "base/base.h"
+#include "geometry/export_gpu.h"
 #include "container/container.h"
 #include "decode/decode.h"
 #include "decode/tiffrgb.h"
@@ -729,7 +730,7 @@ static int check_opts(const okp_params *params, const okp_export_opts *o, okp_er
         return okp__fail(err, OKP_E_INVALID, "okp_export: JPEG quality %d is outside 0..100", (int)o->jpeg_quality);
     if (o->jpeg_subsampling > OKP_SS_420)
         return okp__fail(err, OKP_E_INVALID, "okp_export: unknown subsampling %u", (unsigned)o->jpeg_subsampling);
-    if (o->flags & ~(uint32_t)(OKP_EXPORT_NO_EXIF | OKP_EXPORT_NO_GPS | OKP_EXPORT_NO_ICC | OKP_EXPORT_NO_SHARPEN))
+    if (o->flags & ~(uint32_t)(OKP_EXPORT_NO_EXIF | OKP_EXPORT_NO_GPS | OKP_EXPORT_NO_ICC | OKP_EXPORT_NO_SHARPEN | OKP_EXPORT_NO_GPU))
         return okp__fail(err, OKP_E_INVALID, "okp_export: unknown flag 0x%x", (unsigned)o->flags);
     if (o->colorspace == OKP_CS_DISPLAY_P3)
         return okp__fail(err, OKP_E_UNSUPPORTED, "okp_export: Display P3 output is not available yet");
@@ -911,6 +912,15 @@ int okp_export(okp_image *img, const okp_params *params, const okp_export_opts *
     return okp__export_ex(img, params, opts, write, user, NULL, err);
 }
 
+int okp_export_report(okp_image *img, const okp_params *params, const okp_export_opts *opts,
+                      okp_write_fn write, void *user, uint32_t *gpu_tiles, okp_err *err)
+{
+    okp__export_times times = {0};
+    int rc = okp__export_ex(img, params, opts, write, user, &times, err);
+    if (gpu_tiles) *gpu_tiles = rc == OKP_OK ? times.gpu_tiles : 0;
+    return rc;
+}
+
 int okp__export_ex(okp_image *img, const okp_params *params, const okp_export_opts *opts, okp_write_fn write,
                    void *user, okp__export_times *times, okp_err *err)
 {
@@ -941,6 +951,10 @@ int okp__export_ex(okp_image *img, const okp_params *params, const okp_export_op
         if (opts->format == OKP_EXPORT_JPEG && (x->W > 65535 || x->H > 65535))
             rc = okp__fail(err, OKP_E_LIMIT, "a JPEG cannot be %ux%u pixels", (unsigned)x->W, (unsigned)x->H);
     }
+    okp__lens *lens = x->base && x->base->tiles ? x->base->tiles->dv.lc : NULL;
+    if (rc == OKP_OK && lens && opts->format == OKP_EXPORT_JPEG && !(opts->flags & OKP_EXPORT_NO_GPU) &&
+        (uint64_t)x->W0 * x->H0 >= 4000000)
+        lens->gpu = okp__gpu_new(lens, x->threads);
     if (rc == OKP_OK) {
         x->resize = x->W != x->W0 || x->H != x->H0;
         x->linear = x->resize;
@@ -969,6 +983,7 @@ int okp__export_ex(okp_image *img, const okp_params *params, const okp_export_op
     double t_fin = now();
     if (rc == OKP_OK) rc = x->jenc ? okp__jpeg_enc_finish(x->jenc, err) : okp__tiffw_finish(x->tw, err);
     x->tm.encode += now() - t_fin;
+    if (lens) x->tm.gpu_tiles = okp__gpu_tiles(lens->gpu);
     teardown(x);
     x->tm.total = now() - t_start;
     x->tm.width = x->W;

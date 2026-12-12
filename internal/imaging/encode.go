@@ -10,7 +10,7 @@ int okp_go_jpeg_encode(const uint8_t *data, uint32_t width, uint32_t height, siz
                        okp_err *err);
 int okp_go_export(okp_image *img, const okp_params *params, uint32_t format, uint32_t max_width,
                   uint32_t max_height, int32_t quality, uint32_t subsampling, uint32_t flags,
-                  const okp_cancel *cancel, uintptr_t sink, okp_err *err);
+                  const okp_cancel *cancel, uintptr_t sink, uint32_t *gpu_tiles, okp_err *err);
 */
 import "C"
 
@@ -120,6 +120,9 @@ const (
 	ExportTIFF16 ExportFormat = C.OKP_EXPORT_TIFF16
 )
 
+// ExportGPUAvailable probes the optional backend when opening the export dialog.
+func ExportGPUAvailable() bool { return C.okp_export_gpu_available() != 0 }
+
 // ExportOptions mirror okp_export_opts.
 type ExportOptions struct {
 	Format               ExportFormat
@@ -128,6 +131,8 @@ type ExportOptions struct {
 	Subsampling          Subsampling
 	NoEXIF, NoGPS, NoICC bool
 	NoSharpen            bool
+	NoGPU                bool
+	GPUTiles             *uint32 // optional output, set on success
 }
 
 // Export develops the image at full resolution with p (fitted inside MaxWidth x MaxHeight when
@@ -156,13 +161,21 @@ func (m *Image) Export(ctx context.Context, p *Params, o ExportOptions, w io.Wri
 	if o.NoSharpen {
 		flags |= C.OKP_EXPORT_NO_SHARPEN
 	}
+	if o.NoGPU {
+		flags |= C.OKP_EXPORT_NO_GPU
+	}
+	var gpuTiles C.uint32_t
 	s := &sink{w: w}
 	h := cgo.NewHandle(s)
 	defer h.Delete()
 	var cerr C.okp_err
 	rc := callWithCancel(ctx, func(c *C.okp_cancel) C.int {
 		return C.okp_go_export(m.ptr, &p.c, C.uint32_t(o.Format), C.uint32_t(o.MaxWidth), C.uint32_t(o.MaxHeight),
-			C.int32_t(o.Quality), C.uint32_t(o.Subsampling), flags, c, C.uintptr_t(h), &cerr)
+			C.int32_t(o.Quality), C.uint32_t(o.Subsampling), flags, c, C.uintptr_t(h), &gpuTiles, &cerr)
 	})
-	return finishSink(rc, &cerr, s)
+	err := finishSink(rc, &cerr, s)
+	if err == nil && o.GPUTiles != nil {
+		*o.GPUTiles = uint32(gpuTiles)
+	}
+	return err
 }

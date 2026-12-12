@@ -15,6 +15,7 @@
 
 #include "base/base.h"
 #include "geometry/lens.h"
+#include "geometry/export_gpu.h"
 #include "profile/profile.h"
 
 #include <stdlib.h>
@@ -1588,6 +1589,8 @@ static void test_window_is_exact(void)
     uint32_t seed = 5;
     for (size_t i = 0; i < (size_t)W * H * 3; i++) cam[i] = (float)(rnd(&seed) % 1000) / 1000.0f;
     float *scratch = malloc(okp__lens_scratch_floats(lens, W) * sizeof *scratch);
+    okp__export_gpu *gpu = okp__gpu_new(lens, 2);
+    if (getenv("OKPHOTOS_TEST_REQUIRE_GPU")) CHECK(gpu != NULL);
     const int32_t all[4] = {0, 0, (int32_t)W, (int32_t)H};
     for (int k = 0; k < 30; k++) {
         const uint32_t rw = 1 + rnd(&seed) % 90, rh = 1 + rnd(&seed) % 90;
@@ -1605,9 +1608,23 @@ static void test_window_is_exact(void)
         okp__lens_rows(lens, 1, W, H, cam, (size_t)W * 3, all, rx, ry, rw, rh, a, (size_t)rw * 3, scratch);
         okp__lens_rows(lens, 1, W, H, poison, (size_t)W * 3, all, rx, ry, rw, rh, b, (size_t)rw * 3, scratch);
         CHECK(memcmp(a, b, (size_t)rw * rh * 3 * sizeof(float)) == 0);
+        if (gpu) {
+            /* Compact tile against the CPU whole-image reference, including
+             * odd sizes, nonzero window offsets and partial thread groups. */
+            lens->gpu = gpu;
+            const size_t stride = (size_t)win[2] * 3;
+            for (int32_t j = 0; j < win[3]; j++)
+                memcpy(poison + j * stride, cam + ((size_t)(win[1] + j) * W + win[0]) * 3, stride * sizeof(float));
+            memset(b, 0, (size_t)rw * rh * 3 * sizeof(float));
+            okp__lens_rows(lens, 1, W, H, poison, stride, win, rx, ry, rw, rh, b, (size_t)rw * 3, scratch);
+            CHECK_EQ_INT(okp__gpu_tiles(gpu), k + 1);
+            CHECK(memcmp(a, b, (size_t)rw * rh * 3 * sizeof(float)) == 0);
+            lens->gpu = NULL;
+        }
         free(a);
         free(b);
     }
+    okp__gpu_free(gpu);
     free(scratch);
     free(cam);
     free(poison);

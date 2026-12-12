@@ -33,6 +33,8 @@ dialog.exp-dialog { width: min(620px, calc(100% - 28px)); max-height: calc(100vh
 .exp-quality-slider { display: flex; align-items: center; padding-top: 22px; }
 .exp-quality-slider input { width: 100%; accent-color: var(--text); }
 .exp-jpeg { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr); }
+.exp-gpu:not([hidden]), .exp-camera:not([hidden]) { display: grid; gap: 3px; justify-items: start; }
+.exp-performance { font-variant-numeric: tabular-nums; }
 .exp-footer button.primary svg { width: 15px; height: 15px; }
 
 /* progress */

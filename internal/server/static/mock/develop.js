@@ -466,7 +466,7 @@ export class Develop {
   //   - control.failNextExports(n, code) fails the next n items (io_error by default);
   //   - exportDelay (ms per item, default 30, divided by the mock's speed) paces the job.
   export(body) {
-    const allowed = ["ids", "filter", "dest", "format", "quality", "subsampling", "long_edge", "colorspace", "sharpen", "metadata", "on_conflict"];
+    const allowed = ["ids", "filter", "dest", "format", "quality", "subsampling", "gpu", "reencode", "long_edge", "colorspace", "sharpen", "metadata", "on_conflict"];
     for (const k of Object.keys(body)) if (!allowed.includes(k)) throw badRequest(k, `unknown field "${k}"`);
     if ((body.ids === undefined || body.ids === null) === (body.filter === undefined || body.filter === null)) throw badRequest("ids", "give exactly one of ids and filter");
     const useIds = body.ids !== undefined && body.ids !== null;
@@ -488,6 +488,8 @@ export class Develop {
     const format = opt("format", ["jpeg", "tiff8", "tiff16"], "jpeg");
     if (body.quality !== undefined && (!isInt(body.quality) || body.quality < 1 || body.quality > 100)) throw badRequest("quality", "quality must be from 1 to 100");
     opt("subsampling", ["444", "420"], "420");
+    opt("gpu", [true, false], true);
+    opt("reencode", [true, false], false);
     if (body.long_edge !== undefined && (!isInt(body.long_edge) || (body.long_edge !== 0 && (body.long_edge < 16 || body.long_edge > 65535)))) {
       throw badRequest("long_edge", "long_edge must be 0 or from 16 to 65535");
     }

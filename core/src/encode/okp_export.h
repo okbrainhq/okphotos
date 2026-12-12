@@ -206,7 +206,7 @@ typedef struct okp__export_times {
     double   output;   /* the sharpened rows, quantised                                 */
     double   encode;   /* the sink: JPEG encoder or TIFF writer, the final flush         */
     double   total;
-    uint32_t width, height, threads;
+    uint32_t width, height, threads, gpu_tiles;
 } okp__export_times;
 
 /* okp_export with a breakdown of its time (`times` may be NULL). */
