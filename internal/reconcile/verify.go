@@ -1006,7 +1006,11 @@ func (v *verifier) hashOne(ctx context.Context, a *arow, thr *throttle) ([32]byt
 			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 			}
 		}
-		sha, n, err := vol.Fetch(a.stored, &throttledDiscard{ctx: ctx, t: thr})
+		sha, n, err := fsx.Hash(ctx, vol, a.stored, &throttledDiscard{ctx: ctx, t: thr})
+		// Server hashes return a single result, so charge the throttle per file.
+		if err == nil && vol.Path().IsOKDisk() {
+			err = thr.take(ctx, int(n))
+		}
 		switch {
 		case err == nil:
 			return sha, n, nil

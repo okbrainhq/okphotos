@@ -21,8 +21,8 @@ const ROLE_HINT = {
   backup: "Catalog snapshots are written here.",
 };
 const REASON_TEXT = {
-  not_absolute: "Use an absolute, clean path.",
-  not_found: "This folder does not exist.",
+  not_absolute: "Use an absolute path or okdisk://host/Share.",
+  not_found: "Folder not found or storage unavailable.",
   not_dir: "This is not a folder.",
   not_writable: "This folder is not writable.",
   overlap: "The three folders must be different, and none may contain another.",
@@ -37,7 +37,7 @@ export function createRootsForm(ctx, {roots, keys = {}}) {
   const probeAll = button("Probe all", () => probe(null), {glyph: "refresh", keys: keys.probe || null, cls: "st-probe-all"});
   const list = el("div.st-rootform");
   const node = el("div.card.st-roots-form",
-    el("div.card-head", el("h2", "Storage folders"), el("p", "The three folders of the library. They must be different, and none may contain another. OKPhotos does not care how they are mounted; the probe shows how they behave.")),
+    el("div.card-head", el("h2", "Storage folders"), el("p", "The three folders of the library. They must be different, and none may contain another. Mix local folders with existing OKDisk shares, e.g. okdisk://nas:8773/Photos/picked (port optional). Use only on a trusted LAN: direct HTTP has no authentication or encryption.")),
     el("div.inset.st-form", messages, list, el("div.st-form-foot", saveBtn, probeAll, status)));
   const probeJobs = new Map(); // role -> job id
 
@@ -69,6 +69,11 @@ export function createRootsForm(ctx, {roots, keys = {}}) {
     if (!p || p === cur) { setText(r.precheck, ""); r.precheck.className = "st-precheck muted"; return; }
     const bad = M.checkRootPath(p);
     if (bad) { setText(r.precheck, bad); r.precheck.className = "st-precheck error"; return; }
+    if (p.startsWith("okdisk://")) {
+      setText(r.precheck, "OKPhotos will check this share on save.");
+      r.precheck.className = "st-precheck muted";
+      return;
+    }
     try {
       const l = await ctx.api.get(`/api/fs/list${ctx.api.query({path: p})}`, {quiet: true, signal: ctx.signal});
       if (r.input.value.trim() !== p) return;
@@ -81,7 +86,7 @@ export function createRootsForm(ctx, {roots, keys = {}}) {
       r.precheck.className = `st-precheck ${nested ? "attention" : "good"}`;
     } catch (err) {
       if (err?.name === "AbortError" || r.input.value.trim() !== p) return;
-      const why = {fs_not_found: "This folder does not exist.", fs_not_dir: "This is not a folder.", fs_denied: "This folder cannot be read."}[err.code];
+      const why = {fs_not_found: "Folder not found or storage unavailable.", fs_not_dir: "This is not a folder.", fs_denied: "This folder cannot be read."}[err.code];
       setText(r.precheck, why || (err.code === "not_implemented" ? "" : errorText(err)));
       r.precheck.className = `st-precheck ${why ? "error" : "muted"}`;
     }
@@ -212,12 +217,16 @@ export function createRootsForm(ctx, {roots, keys = {}}) {
           title: "Write OKPhotos markers?",
           message: `${roles.map((x) => ROLE_TITLE[x]).join(", ")}: no OKPhotos marker in ${roles.length === 1 ? "this folder" : "these folders"}. An unmounted mount point looks exactly like an empty folder.`,
           body: el("div", el("ul", roles.map((x) => el("li", el("strong", `${ROLE_TITLE[x]}: `), el("code", body[x])))),
-            el("p.muted", "Confirm only if each folder is really the mounted storage. OKPhotos then writes .okphotos/root.json into it.")),
-          confirmLabel: "They are mounted: write markers",
+            el("p.muted", "Confirm only if each folder is the intended mounted drive or OKDisk share. OKPhotos then writes .okphotos/root.json into it.")),
+          confirmLabel: "Confirm and write markers",
           destructive: false,
         });
-        if (ok) return save(true);
-        for (const x of roles) rows.get(x)?.field.setError("No marker: not saved. Check the folder is mounted.");
+        if (ok) {
+          // Do not carry consent to fields edited while the request was in flight.
+          const unchanged = [...rows].every(([role, row]) => row.input.value.trim() === body[role]);
+          return save(unchanged);
+        }
+        for (const x of roles) rows.get(x)?.field.setError("No marker: not saved. Check the storage location.");
       } else if (err.code === "root_invalid") {
         rows.get(err.data?.param)?.field.setError(`${REASON_TEXT[err.data?.reason] || err.message} (${err.data?.reason || err.code})`);
       } else if (err.code === "root_foreign") {

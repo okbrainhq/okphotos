@@ -121,6 +121,10 @@ describe("settings and paths", () => {
   test("root paths: absolute and clean, different, none inside another", () => {
     assert.equal(M.checkRootPath("/mnt/photos"), null);
     assert.ok(M.checkRootPath("photos"));
+    assert.equal(M.checkRootPath("okdisk://nas/Photos/A%20B"), null);
+    for (const p of ["nas", "nas:0/P", "nas:65536/P", "nas/P/", "nas/P//a", "nas/P/%2e%2e", "nas/P%2Fa", "nas/P?x", "me@nas/P"]) assert.ok(M.checkRootPath(`okdisk://${p}`));
+    assert.equal(M.overlapProblem({working: "/a", picked: "okdisk://nas/Photos", backup: "okdisk://NAS:8773/Photos2"}), null);
+    assert.equal(M.overlapProblem({working: "okdisk://nas/Photos", backup: "okdisk://NAS:8773/Photos/b"}).role, "backup");
     assert.ok(M.checkRootPath("/mnt/photos/"));
     assert.ok(M.checkRootPath("/mnt//photos"));
     assert.ok(M.checkRootPath("/mnt/../photos"));

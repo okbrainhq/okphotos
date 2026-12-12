@@ -26,7 +26,7 @@ export function createRestore(ctx, {roots, keys = {}}) {
   let job = null;
   const stepsNode = el("ol.st-steps", STEPS.map((s, i) => el("li", {dataset: {step: String(i)}}, `${i + 1} · ${s}`)));
   const body = el("div.st-restore-body");
-  const pathIn = textInput({placeholder: "/path/to/okphotos-backup", label: "Backup root path"});
+  const pathIn = textInput({placeholder: "/path/to/backup or okdisk://nas/Backup", label: "Backup root path"});
   pathIn.classList.add("st-restore-path");
   const fPath = formField("Backup root", pathIn, {param: "root", hint: "The folder that holds catalog/ and the backup marker."});
   const listBtn = button("List snapshots", () => list(), {kind: "primary", glyph: "search", cls: "st-restore-list"});

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"okphotos/internal/fsx"
 	"syscall"
 )
 
@@ -75,7 +77,7 @@ func ValidateDirs(stateDir, cacheDir string) error {
 	return nil
 }
 
-// ValidateRoots checks the configured root paths (docs/API.md 8.1): each absolute and clean,
+// ValidateRoots checks the configured root paths (docs/API.md 8.1): each absolute and clean or an OKDisk URI,
 // the three different and none inside another, none inside STATE or CACHE and neither of those
 // inside a root. Existence, markers and writability are checked by the storage packages, which
 // can see the mounts. The error is a *FieldError whose Param is the role and Reason one of
@@ -89,8 +91,8 @@ func ValidateRoots(r Roots, stateDir, cacheDir string) error {
 			}
 			continue
 		}
-		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
-			return &FieldError{Param: role, Reason: "not_absolute", Message: "the " + role + " root must be an absolute, clean path: " + p}
+		if !fsx.ValidRootLocation(p) {
+			return &FieldError{Param: role, Reason: "not_absolute", Message: "the " + role + " root must be a clean absolute path or an okdisk://host/Share URI: " + p}
 		}
 	}
 	for i, a := range Roles {
@@ -121,6 +123,10 @@ func ValidateRoots(r Roots, stateDir, cacheDir string) error {
 // are resolved where the path exists (a root may be offline, then its path is compared as
 // written). On macOS the comparison ignores case, as the default APFS volume does.
 func Nested(a, b string) bool {
+	if strings.HasPrefix(a, "okdisk://") || strings.HasPrefix(b, "okdisk://") {
+		var x, y fsx.RootPath
+		return x.UnmarshalText([]byte(a)) == nil && y.UnmarshalText([]byte(b)) == nil && (x.Contains(b) || y.Contains(a))
+	}
 	ca, cb := canonical(a), canonical(b)
 	return within(ca, cb) || within(cb, ca)
 }

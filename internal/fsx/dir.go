@@ -1,6 +1,8 @@
 package fsx
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -245,6 +247,7 @@ func (d *Dir) setStatusLocked(s Status, reason string) {
 // ---- calls and the watchdog ---------------------------------------------------------------
 
 type callOpts struct {
+	ctx      context.Context
 	transfer bool // takes a transfer slot (Put, Fetch)
 	mutate   bool // writes: needs a fresh marker read, not the cached one
 	noMarker bool // InitRoot only
@@ -252,12 +255,14 @@ type callOpts struct {
 
 // call is one watched unit of work running in its own goroutine.
 type call struct {
-	d         *Dir
-	method    string
-	rel       string
-	last      atomic.Int64 // unix nanoseconds of the last progress
-	abandoned atomic.Bool
-	finished  bool // under d.mu
+	ctx        context.Context
+	inCallback bool // under d.mu (OKDisk walk)
+	d          *Dir
+	method     string
+	rel        string
+	last       atomic.Int64 // unix nanoseconds of the last progress
+	abandoned  atomic.Bool
+	finished   bool // under d.mu
 }
 
 func (c *call) tick() { c.last.Store(time.Now().UnixNano()) }
@@ -282,8 +287,13 @@ func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error 
 	if err != nil {
 		return d.wrap(method, rel, "", err)
 	}
+	if o.ctx == nil {
+		o.ctx = context.Background()
+	}
 	if o.transfer {
 		select {
+		case <-o.ctx.Done():
+			return o.ctx.Err()
 		case d.sem <- struct{}{}:
 		case <-stallCh:
 			return d.wrap(method, rel, "", ErrStalled)
@@ -297,6 +307,12 @@ func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error 
 		}
 	}
 	c := &call{d: d, method: method, rel: rel}
+	remote := d.Path().IsOKDisk()
+	if remote {
+		ctx, cancel := context.WithCancel(o.ctx)
+		defer cancel()
+		c.ctx = ctx
+	}
 	c.tick()
 	if d.hooks != nil {
 		d.hooks.beginCall(d, method, rel)
@@ -304,12 +320,16 @@ func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error 
 	done := make(chan error, 1)
 	go func() {
 		var err error
-		if !o.noMarker {
+		// OKDisk checks the marker in the operation itself, including writes.
+		if !o.noMarker && (!remote || method == "online") {
 			err = c.checkMarker(o.mutate)
 		}
 		if err == nil {
 			err = fn(c)
-			if err != nil && !o.noMarker && needsMarkerRecheck(err) {
+			if remote && !o.noMarker && method != "online" {
+				d.diskStatus(err)
+			}
+			if !remote && err != nil && !o.noMarker && needsMarkerRecheck(err) {
 				// A mount may have gone away. InitRoot is the exception: the marker
 				// doesn't exist yet, so rechecking it would hide the write error.
 				if merr := c.checkMarker(true); merr != nil {
@@ -332,6 +352,9 @@ func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error 
 			if d.hooks != nil {
 				d.hooks.endCall(d, method, rel, err)
 			}
+			if stop, ok := err.(*walkStop); ok {
+				return stop.error
+			}
 			if err != nil {
 				return d.wrap(method, rel, "", err)
 			}
@@ -345,7 +368,8 @@ func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error 
 			if d.abandon(c) {
 				return d.wrap(method, rel, "", ErrStalled)
 			}
-			// The call finished just now; its result is on the way.
+			// A walk callback may be running or have just finished.
+			timer.Reset(timeout)
 		}
 	}
 }
@@ -355,7 +379,7 @@ func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error 
 func (d *Dir) abandon(c *call) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if c.finished {
+	if c.finished || c.inCallback || (c.ctx != nil && time.Since(time.Unix(0, c.last.Load())) < d.cfg.StallTimeout) {
 		return false
 	}
 	c.abandoned.Store(true)
@@ -385,7 +409,7 @@ func (d *Dir) finish(c *call) {
 		}
 	}
 	d.mu.Unlock()
-	if recovered {
+	if recovered && !(d.Path().IsOKDisk() && c.method == "online") {
 		go d.Online() //nolint:errcheck // the result updates the state
 	}
 }
@@ -533,11 +557,21 @@ func (c *call) checkMarker(fresh bool) error {
 		d.mu.Unlock()
 	}
 	var raw []byte
-	err := c.step("marker", d.abs(MarkerRel), func(inject) error {
-		b, err := d.readSmall(d.abs(MarkerRel), maxMarkerSize)
-		raw = b
-		return err
-	})
+	var err error
+	if d.Path().IsOKDisk() {
+		var b bytes.Buffer
+		_, _, err = c.fetchRemote(MarkerRel, &b)
+		raw = b.Bytes()
+		if errors.Is(err, ErrNotExist) {
+			err = fs.ErrNotExist
+		}
+	} else {
+		err = c.step("marker", d.abs(MarkerRel), func(inject) error {
+			b, err := d.readSmall(d.abs(MarkerRel), maxMarkerSize)
+			raw = b
+			return err
+		})
+	}
 	if errors.Is(err, errAbandoned) {
 		return err
 	}

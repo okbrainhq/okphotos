@@ -2,6 +2,8 @@ package storageapi_test
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -292,4 +294,27 @@ func TestPlanWithoutBothTierRoots(t *testing.T) {
 			t.Fatalf("%s %s: %v", c.method, c.path, m)
 		}
 	}
+}
+
+func TestMixedOKDiskRootsRequireConsent(t *testing.T) {
+	e := newEnv(t, envOpt{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-OKDisk-API", "1")
+		if r.Method != "GET" || r.URL.Query().Get("root") != "Photos/picked" {
+			t.Errorf("unexpected %s %v", r.Method, r.URL)
+		}
+		switch r.URL.Path {
+		case "/_okdisk/v1/stat":
+			w.Write([]byte(`{"dir":true,"size":0,"mtime":0}`))
+		case "/_okdisk/v1/file":
+			w.WriteHeader(404)
+			w.Write([]byte(`{"error":"missing"}`))
+		default:
+			t.Error(r.URL)
+		}
+	}))
+	defer srv.Close()
+	uri := "okdisk://" + srv.Listener.Addr().String() + "/Photos/picked"
+	e.fails(409, "marker_missing", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"picked": uri}))
+	e.fails(400, "root_invalid", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"picked": uri + "/.."}))
 }

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"path/filepath"
+
 	"syscall"
 	"time"
 
@@ -209,8 +209,8 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 	changed := map[fsx.Role]bool{}
 	for _, role := range fsx.Roles {
 		p := *want[role]
-		if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) != p {
-			server.WriteError(w, rootInvalid(role, fsx.ReasonNotAbsolute, "the "+string(role)+" path must be an absolute, clean path"))
+		if !fsx.ValidRootLocation(p) {
+			server.WriteError(w, rootInvalid(role, fsx.ReasonNotAbsolute, "the "+string(role)+" path must be a clean absolute path or an okdisk://host/Share URI"))
 			return
 		}
 		rp, err := rootPath(p)
@@ -294,7 +294,7 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 		return
 	case len(missing) > 0 && !create:
 		server.WriteError(w, server.NewError(http.StatusConflict, "marker_missing",
-			"a path has no OKPhotos marker; confirm that it is really mounted and send create_markers").With("roles", missing))
+			"a path has no OKPhotos marker; confirm the storage location and send create_markers").With("roles", missing))
 		return
 	}
 	anyChange := false

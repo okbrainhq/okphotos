@@ -196,7 +196,7 @@ func verifyCopy(ctx context.Context, root fsx.Volume, rel string, mode fsx.Verif
 	if mode == fsx.VerifySize {
 		return fsx.Verify(root, rel, mode, a.SHA, a.Size)
 	}
-	got, n, err := root.Fetch(rel, ctxDiscard{ctx})
+	got, n, err := fsx.Hash(ctx, root, rel, ctxDiscard{ctx})
 	if err != nil {
 		return err
 	}

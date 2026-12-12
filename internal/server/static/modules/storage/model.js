@@ -242,15 +242,32 @@ export function checkInt(v, lo, hi) {
 }
 
 // Root paths (API.md 8.1): the rules the client can check before the server does.
+// Validate the raw segments before any URL parser can collapse dot paths.
+function diskKey(s) {
+  const match = /^okdisk:\/\/(\[[a-f\d:.]+\]|[a-z\d.-]+)(?::(\d+))?\/(.+)$/i.exec(s);
+  if (!match || /[?#]|%2f/i.test(s)) return null;
+  const port = Number(match[2] || 8773);
+  if (port < 1 || port > 65535) return null;
+  const host = match[1].toLowerCase();
+  if (!host.startsWith("[") && host.split(".").some((part) => !part || part.length > 63 || /^-|-$/.test(part))) return null;
+  try {
+    if (host.startsWith("[")) new URL(`http://${host}`); // validate IPv6, no network access
+    const path = decodeURIComponent(match[3]);
+    if (/[\\\x00-\x1f\x7f-\x9f]/.test(path) || path.split("/").some((part) => !part || part === "." || part === "..")) return null;
+    return `okdisk://${host}:${port}/${path}`;
+  } catch { return null; }
+}
 export function checkRootPath(p) {
   const s = String(p || "").trim();
   if (!s) return "A path is required.";
-  if (!s.startsWith("/")) return "Use an absolute path (starting with /).";
+  if (s.startsWith("okdisk://")) return diskKey(s) ? null : "Use okdisk://host:8773/Share or a clean subfolder (no trailing slash).";
+  if (!s.startsWith("/")) return "Use an absolute path or okdisk://host/Share.";
   if (s.length > 1 && s.endsWith("/")) return "Remove the trailing slash.";
   if (/\/\/|\/\.\.?(\/|$)/.test(s)) return "Use a clean path (no //, . or ..).";
   return null;
 }
 export function overlapProblem(paths) {
+  paths = Object.fromEntries(Object.entries(paths).map(([role, path]) => [role, diskKey(path) || path]));
   const inside = (a, b) => a === b || a.startsWith(`${b}/`);
   const roles = Object.keys(paths);
   for (const a of roles) for (const b of roles) {
