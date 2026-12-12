@@ -774,8 +774,8 @@ Behaviour of `thumb` and `preview`:
   `503 unavailable` (it would exist if the root were online; extra `root`: the role holding the
   original, `working` or `picked`, or `null` for an asset in the inbox).
 
-Until rendered previews exist (WP-A4), thumbnails and previews of unedited RAW files come from the
-embedded JPEG; this is invisible to the client. TIFF scans (kind `other`, `develop.reason`
+Import can use the embedded JPEG for unedited RAW files. Missing edited renditions are rendered
+on demand from the original using the saved parameters; reset uses the image defaults. TIFF scans (kind `other`, `develop.reason`
 `tiff`) have thumbnails and previews rendered from the image by the core at import (upright,
 colour converted from the scan's ICC profile; `docs/PIPELINE.md` 19.6); they have no embedded
 JPEG (`/img/embedded` gives `404 no_preview`).
@@ -1874,7 +1874,7 @@ emits a `settings` event. An unknown key or invalid value: `400 bad_request` wit
 | `transfers_per_root` | 1 to 8 | 2 |
 | `watchdog_seconds` | 5 to 600 | 30 |
 | `cache.*_cap_bytes` | ≥ 1 GiB | originals: min(100 GB, a quarter of the free space at library creation); others as shown |
-| `cache.inbox_min_free_bytes` | ≥ 1 GiB: import pauses when the STATE disk has less free | 20 GB |
+| `cache.inbox_min_free_bytes` | ≥ 1 GiB: checked before each copy | ¼ of free STATE space when config.json is first created, bounded to 1 GiB–20 GB; 20 GB if unavailable |
 | `backup.schedule.mode` | `daily` (at `at`), `interval` (every `interval_minutes`, 15 to 10080), `off` | `daily` |
 | `backup.schedule.at` | `HH:MM`, local time; used by `daily` | `03:00` |
 | `backup.schedule.interval_minutes` | 15 to 10080, or `null`; required (not `null`) with `interval` | `null` |

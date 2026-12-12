@@ -378,6 +378,8 @@ func TestRestartMidImport(t *testing.T) {
 	dir, roots := scratch(t)
 	d := startChild(t, dir, roots, "OKPHOTOSD_INBOX_ROOM=6000")
 	d.setRoots()
+	// Match childOptions' simulated disk, not the free space of the host running the test.
+	d.ok(200, "PUT", "/api/settings", map[string]any{"cache": map[string]any{"inbox_min_free_bytes": 20_000_000_000}})
 	const n = 15
 	writeJPEGs(t, filepath.Join(dir, "card", "100A"), n)
 	sc := d.scan(filepath.Join(dir, "card"), "Card")

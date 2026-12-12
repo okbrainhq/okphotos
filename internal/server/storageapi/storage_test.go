@@ -247,7 +247,8 @@ func TestCacheEndpoints(t *testing.T) {
 	if strings.Join(names, ",") != "thumbs,previews,embedded,originals,proxies" {
 		t.Fatalf("kinds: %v", names)
 	}
-	if in := c["inbox"].(map[string]any); in["count"].(float64) != 0 || in["paused"] != false || in["min_free_bytes"].(float64) != 20e9 {
+	reserve := e.ok(200, "GET", "/api/settings", nil)["cache"].(map[string]any)["inbox_min_free_bytes"].(float64)
+	if in := c["inbox"].(map[string]any); in["count"].(float64) != 0 || in["paused"] != false || in["min_free_bytes"].(float64) != reserve {
 		t.Fatalf("inbox: %v", in)
 	}
 	wantParam(t, e.fails(400, "bad_request", "POST", "/api/storage/cache/evict", map[string]any{"kinds": []string{"thumbs"}}), "kinds")

@@ -228,7 +228,7 @@ func (a *API) getRendition(kind cache.Kind) server.HandlerFunc {
 		}
 		h := a.cached(kind, cache.Key{SHA: sha, Rev: cur})
 		var genErr error
-		if h == nil {
+		if h == nil && !hasNoPreview(&asset) {
 			if gen := a.getRenditions(); gen != nil {
 				h, genErr = gen.Render(r.Context(), kind, asset)
 				if genErr != nil {

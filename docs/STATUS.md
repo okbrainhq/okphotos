@@ -10,8 +10,9 @@ ARW; docs/SAMPLES.md), which is outside git.
 
 On macOS use the Apple command line tools and Go. The regular build includes
 [Metal JPEG export](EXPORT_GPU.md); a desktop app is not required. Set the
-three storage folders in Settings. Imports reserve 20 GB free by default; on a
-small disk check **Inbox: keep free on the STATE disk** before importing.
+three storage folders in Settings. New configurations reserve a quarter of free STATE space
+(1 GiB to 20 GB) for imports. Existing configurations keep their saved value; on a small disk
+check **Inbox: keep free on the STATE disk** before importing.
 
 ```sh
 make build                        # C core, okphotoctl, okphotosd (needs a C compiler, Go and SQLite)

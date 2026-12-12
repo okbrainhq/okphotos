@@ -94,7 +94,10 @@ func registerModules(srv *server.Server) error {
 	if developOpts != nil {
 		developOpts(&dopt)
 	}
-	develop.Register(srv, dopt)
+	dev := develop.Register(srv, dopt)
+	if realBases() {
+		library.SetRenditions(develop.Renditions{Module: dev, Cache: ssd})
+	}
 	return nil
 }
 
