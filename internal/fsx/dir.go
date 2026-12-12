@@ -309,9 +309,9 @@ func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error 
 		}
 		if err == nil {
 			err = fn(c)
-			if err != nil && needsMarkerRecheck(err) {
-				// A failure may mean the mount went away under us: then the answer is
-				// "offline", never "missing".
+			if err != nil && !o.noMarker && needsMarkerRecheck(err) {
+				// A mount may have gone away. InitRoot is the exception: the marker
+				// doesn't exist yet, so rechecking it would hide the write error.
 				if merr := c.checkMarker(true); merr != nil {
 					err = merr
 				}

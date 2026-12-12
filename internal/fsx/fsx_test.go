@@ -805,6 +805,22 @@ func TestInitRoot(t *testing.T) {
 	}
 }
 
+// A failed first write cannot be diagnosed by reading the not-yet-created marker.
+func TestInitPreservesWriteError(t *testing.T) {
+	d, err := Open(testConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = d.run("init", MarkerRel, callOpts{noMarker: true, transfer: true}, func(c *call) error {
+		return c.stepErr("put.sync", syscall.EIO)
+	})
+	var fe *Error
+	if !errors.As(err, &fe) || fe.Step != "put.sync" || !errors.Is(err, syscall.EIO) ||
+		errors.Is(err, ErrOffline) || errors.Is(err, ErrMarkerMissing) {
+		t.Fatalf("lost the original marker write error: %v", err)
+	}
+}
+
 func TestOpenValidatesConfig(t *testing.T) {
 	cfg := testConfig(t)
 	for _, mut := range []func(*Config){
