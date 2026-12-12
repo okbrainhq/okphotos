@@ -98,7 +98,7 @@
 // # Back-pressure
 //
 // Before each copy, the copier checks that the STATE file system keeps InboxMinFree bytes free
-// after the file (default 20 GB, settings cache.inbox_min_free_bytes). If not, it waits (the
+// after the file (settings cache.inbox_min_free_bytes; 20 GB fallback if not configured). If not, it waits (the
 // `import` event says inbox_paused) and re-checks every PollInterval as the store operations
 // drain the inbox. When the inbox is empty and the file still does not fit, the file fails with
 // no_space instead of waiting forever. One copier reads the source sequentially (cards and USB

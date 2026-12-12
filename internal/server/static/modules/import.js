@@ -854,12 +854,14 @@ function createImport(root, ctx) {
     if (scan.state === "failed") lines.push(el("p.error", `The scan failed: ${scanJob?.error?.message || "see Activity for the log"}.`));
     if (scan.state === "cancelled") lines.push(el("p.attention", "The scan was cancelled. Scan again to import."));
     if (scanNote) lines.push(el("p.attention", scanNote));
-    if (space) {
+    if (space && !canInPlace()) {
+      const blocked = space.bytes > 0 && space.room === 0;
       lines.push(el("p.imp-space", {dataset: {fits: String(space.fits)}},
         el("span.muted", "Space: "),
         `${bytes(space.bytes)} to copy · the inbox takes ${bytes(space.room)} at once (${bytes(space.free)} free, ${bytes(space.keep)} kept free) `,
-        el("span", {class: `badge ${space.fits ? "good" : "attention"}`}, space.fits ? "fits" : "paced")));
-      if (!space.fits) lines.push(el("p.attention.imp-space-note", "More than the inbox holds at once: the import still works. It pauses whenever the inbox is full and continues as files are stored on the working root."));
+        el("span", {class: `badge ${space.fits ? "good" : "attention"}`}, space.fits ? "fits" : blocked ? "no room" : "paced")));
+      if (blocked) lines.push(el("p.attention.imp-space-note", "The inbox has no room to copy files. Free disk space or lower “Inbox: keep free on the STATE disk” in Settings, then scan again."));
+      else if (!space.fits) lines.push(el("p.attention.imp-space-note", "Importing in batches still works if storing files on the working root frees enough space. Otherwise, free disk space or lower the inbox reserve in Settings."));
     }
     if (c.duplicate && !running) lines.push(el("p.muted.imp-dup-note", `${plural(c.duplicate, "duplicate")} already in the library ${c.duplicate === 1 ? "is" : "are"} skipped: the same bytes are imported once.`));
     if (scan.state === "done" && !canInPlace() && M.topLevelProblem(scan.dest_folder, sel)) {

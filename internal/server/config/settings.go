@@ -87,6 +87,14 @@ func OriginalsCapFor(freeBytes int64) int64 {
 	return c
 }
 
+// inboxReserve leaves a quarter of the initially available space free, with
+// the same safety floor as a manually configured reserve and a 20 GB ceiling.
+func inboxReserve(free int64) int64 {
+	return max(GiB, min(free/4, defaultInboxReserve))
+}
+
+const defaultInboxReserve = 20 * GB
+
 // DefaultSettings returns the defaults of docs/API.md section 10.
 func DefaultSettings() Settings {
 	return Settings{
@@ -100,7 +108,7 @@ func DefaultSettings() Settings {
 			PreviewsCapBytes:  20 * GB,
 			EmbeddedCapBytes:  10 * GB,
 			ProxiesCapBytes:   20 * GB,
-			InboxMinFreeBytes: 20 * GB,
+			InboxMinFreeBytes: defaultInboxReserve,
 		},
 		Backup: BackupSettings{
 			Schedule:  BackupSchedule{Mode: "daily", At: "03:00"},

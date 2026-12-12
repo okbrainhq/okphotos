@@ -16,6 +16,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"okphotos/internal/cache"
 )
 
 // FileName is the name of the file under STATE.
@@ -132,6 +134,10 @@ type Store struct {
 // decoded strictly: an unknown key, a wrong type or an invalid value stops the daemon with an
 // error naming the file, so the owner's root paths are never silently replaced by defaults.
 func Open(stateDir, cacheDir string) (*Store, error) {
+	return openWithFreeSpace(stateDir, cacheDir, cache.FreeBytes)
+}
+
+func openWithFreeSpace(stateDir, cacheDir string, freeBytes func(string) (int64, error)) (*Store, error) {
 	s := &Store{path: filepath.Join(stateDir, FileName), stateDir: stateDir, cacheDir: cacheDir}
 	// Temporary files of a write that a crash interrupted; config.json itself is intact.
 	if stale, _ := filepath.Glob(filepath.Join(stateDir, "."+FileName+".tmp-*")); len(stale) > 0 {
@@ -143,6 +149,11 @@ func Open(stateDir, cacheDir string) (*Store, error) {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		s.cur = Default()
+		// Size the reserve once, on STATE (not CACHE). Never shrink a saved
+		// reserve as imports consume space, even if it equals the old default.
+		if free, err := freeBytes(stateDir); err == nil {
+			s.cur.Settings.Cache.InboxMinFreeBytes = inboxReserve(free)
+		}
 		if err := writeFile(s.path, s.cur); err != nil {
 			return nil, fmt.Errorf("cannot write %s: %w", s.path, err)
 		}

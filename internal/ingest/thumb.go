@@ -24,6 +24,16 @@ const (
 	previewQuality = 90
 )
 
+// RenditionSize fits the developed image to the same limits and quality used at import.
+func RenditionSize(w, h int, thumbnail bool) (width, height, quality int) {
+	edge, quality := PreviewSize, previewQuality
+	if thumbnail {
+		edge, quality = ThumbSize, thumbQuality
+	}
+	width, height = fitSize(w, h, edge)
+	return width, height, quality
+}
+
 // maxDecodePixels refuses to decode a JPEG larger than this (a hostile header could otherwise
 // ask for gigabytes). The largest JPEG on the sample drive is 8368 x 5584 (47 MP).
 const maxDecodePixels = 200_000_000

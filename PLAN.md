@@ -353,7 +353,7 @@ type Root interface {
 - Thumbnails are not evicted. They are about 20 KB each, so 100,000 photos take about 2 GB.
 - Sizes are set against the real files (10.1): a Q2 DNG is 85 MB and one shoot can reach 65 GB.
   The default cap for originals is the smaller of 100 GB and a quarter of the free space when the
-  library is created. The inbox has a high-water mark (default: leave 20 GB free); import pauses
+  library is created. The inbox has a high-water mark (initially ¼ of free STATE space, 1 GiB to 20 GB); import pauses
   at the mark and resumes as copies to the working root complete, so a large card never fills the
   SSD.
 - Read path for an original: cache hit → file; miss → `Fetch` from the asset's tier into the cache.

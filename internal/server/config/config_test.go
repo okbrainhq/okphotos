@@ -30,7 +30,7 @@ func ptr(s string) *string { return &s }
 
 func TestOpenCreatesDefaults(t *testing.T) {
 	state, cache := dirs(t)
-	s, err := Open(state, cache)
+	s, err := openWithFreeSpace(state, cache, func(string) (int64, error) { return 100 * GB, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +68,39 @@ func TestOpenCreatesDefaults(t *testing.T) {
 	s2, err := Open(state, cache)
 	if err != nil || !reflect.DeepEqual(s2.Get(), s.Get()) {
 		t.Fatalf("reopen: %v", err)
+	}
+}
+
+func TestInitialInboxReserve(t *testing.T) {
+	for _, tc := range []struct{ free, want int64 }{
+		{0, GiB}, {8 * GB, 2 * GB}, {100 * GB, 20 * GB},
+	} {
+		state, cache := dirs(t)
+		s, err := openWithFreeSpace(state, cache, func(path string) (int64, error) {
+			if path != state {
+				t.Fatalf("measured %s instead of STATE", path)
+			}
+			return tc.free, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Get().Settings.Cache.InboxMinFreeBytes; got != tc.want {
+			t.Fatalf("free %d: reserve %d, want %d", tc.free, got, tc.want)
+		}
+		if _, err := s.Update(func(f *File) error {
+			f.Settings.Cache.InboxMinFreeBytes = 3 * GB
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := Open(state, cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reopened.Get().Settings.Cache.InboxMinFreeBytes != 3*GB {
+			t.Fatal("saved reserve changed")
+		}
 	}
 }
 

@@ -264,6 +264,7 @@ func TestPausedImportCancel(t *testing.T) {
 	e := newEnv(t, envOpt{freeBytes: free})
 	inbox = filepath.Join(e.state, "inbox")
 	e.setRoots()
+	e.ok(200, "PUT", "/api/settings", map[string]any{"cache": map[string]any{"inbox_min_free_bytes": 20_000_000_000}})
 	src := filepath.Join(e.dir, "card")
 	writeJPEGs(t, filepath.Join(src, "100A"), 12, 11)
 	id, _ := e.scan(src, "Big")

@@ -82,7 +82,7 @@ type Config struct {
 	// Events receives import, assets and folders events (default events.Discard).
 	Events events.Publisher
 	// InboxMinFree is the inbox high-water mark, as the free space to leave on the STATE file
-	// system (STORAGE.md 6; default 20 GB). Copying pauses while a file would cross it, and
+	// system (STORAGE.md 6; 20 GB fallback if unset). Copying pauses while a file would cross it, and
 	// resumes as store operations drain the inbox.
 	InboxMinFree int64
 	// FreeBytes measures free space (default cache.FreeBytes); tests replace it.

@@ -303,8 +303,9 @@ refused rename, and a kill point (`SIGKILL` of the test daemon) before or after 
 - The default cap for originals is the smaller of 100 GB and a quarter of the free space when the
   library is created.
 - The inbox is not part of the cache and is never evicted. It has a high-water mark (default:
-  leave 20 GB free on the STATE file system). Import pauses at the mark and resumes as copies to
-  the working root complete, so a large card never fills the SSD.
+  one quarter of free STATE space at first configuration, at least 1 GiB and at most 20 GB).
+  The reserve is saved, not recalculated during import or on restart. Import pauses if copying
+  would cross the reserve and fails the file with `no_space` if even an empty inbox cannot fit it.
 - Read path for an original: cache hit → that file; miss → `Fetch` from the asset's tier into
   `CACHE/tmp/`, compare the returned hash with the asset's, then rename into `originals/`. A hash
   mismatch discards the file and is reported; it is never cached. The C core then maps the cached
