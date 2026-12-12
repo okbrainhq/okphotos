@@ -656,7 +656,9 @@ static void test_random_params(void)
             continue;
         }
         okp_buf_free(&json);
-        okp_view view = {0, 0, 1, 1, 1 + (uint32_t)(RND() * 80), 1 + (uint32_t)(RND() * 60), 0, OKP_CS_SRGB};
+        uint32_t out_w = 1 + (uint32_t)(RND() * 80);
+        uint32_t out_h = 1 + (uint32_t)(RND() * 60);
+        okp_view view = {0, 0, 1, 1, out_w, out_h, 0, OKP_CS_SRGB};
         if (RND() < 0.5) {
             view.w = 0.05 + RND() * 0.95;
             view.h = 0.05 + RND() * 0.95;

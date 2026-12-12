@@ -911,7 +911,7 @@ void okp__k_gain_row(float *restrict rgb, const float *restrict gain, size_t n, 
 
 /* Source positions of one row of destination pixels (see okp__k_warp_row). The arithmetic is
  * in double and depends on the pixel's position in the base only. */
-static void lens_row_coords(const okp__lens *L, uint32_t scale, uint32_t x0, uint32_t y, uint32_t n, float *restrict xy)
+void okp__lens_row_coords(const okp__lens *L, uint32_t scale, uint32_t x0, uint32_t y, uint32_t n, float *restrict xy)
 {
     const double s = (double)scale, inv_s = 1.0 / s;
     const double py = ((double)y + 0.5) * s - L->cy, dy = py * L->inv_m;
@@ -985,7 +985,7 @@ void okp__lens_window(const okp__lens *L, uint32_t scale, uint32_t bw, uint32_t 
      * first, then do the integer work just once per window, not per channel/tap. */
     float xmin = uhi, xmax = lo, ymin = vhi, ymax = lo;
     for (uint32_t j = 0; j < h; j++) {
-        lens_row_coords(L, scale, x, y + j, w, scratch);
+        okp__lens_row_coords(L, scale, x, y + j, w, scratch);
         const size_t count = (size_t)w * (size_t)planes;
         for (size_t i = 0; i < count; i++) {
             /* Map NaN to the low edge just as the sampler does. */
@@ -1017,7 +1017,7 @@ void okp__lens_rows(const okp__lens *L, uint32_t scale, uint32_t bw, uint32_t bh
     for (uint32_t j = 0; j < h; j++) {
         float *out = dst + (size_t)j * dst_stride;
         if (L->warp) {
-            lens_row_coords(L, scale, x, y + j, w, xy);
+            okp__lens_row_coords(L, scale, x, y + j, w, xy);
             okp__k_warp_row(src, src_stride, win, (int32_t)bw, (int32_t)bh, xy, planes, out, w);
         } else {
             const float *in = src + (size_t)((int32_t)(y + j) - win[1]) * src_stride + (size_t)((int32_t)x - win[0]) * 3;

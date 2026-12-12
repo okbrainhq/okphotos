@@ -8,10 +8,17 @@ ARW; docs/SAMPLES.md), which is outside git.
 
 ## Run it from a clean checkout
 
+On macOS use the Apple command line tools and Go. The regular build includes
+[Metal JPEG export](EXPORT_GPU.md); a desktop app is not required. Set the
+three storage folders in Settings. Imports reserve 20 GB free by default; on a
+small disk check **Inbox: keep free on the STATE disk** before importing.
+
 ```sh
 make build                        # C core, okphotoctl, okphotosd (needs a C compiler, Go and SQLite)
 make run                          # daemon on http://127.0.0.1:8780/, STATE/CACHE in ./var (override STATE= CACHE= PORT=)
-xdg-open http://127.0.0.1:8780/   # the UI; the first screen asks for the three storage folders (Settings)
+# From another terminal, open the browser UI:
+open http://127.0.0.1:8780/       # macOS
+xdg-open http://127.0.0.1:8780/   # Linux
 ```
 
 Checked on 2026-12-11 from `git archive` of this branch into an empty directory: build, `make
@@ -30,7 +37,7 @@ run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: 
 
 | Package | Done when | Verdict | Evidence |
 |---|---|---|---|
-| WP-00 | build/test/run on Linux and macOS; shell; chart through cgo | Linux met; macOS not verified | `internal/server` TestStaticShell, TestChartEndpoint; `tests/ui/smoke.mjs` |
+| WP-00 | build/test/run on Linux and macOS; shell; chart through cgo | Linux and macOS arm64 met | `internal/server` TestStaticShell, TestChartEndpoint; `tests/ui/smoke.mjs` |
 | WP-S0 | `make test-samples` finds the set; 7.1/7.2 answered; drive stays `ro` | met | `internal/samples` TestSamplesManifest; `tools/corpus/REPORT.md`; drive mounted `ro` on 2026-12-11 |
 | A1 | metadata of all samples; 7 truncated files reported; fuzz 10 min clean | met; fuzz 10 min clean on all 10 targets (2026-12-11, gate table) | `core/tests/ctinspect` TestSamplesContainerMeta; `make fuzz FUZZ_SECONDS=600` |
 | A2 | CFA bit-identical to LibRaw, all four bodies | met | `core/tests/cfacheck` TestSamplesDecodeCFA, TestSamplesDecodeDamaged |
@@ -38,7 +45,7 @@ run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: 
 | A3 | neutral patch neutral; matrix provenance | met | `test_profile.c`; `profinspect` TestSamplesProfileColour, TestSamplesProfileProvenance |
 | A4 | golden bases; no magenta highlights | met | `basecheck` TestSamplesBaseRender, TestSamplesBaseHighlights |
 | A5 | golden renders; each slider monotonic, range-checked | met (sliders on synthetic linear input, as planned) | `test_sliders.c`, `test_stages.c`, `core/tests/golden` |
-| A6 | SIMD = scalar; 7.7 targets | AVX2 met; NEON only under emulation; every 7.7 row enforced (the import renditions since the core's JPEG decoder, PIPELINE 13.1) | `test_simd.c`, TestSamplesSIMDvsScalar, `make core-neon-check`/`core-neon-emul`; budgets below |
+| A6 | SIMD = scalar; 7.7 targets | AVX2 met; NEON verified on Apple M4; every 7.7 row enforced (the import renditions since the core's JPEG decoder, PIPELINE 13.1) | `test_simd.c`, TestSamplesSIMDvsScalar, `make core-neon-check`/`core-neon-emul`; budgets below |
 | A7 | straight lines straight; geometry within 0.5 % of the embedded preview | straight lines met on synthetic data; 0.5 % met on samples | `test_lens.c` test_warp_straightens; `lenscheck` TestSamplesLensGeometry |
 | A8a | decodes in Go and browsers; PSNR budget | met (browser: Chromium only) | `jpegcheck` TestDecodeAndPSNR; UI passes |
 | A8b | full-res export of every sample; ICC + EXIF; TIFF scans get previews | met | `exportcheck` TestSamplesExport, TestSamplesExportScans |
@@ -115,10 +122,9 @@ rows predate it.
 - **A2b on real files**: no camera-written lossless JPEG DNG, uncompressed ARW or Sony lossless
   file exists; put them in `$OKPHOTOS_SAMPLES/extra/` and run `make test-samples` (SAMPLES.md).
 - **Sony M/S reduced-size raws** are not decoded (`OKP_E_UNSUPPORTED`, core/src/decode/arw_lossless.c).
-- **NEON** kernels are only compiled for aarch64 and run through a C model of the intrinsics
-  (`make core-neon-check`, `core-neon-emul`); no arm64 CPU has run them.
-- **macOS**: the build, `make macos-app` and `make test-macos` were written on Linux and never
-  run on a Mac.
+- **macOS**: the browser-based daemon, CLI, NEON kernels and Metal export have been
+  exercised on Apple M4. The optional desktop targets (`make macos-app` and
+  `make test-macos`) are separate and not covered by that verification.
 - **UI tests** run in headless Chromium only (no Safari, Firefox, HiDPI, touch); some rows of
   tests/ui/CHECKLIST.md are checked by hand.
 - **RCD lateral CA**: 0.156 px of lateral CA remains at scale 1 (0.045 px with MHC), bounded by

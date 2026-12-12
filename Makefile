@@ -79,7 +79,7 @@ endif
 # so without it a rebuilt core would not be relinked into the daemon or the tests.
 GO_ENV = CGO_ENABLED=1 \
 	CGO_CFLAGS="-g -O2 -I$(abspath core/include) -DOKP_LIB_STAMP=$$(cksum < $(CORE_LIB) | tr -c '0-9\n' '_')" \
-	CGO_LDFLAGS="-L$(abspath $(BUILD))" \
+	CGO_LDFLAGS="-L$(abspath $(BUILD)) $(CORE_FRAMEWORKS)" \
 	OKPHOTOS_CTL="$(abspath $(CORE_CLI))" \
 	OKPHOTOS_GOLDENDIFF="$(abspath $(BUILD))/goldendiff"
 GO_CHECK = @test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
@@ -142,7 +142,7 @@ core-asan-go: core-asan
 	$(GO_CHECK)
 	CGO_ENABLED=1 \
 	CGO_CFLAGS="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -I$(abspath core/include) -DOKP_LIB_STAMP=asan_$$(cksum < $(BUILD)/asan/libokphoto.a | tr -c '0-9\n' '_')" \
-	CGO_LDFLAGS="-fsanitize=address,undefined -L$(abspath $(BUILD))/asan" \
+	CGO_LDFLAGS="-fsanitize=address,undefined -L$(abspath $(BUILD))/asan $(CORE_FRAMEWORKS)" \
 	ASAN_OPTIONS="detect_leaks=1" \
 	"$(GO)" test -count=1 -v ./internal/imaging/... ./internal/develop/... ./internal/server/... \
 	  > "$(BUILD)/asan/go-test.log" 2>&1; st=$$?; \
@@ -230,7 +230,7 @@ ci:
 
 test-ui: build
 	@if [ -x tests/ui/run.sh ]; then \
-	  OKPHOTOS_DAEMON="$(abspath $(BUILD))/okphotosd" tests/ui/run.sh; \
+	  $(GO_ENV) OKPHOTOS_DAEMON="$(abspath $(BUILD))/okphotosd" tests/ui/run.sh; \
 	else \
 	  echo "test-ui: PLACEHOLDER: tests/ui/run.sh does not exist yet; WP-D1 (mock API) and WP-E2 (Playwright pass) add it"; \
 	  if [ "$(STRICT)" = 1 ]; then echo "test-ui: FAILED: nothing was tested (STRICT=1)" >&2; exit 1; fi; \

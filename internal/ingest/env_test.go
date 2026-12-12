@@ -206,10 +206,9 @@ func (f *fakeStorer) stop() {
 }
 
 // treeState is a listing of a directory tree: per path, mode, size, mtime, inode, link count,
-// SHA-256 of files, and the access time of directories and of files the import reads itself
+// SHA-256 of files, and access time where O_NOATIME is available (ctime on Darwin)
 // (RAW and TIFF headers are probed by okphotoctl, whose read-only mmap may update the access
-// time on file systems mounted with atime). The listing reads with the same no-atime opens as
-// the import, so taking it changes nothing.
+// time on file systems mounted with atime). The listing uses the same opens as the import.
 type treeState map[string]string
 
 func snapshotTree(t testing.TB, root string) treeState {
@@ -224,9 +223,7 @@ func snapshotTree(t testing.TB, root string) treeState {
 		line := fmt.Sprintf("%v %d %d", info.Mode(), info.Size(), info.ModTime().UnixNano())
 		if st, ok := info.Sys().(*syscall.Stat_t); ok {
 			line += fmt.Sprintf(" ino=%d nlink=%d", st.Ino, st.Nlink)
-			if info.IsDir() || !FormatOf(p).containerParsed() {
-				line += " atime=" + atimeOf(st)
-			}
+			line += sourceTimes(st, info.IsDir() || !FormatOf(p).containerParsed())
 		}
 		if info.Mode().IsRegular() {
 			f, err := openSource(p)

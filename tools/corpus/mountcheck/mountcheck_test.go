@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -114,6 +115,9 @@ func TestRequireFakeTable(t *testing.T) {
 	write := func(opts string) string {
 		p := filepath.Join(dir, "mounts-"+opts)
 		line := "/ / ext4 rw 0 0\n/dev/fake " + strings.ReplaceAll(real, " ", `\040`) + " exfat " + opts + " 0 0\n"
+		if runtime.GOOS == "darwin" {
+			line = "/dev/fake on " + real + " (exfat, " + opts + ")\n"
+		}
 		if err := os.WriteFile(p, []byte(line), 0o644); err != nil {
 			t.Fatal(err)
 		}

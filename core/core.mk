@@ -28,7 +28,8 @@ OPT     ?= -O2 -g
 CORE_UNAME_S := $(shell uname -s)
 CORE_UNAME_M := $(shell uname -m)
 ifeq ($(CORE_UNAME_S),Darwin)
-    CORE_PLATFORM_FLAGS := -D_DARWIN_C_SOURCE
+    # Apple Clang otherwise fuses scalar multiply-adds, unlike the NEON and Metal kernels.
+    CORE_PLATFORM_FLAGS := -D_DARWIN_C_SOURCE -ffp-contract=off
 else
     CORE_PLATFORM_FLAGS := -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
 endif
@@ -71,13 +72,29 @@ FUZZ_SECONDS ?= 30
 
 core: $(CORE_LIB) $(CORE_CLI)
 
-# Optional Linux CUDA export. Only the driver adapter includes the embedded PTX.
-# The mode stamp makes switching CUDA on/off in the same build tree safe.
+# One export adapter per build. Use the system Metal frameworks by default
+# on Mac. Linux CUDA remains opt-in. Switching modes must relink the archive.
+METAL ?= $(if $(filter Darwin,$(CORE_UNAME_S)),1,0)
 CUDA ?= 0
 CUDA_CLANG ?= clang++
 GPU_OBJ := $(CORE_OBJDIR)/geometry/export_gpu.o
-$(GPU_OBJ): $(CORE_OBJDIR)/gpu-mode-$(CUDA)
-$(CORE_OBJDIR)/gpu-mode-$(CUDA):
+ifeq ($(METAL),1)
+ifneq ($(CORE_UNAME_S),Darwin)
+$(error METAL=1 requires macOS)
+endif
+CORE_FRAMEWORKS := -framework Metal -framework Foundation
+LDLIBS_CORE += $(CORE_FRAMEWORKS)
+# Embed MSL, not a file path: the CLI and daemon need no shader bundle or
+# offline Metal compiler. Only this object is Objective-C.
+$(GPU_OBJ): core/src/geometry/export_metal.m $(CORE_OBJDIR)/warp_metal.inc
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS_CORE) -I$(CORE_OBJDIR) $(CFLAGS_CORE) $(EXTRA_CFLAGS) -MMD -MP -c $< -o $@
+$(CORE_OBJDIR)/warp_metal.inc: core/src/geometry/warp.metal
+	@mkdir -p $(@D)
+	@xxd -i < $< > $@.tmp && mv $@.tmp $@
+endif
+$(GPU_OBJ): $(CORE_OBJDIR)/gpu-mode-$(CUDA)-$(METAL)
+$(CORE_OBJDIR)/gpu-mode-$(CUDA)-$(METAL):
 	@mkdir -p $(@D)
 	@rm -f $(@D)/gpu-mode-*
 	@touch $@
@@ -108,6 +125,9 @@ $(CORE_OBJDIR)/%_neon.o: core/src/%_neon.c
 $(CORE_OBJDIR)/%.o: core/src/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS_CORE) $(CFLAGS_CORE) $(EXTRA_CFLAGS) -MMD -MP -c $< -o $@
+
+# In particular, do not mix older contract-enabled objects with the Mac kernels.
+$(CORE_OBJ) $(CORE_CLI_OBJ): core/core.mk
 
 $(CORE_LIB): $(CORE_OBJ)
 	@mkdir -p $(@D)

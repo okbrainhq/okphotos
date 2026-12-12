@@ -347,12 +347,17 @@ func TestConcurrentReadersAndWriter(t *testing.T) {
 
 func TestContextCancelInterruptsQuery(t *testing.T) {
 	db := openTest(t)
+	// Test interruption during a statement, not a deadline while opening
+	// the first reader (which can take >50 ms on a busy Mac).
+	if err := db.Read(context.Background(), func(c *Conn) error { return c.Exec("SELECT 1") }); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	err := db.Read(ctx, func(c *Conn) error {
-		// An endless recursive CTE.
-		_, err := c.QueryInt64("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r) SELECT count(*) FROM r")
+		// Long but finite: a missed interrupt must fail rather than hang the suite.
+		_, err := c.QueryInt64("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x < 50000000) SELECT count(*) FROM r")
 		return err
 	})
 	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !IsInterrupt(err) {

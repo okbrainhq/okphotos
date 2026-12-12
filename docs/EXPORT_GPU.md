@@ -1,4 +1,22 @@
-# JPEG exports: CUDA results and Metal handoff
+# JPEG exports: Metal on macOS and CUDA on Linux
+
+## macOS
+
+Run `make run` with the Apple command line tools and Go installed. Open
+<http://127.0.0.1:8780/> in a browser. No desktop launcher or separate shader
+bundle is needed. `make build` and `make run` include Metal by default on Darwin;
+`make METAL=0 run` builds the CPU-only variant. To force CPU without rebuilding,
+use `OKPHOTOS_EXPORT_GPU=0 make run` or disable acceleration in Export.
+
+The daemon and CLI share the same core. The Metal adapter embeds `warp.metal`
+and creates the compute pipeline and command queue once on demand. Each export
+uses up to 12 shared buffers (3.25 MiB per active slot); buffers do not grow
+with image size. The CPU computes XY with the same double-precision radial LUT
+interpolation as the reference. Metal samples the 4×4 neighbourhood per channel
+with explicit cubic weights, clamped edges and the highlight limiter. Fast math
+and contraction are off. Only successful commands publish pixels or count as GPU
+tiles. If a slot is busy or a tile exceeds its bounds it is handled on CPU.
+A missing device, shader compile failure or failed command also falls back to CPU.
 
 ## Linux
 
@@ -10,6 +28,8 @@ is loaded on demand, using the first visible CUDA device. Keep `CUDA=1` on later
 make invocations for that build. Set `OKPHOTOS_EXPORT_GPU=0` before starting the
 process to force CPU even in a CUDA build. Restart the daemon only when changing the environment override or build.
 
+## Checking the backend (either platform)
+
 For an A/B comparison use **Export → JPEG → Use GPU acceleration**. The choice applies
 per job and is remembered. If the backend is unavailable the control is disabled.
 Compare the same RAW edits and output settings, with lens correction active and
@@ -18,7 +38,8 @@ shows elapsed job time and actual GPU-assisted, CPU-only and copied counts.
 Opening the dialog probes the backend, so startup cost may precede the timed job.
 
 ```sh
-make -j8 CUDA=1 build build/core-tests/test_lens build/core-tests/bench_export
+# On Linux add CUDA=1 to the make command.
+make -j8 build build/core-tests/test_lens build/core-tests/bench_export
 OKPHOTOS_TEST_REQUIRE_GPU=1 build/core-tests/test_lens
 build/core-tests/bench_export --check-gpu
 # Optional: replace the synthetic example with local warped RAW samples.
@@ -29,7 +50,7 @@ build/core-tests/bench_export --check-gpu "$DNG1" "$DNG2"
 fallback to CPU-only or any JPEG byte mismatch. The first GPU run in a process
 includes driver startup; compare subsequent runs separately. The default benchmark
 still measures best-of-three. `test_lens` checks exact float bytes before JPEG
-encoding on 30 small windows when the backend is available. The require flag
+encoding on 34 small windows when the backend is available. The require flag
 makes a missing backend an error; normally a CPU-only test run needs no GPU.
 
 ## Scope and measurements
@@ -38,10 +59,23 @@ Only stage 5 of a JPEG export's private scale-1 base is accelerated. The backend
 is selected for at least 4 MP before output resizing, radial per-plane RGB warps,
 no tangential terms and no stage-5 radial gain. CPU still computes the exact
 source window, demosaics, applies the colour pipeline and encodes JPEG. TIFF
-exports and slider rendering do not invoke CUDA. All builds reduce the window's
+exports and slider rendering do not invoke either GPU backend. All builds reduce the window's
 coordinate extrema before flooring and skip per-tap clamps for interior pixels.
 
-On this machine (RTX 5060 Laptop GPU, 24 CPU threads), three real 8368 x 5584
+### Apple M4 (arm64)
+
+`bench_export --check-gpu`, synthetic 47 MP Q2 DNG with warp, JPEG q90 4:2:0,
+10 CPU threads. One run measured 539 ms CPU, 406 ms first Metal export, and
+386–400 ms on the next four. Each of the five exports used 726 GPU tiles and
+matched the CPU JPEG byte for byte. An isolated import through `okphotosd` and
+`POST /api/export` also produced identical JPEGs with acceleration off and on,
+reporting 0 and 1 GPU-assisted outputs respectively. This is a synthetic image,
+not a measurement of files from an SD card. Use the command above with local
+DNGs to test camera originals; no output file is written by the benchmark.
+
+### Linux CUDA
+
+On the Linux test machine (RTX 5060 Laptop GPU, 24 CPU threads), three real 8368 x 5584
 DNG exports, default edits, JPEG q90 4:2:0. Four calls per file per build, in a
 single process per build, excluding the first call of each process for the warm
 median (11 timings). Measured `okp__export_ex` including rendering, transfers,
@@ -66,27 +100,3 @@ LUT, up to 12 nonblocking streams and bounded staging buffers (12 MiB pinned,
 unsupported warp runs on CPU. Oversize or padded output tiles stay on CPU.
 A failed dispatch discards the staged output, retries the tile on CPU and stops
 issuing new GPU work for that export.
-
-## Metal plan (not implemented or measured on macOS)
-
-1. Use a clean native arm64 checkout. Run `make test`, `make test-macos`,
-   `make macos-app`, then `make build/core-tests/bench_export` and run
-   `build/core-tests/bench_export` for a NEON baseline. Keep Mac results separate
-   from Linux. First confirm the app actually builds and tests on this Mac.
-2. Use the internal boundary `core/src/geometry/export_gpu.h`. Add a Darwin-only
-   Objective-C adapter and Metal compute shader with a build switch and framework
-   linkage for both CLI and cgo. Do not build CUDA or change the public ABI.
-   Keep the pipeline state cached and use bounded, reusable shared buffers.
-3. Preserve CPU double coordinate math: initially refactor `lens_row_coords`
-   to generate float XY pairs on CPU, ideally while finding the source window.
-   Pass them to Metal alongside packed RGB floats. Use explicit 4x4 taps,
-   edge clamps and overshoot limits, not hardware filtering. Disable contraction
-   and fast math; check odd sizes, borders, highlights and signed values.
-4. Reuse the tile and JPEG parity tests and CPU override. Validate cancellation,
-   simultaneous jobs, teardown and command buffer failure. Measure cold and warm
-   complete exports, batch throughput and peak memory with Metal enabled and off.
-   If dispatch overhead dominates, batch adjacent tiles per command buffer before
-   considering more stages. Keep opt-in until output matches and export time
-   improves on the actual Mac.
-
-Apple guidance on Metal compute and avoiding copies: [source](https://developer.apple.com/videos/play/tech-talks/10580/).

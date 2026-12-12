@@ -30,6 +30,7 @@ import (
 	"container/list"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"unsafe"
@@ -185,6 +186,13 @@ func OpenConn(path string, flags OpenFlags, busyTimeoutMS int) (*Conn, error) {
 			err.Msg = C.GoString(C.sqlite3_errstr(rc))
 		}
 		return nil, err
+	}
+	// Apple's SQLite can retain -wal/-shm after the last close. Let SQLite
+	// checkpoint and remove its own sidecars, including for backup targets.
+	// Never unlink them ourselves: other connections may still be using them.
+	if runtime.GOOS == "darwin" && flags != OpenReadOnly {
+		var persist C.int
+		C.sqlite3_file_control(db, nil, C.SQLITE_FCNTL_PERSIST_WAL, unsafe.Pointer(&persist))
 	}
 	C.sqlite3_extended_result_codes(db, 1)
 	if busyTimeoutMS > 0 {

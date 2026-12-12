@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -52,7 +53,7 @@ out=; prev=
 for a in "$@"; do [ "$prev" = --out ] && out=$a; prev=$a; done
 set -- $(cat %q)
 case "$1" in
-ok)    head -c $(($2 * $3 * 4)) /dev/zero | tr '\000' '\200' > "$out"
+ok)    cp %q "$out" || exit 1
        printf '{"width":%%d,"height":%%d,"format":"rgba8","scale":2}\n' $2 $3 ;;
 fail)  echo '{"error":"truncated","message":"raw data past the end of the file"}' >&2; exit 3 ;;
 crash) kill -SEGV $$ ;;
@@ -61,7 +62,7 @@ short) head -c 100 /dev/zero > "$out"; echo '{"width":10,"height":10,"format":"r
 huge)  echo '{"width":100000,"height":1,"format":"rgba8"}' ;;
 junk)  echo 'not json' ;;
 esac
-`, real, argsFile, modeFile)
+`, real, argsFile, modeFile, modeFile+".rgba")
 	if err := os.WriteFile(ctl, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +71,14 @@ esac
 
 func setMode(t *testing.T, modeFile, mode string) {
 	t.Helper()
+	// Generate the bytes outside the child timeout. BSD tr processing each
+	// byte of an 11 MiB preview can otherwise turn success into a timeout.
+	var w, h int
+	if _, err := fmt.Sscanf(mode, "ok %d %d", &w, &h); err == nil {
+		if err := os.WriteFile(modeFile+".rgba", bytes.Repeat([]byte{0x80}, w*h*4), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.WriteFile(modeFile, []byte(mode+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

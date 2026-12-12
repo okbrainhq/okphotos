@@ -5,4 +5,9 @@ import (
 	"syscall"
 )
 
-func atimeOf(st *syscall.Stat_t) string { return fmt.Sprintf("%d.%09d", st.Atim.Sec, st.Atim.Nsec) }
+func sourceTimes(st *syscall.Stat_t, checkAtime bool) string {
+	if !checkAtime {
+		return ""
+	}
+	return fmt.Sprintf(" atime=%d.%09d", st.Atim.Sec, st.Atim.Nsec)
+}

@@ -1587,14 +1587,21 @@ static void test_window_is_exact(void)
     const uint32_t W = BASE_W, H = BASE_H;
     float *cam = malloc((size_t)W * H * 3 * sizeof *cam), *poison = malloc((size_t)W * H * 3 * sizeof *poison);
     uint32_t seed = 5;
-    for (size_t i = 0; i < (size_t)W * H * 3; i++) cam[i] = (float)(rnd(&seed) % 1000) / 1000.0f;
+    /* Scene-linear data can be negative or much brighter than display white. */
+    for (size_t i = 0; i < (size_t)W * H * 3; i++) cam[i] = ((float)(rnd(&seed) % 6000) - 1000.0f) / 1000.0f;
     float *scratch = malloc(okp__lens_scratch_floats(lens, W) * sizeof *scratch);
     okp__export_gpu *gpu = okp__gpu_new(lens, 2);
     if (getenv("OKPHOTOS_TEST_REQUIRE_GPU")) CHECK(gpu != NULL);
+    const char *mode = getenv("OKPHOTOS_EXPORT_GPU");
+    if (mode && !strcmp(mode, "0")) CHECK(!gpu && !okp_export_gpu_available());
     const int32_t all[4] = {0, 0, (int32_t)W, (int32_t)H};
-    for (int k = 0; k < 30; k++) {
+    for (int k = 0; k < 34; k++) {
         const uint32_t rw = 1 + rnd(&seed) % 90, rh = 1 + rnd(&seed) % 90;
-        const uint32_t rx = rnd(&seed) % (W - rw + 1), ry = rnd(&seed) % (H - rh + 1);
+        uint32_t rx = rnd(&seed) % (W - rw + 1), ry = rnd(&seed) % (H - rh + 1);
+        if (k >= 30) { /* All four corners, including clamped footprints. */
+            rx = k & 1 ? W - rw : 0;
+            ry = k & 2 ? H - rh : 0;
+        }
         int32_t win[4];
         okp__lens_window(lens, 1, W, H, rx, ry, rw, rh, scratch, win);
         CHECK(win[0] >= 0 && win[1] >= 0 && win[2] >= 1 && win[3] >= 1 && win[0] + win[2] <= (int32_t)W && win[1] + win[3] <= (int32_t)H);
@@ -1617,6 +1624,9 @@ static void test_window_is_exact(void)
                 memcpy(poison + j * stride, cam + ((size_t)(win[1] + j) * W + win[0]) * 3, stride * sizeof(float));
             memset(b, 0, (size_t)rw * rh * 3 * sizeof(float));
             okp__lens_rows(lens, 1, W, H, poison, stride, win, rx, ry, rw, rh, b, (size_t)rw * 3, scratch);
+            CHECK_EQ_INT(okp__gpu_tiles(gpu), k + 1);
+            /* A padded subrectangle cannot publish partial results or count as GPU. */
+            CHECK(!okp__gpu_warp(lens, W, H, poison, stride, win, rx, ry, rw, rh, b, (size_t)rw * 3 + 1));
             CHECK_EQ_INT(okp__gpu_tiles(gpu), k + 1);
             CHECK(memcmp(a, b, (size_t)rw * rh * 3 * sizeof(float)) == 0);
             lens->gpu = NULL;
