@@ -40,7 +40,7 @@ export const CONFLICTS = [
 export const LIMITS = {quality: [1, 100], long_edge: [16, 65535], ids: 50000};
 
 export const DEFAULTS = Object.freeze({
-  dest: "", format: "jpeg", quality: 90, subsampling: "420", size: "full", long_edge: 2048,
+  dest: "", format: "jpeg", gpu: true, reencode: false, quality: 90, subsampling: "420", size: "full", long_edge: 2048,
   colorspace: "srgb", sharpen: "screen", metadata: "all", on_conflict: "suffix",
 });
 
@@ -61,6 +61,8 @@ export const JOBS_KEY = "okphotos.export.jobs";
 export function normaliseSettings(raw) {
   const s = {...DEFAULTS};
   if (!raw || typeof raw !== "object") return s;
+  if (typeof raw.gpu === "boolean") s.gpu = raw.gpu;
+  if (typeof raw.reencode === "boolean") s.reencode = raw.reencode;
   if (typeof raw.dest === "string") s.dest = raw.dest;
   for (const [k, list] of Object.entries(CHOICES)) if (list.includes(raw[k])) s[k] = raw[k];
   if (inRange(raw.quality, LIMITS.quality)) s.quality = raw.quality;
@@ -157,6 +159,8 @@ export function buildRequest(target, settings, {home = null} = {}) {
   body.dest = tidyDest(settings.dest, home);
   body.format = settings.format;
   if (settings.format === "jpeg") {
+    body.gpu = settings.gpu;
+    if (settings.reencode) body.reencode = true;
     body.quality = settings.quality;
     body.subsampling = settings.subsampling;
   }
@@ -252,6 +256,21 @@ export const ERROR_TEXT = {
 };
 
 const plural = (n, one, many = `${one}s`) => `${Number(n).toLocaleString("en-US")} ${n === 1 ? one : many}`;
+
+// Count only written files. A camera JPEG copy never exercised either renderer.
+export function performanceLine(r) {
+  if (!Number.isFinite(r?.elapsed_ms)) return "";
+  const ms = r.elapsed_ms;
+  const parts = [ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`];
+  const copied = r.copied || 0;
+  const rendered = r.exported - copied;
+  const gpu = r.gpu_accelerated || 0;
+  if (gpu) parts.push(`${gpu} GPU-assisted`);
+  if (rendered > gpu) parts.push(`${rendered - gpu} CPU-only`);
+  if (copied) parts.push(`${copied} copied without rendering`);
+  if (r.gpu_requested && rendered && !gpu) parts.push("GPU not used");
+  return parts.join(" · ");
+}
 
 // A finished (or ended) export job → what the result view shows.
 export function summarise(job) {

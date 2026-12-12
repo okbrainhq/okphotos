@@ -56,6 +56,7 @@ function createDialog(ctx, target, attachId) {
   let status = store.get().status;
   let caps = M.capabilities(status);
   let settings = M.normaliseSettings(load(M.SETTINGS_KEY, null));
+  let gpuAvailable = false;
   let home = null;
   let phase = "loading";
   let shownId = null;   // the job shown in the progress or result view
@@ -96,11 +97,13 @@ function createDialog(ctx, target, attachId) {
   async function start() {
     render(view, el("p.muted.exp-loading", el("span.spinner"), " Loading…"));
     setFooter([button("Close", () => d.close(), {kind: "primary"})], () => d.close());
-    const [st, list] = await Promise.all([
+    const [st, list, gpu] = await Promise.all([
       api.get("/api/status", {quiet: true}).catch(() => null),
       api.get("/api/jobs?kind=export&limit=20", {quiet: true}).then((r) => r.jobs).catch(() => []),
+      api.get("/api/export/gpu", {quiet: true}).catch(() => null),
     ]);
     if (closed) return;
+    gpuAvailable = gpu?.available === true;
     if (st) status = st;
     caps = M.capabilities(status);
     const live = [...(store.get().jobs?.values?.() || [])];
@@ -246,13 +249,21 @@ function createDialog(ctx, target, attachId) {
     const fallbackHint = caps.exporter ? null : "Not applied by this build of the core.";
 
     const note = caps.note ? el("div.notice.exp-caps", {dataset: {exporter: String(caps.exporter)}}, icon("info"), el("span", caps.note)) : null;
-    const keepCamera = checkbox("Copy unedited Leica Q2 JPEGs without recompressing", {checked: true});
+    const gpu = checkbox("Use GPU acceleration", {checked: gpuAvailable && settings.gpu});
+    gpu.input.disabled = !gpuAvailable;
+    const gpuHint = el("small.muted", {id: uid("gpu-hint")}, gpuAvailable
+      ? "Accelerates supported lens corrections. Uncheck for CPU only."
+      : "GPU acceleration is unavailable. Exports will use the CPU.");
+    gpu.input.setAttribute("aria-describedby", gpuHint.id);
+    const gpuRow = el("div.exp-gpu", gpu, gpuHint);
+    const keepCamera = checkbox("Copy unedited Leica Q2 JPEGs without recompressing", {checked: !settings.reencode});
     const cameraRow = el("div.exp-camera", keepCamera,
       el("small.muted", "When no crop or rotation is needed, keep the camera JPEG as stored, including its own metadata. Quality and subsampling apply only to rendered photos."));
-    form = {keepCamera, destInput, formatSel, quality, subSel, sizeSel, longEdge, csSel, sharpenSel, metaSel, conflictSel, jpegBox};
+    form = {gpu, keepCamera, destInput, formatSel, quality, subSel, sizeSel, longEdge, csSel, sharpenSel, metaSel, conflictSel, jpegBox};
     const paintDeps = () => {
       const jpeg = formatSel.value === "jpeg";
       jpegBox.hidden = !jpeg;
+      gpuRow.hidden = !jpeg;
       cameraRow.hidden = !jpeg || sizeSel.value !== "full" || metaSel.value !== "all" || sharpenSel.value === "print";
       longEdge.disabled = sizeSel.value !== "long_edge";
       fields.long_edge.node.classList.toggle("disabled", longEdge.disabled);
@@ -270,7 +281,7 @@ function createDialog(ctx, target, attachId) {
       el("div.exp-grid",
         fieldRow("format", "Format", formatSel),
         fieldRow("colorspace", "Colour space", csSel)),
-      jpegBox, cameraRow,
+      jpegBox, gpuRow, cameraRow,
       el("div.exp-grid",
         fieldRow("size", "Size", sizeSel),
         fieldRow("long_edge", "Long edge (px)", longEdge, {hint: "16 to 65535; never enlarges"})),
@@ -297,6 +308,7 @@ function createDialog(ctx, target, attachId) {
 
   function readForm() {
     return {
+      gpu: gpuAvailable ? form.gpu.input.checked : settings.gpu, reencode: !form.keepCamera.input.checked,
       dest: form.destInput.value.trim(), format: form.formatSel.value, quality: M.parseIntField(form.quality.value),
       subsampling: form.subSel.value, size: form.sizeSel.value, long_edge: M.parseIntField(form.longEdge.value),
       colorspace: form.csSel.value, sharpen: form.sharpenSel.value, metadata: form.metaSel.value, on_conflict: form.conflictSel.value,
@@ -335,7 +347,7 @@ function createDialog(ctx, target, attachId) {
       return;
     }
     const body = M.buildRequest(tgt, s, {home});
-    if (!form.keepCamera.input.checked && body.format === "jpeg") body.reencode = true;
+    if (!gpuAvailable && body.format === "jpeg") body.gpu = false;
     submitting = true;
     d.setBusy(true);
     for (const b of footer.querySelectorAll("button")) b.disabled = true;
@@ -475,7 +487,8 @@ function createDialog(ctx, target, attachId) {
       s.error ? el("p.notice.error.exp-job-error", `${s.error.message} (${s.error.error})`) : null,
       s.partial && job.state !== "done" ? el("p.muted", "The files written before the export ended stay in the folder.") : null,
       dest ? el("div.exp-dest-out", el("span.field-label", "Folder"), el("code.exp-path", {tabindex: "0"}, dest), copyBtn) : null,
-      counts, groups, files));
+      counts, job.result?.elapsed_ms != null ? el("div.exp-performance", M.performanceLine(job.result)) : null,
+      groups, files));
     loadNames([...(job.result?.skipped || []), ...(job.result?.failed || [])].map((x) => x.id));
     setFooter([
       button("Activity log", () => { d.close(); ctx.navigate("#settings/activity"); }, {kind: "quiet", glyph: "activity"}),

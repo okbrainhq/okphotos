@@ -678,6 +678,8 @@ typedef enum okp_export_format {
 #define OKP_EXPORT_NO_ICC     0x0004u /* do not embed the ICC profile                          */
 #define OKP_EXPORT_NO_SHARPEN 0x0008u /* skip output sharpening (params sharpen)               */
 
+#define OKP_EXPORT_NO_GPU     0x0010u /* force CPU processing for this export only              */
+
 typedef struct okp_export_opts {
     uint32_t format;           /* okp_export_format (required)                                */
     uint32_t max_width;        /* fit inside max_width x max_height, never upscaling;         */
@@ -709,6 +711,13 @@ typedef struct okp_export_opts {
  */
 int okp_export(okp_image *img, const okp_params *params, const okp_export_opts *opts,
                okp_write_fn write, void *user, okp_err *err);
+
+/* Probe the optional backend on demand. Availability does not imply that a given
+ * photo is eligible. The reporting variant returns the number of tiles actually
+ * accelerated on success (zero for CPU-only), without changing okp_export_opts. */
+int okp_export_gpu_available(void);
+int okp_export_report(okp_image *img, const okp_params *params, const okp_export_opts *opts,
+                      okp_write_fn write, void *user, uint32_t *gpu_tiles, okp_err *err);
 
 #ifdef __cplusplus
 }

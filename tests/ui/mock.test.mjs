@@ -103,6 +103,7 @@ const SHAPES = {
   "GET /api/presets": K("presets"),
   "POST /api/presets": K("preset"),
   "DELETE /api/presets/{id}": K("deleted"),
+  "GET /api/export/gpu": K("available"),
   "POST /api/export": {status: 202, keys: K("job_id")},
   "GET /api/fs/list": K("path,parent,in_root,entries,truncated"),
   "GET /api/import/sources": K("sources"),

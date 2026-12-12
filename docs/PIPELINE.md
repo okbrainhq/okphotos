@@ -1998,3 +1998,5 @@ zipper and less chroma noise to code), which gives back in the encoder part of w
 demosaic costs: on one thread the export is as fast as before. The warp row has about 240 ms
 of room under its budget at this load; a SIMD stage 5 (section 19.8) is still what a Q2
 export needs most, and it was not needed to keep this budget.
+
+For the optional CUDA JPEG warp, updated CPU timings and the Metal port plan, see [EXPORT_GPU.md](EXPORT_GPU.md).

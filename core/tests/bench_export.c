@@ -7,6 +7,7 @@
  *                           content (smooth shading, edges, fine texture, sensor noise, a blown
  *                           sky band); default params, so stage 14 sharpens (amount 40)
  *   bench_export FILE...    real files as well (named by index only: sample names stay private)
+ *   bench_export --check-gpu [FILE...]   require GPU use and byte-identical JPEGs
  *   bench_export --rss N FILE   one export of FILE with N threads (0 = every CPU), then the
  *                           process's peak resident memory (VmHWM: the mapped file included)
  *
@@ -49,6 +50,7 @@ static void line(const char *label, const char *what, const okp__export_times *t
 
 static void breakdown(const okp__export_times *t)
 {
+    if (t->gpu_tiles) printf("        GPU warp: %u tiles\n", (unsigned)t->gpu_tiles);
     printf("        setup %.0f, render %.0f, convert %.0f, resize %.0f, sharpen %.0f, output %.0f, encode %.0f ms (%u threads)\n",
            t->setup * 1e3, t->render * 1e3, t->convert * 1e3, t->resize * 1e3, t->sharpen * 1e3, t->output * 1e3,
            t->encode * 1e3, (unsigned)t->threads);
@@ -95,6 +97,62 @@ static int bench(const char *label, okp_image *img, uint32_t format)
     return rc != OKP_OK;
 }
 
+/* Store one reference JPEG in memory only. Comparing the entire byte stream
+ * includes metadata, final partial blocks and any mixed CPU/GPU edge tiles. */
+typedef struct {
+    uint8_t *data;
+    size_t len, capacity;
+} jpeg_buffer;
+
+static int collect(void *user, const uint8_t *data, size_t len)
+{
+    jpeg_buffer *b = user;
+    if (len > SIZE_MAX - b->len) return 1;
+    if (len + b->len > b->capacity) {
+        size_t size = len + b->len;
+        if (size < SIZE_MAX / 2) size *= 2;
+        uint8_t *next = realloc(b->data, size);
+        if (!next) return 1;
+        b->data = next;
+        b->capacity = size;
+    }
+    memcpy(b->data + b->len, data, len);
+    b->len += len;
+    return 0;
+}
+
+static int check_gpu(const char *label, okp_image *img)
+{
+    okp_export_opts eo = {0};
+    eo.format = OKP_EXPORT_JPEG;
+    eo.jpeg_quality = 90;
+    eo.jpeg_subsampling = OKP_SS_420;
+    okp_params p;
+    okp_params_init(&p);
+    jpeg_buffer ref = {0}, out = {0};
+    int failed = 0;
+    for (int i = 0; i < 6; i++) {
+        okp_err err;
+        okp__export_times t;
+        jpeg_buffer *b = i ? &out : &ref;
+        b->len = 0;
+        eo.flags = i ? 0 : OKP_EXPORT_NO_GPU;
+        if (okp__export_ex(img, &p, &eo, collect, b, &t, &err) != OKP_OK) {
+            failed = 1;
+            break;
+        }
+        printf("%s: %s %.1f ms, %u GPU tiles\n", label, i ? "GPU" : "CPU", t.total * 1e3, (unsigned)t.gpu_tiles);
+        if (!b->len || (!!i != !!t.gpu_tiles) || b->len != ref.len || memcmp(b->data, ref.data, ref.len)) {
+            failed = 1;
+            break;
+        }
+    }
+    printf("%s: %s\n", label, failed ? "FAILED: check GPU availability and parity" : "JPEG bytes identical");
+    free(ref.data);
+    free(out.data);
+    return failed;
+}
+
 static long vm_hwm_kb(void)
 {
     FILE *f = fopen("/proc/self/status", "r");
@@ -139,9 +197,10 @@ int main(int argc, char **argv)
     if (argc == 4 && strcmp(argv[1], "--rss") == 0) return rss_once((uint32_t)atoi(argv[2]), argv[3]);
     okp_ctx *ctx = okp_ctx_new(NULL);
     if (!ctx) return 1;
+    const int check = argc > 1 && !strcmp(argv[1], "--check-gpu");
     printf("bench_export: %u CPUs\n", ctx->opts.threads);
     int rc = 0;
-    {
+    if (!check || argc == 2) {
         const uint32_t W = 8424, H = 5632;
         uint16_t *cfa = malloc(sizeof *cfa * W * H);
         if (!cfa) return 1;
@@ -179,7 +238,7 @@ int main(int argc, char **argv)
                                         {0.99913, -0.04582, -0.09974, 0.05549}};
         static const double kt[3][2] = {{0, 0}, {0, 0}, {0, 0}};
         static lb_ops ops;
-        for (int warp = 0; warp <= 1; warp++) {
+        for (int warp = check; warp <= 1; warp++) {
             if (warp) {
                 lb_warp(&ops.list[2], 0, 3, kr, kt, 0.5, 0.5);
                 o.extra = lb_extra;
@@ -192,6 +251,8 @@ int main(int argc, char **argv)
             if (!p || okp_open_mem(ctx, p, n, &img, &err) != OKP_OK) {
                 printf("synthetic Q2 DNG: cannot open\n");
                 rc = 1;
+            } else if (check) {
+                rc |= check_gpu("47 MP Q2 DNG + warp", img);
             } else if (!warp) {
                 rc |= bench("47 MP Q2 DNG", img, OKP_EXPORT_JPEG);
                 rc |= bench("47 MP Q2 DNG", img, OKP_EXPORT_TIFF16);
@@ -203,17 +264,17 @@ int main(int argc, char **argv)
         }
         free(cfa);
     }
-    for (int i = 1; i < argc; i++) {
+    for (int i = 1 + check; i < argc; i++) {
         okp_image *img = NULL;
         okp_err err;
         char label[64];
-        snprintf(label, sizeof label, "file %d", i);
+        snprintf(label, sizeof label, "file %d", i - check);
         if (okp_open_path(ctx, argv[i], &img, &err) != OKP_OK) {
             printf("%s: open: %s\n", label, err.msg);
             rc = 1;
             continue;
         }
-        rc |= bench(label, img, OKP_EXPORT_JPEG);
+        rc |= check ? check_gpu(label, img) : bench(label, img, OKP_EXPORT_JPEG);
         okp_close(img);
     }
     okp_ctx_free(ctx);

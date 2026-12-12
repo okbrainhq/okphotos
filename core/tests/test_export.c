@@ -1069,7 +1069,7 @@ static void test_errors(void)
     CHECK_EQ_INT(okp_export(chart, &p, &o, NULL, &s, &err), OKP_E_INVALID);
     static const struct { uint32_t format; int32_t q; uint32_t ss, flags, cs; int want; } BAD[] = {
         {0, 0, 0, 0, 0, OKP_E_INVALID},   {4, 0, 0, 0, 0, OKP_E_INVALID},        {1, -1, 0, 0, 0, OKP_E_INVALID},
-        {1, 101, 0, 0, 0, OKP_E_INVALID}, {1, 0, 3, 0, 0, OKP_E_INVALID},        {1, 0, 0, 0x10, 0, OKP_E_INVALID},
+        {1, 101, 0, 0, 0, OKP_E_INVALID}, {1, 0, 3, 0, 0, OKP_E_INVALID},        {1, 0, 0, 0x20, 0, OKP_E_INVALID},
         {1, 0, 0, 0, 2, OKP_E_INVALID},   {2, 0, 0, 0, OKP_CS_DISPLAY_P3, OKP_E_UNSUPPORTED},
     };
     for (size_t i = 0; i < sizeof BAD / sizeof BAD[0]; i++) {

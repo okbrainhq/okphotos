@@ -1040,6 +1040,9 @@ Applying a preset is `POST /api/edits/paste` with the preset's `params` and `gro
 
 ### 6.6 Export
 
+**GET /api/export/gpu** → `{"available": true}` if the daemon can initialize its optional GPU
+backend. This probes the server, not the browser, and does not guarantee any photo is eligible.
+
 **POST /api/export** → `202 {"job_id": "j_00050"}` (job kind `export`).
 
 ```json
@@ -1063,6 +1066,7 @@ Applying a preset is `POST /api/edits/paste` with the preset's `params` and `gro
 | `filter` | filter query string (3.5) | export everything it selects, in its order |
 | `dest` | absolute path, required | output directory; created if missing. Must not be inside a storage root, STATE or CACHE (`400 bad_request`, `param: "dest"`) |
 | `format` | `jpeg` (default), `tiff8`, `tiff16` | |
+| `gpu` | boolean, default `true` | JPEG only: allow supported GPU lens correction with CPU fallback; `false` forces CPU for this job |
 | `reencode` | boolean, default `false` | force rendering even for untouched Leica Q2 JPEGs |
 | `quality` | 1 to 100, default 90 | rendered JPEG only |
 | `subsampling` | `444` or `420`, default `420` | JPEG only |
@@ -1096,7 +1100,10 @@ exist are left as they are. The job's progress `unit` is `assets`. Errors: `400 
 {"dest": "/home/me/Pictures/export/kyoto", "exported": 2, "skipped": [{"id": 4215, "reason": "unsupported_file"}], "failed": [{"id": 4230, "error": "root_offline", "message": "…"}], "files": ["L1000123.jpg"]}
 ```
 
-`files` lists at most the first 1000 output names.
+`files` lists at most the first 1000 output names. The daemon also reports `elapsed_ms` (job
+execution including I/O, excluding initial queue time), `gpu_requested` (acceleration allowed),
+`gpu_accelerated` (outputs with at least one GPU tile), and `copied` (embedded JPEGs copied
+without rendering). The other successful outputs were rendered entirely on CPU.
 
 ---
 
@@ -1983,7 +1990,7 @@ that are not in the PLAN section 8 list (section 13).
 | `POST /api/develop/wb-pick` + | 6.4 | C3 |
 | `POST /api/edits/paste` | 6.5 | C3 |
 | `GET /api/presets`, `POST /api/presets`, `DELETE /api/presets/{id}` + | 6.5 | C3 |
-| `POST /api/export` | 6.6 | C3 |
+| `GET /api/export/gpu`, `POST /api/export` | 6.6 | C3 |
 | `GET /api/fs/list` | 7 | C4 |
 | `GET /api/import/sources` | 7 | C4 |
 | `POST /api/import/scan`, `GET /api/import/scan/{scan_id}` +, `GET /api/import/scan/{scan_id}/items` + | 7 | C4 |

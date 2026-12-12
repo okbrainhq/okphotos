@@ -266,6 +266,7 @@ func Register(srv *server.Server, opts Options) *Module {
 	srv.Handle("GET", "/api/presets", m.handleListPresets)
 	srv.Handle("POST", "/api/presets", m.handleSavePreset)
 	srv.Handle("DELETE", "/api/presets/{id}", m.handleDeletePreset)
+	srv.Handle("GET", "/api/export/gpu", m.handleExportGPU)
 	srv.Handle("POST", "/api/export", m.handleExport)
 	srv.SetChartRenderer(m.RenderChart)
 	srv.OnShutdown(m.Close)

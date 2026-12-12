@@ -52,6 +52,7 @@
 #include "base/fp_exact.h"
 
 #include "geometry/lens.h"
+#include "geometry/export_gpu.h"
 #include "util/pool.h"
 
 #include "base/base.h"
@@ -486,6 +487,7 @@ void okp__lens_free(okp__lens *L)
 {
     if (!L) return;
     for (uint32_t i = 0; i < L->n_gainmap; i++) free(L->gainmap[i].gain);
+    okp__gpu_free(L->gpu);
     free(L->fac[0]);
     free(L);
 }
@@ -858,9 +860,18 @@ void okp__k_warp_row(const float *restrict src, size_t stride, const int32_t win
             cubic_weights(v - fv, wy);
             size_t xo[4];
             const float *row[4];
-            for (int k = 0; k < 4; k++) {
-                xo[k] = (size_t)(clampi(clampi(ix - 1 + k, 0, bw - 1), wx0, wx1) - wx0) * 3;
-                row[k] = src + (size_t)(clampi(clampi(iy - 1 + k, 0, bh - 1), wy0, wy1) - wy0) * stride;
+            /* A complete 4x4 footprint inside the source window needs no edge clamps. */
+            if (ix > wx0 && ix + 2 <= wx1 && iy > wy0 && iy + 2 <= wy1) {
+                const float *q = src + (size_t)(iy - 1 - wy0) * stride + (size_t)(ix - 1 - wx0) * 3;
+                for (int k = 0; k < 4; k++) {
+                    xo[k] = (size_t)k * 3;
+                    row[k] = q + (size_t)k * stride;
+                }
+            } else {
+                for (int k = 0; k < 4; k++) {
+                    xo[k] = (size_t)(clampi(clampi(ix - 1 + k, 0, bw - 1), wx0, wx1) - wx0) * 3;
+                    row[k] = src + (size_t)(clampi(clampi(iy - 1 + k, 0, bh - 1), wy0, wy1) - wy0) * stride;
+                }
             }
             const int c0 = planes == 1 ? 0 : p, c1 = planes == 1 ? 3 : p + 1;
             for (int c = c0; c < c1; c++) {
@@ -970,26 +981,26 @@ void okp__lens_window(const okp__lens *L, uint32_t scale, uint32_t bw, uint32_t 
     const int planes = L->per_plane ? 3 : 1;
     const int32_t maxx = (int32_t)bw - 1, maxy = (int32_t)bh - 1;
     const float lo = -2.0f, uhi = (float)bw + 1.0f, vhi = (float)bh + 1.0f;
-    int32_t x0 = maxx, x1 = 0, y0 = maxy, y1 = 0;
+    /* Floor, tap offsets and edge clamping are monotone. Reduce the coordinates
+     * first, then do the integer work just once per window, not per channel/tap. */
+    float xmin = uhi, xmax = lo, ymin = vhi, ymax = lo;
     for (uint32_t j = 0; j < h; j++) {
         lens_row_coords(L, scale, x, y + j, w, scratch);
         const size_t count = (size_t)w * (size_t)planes;
         for (size_t i = 0; i < count; i++) {
-            /* The same clamps and the same floor as the kernel. */
-            float u = scratch[2 * i], v = scratch[2 * i + 1];
-            u = u >= lo ? u : lo;
-            u = u <= uhi ? u : uhi;
-            v = v >= lo ? v : lo;
-            v = v <= vhi ? v : vhi;
-            const int32_t ix = (int32_t)floorf(u), iy = (int32_t)floorf(v);
-            const int32_t a = clampi(ix - 1, 0, maxx), b = clampi(ix + 2, 0, maxx);
-            const int32_t c = clampi(iy - 1, 0, maxy), d = clampi(iy + 2, 0, maxy);
-            if (a < x0) x0 = a;
-            if (b > x1) x1 = b;
-            if (c < y0) y0 = c;
-            if (d > y1) y1 = d;
+            /* Map NaN to the low edge just as the sampler does. */
+            const float u = scratch[2 * i] >= lo ? scratch[2 * i] : lo;
+            const float v = scratch[2 * i + 1] >= lo ? scratch[2 * i + 1] : lo;
+            if (u < xmin) xmin = u;
+            if (u > xmax) xmax = u;
+            if (v < ymin) ymin = v;
+            if (v > ymax) ymax = v;
         }
     }
+    const int32_t x0 = clampi((int32_t)floorf(xmin) - 1, 0, maxx);
+    const int32_t y0 = clampi((int32_t)floorf(ymin) - 1, 0, maxy);
+    const int32_t x1 = clampi((int32_t)floorf(xmax <= uhi ? xmax : uhi) + 2, 0, maxx);
+    const int32_t y1 = clampi((int32_t)floorf(ymax <= vhi ? ymax : vhi) + 2, 0, maxy);
     win[0] = x0;
     win[1] = y0;
     win[2] = x1 - x0 + 1;
@@ -1001,6 +1012,7 @@ void okp__lens_rows(const okp__lens *L, uint32_t scale, uint32_t bw, uint32_t bh
                     float *dst, size_t dst_stride, float *scratch)
 {
     const int planes = L->per_plane ? 3 : 1;
+    if (L->gpu && scale == 1 && okp__gpu_warp(L, bw, bh, src, src_stride, win, x, y, w, h, dst, dst_stride)) return;
     float *xy = scratch, *gain = scratch + (size_t)w * (size_t)planes * 2;
     for (uint32_t j = 0; j < h; j++) {
         float *out = dst + (size_t)j * dst_stride;

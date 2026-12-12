@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"okphotos/internal/catalog"
 	"okphotos/internal/imaging"
@@ -34,7 +35,13 @@ type exportOpts struct {
 	sharpen     string // none, screen, print
 	metadata    string // all, no_gps, none
 	onConflict  string // suffix, skip, replace
-	reencode    bool   // opt out of automatic camera JPEG extraction
+	noGPU       bool
+	reencode    bool // opt out of automatic camera JPEG extraction
+}
+
+type exportStats struct {
+	gpuTiles uint32
+	copied   bool
 }
 
 type exportFailed struct {
@@ -45,11 +52,20 @@ type exportFailed struct {
 
 // exportResult is the job result of API.md 6.6.
 type exportResult struct {
-	Dest     string         `json:"dest"`
-	Exported int            `json:"exported"`
-	Skipped  []pasteSkipped `json:"skipped"`
-	Failed   []exportFailed `json:"failed"`
-	Files    []string       `json:"files"`
+	ElapsedMS      int64          `json:"elapsed_ms"`
+	GPURequested   bool           `json:"gpu_requested"`
+	GPUAccelerated int            `json:"gpu_accelerated"`
+	Copied         int            `json:"copied"`
+	Dest           string         `json:"dest"`
+	Exported       int            `json:"exported"`
+	Skipped        []pasteSkipped `json:"skipped"`
+	Failed         []exportFailed `json:"failed"`
+	Files          []string       `json:"files"`
+}
+
+// Probe only on demand: ordinary status requests should not initialize CUDA.
+func (m *Module) handleExportGPU(w http.ResponseWriter, _ *http.Request, _ server.Params) {
+	server.WriteJSON(w, http.StatusOK, map[string]bool{"available": imaging.ExportGPUAvailable()})
 }
 
 func oneOf(param string, v *string, def string, allowed ...string) (string, *server.HTTPError) {
@@ -78,6 +94,7 @@ func (m *Module) handleExport(w http.ResponseWriter, r *http.Request, _ server.P
 		Sharpen     *string `json:"sharpen"`
 		Metadata    *string `json:"metadata"`
 		OnConflict  *string `json:"on_conflict"`
+		GPU         *bool   `json:"gpu"`
 		Reencode    bool    `json:"reencode"`
 	}
 	if herr := decode(r, &req); herr != nil {
@@ -95,6 +112,7 @@ func (m *Module) handleExport(w http.ResponseWriter, r *http.Request, _ server.P
 	o, herr := m.exportOptions(req.Dest, req.Format, req.Quality, req.Subsampling, req.LongEdge, req.Colorspace,
 		req.Sharpen, req.Metadata, req.OnConflict)
 	o.reencode = req.Reencode
+	o.noGPU = req.GPU != nil && !*req.GPU
 	if herr != nil {
 		server.WriteError(w, herr)
 		return
@@ -310,8 +328,11 @@ func makeDest(dest string, dirMode os.FileMode) *server.HTTPError {
 // edit are read in a short use of the catalog, never held across a render (a restore may swap
 // the catalog while the job runs).
 func (m *Module) runExport(ctx context.Context, t *jobs.Task, ids []int64, o exportOpts) (any, error) {
+	start := time.Now()
 	t.SetUnit(jobs.UnitAssets)
 	res := &exportResult{Dest: o.dest, Skipped: []pasteSkipped{}, Failed: []exportFailed{}, Files: []string{}}
+	res.GPURequested = o.format == imaging.ExportJPEG && !o.noGPU
+	defer func() { res.ElapsedMS = time.Since(start).Milliseconds() }()
 	total := int64(len(ids))
 	t.Infof("export of %d assets to %s", total, o.dest)
 	for i, id := range ids {
@@ -349,7 +370,8 @@ func (m *Module) runExport(ctx context.Context, t *jobs.Task, ids []int64, o exp
 			t.Progress(int64(i+1), total, a.Name)
 			continue
 		}
-		err = m.exportOne(ctx, &a, edit.Params, o, name)
+		var stats exportStats
+		err = m.exportOne(ctx, &a, edit.Params, o, name, &stats)
 		if err != nil {
 			if ctx.Err() != nil {
 				return res, ctx.Err()
@@ -359,6 +381,12 @@ func (m *Module) runExport(ctx context.Context, t *jobs.Task, ids []int64, o exp
 			res.Failed = append(res.Failed, exportFailed{id, code, msg})
 		} else {
 			res.Exported++
+			if stats.gpuTiles > 0 {
+				res.GPUAccelerated++
+			}
+			if stats.copied {
+				res.Copied++
+			}
 			if len(res.Files) < 1000 {
 				res.Files = append(res.Files, name)
 			}
@@ -404,7 +432,7 @@ const (
 
 // exportOne writes a camera JPEG or a rendered image to a hidden temporary file,
 // then renames it into place. Both paths share conflict handling and permissions.
-func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte, o exportOpts, name string) (err error) {
+func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte, o exportOpts, name string, stats *exportStats) (err error) {
 	src := m.sources.get(m.opts.Source.Key(a), func(ctx context.Context) (Original, error) {
 		return m.opts.Source.Acquire(ctx, a)
 	})
@@ -435,7 +463,8 @@ func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte,
 		}
 	}()
 	bw := bufio.NewWriterSize(tmp, 1<<20)
-	eo := imaging.ExportOptions{Format: o.format, MaxWidth: o.longEdge, MaxHeight: o.longEdge, Quality: o.quality,
+	eo := imaging.ExportOptions{NoGPU: o.noGPU, GPUTiles: &stats.gpuTiles,
+		Format: o.format, MaxWidth: o.longEdge, MaxHeight: o.longEdge, Quality: o.quality,
 		Subsampling: o.subsampling, NoEXIF: o.metadata == "none", NoGPS: o.metadata == "no_gps", NoSharpen: o.sharpen == "none"}
 	if err = m.pool.acquire(ctx); err != nil {
 		return err
@@ -449,6 +478,7 @@ func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte,
 		jpeg, err = src.img.EmbeddedPreview()
 		if err == nil {
 			_, err = bw.Write(jpeg)
+			stats.copied = true
 		}
 	} else {
 		err = src.img.Export(ctx, p, eo, bw)

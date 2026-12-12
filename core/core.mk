@@ -71,6 +71,29 @@ FUZZ_SECONDS ?= 30
 
 core: $(CORE_LIB) $(CORE_CLI)
 
+# Optional Linux CUDA export. Only the driver adapter includes the embedded PTX.
+# The mode stamp makes switching CUDA on/off in the same build tree safe.
+CUDA ?= 0
+CUDA_CLANG ?= clang++
+GPU_OBJ := $(CORE_OBJDIR)/geometry/export_gpu.o
+$(GPU_OBJ): $(CORE_OBJDIR)/gpu-mode-$(CUDA)
+$(CORE_OBJDIR)/gpu-mode-$(CUDA):
+	@mkdir -p $(@D)
+	@rm -f $(@D)/gpu-mode-*
+	@touch $@
+ifeq ($(CUDA),1)
+ifneq ($(CORE_UNAME_S)-$(CORE_UNAME_M),Linux-x86_64)
+$(error CUDA=1 requires x86-64 Linux)
+endif
+$(GPU_OBJ): CPPFLAGS_CORE += -DOKP_CUDA -I$(CORE_OBJDIR)
+$(GPU_OBJ): $(CORE_OBJDIR)/warp.inc
+$(CORE_OBJDIR)/warp.inc: core/src/geometry/warp.cu
+	@mkdir -p $(@D)
+	$(CUDA_CLANG) -x cuda --cuda-device-only --cuda-gpu-arch=sm_80 -nocudainc -nocudalib -O3 -ffp-contract=off -S $< -o $@.ptx
+	@printf '\0' >> $@.ptx
+	@xxd -i < $@.ptx > $@.tmp && mv $@.tmp $@
+endif
+
 # Per-ISA kernels, in any directory (the shorter stem wins over the generic rule below).
 CORE_AVX2_FLAGS := -mavx2 -mfma -ffp-contract=off
 CORE_NEON_FLAGS := -ffp-contract=off

@@ -280,7 +280,7 @@ try {
       await pressMod(page, "Enter");
       await page.waitFor("window.__x.phase() === 'progress'", {what: "progress"});
       const sent = (await page.q("window.__x.exports().at(-1)")).body;
-      const want = {ids: selected, dest: destA, format: "jpeg", quality: 80, subsampling: "444", long_edge: 2000, colorspace: "srgb", sharpen: "print", metadata: "all", on_conflict: "suffix"};
+      const want = {ids: selected, dest: destA, format: "jpeg", gpu: false, quality: 80, subsampling: "444", long_edge: 2000, colorspace: "srgb", sharpen: "print", metadata: "all", on_conflict: "suffix"};
       assert(JSON.stringify(sent) === JSON.stringify(want), `request ${JSON.stringify(sent)}`);
       await page.waitFor("/\\d+ \\/ 5 photos · \\S+/.test(document.querySelector('.exp-progress-text')?.textContent || '')", {what: "progress text with the current file"});
       jobA = await page.q("document.querySelector('.exp-progress').dataset.job");
@@ -507,6 +507,22 @@ try {
         assert(await page.q(`!!window.__x.dlg().querySelector('.exp-caps') === ${!exporter}`), "note matches");
       });
 
+      await check("JPEG GPU toggle follows the driver, hides for TIFF and can force CPU", async () => {
+        const available = (await page.q("window.__x.api('GET', '/api/export/gpu')")).data.available;
+        const input = "window.__x.dlg().querySelector('.exp-gpu input')";
+        assert(await page.q(`${input}.disabled === ${!available}`), "GPU availability");
+        if (exporter) {
+          await page.eval("window.__x.set('.exp-field[data-field=format] select', 'tiff8'); true");
+          assert(await page.q("window.__x.dlg().querySelector('.exp-gpu').hidden"), "TIFF hides GPU");
+          await page.eval("window.__x.set('.exp-field[data-field=format] select', 'jpeg'); true");
+        }
+        if (available) {
+          await page.eval(`if (!${input}.checked) ${input}.click(); ${input}.click(); true`);
+          note("GPU available: switched to CPU");
+        }
+        assert(await page.q(`!${input}.checked`), "CPU only");
+      });
+
       const dest = join(outDir, "a");
       let first = null;
       await check("JPEG end to end: long edge 800, quality 70, sRGB; files on disk at that size; unsupported files skipped", async () => {
@@ -519,6 +535,8 @@ try {
         first = await page.q("document.querySelector('.exp-result').dataset.job");
         const job = (await page.q(`window.__x.api('GET', '/api/jobs/${first}')`)).data;
         const r = job.job.result;
+        assert(sent.gpu === false && !r.gpu_requested && r.gpu_accelerated === 0, "CPU-only request and result");
+        assert(await page.q("document.querySelector('.exp-performance').textContent.includes('CPU-only')"), "actual CPU usage");
         const files = listOut(dest);
         assert(JSON.stringify(files) === JSON.stringify([...r.files].sort()) && r.exported === files.length && r.exported > 0, `on disk ${files} vs ${JSON.stringify(r)}`);
         for (const f of files) {

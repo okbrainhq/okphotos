@@ -166,6 +166,7 @@ typedef struct okp__lens_gainmap {
 } okp__lens_gainmap;
 
 typedef struct okp__lens {
+    struct okp__export_gpu *gpu; /* only set on a JPEG export's private scale-1 base */
     uint32_t active;      /* OKP_LENS_* that change pixels for this file and these switches    */
     /* stage 1 */
     int      bad_constant;
