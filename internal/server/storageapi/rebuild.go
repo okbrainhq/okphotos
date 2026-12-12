@@ -159,8 +159,8 @@ func OpenTierRoots(open func(fsx.Config) (fsx.Volume, error), paths map[fsx.Role
 	rps := map[fsx.Role]fsx.RootPath{}
 	for _, role := range []fsx.Role{fsx.RoleWorking, fsx.RolePicked} {
 		p := paths[role]
-		if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) != p {
-			return nil, "", rootInvalid(role, fsx.ReasonNotAbsolute, "the "+string(role)+" path must be an absolute, clean path")
+		if !fsx.ValidRootLocation(p) {
+			return nil, "", rootInvalid(role, fsx.ReasonNotAbsolute, "the "+string(role)+" path must be a clean absolute path or an okdisk://host/Share URI")
 		}
 		rp, err := rootPath(p)
 		if err != nil {

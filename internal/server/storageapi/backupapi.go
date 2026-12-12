@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"path/filepath"
 
 	"okphotos/internal/backup"
 	"okphotos/internal/catalog"
@@ -76,8 +75,8 @@ func (s *Service) backupRootFor(path *string, param string) (fsx.Volume, *server
 		return configured, nil
 	}
 	p := *path
-	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
-		return nil, server.BadRequest(param, param+" must be an absolute, clean path")
+	if !fsx.ValidRootLocation(p) {
+		return nil, server.BadRequest(param, param+" must be a clean absolute path or an okdisk://host/Share URI")
 	}
 	rp, err := rootPath(p)
 	if err != nil {

@@ -105,6 +105,9 @@ func InitRoot(cfg Config) (*Marker, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	if cfg.Path.IsOKDisk() {
+		return initRemote(cfg)
+	}
 	root := cfg.Path.p
 	fi, err := os.Stat(root)
 	if err != nil {
@@ -126,13 +129,7 @@ func InitRoot(cfg Config) (*Marker, error) {
 	if err := os.Mkdir(filepath.Join(root, MarkerDir), 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
 		return nil, &Error{Op: "init", Role: cfg.Role, Rel: MarkerDir, Err: err}
 	}
-	m := &Marker{
-		Format:    MarkerFormat,
-		Version:   MarkerVersion,
-		LibraryID: cfg.LibraryID,
-		Role:      cfg.Role,
-		CreatedAt: time.Now().UTC().Truncate(time.Second),
-	}
+	m := newMarker(cfg)
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return nil, err
@@ -158,4 +155,14 @@ func randomToken() string {
 		panic("fsx: no randomness: " + err.Error())
 	}
 	return "x" + hex.EncodeToString(b[:])
+}
+
+func newMarker(cfg Config) *Marker {
+	return &Marker{
+		Format:    MarkerFormat,
+		Version:   MarkerVersion,
+		LibraryID: cfg.LibraryID,
+		Role:      cfg.Role,
+		CreatedAt: time.Now().UTC().Truncate(time.Second),
+	}
 }

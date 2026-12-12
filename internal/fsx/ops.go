@@ -59,6 +59,9 @@ func (d *Dir) putTok(method, rel, tok string, src io.Reader, size int64, mtime t
 		return d.wrap(method, rel, "", fmt.Errorf("%w: no source or negative size", ErrBadPath))
 	}
 	return d.run(method, rel, callOpts{transfer: true, mutate: true}, func(c *call) error {
+		if d.Path().IsOKDisk() {
+			return c.putRemote(rel, src, size)
+		}
 		return d.put(c, rel, tok, src, size, mtime, true)
 	})
 }
@@ -234,6 +237,11 @@ func (d *Dir) Fetch(rel string, dst io.Writer) (sha [32]byte, n int64, err error
 	var sum [32]byte
 	var result int64
 	err = d.run("fetch", rel, callOpts{transfer: true}, func(c *call) error {
+		if d.Path().IsOKDisk() {
+			var e error
+			sum, result, e = c.fetchRemote(rel, dst)
+			return e
+		}
 		abs := d.abs(rel)
 		var f *os.File
 		var size int64
@@ -327,6 +335,17 @@ func (d *Dir) Stat(rel string) (size int64, mtime time.Time, err error) {
 		return 0, time.Time{}, d.wrap("stat", rel, "", err)
 	}
 	err = d.run("stat", rel, callOpts{}, func(c *call) error {
+		if d.Path().IsOKDisk() {
+			s, e := c.statRemote(rel)
+			if e != nil {
+				return e
+			}
+			if *s.Dir {
+				return ErrBadPath
+			}
+			size, mtime = *s.Size, time.Unix(*s.Mtime, 0)
+			return nil
+		}
 		return c.step("stat", d.abs(rel), func(inject) error {
 			fi, err := os.Lstat(d.abs(rel))
 			if err != nil {
@@ -360,6 +379,9 @@ func (d *Dir) Rename(oldRel, newRel string) error {
 		return d.wrap("rename", oldRel, "", fmt.Errorf("%w: a temp name is not a destination", ErrBadPath))
 	}
 	return d.run("rename", oldRel, callOpts{mutate: true}, func(c *call) error {
+		if d.Path().IsOKDisk() {
+			return c.post("rename", oldRel, newRel, nil, 0)
+		}
 		oldAbs, newAbs := d.abs(oldRel), d.abs(newRel)
 		if err := c.step("rename.stat", oldAbs, func(inject) error {
 			fi, err := os.Lstat(oldAbs)
@@ -410,11 +432,21 @@ func (d *Dir) RemovePart(op int64, rel string) error {
 	if op < 0 {
 		return d.wrap("remove_part", rel, "", fmt.Errorf("%w: negative op id", ErrBadPath))
 	}
+	if d.Path().IsOKDisk() {
+		return nil
+	} // OKDisk owns and cleans its staging files.
 	return d.remove("remove_part", PartName(rel, op))
 }
 
 func (d *Dir) remove(method, rel string) error {
 	return d.run(method, rel, callOpts{mutate: true}, func(c *call) error {
+		if d.Path().IsOKDisk() {
+			err := c.post("remove", rel, "", nil, 0)
+			if errors.Is(err, ErrNotExist) {
+				return nil
+			}
+			return err
+		}
 		abs := d.abs(rel)
 		missing := false
 		if err := c.step("remove.stat", abs, func(inject) error {
@@ -452,6 +484,9 @@ func (d *Dir) MkdirAll(rel string) error {
 		return d.wrap("mkdir", rel, "", err)
 	}
 	return d.run("mkdir", rel, callOpts{mutate: true}, func(c *call) error {
+		if d.Path().IsOKDisk() {
+			return c.post("mkdir", rel, "", nil, 0)
+		}
 		exists := false
 		if err := c.step("mkdir.stat", d.abs(rel), func(inject) error {
 			fi, err := os.Lstat(d.abs(rel))
@@ -521,7 +556,7 @@ type walkEnt struct {
 }
 
 // Walk calls fn for every regular file under rel ("" is the whole root), depth first, names
-// sorted within a directory. It skips `.okphotos/` at the top of the root and reports `.part-`
+// sorted within a directory on local disks (OKDisk streams in server order). It skips `.okphotos/` at the top of the root and reports `.part-`
 // files like any other. Each directory is read as one watched call; fn runs outside the
 // watchdog. An error from fn stops the walk and is returned as it is.
 func (d *Dir) Walk(rel string, fn func(rel string, size int64, mtime time.Time) error) error {
@@ -530,6 +565,9 @@ func (d *Dir) Walk(rel string, fn func(rel string, size int64, mtime time.Time) 
 	}
 	if fn == nil {
 		return d.wrap("walk", rel, "", fmt.Errorf("%w: no callback", ErrBadPath))
+	}
+	if d.Path().IsOKDisk() {
+		return d.run("walk", rel, callOpts{}, func(c *call) error { return c.walkRemote(rel, fn) })
 	}
 	if rel != "" {
 		err := d.run("walk", rel, callOpts{}, func(c *call) error {
@@ -614,6 +652,9 @@ func (d *Dir) walkDir(rel string, fn func(string, int64, time.Time) error) error
 // FreeSpace returns the free space the file system reports for unprivileged users. A hint only:
 // a network mount may report nonsense.
 func (d *Dir) FreeSpace() (int64, error) {
+	if d.Path().IsOKDisk() {
+		return 0, errors.ErrUnsupported
+	}
 	var free int64
 	err := d.run("statfs", "", callOpts{}, func(c *call) error {
 		return c.step("statfs", d.root, func(inject) error {
@@ -631,6 +672,9 @@ func (d *Dir) FreeSpace() (int64, error) {
 // removeDir removes an empty directory (the probe's own directory only).
 func (d *Dir) removeDir(rel string) error {
 	return d.run("rmdir", rel, callOpts{mutate: true}, func(c *call) error {
+		if d.Path().IsOKDisk() {
+			return c.post("rmdir", rel, "", nil, 0)
+		}
 		return c.step("probe.rmdir", d.abs(rel), func(inject) error { return syscall.Rmdir(d.abs(rel)) })
 	})
 }

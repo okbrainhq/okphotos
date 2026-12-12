@@ -159,6 +159,44 @@ Rules:
 
 ## 5. `internal/fsx`: the only code that touches a root
 
+### Direct LAN roots
+
+In Settings → Storage folders, mix e.g. `/Volumes/SSD/Working`, `okdisk://nas/Photos/picked`
+and `okdisk://nas:8773/Backup`. No WebDAV mount is needed. Use only on a **trusted LAN**:
+the daemon uses persistent plain HTTP without credentials, proxy or redirects. Supply the
+existing share **name** and optional existing directory below it, not a host disk path.
+Use URI escapes such as `%20` for spaces. Do not add a trailing slash, empty or dot segments,
+encoded separators, credentials, query or fragment. Port defaults to 8773. Overlap compares
+host, port and decoded path segments; do not configure aliases of the same disk via different
+hosts, shares or mounts. Imports, exports, STATE and CACHE remain local paths.
+
+Save checks directory existence and marker identity. Confirm only the intended locations to
+initialize missing markers. A v1 server must echo `X-OKDisk-API: 1`, scope paths to the root,
+guard each operation with the expected library and role, stage uploads privately and recheck
+the marker under serialization before no-clobber publication. See the local contract below
+for the corresponding filesystem rules. There are no client part files on OKDisk. `rename`
+never falls back to copy. An interrupted mutation can have committed; use normal operation
+recovery. Validation cannot predict writability; check the probe. Free space and mtime
+preservation are optional. The probe fetches the bytes, as do all actual downloads, checking
+length and SHA-256. Verification alone uses a fresh server `hash` read (deep verification
+charges the throttle per file); a long silent server read may require a higher watchdog.
+Walk streams files in server order and requires a final `done` record.
+
+For the **opt-in integration test**, first create a fresh, empty disposable directory on a
+scratch server under an existing share. Its final name must start with `okphotos-test-`.
+For example, after creating `okphotos-test-123` under `Scratch`:
+
+```sh
+OKPHOTOS_OKDISK_TEST_ROOT='okdisk://nas:8773/Scratch/okphotos-test-123' \
+  go test ./internal/fsx -run '^TestOKDiskIntegration$' -count=1 -v
+```
+
+The test refuses an existing marker and writes a new one. Remove the disposable directory
+on the server afterwards, including the marker; the protocol cannot delete it. Never use a
+library or production share. Without the variable, tests use a loopback mock only.
+
+### Local filesystem contract
+
 `fsx` is the only package that opens a path under a storage root. Everything else calls it. A lint
 test (WP-B2) fails the build if another package does. This keeps the rules of section 2 in one place
 and gives the tests one seam for faults.

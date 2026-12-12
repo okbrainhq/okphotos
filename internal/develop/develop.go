@@ -64,6 +64,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -248,7 +249,7 @@ func Register(srv *server.Server, opts Options) *Module {
 		r := srv.Settings().Get().Roots
 		out := []string{srv.StateDir(), srv.CacheDir()}
 		for _, role := range []string{"working", "picked", "backup"} {
-			if p := r.Get(role); p != "" {
+			if p := r.Get(role); p != "" && !strings.HasPrefix(p, "okdisk://") {
 				out = append(out, p)
 			}
 		}

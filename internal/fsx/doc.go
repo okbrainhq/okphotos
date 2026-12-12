@@ -12,7 +12,8 @@
 //	d.PutPart(opID, "2026/2026-12 Kyoto/L1000123.DNG", f, size, captured)
 //	switch fsx.Classify(err) { case fsx.ClassOffline: wait; case fsx.ClassRetryable: retry after fsx.Jitter(n); … }
 //
-// Every Root method validates its rel, checks the marker (cached for MarkerTTL; writes always
+// An okdisk:// root uses direct HTTP; marker checks run on the server for each operation.
+// For local disks, every Root method validates its rel, checks the marker (cached for MarkerTTL; writes always
 // read it again), runs under the watchdog, and returns an *Error that unwraps to a sentinel
 // (ErrOffline, ErrExists, …) and to the system error.
 //

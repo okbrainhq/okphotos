@@ -3,6 +3,9 @@ package fsx
 import (
 	"context"
 	"fmt"
+	"io/fs"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,13 +24,17 @@ import (
 //
 // The zero value means "no path configured".
 type RootPath struct {
-	p string // absolute and lexically clean
+	p               string // original URI or clean absolute local path
+	endpoint, share string // nonempty only for OKDisk
 }
 
-// ParseRootPath makes a RootPath from an absolute path. It is lexical only: no system call is
+// ParseRootPath makes a RootPath from an absolute path or OKDisk URI. It is lexical only: no system call is
 // made, so a hung mount cannot block configuration loading. Outside fsx it may be called only
 // from tests; the lint test enforces that.
 func ParseRootPath(s string) (RootPath, error) {
+	if strings.HasPrefix(s, "okdisk://") {
+		return parseOKDisk(s)
+	}
 	if s == "" {
 		return RootPath{}, &RootPathError{Path: s, Reason: ReasonNotAbsolute}
 	}
@@ -37,11 +44,66 @@ func ParseRootPath(s string) (RootPath, error) {
 	return RootPath{p: filepath.Clean(s)}, nil
 }
 
+// ValidRootLocation applies the stricter config/API rule: never clean user input.
+func ValidRootLocation(s string) bool {
+	r, err := ParseRootPath(s)
+	return err == nil && r.p == s
+}
+
+func (r RootPath) IsOKDisk() bool { return r.endpoint != "" }
+
+func parseOKDisk(s string) (RootPath, error) {
+	bad := &RootPathError{Path: s, Reason: ReasonNotAbsolute}
+	u, err := url.Parse(s)
+	if err != nil || u.User != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") || strings.ContainsAny(s, "?#\\") || strings.Contains(strings.ToLower(s), "%2f") {
+		return RootPath{}, bad
+	}
+	host := strings.ToLower(u.Hostname())
+	if strings.HasPrefix(u.Host, "[") {
+		ip := net.ParseIP(host)
+		if ip == nil || !strings.Contains(host, ":") {
+			return RootPath{}, bad
+		}
+		host = ip.String()
+	} else {
+		for _, label := range strings.Split(host, ".") {
+			if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+				return RootPath{}, bad
+			}
+			for _, c := range label {
+				if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+					return RootPath{}, bad
+				}
+			}
+		}
+	}
+	port := u.Port()
+	if port == "" {
+		port = "8773"
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return RootPath{}, bad
+	}
+	share := strings.TrimPrefix(u.Path, "/")
+	if !safeName(share) {
+		return RootPath{}, bad
+	}
+	return RootPath{p: s, endpoint: net.JoinHostPort(host, strconv.Itoa(int(n))), share: share}, nil
+}
+
+// Validate decoded paths as-is, before any filesystem or URL cleaning.
+func safeName(s string) bool {
+	return utf8.ValidString(s) && !strings.Contains(s, `\`) && strings.IndexFunc(s, unicode.IsControl) < 0 && fs.ValidPath(s) && s != "."
+}
+
 // IsZero reports whether no path is set.
 func (r RootPath) IsZero() bool { return r.p == "" }
 
 // Equal reports whether two root paths are lexically equal.
-func (r RootPath) Equal(o RootPath) bool { return r.p == o.p }
+func (r RootPath) Equal(o RootPath) bool {
+	return r.p == o.p || r.IsOKDisk() && r.endpoint == o.endpoint && r.share == o.share
+}
 
 // String is for logs and error messages only. Its form, fsx.RootPath("/a/b"), is deliberately
 // not a usable file name.
@@ -70,6 +132,10 @@ func (r *RootPath) UnmarshalText(b []byte) error {
 // possible. Use it to refuse STATE or CACHE inside a root, and to notice that an import source
 // lies inside a tier root (then offer add-in-place, which goes through fsx).
 func (r RootPath) Contains(p string) bool {
+	if r.IsOKDisk() || strings.HasPrefix(p, "okdisk://") {
+		o, err := ParseRootPath(p)
+		return err == nil && r.IsOKDisk() && r.endpoint == o.endpoint && within(r.share, o.share)
+	}
 	if r.p == "" || p == "" {
 		return false
 	}
@@ -90,6 +156,16 @@ func (r RootPath) Contains(p string) bool {
 
 // Rel returns p relative to the root as a forward-slash rel, when p lies strictly inside it.
 func (r RootPath) Rel(p string) (string, bool) {
+	if r.IsOKDisk() || strings.HasPrefix(p, "okdisk://") {
+		o, err := ParseRootPath(p)
+		if err == nil && r.IsOKDisk() && r.endpoint == o.endpoint && strings.HasPrefix(o.share, r.share+"/") {
+			rel := o.share[len(r.share)+1:]
+			if ValidRel(rel) == nil {
+				return rel, true
+			}
+		}
+		return "", false
+	}
 	if r.p == "" {
 		return "", false
 	}
@@ -232,6 +308,9 @@ func CheckRoots(roots map[Role]RootPath, local ...string) error {
 // CheckRootDir checks that the path is an existing, writable directory (reasons not_found,
 // not_dir, not_writable). It makes a stat and an access check, bounded by a timeout.
 func CheckRootDir(p RootPath) error {
+	if p.IsOKDisk() {
+		return checkRemoteDir(p)
+	}
 	if p.IsZero() {
 		return &RootPathError{Reason: ReasonNotAbsolute}
 	}

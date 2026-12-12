@@ -2,6 +2,7 @@ package fsx
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -219,7 +220,7 @@ func Verify(r Root, rel string, mode VerifyMode, sha [32]byte, size int64) error
 		}
 		return nil
 	case VerifyHash, "":
-		got, n, err := r.Fetch(rel, io.Discard)
+		got, n, err := Hash(context.Background(), r, rel, io.Discard)
 		if err != nil {
 			return err
 		}

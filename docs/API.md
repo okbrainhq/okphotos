@@ -1327,6 +1327,12 @@ of the library (not catalogued twice). Errors: `503 root_offline`
 
 ### 8.1 Roots
 
+Each root string can be a clean absolute local path **or** `okdisk://host[:port]/Share[/prefix]`
+(default 8773). This applies to Settings, backup/restore and catalog rebuild. Use an existing
+share name and existing folder. The daemon, not the browser, contacts OKDisk. `/api/fs/list`
+remains local-only. Direct roots follow the same explicit `create_markers` confirmation as
+local folders. See [direct LAN roots](STORAGE.md#direct-lan-roots).
+
 Root object:
 
 ```json
@@ -1373,7 +1379,7 @@ and `reason`:
 
 | `reason` | Rule |
 |---|---|
-| `not_absolute` | absolute, clean path |
+| `not_absolute` | clean absolute path or valid OKDisk URI |
 | `not_found`, `not_dir`, `not_writable` | an existing, writable directory |
 | `marker_unreadable` | an existing marker must be readable and parse as a supported marker |
 | `overlap` | the three paths are different and none contains another |
@@ -1796,7 +1802,7 @@ event report them as `failed` with `root_offline`. `409 job_running`.
 
 **GET /api/backup/snapshots** `?root=` → `{"root": PATH, "library_id": ID|null, "snapshots": [Snapshot…]}`
 read from the backup root itself (its `latest.json` and directory listing). `root` is an absolute
-path and is required when there is no library (a new install choosing "Restore from backup");
+path or OKDisk URI and is required when there is no library (a new install choosing "Restore from backup");
 with a library it defaults to the configured backup root. `404 fs_not_found`,
 `409 marker_missing` when the path has no marker, `409 root_foreign` when its marker is not a
 `backup` marker (or, with a library, belongs to another library), `503 root_offline` when the
