@@ -62,10 +62,19 @@ func (m *Module) firstPreviewScale(src *sourceEntry) int {
 // was evicted or found damaged while its base stayed cached).
 func (m *Module) ensureProxy(e *baseEntry) {
 	sha := m.proxySHA(e.src)
-	if sha == "" || !m.wantsProxy(e.src, e.key.scale) || m.opts.Proxies.Contains(cache.Proxies, cache.Key{SHA: sha}) {
+	if sha == "" || !m.wantsProxy(e.src, e.key.scale) {
 		return
 	}
-	m.bases.retain(e)
+	present := m.opts.Proxies.Contains(cache.Proxies, cache.Key{SHA: sha})
+	m.bases.mu.Lock()
+	if e.gone || e.writing || (present && !e.checkProxy) {
+		m.bases.mu.Unlock()
+		return
+	}
+	e.checkProxy = false
+	e.writing = true
+	e.refs++
+	m.bases.mu.Unlock()
 	m.writeProxyLater(e)
 }
 
@@ -76,6 +85,7 @@ func (m *Module) writeProxyLater(e *baseEntry) {
 	go func() {
 		defer m.wg.Done()
 		defer m.bases.release(e)
+		defer func() { m.bases.mu.Lock(); e.writing = false; m.bases.mu.Unlock() }()
 		select {
 		case <-time.After(m.opts.ProxyWriteDelay):
 		case <-m.ctx.Done():
@@ -142,7 +152,7 @@ type ProxyEvent struct {
 // openProxy opens the asset's proxy as a referenced source entry when it holds the preview
 // base the session needs (lens: the edit's flags, unmasked), or returns nil. A proxy that does
 // not open (damaged, another core version) is removed from the cache.
-func (m *Module) openProxy(ctx context.Context, a *catalog.Asset, lens uint32, useDefaults bool) *sourceEntry {
+func (m *Module) openProxy(ctx context.Context, a *catalog.Asset, lens uint32, useDefaults, hint bool) *sourceEntry {
 	if m.opts.Proxies == nil || a.DevelopReason != "" {
 		return nil
 	}
@@ -157,16 +167,16 @@ func (m *Module) openProxy(ctx context.Context, a *catalog.Asset, lens uint32, u
 	if !m.opts.Proxies.Contains(cache.Proxies, key) {
 		return nil
 	}
-	src := m.sources.get("proxy:"+sha, func(context.Context) (Original, error) {
+	src := m.sources.getShared("proxy:"+sha, func(context.Context) (Original, error) {
 		h, err := m.opts.Proxies.Get(cache.Proxies, key)
 		if err != nil {
 			return Original{}, err
 		}
 		return Original{Path: h.Path(), Proxy: true, Release: h.Release}, nil
-	})
+	}, hint)
 	if err := src.wait(ctx); err != nil {
 		m.sources.release(src)
-		if !errors.Is(err, cache.ErrNotFound) && ctx.Err() == nil {
+		if !hint && !errors.Is(err, cache.ErrNotFound) && ctx.Err() == nil {
 			m.opts.Logf("develop: proxy of asset %d is not usable, removing it: %v", a.ID, err)
 			_ = m.opts.Proxies.Remove(cache.Proxies, key)
 		}
@@ -280,11 +290,18 @@ func (m *Module) pollFullRes() {
 	}
 }
 
-// available reports whether the original of a could be had now (AvailableSource), or true
-// for a source that cannot tell.
-func (m *Module) available(a *catalog.Asset) bool {
-	if as, ok := m.opts.Source.(AvailableSource); ok {
-		return as.Available(a)
+// initialFullRes must not probe a remote volume on the critical path to
+// an SSD proxy. The normal full_res poll publishes remote availability;
+// an earlier zoom can still acquire the original directly.
+func (m *Module) initialFullRes(a *catalog.Asset) bool {
+	switch src := m.opts.Source.(type) {
+	case CacheSource:
+		return src.local(a)
+	case *CacheSource:
+		return src.local(a)
+	case AvailableSource:
+		return src.Available(a)
+	default:
+		return true
 	}
-	return true
 }

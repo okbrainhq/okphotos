@@ -117,6 +117,28 @@ func (m *Module) editsChanged() {
 	}
 }
 
+// openInputs returns a fresh snapshot for every open or hint. Never hold the
+// catalog across a fetch or decode, and never cache edit state in a hint.
+func (m *Module) openInputs(ctx context.Context, id int64) (catalog.Asset, catalog.Edit, error) {
+	var a catalog.Asset
+	var edit catalog.Edit
+	err := m.useCatalog(func(cat *catalog.Catalog) error {
+		var err error
+		if a, err = cat.Asset(ctx, id); err != nil {
+			return err
+		}
+		// edited is generated from edit_json IS NOT NULL. Avoid a second
+		// read transaction on clean photos, preserving the rev after Reset.
+		if !a.Edited {
+			edit.EditRev = a.EditRev
+			return nil
+		}
+		edit, err = cat.GetEdit(ctx, id)
+		return err
+	})
+	return a, edit, err
+}
+
 // POST /api/develop/open {"id": N}
 func (m *Module) handleOpen(w http.ResponseWriter, r *http.Request, _ server.Params) {
 	var req struct {
@@ -131,16 +153,7 @@ func (m *Module) handleOpen(w http.ResponseWriter, r *http.Request, _ server.Par
 		return
 	}
 	ctx := r.Context()
-	var a catalog.Asset
-	var edit catalog.Edit
-	err := m.useCatalog(func(cat *catalog.Catalog) error {
-		var err error
-		if a, err = cat.Asset(ctx, *req.ID); err != nil {
-			return err
-		}
-		edit, err = cat.GetEdit(ctx, a.ID)
-		return err
-	})
+	a, edit, err := m.openInputs(ctx, *req.ID)
 	if err != nil {
 		server.WriteError(w, catalogError(err))
 		return

@@ -834,6 +834,16 @@ a history step is a `PUT` of its `params`.
 
 ### 6.2 Sessions
 
+**POST /api/develop/prefetch** `{"asset_ids":[4212,4213,4214]}` → `204 No Content` when the
+best-effort warmup finishes. Send one to three distinct positive integer IDs in predicted
+filmstrip order (invalid lists: `400`). Abort stale requests. This is a hint, not a session:
+it does not change edits, session limits or recency, or publish Develop events. It reuses a
+matching SSD proxy or acquires the original through the normal cache (including a fetch from
+an online root on a miss), and warms the preview for the current edit or image defaults.
+Missing, unavailable or undevelopable photos and work over budget may be skipped. A foreground
+open can share work in flight; aborting the hint does not cancel that open. Always use `open`
+for authoritative state and defaults.
+
 **POST /api/develop/open** `{"id": 4211}` → opens (or returns the existing) session for the asset
 and starts warming its preview base image.
 
@@ -871,7 +881,7 @@ and starts warming its preview base image.
 | `capabilities.develop` | `false` with `reason` (`jpeg`, `tiff`, `video`, `other`, `unsupported_raw`, `damaged`) when the asset cannot be developed; then `session`, `defaults`, `size`, `full`, `base` are `null` and `lens`, `wb_as_shot` are `null`, `full_res` is `false`. The response is still `200` |
 | `capabilities.lens` | which corrections this file has data for (PLAN 7.1: files without lens data have all three `false`; per the WP-S0 report a Q2 DNG has distortion and CA but no vignetting data, as in the example); a `lens.*` param set to `true` without data is a no-op |
 | `capabilities.wb_as_shot` | the as-shot white balance as temperature and tint, for the WB controls |
-| `capabilities.full_res` | 1:1 rendering is available (false while only the stub or a proxy is present). A session opened from a proxy (WP-E3) reports whether its original is on the SSD or on a root that is online; the `develop` event carries changes |
+| `capabilities.full_res` | 1:1 rendering is available (false while only the stub or a proxy is present). A session opened from a proxy (WP-E3) reports local availability immediately; a remote-only original is reported via the `develop` event once the background poll confirms its root is online |
 
 **Proxies** (WP-E3, docs/PIPELINE.md 20). When the asset has a proxy (`CACHE/proxies`) holding
 its preview base for the stored edit's lens switches, `open` uses it: `base.state` becomes
@@ -882,7 +892,7 @@ request needs it: a view finer than the proxy's scale, or lens switches the prox
 with. If its root is offline then, a view finer than the proxy's but not 1:1 renders from the
 proxy (`X-OKPhotos-Scale` says so), and a 1:1 view (scale 1), the histogram or the picker with
 other lens switches answer `503 root_offline` at once. Edits are stored as usual. A proxy is
-written in the background after each preview base Develop builds from an original; it never
+written in the background for a selected preview built from an original (not for an unused prediction); it never
 delays a frame. Without a proxy, an original that is not on the SSD with its root offline is
 `503 root_offline` as below.
 
@@ -1994,7 +2004,7 @@ that are not in the PLAN section 8 list (section 13).
 | `GET /img/thumb/{sha}/{rev}`, `GET /img/preview/{sha}/{rev}`, `GET /img/embedded/{sha}` | 5 | C2 |
 | `GET /api/assets/{id}/edit`, `PUT /api/assets/{id}/edit` | 6.1 | C3 |
 | `GET /api/assets/{id}/edit/history` + | 6.1 | C3 |
-| `POST /api/develop/open`, `POST /api/develop/close` + | 6.2 | C3 |
+| `POST /api/develop/prefetch`, `POST /api/develop/open`, `POST /api/develop/close` + | 6.2 | C3 |
 | `POST /api/develop/render` | 6.3 | C3 |
 | `POST /api/develop/histogram` | 6.4 | C3 |
 | `POST /api/develop/wb-pick` + | 6.4 | C3 |

@@ -8,6 +8,7 @@
 //	source.go    Source: where an asset's original comes from (synthetic chart, SSD cache)
 //	cache.go     the source cache (open images, pinned originals) and the base cache
 //	pool.go      the render worker pool
+//	prefetch.go  predictive filmstrip warmup (no session)
 //	session.go   sessions: open, warm, close, idle and LRU limits, latest wins
 //	render.go    POST /api/develop/{open,close,render,histogram,wb-pick}, GET /api/dev/chart
 //	edits.go     GET/PUT /api/assets/{id}/edit, history, POST /api/edits/paste
@@ -21,7 +22,7 @@
 // An open photo is a session. A session holds its source (the opened okp_image and, for a
 // real file, a pin on the cached original: invariant I5) and its preview base, the base image at
 // the scale whose long edge first reaches Options.PreviewEdge. Sources and bases live in two
-// caches shared by all sessions, the chart endpoint and nothing else:
+// caches shared by all sessions, filmstrip hints and the chart endpoint:
 //
 //   - the source cache, keyed by the source's identity (the asset's SHA-256, or the chart
 //     size), opens each original once; an entry lives while a session or a base uses it;
@@ -122,7 +123,7 @@ type Options struct {
 	// ReadyTimeout bounds how long a render waits for the base (API.md 6.3: 30 s).
 	ReadyTimeout time.Duration
 	// OpenWait bounds how long open waits for the original to be opened before it answers
-	// with what the catalog knows. Default 2 s.
+	// with what the catalog knows. Default 150 ms.
 	OpenWait time.Duration
 
 	// Proxies, when set, is the SSD cache that holds proxies (kind cache.Proxies, WP-E3):
@@ -169,7 +170,7 @@ func (o *Options) defaults() {
 		o.ReadyTimeout = 30 * time.Second
 	}
 	if o.OpenWait <= 0 {
-		o.OpenWait = 2 * time.Second
+		o.OpenWait = 150 * time.Millisecond
 	}
 	if o.Logf == nil {
 		o.Logf = log.Printf
@@ -206,6 +207,12 @@ type Module struct {
 	bases     *baseCache
 	proxySlot chan struct{} // one proxy write at a time
 
+	prefetchSlot  chan struct{}
+	prefetchQueue chan struct{}
+	prefetchCtx   context.Context
+	stopPrefetch  context.CancelFunc
+	shutdownOnce  sync.Once
+
 	ctx    context.Context // module lifetime: background opens and builds
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -228,10 +235,14 @@ func New(core *imaging.Context, pub events.Publisher, jm Jobs, opts Options) *Mo
 	m := &Module{opts: opts, core: core, pub: pub, jobs: jm, sessions: map[string]*session{}, byAsset: map[int64]*session{}}
 	m.exclude = func() []string { return nil }
 	m.ctx, m.cancel = context.WithCancel(context.Background())
+	m.prefetchCtx, m.stopPrefetch = context.WithCancel(m.ctx)
+	m.prefetchSlot = make(chan struct{}, 1)
+	m.prefetchQueue = make(chan struct{}, 2)
 	m.pool = newPool(opts.Workers)
 	m.proxySlot = make(chan struct{}, 1)
 	m.sources = newSourceCache(m)
 	m.bases = newBaseCache(m, opts.BaseCacheBytes)
+	m.pool.yield = m.bases.yieldPrefetch
 	m.wg.Add(1)
 	go m.janitor()
 	return m
@@ -259,6 +270,7 @@ func Register(srv *server.Server, opts Options) *Module {
 	srv.Handle("PUT", "/api/assets/{id}/edit", m.handlePutEdit)
 	srv.Handle("GET", "/api/assets/{id}/edit/history", m.handleHistory)
 	srv.Handle("POST", "/api/develop/open", m.handleOpen)
+	srv.Handle("POST", "/api/develop/prefetch", m.handlePrefetch)
 	srv.Handle("POST", "/api/develop/close", m.handleClose)
 	srv.Handle("POST", "/api/develop/render", m.handleRender)
 	srv.Handle("POST", "/api/develop/histogram", m.handleHistogram)

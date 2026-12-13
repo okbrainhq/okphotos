@@ -18,9 +18,10 @@ import (
 // while a session or a base references it; the last release closes the image and drops the
 // original's pin.
 type sourceEntry struct {
-	key  string
-	refs int // guarded by sourceCache.mu
-	done chan struct{}
+	key    string
+	refs   int                // guarded by sourceCache.mu
+	cancel context.CancelFunc // speculative acquire; cancel only after the last reference leaves
+	done   chan struct{}
 
 	// Set before done is closed, read-only afterwards.
 	err      error
@@ -74,6 +75,10 @@ var errModuleClosed = errors.New("develop: shutting down")
 // get returns a referenced entry for key, starting to open it with acquire when it is new. It
 // does not wait for the open; use wait.
 func (c *sourceCache) get(key string, acquire func(ctx context.Context) (Original, error)) *sourceEntry {
+	return c.getShared(key, acquire, false)
+}
+
+func (c *sourceCache) getShared(key string, acquire func(context.Context) (Original, error), hint bool) *sourceEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.entries[key]; e != nil {
@@ -88,16 +93,25 @@ func (c *sourceCache) get(key string, acquire func(ctx context.Context) (Origina
 	}
 	c.entries[key] = e
 	c.m.wg.Add(1)
-	go c.open(e, acquire)
+	ctx := c.m.ctx
+	if hint {
+		ctx, e.cancel = context.WithCancel(ctx)
+	}
+	go c.open(ctx, e, acquire)
 	return e
 }
 
-func (c *sourceCache) open(e *sourceEntry, acquire func(ctx context.Context) (Original, error)) {
+func (c *sourceCache) open(ctx context.Context, e *sourceEntry, acquire func(ctx context.Context) (Original, error)) {
 	defer c.m.wg.Done()
-	orig, err := acquire(c.m.ctx)
+	if e.cancel != nil {
+		defer e.cancel()
+	}
+	orig, err := acquire(ctx)
 	var img *imaging.Image
 	if err == nil {
-		if orig.Proxy {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if orig.Proxy {
 			img, err = c.m.core.OpenProxy(orig.Path, nil)
 		} else if orig.Path != "" {
 			img, err = c.m.core.OpenPath(orig.Path)
@@ -137,7 +151,7 @@ func (c *sourceCache) open(e *sourceEntry, acquire func(ctx context.Context) (Or
 		e.info = img.Info()
 	}
 	orphan := err == nil && e.refs == 0
-	if err != nil || orphan {
+	if (err != nil || orphan) && c.entries[e.key] == e {
 		delete(c.entries, e.key) // a failed open is retried by the next get
 	}
 	close(e.done)
@@ -246,11 +260,21 @@ func (c *sourceCache) retainLive(e *sourceEntry) bool {
 func (c *sourceCache) release(e *sourceEntry) {
 	c.mu.Lock()
 	e.refs--
+	abandoned := e.refs == 0 && e.cancel != nil && !e.isDone()
+	if abandoned {
+		// Do not let a new selection join a canceled download. GetOrFetch
+		// serializes any retry against the old transfer while it unwinds.
+		delete(c.entries, e.key)
+		e.cancel()
+	}
 	free := e.refs == 0 && e.isDone() && e.err == nil
 	if free {
 		delete(c.entries, e.key)
 	}
 	c.mu.Unlock()
+	if abandoned {
+		<-e.done
+	} // keep the speculative lane bounded even during cancellation
 	if free {
 		e.img.Close()
 		e.orig.release()
@@ -280,9 +304,14 @@ type baseEntry struct {
 	done  chan struct{}
 
 	// guarded by baseCache.mu
-	refs int
-	last time.Time
-	gone bool // removed from the cache; freed when refs reaches 0
+	refs       int
+	last       time.Time
+	hint       bool               // not yet used by a foreground caller
+	cancel     context.CancelFunc // non-nil during a speculative build
+	retiring   bool               // interrupted; new callers wait for cleanup and retry
+	checkProxy bool               // a prediction deferred checking/replacing the SSD proxy until selection
+	writing    bool               // a delayed proxy writer already holds a reference
+	gone       bool               // removed from the cache; freed when refs reaches 0
 
 	// set before done is closed
 	base *imaging.Base
@@ -295,11 +324,12 @@ type baseCache struct {
 	m   *Module
 	cap int64
 
-	mu      sync.Mutex
-	used    int64 // bytes of every entry in the map, building ones included
-	peak    int64
-	entries map[baseKey]*baseEntry
-	freed   chan struct{} // closed (and replaced) whenever bytes are released or become evictable
+	mu           sync.Mutex
+	buildingHint *baseEntry // at most one, preemptible until promoted
+	used         int64      // bytes of every entry in the map, building ones included
+	peak         int64
+	entries      map[baseKey]*baseEntry
+	freed        chan struct{} // closed (and replaced) whenever bytes are released or become evictable
 }
 
 func newBaseCache(m *Module, capBytes int64) *baseCache {
@@ -323,36 +353,77 @@ func (c *baseCache) signalLocked() {
 // needed (one build per key however many wait). errCacheFull when it cannot be admitted under
 // the byte cap even after evicting every unused base. src must be open.
 func (c *baseCache) get(ctx context.Context, src *sourceEntry, scale int, lens uint32) (*baseEntry, error) {
+	return c.getShared(ctx, src, scale, lens, time.Time{})
+}
+
+// A nonzero batch is a hint. Hints never displace a foreground base, queue
+// for a worker or take space from an earlier prediction in the same batch.
+func (c *baseCache) getShared(ctx context.Context, src *sourceEntry, scale int, lens uint32, batch time.Time) (*baseEntry, error) {
 	key := baseKey{src.key, scale, lens}
+	hint := !batch.IsZero()
+retry:
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
 	c.mu.Lock()
 	e := c.entries[key]
 	var victims []*baseEntry
 	if e != nil {
+		if e.retiring {
+			c.mu.Unlock()
+			select {
+			case <-e.done:
+				goto retry
+			case <-ctx.Done():
+				return nil, context.Cause(ctx)
+			}
+		}
+		if !hint {
+			e.hint = false
+		}
 		e.refs++
 	} else {
-		if c.m.ctx.Err() != nil {
-			c.mu.Unlock()
-			return nil, errModuleClosed
-		}
-		// The caller must hold a reference on an open source (a released one has a closed
-		// image); the entry takes its own.
-		if !c.m.sources.retainLive(src) {
+		if c.m.ctx.Err() != nil || !c.m.sources.retainLive(src) {
 			c.mu.Unlock()
 			return nil, errModuleClosed
 		}
 		need := src.img.BaseBytesFor(scale, lens)
-		var ok bool
-		if victims, ok = c.makeRoomLocked(need); !ok {
+		if hint && !c.m.pool.tryAcquire() {
 			c.mu.Unlock()
 			c.m.sources.release(src)
 			return nil, errCacheFull
 		}
-		e = &baseEntry{key: key, src: src, bytes: need, done: make(chan struct{}), refs: 1, last: time.Now()}
+		var ok bool
+		if victims, ok = c.makeRoomLocked(need, batch); !ok {
+			var wait *baseEntry
+			if hint {
+				c.m.pool.release()
+			} else {
+				wait = c.interruptLocked()
+			}
+			c.mu.Unlock()
+			c.m.sources.release(src)
+			if wait != nil {
+				select {
+				case <-wait.done:
+					goto retry
+				case <-ctx.Done():
+					return nil, context.Cause(ctx)
+				}
+			}
+			return nil, errCacheFull
+		}
+		e = &baseEntry{key: key, src: src, bytes: need, done: make(chan struct{}), refs: 1, last: time.Now(), hint: hint}
 		c.entries[key] = e
 		c.used += need
 		c.peak = max(c.peak, c.used)
+		buildCtx := c.m.ctx
+		if hint {
+			buildCtx, e.cancel = context.WithCancel(buildCtx)
+			c.buildingHint = e
+		}
 		c.m.wg.Add(1)
-		go c.build(e)
+		go c.build(buildCtx, e)
 	}
 	c.mu.Unlock()
 	c.free(victims)
@@ -360,6 +431,9 @@ func (c *baseCache) get(ctx context.Context, src *sourceEntry, scale int, lens u
 	case <-e.done:
 	case <-ctx.Done():
 		c.release(e)
+		if hint && e.cancel != nil {
+			<-e.done
+		}
 		return nil, context.Cause(ctx)
 	}
 	if e.err != nil {
@@ -369,27 +443,59 @@ func (c *baseCache) get(ctx context.Context, src *sourceEntry, scale int, lens u
 	return e, nil
 }
 
+func (c *baseCache) yieldPrefetch() {
+	c.mu.Lock()
+	c.interruptLocked()
+	c.mu.Unlock()
+}
+
+func (c *baseCache) interruptLocked() *baseEntry {
+	e := c.buildingHint
+	if e == nil || !e.hint {
+		return nil
+	}
+	e.retiring = true
+	e.cancel()
+	return e
+}
+
 // makeRoomLocked evicts unused bases, least recently used first, until need more bytes fit
 // under the cap. It evicts nothing and reports false when that is impossible.
-func (c *baseCache) makeRoomLocked(need int64) ([]*baseEntry, bool) {
-	if c.used+need <= c.cap {
+func (c *baseCache) makeRoomLocked(need int64, batch time.Time) ([]*baseEntry, bool) {
+	hint := !batch.IsZero()
+	if !hint && c.used+need <= c.cap {
 		return nil, true
 	}
 	var idle []*baseEntry
 	var idleBytes int64
+	var hints int
 	for _, e := range c.entries {
+		if hint {
+			if !e.hint {
+				continue
+			}
+			hints++
+			if !e.last.Before(batch) {
+				continue
+			}
+		}
 		if e.refs == 0 && e.base != nil {
 			idle = append(idle, e)
 			idleBytes += e.bytes
 		}
 	}
-	if c.used-idleBytes+need > c.cap {
+	if c.used-idleBytes+need > c.cap || hints-len(idle) >= maxPrefetch {
 		return nil, false
 	}
-	sort.Slice(idle, func(i, j int) bool { return idle[i].last.Before(idle[j].last) })
+	sort.Slice(idle, func(i, j int) bool {
+		if idle[i].hint != idle[j].hint {
+			return idle[i].hint
+		}
+		return idle[i].last.Before(idle[j].last)
+	})
 	var victims []*baseEntry
 	for _, e := range idle {
-		if c.used+need <= c.cap {
+		if c.used+need <= c.cap && hints-len(victims) < maxPrefetch {
 			break
 		}
 		c.removeLocked(e)
@@ -418,27 +524,42 @@ func (c *baseCache) free(es []*baseEntry) {
 	}
 }
 
-func (c *baseCache) build(e *baseEntry) {
+func (c *baseCache) build(ctx context.Context, e *baseEntry) {
 	defer c.m.wg.Done()
 	var base *imaging.Base
-	err := c.m.pool.acquire(c.m.ctx)
+	var err error
+	if e.cancel != nil {
+		defer e.cancel()
+	} else {
+		err = c.m.pool.acquire(ctx)
+	}
 	if err == nil {
-		base, err = e.src.img.Build(c.m.ctx, e.key.scale, e.key.lens)
+		base, err = e.src.img.Build(ctx, e.key.scale, e.key.lens)
 		c.m.pool.release()
 	}
 	proxy := err == nil && c.m.wantsProxy(e.src, e.key.scale)
 	c.mu.Lock()
+	if c.buildingHint == e {
+		c.buildingHint = nil
+	}
+	if e.retiring {
+		err = context.Canceled
+	}
+	e.checkProxy = proxy && e.hint && !e.retiring
+	proxy = proxy && !e.hint
 	e.base, e.err = base, err
 	var orphan []*baseEntry
 	if err != nil {
 		c.removeLocked(e)
 		// Waiters release their references; the source reference of the entry goes now.
-		orphan = append(orphan, &baseEntry{src: e.src})
+		orphan = append(orphan, &baseEntry{src: e.src, base: base})
+		e.base = nil
 	} else if e.gone && e.refs == 0 {
 		orphan = append(orphan, e)
 		proxy = false
 	}
 	if proxy {
+		e.writing = true
 		e.refs++ // the proxy writer's, released when it is done (WP-E3)
 	}
 	close(e.done)
@@ -462,6 +583,9 @@ func (c *baseCache) release(e *baseEntry) {
 	e.last = time.Now()
 	free := e.gone && e.refs == 0 && e.base != nil
 	if e.refs == 0 {
+		if c.buildingHint == e {
+			c.interruptLocked()
+		}
 		c.signalLocked()
 	}
 	c.mu.Unlock()
