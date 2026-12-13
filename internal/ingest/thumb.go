@@ -196,9 +196,30 @@ func decodeJPEG(r io.Reader) (img image.Image, err error) {
 
 // renditionsOfFile is MakeRenditions over a file.
 func renditionsOfFile(p string, o int, enc Encoder) (Renditions, error) {
-	data, err := os.ReadFile(p)
+	f, err := os.Open(p)
+	if err != nil {
+		return Renditions{}, err
+	}
+	defer f.Close()
+	data, err := readRenditionInput(f)
 	if err != nil {
 		return Renditions{}, err
 	}
 	return renditionsOfJPEG(data, o, enc, false)
+}
+
+// An original can be arbitrarily large (including malformed files with a
+// .jpg extension). Bound the fast path's compressed input, not the import.
+// Read the size from the open file and avoid ReadAll's geometric growth.
+func readRenditionInput(f *os.File) ([]byte, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Size() > 128<<20 {
+		return nil, fmt.Errorf("invalid or oversized JPEG input")
+	}
+	data := make([]byte, st.Size())
+	_, err = io.ReadFull(f, data)
+	return data, err
 }

@@ -87,11 +87,11 @@ type Config struct {
 	InboxMinFree int64
 	// FreeBytes measures free space (default cache.FreeBytes); tests replace it.
 	FreeBytes func(path string) (int64, error)
-	// PollInterval is how often a paused import re-checks the inbox (default 500 ms).
+	// PollInterval is how often a paused import re-checks the inbox (default 150 ms).
 	PollInterval time.Duration
-	// Workers decode and thumbnail files in parallel (default min(4, NumCPU)).
+	// Workers decode and thumbnail files in parallel (default up to 4, or 6 on fast OKDisk hosts).
 	Workers int
-	// ScanWorkers hash and probe files during a scan (default 4).
+	// ScanWorkers hash and probe files during a scan (same default as Workers).
 	ScanWorkers int
 	// Encoder encodes thumbnails and previews (default EncodeC, the core's encoder).
 	Encoder Encoder
@@ -109,9 +109,11 @@ const DefaultInboxMinFree = 20_000_000_000
 // Ingester runs scans and imports. It is safe for concurrent use; at most one import should run
 // at a time (the import job kind is exclusive, API.md 1.8).
 type Ingester struct {
-	cfg Config
-	cat *catalog.Catalog
-	ctl ctl
+	cfg         Config
+	cat         *catalog.Catalog
+	ctl         ctl
+	thumbSlots  chan struct{}
+	renderSlots chan struct{}
 }
 
 // New checks the configuration and returns an Ingester.
@@ -136,18 +138,25 @@ func New(cfg Config) (*Ingester, error) {
 		cfg.FreeBytes = cache.FreeBytes
 	}
 	if cfg.PollInterval <= 0 {
-		cfg.PollInterval = 500 * time.Millisecond
+		cfg.PollInterval = 150 * time.Millisecond
+	}
+	// Leave headroom for the UI, the catalog and storage. Heavy RAW renders
+	// fan out inside the child, unlike the single-file metadata probe.
+	cpus := runtime.GOMAXPROCS(0)
+	workers := min(4, cpus)
+	if cfg.Roots[fsx.RoleWorking].IsOKDisk() && cpus >= 8 {
+		workers = min(6, cpus-3)
 	}
 	if cfg.Workers <= 0 {
-		cfg.Workers = min(4, runtime.NumCPU())
+		cfg.Workers = workers
 	}
 	if cfg.ScanWorkers <= 0 {
-		cfg.ScanWorkers = 4
+		cfg.ScanWorkers = workers
 	}
 	if cfg.Encoder == nil {
 		cfg.Encoder = EncodeC
 	}
-	return &Ingester{cfg: cfg, cat: cfg.Catalog, ctl: ctl{path: cfg.Ctl, timeout: cfg.DecodeTimeout}}, nil
+	return &Ingester{cfg: cfg, cat: cfg.Catalog, thumbSlots: make(chan struct{}, min(3, cfg.ScanWorkers)), renderSlots: make(chan struct{}, min(2, cfg.Workers)), ctl: ctl{path: cfg.Ctl, timeout: cfg.DecodeTimeout}}, nil
 }
 
 // InboxDir is STATE/inbox.
@@ -183,4 +192,18 @@ func hook(point string, idx int) {
 	if testHook != nil {
 		testHook(point, idx)
 	}
+}
+
+// Only bound the expensive full RAW render; keep ordinary preview decoding independent.
+func (in *Ingester) renderPreview(ctx context.Context, path string, meta *Meta) (*image.RGBA, error) {
+	select {
+	case in.renderSlots <- struct{}{}:
+		defer func() { <-in.renderSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return in.cfg.Render(ctx, path, meta, PreviewSize)
 }

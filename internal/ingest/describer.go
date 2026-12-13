@@ -26,5 +26,5 @@ func NewDescriber(cfg Config) (*Ingester, error) {
 	if cfg.Encoder == nil {
 		cfg.Encoder = EncodeC
 	}
-	return &Ingester{cfg: cfg, ctl: ctl{path: cfg.Ctl, timeout: cfg.DecodeTimeout}}, nil
+	return &Ingester{cfg: cfg, renderSlots: make(chan struct{}, 2), ctl: ctl{path: cfg.Ctl, timeout: cfg.DecodeTimeout}}, nil
 }

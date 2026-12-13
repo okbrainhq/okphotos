@@ -119,7 +119,8 @@ type runner struct {
 	p        Progress
 	dir, tmp string
 
-	inflight map[[32]byte]int // sha → idx of the file of this import holding it (copier only)
+	buffers  [3][]byte        // reused by the sequential copier
+	inflight map[[32]byte]int // sha → idx of the file of this import holding it (finisher only)
 
 	mu            sync.Mutex
 	done, total   int64
@@ -486,12 +487,12 @@ func (r *runner) copyOne(ctx context.Context, f *fileRow) (*copied, error) {
 		return nil, err
 	}
 	h := sha256.New()
-	n, rerr, werr := copyAhead(ctx, out, h, src, f.size, func(n int64) {
+	n, rerr, werr := r.copyAhead(ctx, out, h, src, f.size, func(n int64) {
 		r.mu.Lock()
 		r.bytesDone += n
 		r.mu.Unlock()
 	}, func() { hook("copy_mid", f.idx) })
-	if rerr != nil || werr != nil || n != f.size {
+	if ctx.Err() != nil || rerr != nil || werr != nil || n != f.size {
 		out.Close()
 		os.Remove(tmp)
 		switch {
@@ -515,20 +516,30 @@ func (r *runner) copyOne(ctx context.Context, f *fileRow) (*copied, error) {
 // copyAhead copies size bytes (and detects one more) from src to dst and h, with a reader
 // goroutine filling buffers ahead of the writer. progress is called with each chunk's length;
 // half once, after the first half of the file has been written.
-func copyAhead(ctx context.Context, dst io.Writer, h io.Writer, src io.Reader, size int64, progress func(int64), half func()) (n int64, rerr, werr error) {
-	const bufSize = 4 << 20
+func (r *runner) copyAhead(ctx context.Context, dst io.Writer, h io.Writer, src io.Reader, size int64, progress func(int64), half func()) (n int64, rerr, werr error) {
+	const bufSize = 1 << 20
 	type chunk struct {
 		b   []byte
 		err error
 	}
-	free := make(chan []byte, 3)
-	for i := 0; i < 3; i++ {
-		free <- make([]byte, bufSize)
+	free := make(chan []byte, len(r.buffers))
+	for i := range r.buffers {
+		if r.buffers[i] == nil {
+			r.buffers[i] = make([]byte, bufSize)
+		}
+		free <- r.buffers[i]
 	}
-	full := make(chan chunk, 3)
+	full := make(chan chunk, len(r.buffers))
 	stop := make(chan struct{})
-	defer close(stop)
+	// Join even on early return: the reader must relinquish its buffer before
+	// the next file. Never read more than the one extra byte needed to detect growth.
+	defer func() {
+		close(stop)
+		for range full {
+		}
+	}()
 	go func() {
+		remaining := size
 		defer close(full)
 		for {
 			var b []byte
@@ -541,7 +552,11 @@ func copyAhead(ctx context.Context, dst io.Writer, h io.Writer, src io.Reader, s
 				full <- chunk{err: err}
 				return
 			}
+			if remaining < int64(len(b)) {
+				b = b[:remaining+1]
+			}
 			k, err := io.ReadFull(src, b)
+			remaining -= int64(k)
 			if err == io.ErrUnexpectedEOF {
 				err = io.EOF
 			}
@@ -550,13 +565,22 @@ func copyAhead(ctx context.Context, dst io.Writer, h io.Writer, src io.Reader, s
 			case <-stop:
 				return
 			}
-			if err != nil {
+			if err != nil || remaining < 0 {
 				return
 			}
 		}
 	}()
 	halfDone := size == 0
 	for c := range full {
+		if err := ctx.Err(); err != nil {
+			return n, err, nil
+		}
+		// The lookahead byte detects growth. Never publish or count it as copied.
+		grew := int64(len(c.b)) > size-n
+		if grew {
+			c.b = c.b[:size-n]
+		}
+		buf := c.b
 		if len(c.b) > 0 {
 			if !halfDone && n+int64(len(c.b)) > size/2 {
 				// write up to the half, report it, then the rest (a kill point of the tests)
@@ -570,16 +594,19 @@ func copyAhead(ctx context.Context, dst io.Writer, h io.Writer, src io.Reader, s
 				n += k
 				half()
 				halfDone = true
+				if err := ctx.Err(); err != nil {
+					return n, err, nil
+				}
 				c.b = c.b[k:]
 			}
 			if werr = writeBoth(dst, h, c.b); werr != nil {
 				return n, nil, werr
 			}
 			n += int64(len(c.b))
-			progress(int64(len(c.b)))
-			if n > size {
-				return n, nil, nil // grew: the caller reports it
-			}
+			progress(int64(len(buf)))
+		}
+		if grew {
+			return n + 1, nil, nil
 		}
 		if c.err != nil {
 			if c.err == io.EOF {
@@ -587,14 +614,17 @@ func copyAhead(ctx context.Context, dst io.Writer, h io.Writer, src io.Reader, s
 			}
 			return n, c.err, nil
 		}
-		free <- c.b[:cap(c.b)]
+		free <- buf[:cap(buf)]
 	}
 	return n, nil, nil
 }
 
 func writeBoth(dst, h io.Writer, b []byte) error {
 	h.Write(b)
-	_, err := dst.Write(b)
+	n, err := dst.Write(b)
+	if err == nil && n != len(b) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
@@ -772,7 +802,7 @@ func (r *runner) describe(ctx context.Context, f *fileRow, inboxPath string) (me
 		// WP-A4 HOOK: rendered previews for RAWs whose embedded JPEG is missing or small.
 		if cfg.Render != nil && f.format == FormatRAW && meta != nil && meta.Developable &&
 			(embedded == "" || meta.Preview == nil || max(meta.Preview.Width, meta.Preview.Height) < PreviewSize) {
-			if img, err := cfg.Render(ctx, inboxPath, meta, PreviewSize); err == nil {
+			if img, err := r.in.renderPreview(ctx, inboxPath, meta); err == nil {
 				if rr, err := renditionsOfRGBA(img, cfg.Encoder); err == nil {
 					rend = &rr
 				}

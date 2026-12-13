@@ -90,6 +90,7 @@ type Item struct {
 	Stack       int  // index of the RAW (on a JPEG) or JPEG (on a RAW) it will be stacked with, -1
 	SHA         [32]byte
 	HasSHA      bool
+	orientation int    // successful container probe, scan thumbnail only; never trusted for import
 	ProbeError  string // the scan's header probe failed (not a status: import decides)
 }
 
@@ -431,6 +432,9 @@ func (in *Ingester) walk(ctx context.Context, s *Scan) ([]Item, error) {
 		}
 		// os.ReadDir sorts by name; byte order of names gives the rel order the contract uses.
 		for _, e := range ents {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			name := e.Name()
 			r := name
 			if rel != "" {
@@ -483,112 +487,129 @@ func (in *Ingester) walk(ctx context.Context, s *Scan) ([]Item, error) {
 
 // classify hashes or probes each file, in rel order, and assigns statuses and destination names.
 func (in *Ingester) classify(ctx context.Context, s *Scan, files []Item, hash bool, p Progress) error {
-	total := int64(len(files))
-	// Per-file work that needs no ordering (hash, header probe) runs in parallel; statuses are
-	// then decided in order.
-	type probe struct {
-		sha       [32]byte
-		hasSHA    bool
-		truncated bool
-		preview   bool
-		err       string
+	// Every pending index owns a distinct slot. The consumer publishes only a
+	// contiguous prefix; even a slow first file cannot grow the reorder window.
+	const batch = 32
+	workers := min(in.cfg.ScanWorkers, len(files))
+	window := min(len(files), batch+2*workers)
+	work := make(chan int, window)
+	ready := make([]chan struct{}, window)
+	for i := range ready {
+		ready[i] = make(chan struct{}, 1)
+		work <- i
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	probes := make([]probe, len(files))
-	ready := make([]chan struct{}, len(files))
-	for i := range ready {
-		ready[i] = make(chan struct{})
-	}
-	var done int64
-	var mu sync.Mutex
-	work := make(chan int)
 	var wg sync.WaitGroup
-	for w := 0; w < in.cfg.ScanWorkers; w++ {
+	defer func() { cancel(); close(work); wg.Wait() }()
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var buf []byte
+			if hash {
+				buf = make([]byte, 256<<10)
+			}
 			for i := range work {
-				f := &files[i]
-				pr := &probes[i]
-				abs := filepath.Join(s.Source, filepath.FromSlash(f.Rel))
-				if f.Size > 0 && hash {
-					sum, n, err := hashFile(ctx, abs)
-					switch {
-					case err != nil && ctx.Err() != nil:
-					case err != nil:
-						pr.err = err.Error()
-					case n != f.Size:
-						pr.err = "file changed during the scan"
-					default:
-						pr.sha, pr.hasSHA = sum, true
-					}
+				if ctx.Err() != nil {
+					return
 				}
-				if f.Size > 0 && f.Format.containerParsed() && s.InRoot == nil {
-					m, err := in.ctl.meta(ctx, abs)
-					if err == nil {
-						pr.truncated = m.Truncated
-						pr.preview = m.Preview != nil
-					} else if ctx.Err() == nil {
-						var de *DecodeError
-						if errors.As(err, &de) && pr.err == "" {
-							pr.err = de.Error()
-						}
-					}
-				}
-				if f.Size > 0 && f.Format == FormatJPEG {
-					pr.preview = true
-				}
-				close(ready[i])
-				mu.Lock()
-				done++
-				p.Progress(done, total, f.Name)
-				mu.Unlock()
+				in.probeFile(ctx, s, &files[i], buf)
+				ready[i%window] <- struct{}{}
 			}
 		}()
 	}
-	go func() {
-		defer close(work)
-		for i := range files {
-			select {
-			case work <- i:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-	defer wg.Wait()
-	defer cancel() // runs first: stops the workers early when deciding fails
-	// Decide in rel order as the probes complete, so the scan's counts grow while it runs.
 	d := newDecider(s.Source, s.DestFolder)
-	for i := range files {
+	for start := 0; start < len(files); {
 		select {
-		case <-ready[i]:
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-ready[start%window]:
 		}
-		f, pr := &files[i], probes[i]
-		f.SHA, f.HasSHA, f.ProbeError, f.Preview = pr.sha, pr.hasSHA, pr.err, pr.preview
-		if pr.truncated {
-			f.Damaged = DamagedTruncated
+		// Amortize reader checkout and snapshot setup over already available items.
+		// Never wait for a probe or a progress callback inside a catalog view.
+		end := start + 1
+	drain:
+		for end < len(files) && end-start < batch {
+			select {
+			case <-ready[end%window]:
+				end++
+			default:
+				break drain
+			}
 		}
-		if f.Size == 0 {
-			f.Damaged = DamagedEmpty
+		for i := start; i < end && i+window < len(files); i++ {
+			work <- i + window
 		}
-		if err := in.cat.View(ctx, func(conn *sqlite.Conn) error { return d.decide(conn, files, i, false) }); err != nil {
+		if err := in.cat.View(ctx, func(conn *sqlite.Conn) error {
+			for i := start; i < end; i++ {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := d.decide(conn, files, i, false); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
 		s.mu.Lock()
-		s.items = files[:i+1]
+		s.items = files[:end:end]
 		s.mu.Unlock()
+		p.Progress(int64(end), int64(len(files)), files[end-1].Name)
+		start = end
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	pairStacks(files)
 	s.mu.Unlock()
-	return nil
+	return ctx.Err()
+}
+
+// The worker exclusively owns f until it signals the ordered consumer.
+func (in *Ingester) probeFile(ctx context.Context, s *Scan, f *Item, buf []byte) {
+	if f.Size == 0 {
+		f.Damaged = DamagedEmpty
+		return
+	}
+	f.Preview = f.Format == FormatJPEG
+	container := f.Format.containerParsed() && s.InRoot == nil
+	if buf == nil && !container {
+		return
+	}
+	abs := filepath.Join(s.Source, filepath.FromSlash(f.Rel))
+	if buf != nil {
+		sum, n, err := hashFile(ctx, abs, f.Size, buf)
+		switch {
+		case err != nil:
+			f.ProbeError = err.Error()
+		case n != f.Size:
+			f.ProbeError = "file changed during the scan"
+		default:
+			f.SHA, f.HasSHA = sum, true
+		}
+	}
+	if container && ctx.Err() == nil {
+		m, err := in.ctl.meta(ctx, abs)
+		if err == nil {
+			if m.Truncated {
+				f.Damaged = DamagedTruncated
+			}
+			f.Preview = m.Preview != nil
+			f.orientation = m.Orientation
+		} else {
+			var de *DecodeError
+			if errors.As(err, &de) && f.ProbeError == "" {
+				f.ProbeError = de.Error()
+			}
+		}
+	}
 }
 
 // hashFile streams a source file through SHA-256.
-func hashFile(ctx context.Context, p string) ([32]byte, int64, error) {
+func hashFile(ctx context.Context, p string, size int64, buf []byte) ([32]byte, int64, error) {
 	var sum [32]byte
 	f, err := openSource(p)
 	if err != nil {
@@ -596,7 +617,7 @@ func hashFile(ctx context.Context, p string) ([32]byte, int64, error) {
 	}
 	defer f.Close()
 	h := sha256.New()
-	n, err := io.Copy(h, &ctxReader{ctx: ctx, r: f})
+	n, err := io.CopyBuffer(h, io.LimitReader(&ctxReader{ctx: ctx, r: f}, size+1), buf)
 	if err != nil {
 		return sum, n, err
 	}

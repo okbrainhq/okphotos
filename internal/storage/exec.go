@@ -296,7 +296,9 @@ type pass struct {
 // worker holds it, it is the oldest live operation of its asset (a sidecar write waits for the
 // move before it), its retry time has come, the release phase of its batch is open, and the
 // root its next step needs is online.
-func (e *Engine) scanLocked(now time.Time) pass {
+func (e *Engine) scanLocked(now time.Time) pass { return e.candidatesLocked(now, len(e.index.ops)) }
+
+func (e *Engine) candidatesLocked(now time.Time, limit int) pass {
 	var p pass
 	// The release phase of a batch opens when none of its promotes and demotes is still
 	// copying (STORAGE.md 8.2).
@@ -334,9 +336,13 @@ func (e *Engine) scanLocked(now time.Time) pass {
 			}
 			return
 		}
+		// Only the first candidates can launch. Still visit the rest to
+		// preserve per-asset ordering, blocking and retry bookkeeping.
 		if l.kind == KindStore {
-			stores = append(stores, l.id)
-		} else {
+			if len(stores) < limit {
+				stores = append(stores, l.id)
+			}
+		} else if len(others) < limit {
 			others = append(others, l.id)
 		}
 		if l.state == StateBlocked {
@@ -355,13 +361,14 @@ func (e *Engine) dispatch() time.Time {
 	}
 	e.syncNew()
 	e.mu.Lock()
-	p := e.scanLocked(e.clock.Now())
+	p := e.candidatesLocked(e.clock.Now(), cap(e.slots))
 	started := map[int64]bool{}
+launch:
 	for _, id := range p.run {
 		select {
 		case e.slots <- struct{}{}:
 		default:
-			continue // no worker free; the next pass comes when one is
+			break launch // the next pass comes when a worker returns
 		}
 		e.active[id] = true
 		started[id] = true
