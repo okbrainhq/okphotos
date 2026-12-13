@@ -3,12 +3,14 @@ package storageapi
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"syscall"
 	"time"
 
 	"okphotos/internal/cache"
+	"okphotos/internal/catalog"
 	"okphotos/internal/server"
 	"okphotos/internal/server/config"
 	"okphotos/internal/server/events"
@@ -159,6 +161,22 @@ func (s *Service) applyCaps(st config.Settings) error {
 		}
 	}
 	return nil
+}
+
+// onCacheEvict keeps assets.local_state in sync when a cached original leaves the SSD cache.
+func (s *Service) onCacheEvict(kind cache.Kind, key cache.Key) {
+	if kind != cache.Originals {
+		return
+	}
+	sha, err := hex.DecodeString(key.SHA)
+	if err != nil || len(sha) != 32 {
+		return
+	}
+	_ = s.lib.Use(func(c *catalog.Catalog) error {
+		return c.Update(s.ctx, func(tx *catalog.Tx) error {
+			return tx.Conn().Exec("UPDATE assets SET local_state = 'none' WHERE sha256 = ? AND local_state = 'cached'", sha)
+		})
+	})
 }
 
 // publishCache sends the `cache` event now (the hub throttles it to one per 2 s).

@@ -1860,10 +1860,10 @@ emits a `settings` event. An unknown key or invalid value: `400 bad_request` wit
   "transfers_per_root": 2,
   "watchdog_seconds": 30,
   "cache": {
-    "originals_cap_bytes": 100000000000,
-    "previews_cap_bytes": 20000000000,
-    "embedded_cap_bytes": 10000000000,
-    "proxies_cap_bytes": 20000000000,
+    "originals_cap_bytes": 0,
+    "previews_cap_bytes": 1000000000,
+    "embedded_cap_bytes": 0,
+    "proxies_cap_bytes": 1000000000,
     "inbox_min_free_bytes": 20000000000
   },
   "backup": {
@@ -1883,7 +1883,7 @@ emits a `settings` event. An unknown key or invalid value: `400 bad_request` wit
 | `verify` | `hash` (fetch and compare SHA-256) or `size` (weak) | `hash` |
 | `transfers_per_root` | 1 to 8 | 2 |
 | `watchdog_seconds` | 5 to 600 | 30 |
-| `cache.*_cap_bytes` | ≥ 1 GiB | originals: min(100 GB, a quarter of the free space at library creation); others as shown |
+| `cache.*_cap_bytes` | ≥ 0 (0 = on-demand only; deleted immediately when unpinned) | originals `0`, previews `1 GB`, embedded `0`, proxies `1 GB` |
 | `cache.inbox_min_free_bytes` | ≥ 1 GiB: checked before each copy | ¼ of free STATE space when config.json is first created, bounded to 1 GiB–20 GB; 20 GB if unavailable |
 | `backup.schedule.mode` | `daily` (at `at`), `interval` (every `interval_minutes`, 15 to 10080), `off` | `daily` |
 | `backup.schedule.at` | `HH:MM`, local time; used by `daily` | `03:00` |

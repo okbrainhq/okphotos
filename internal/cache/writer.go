@@ -144,8 +144,10 @@ func (w *Writer) commit(underLock func(Entry)) (Entry, error) {
 	if underLock != nil {
 		underLock(e)
 	}
-	c.evictLocked(w.kind, c.caps[w.kind])
+	_, evicted := c.evictLocked(w.kind, c.caps[w.kind])
+	fn := c.onEvict
 	c.mu.Unlock()
+	notifyEvicted(fn, evicted)
 	// The entry is complete under its name; an fsync error leaves only the durability of the
 	// rename in doubt, and a cache entry lost in a crash is fetched again.
 	_ = syncDir(dir)

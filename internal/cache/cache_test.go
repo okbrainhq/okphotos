@@ -1037,3 +1037,67 @@ func TestFreeSpace(t *testing.T) {
 		t.Fatal("FreeBytes of a missing path succeeded")
 	}
 }
+
+func TestZeroCapOnDemand(t *testing.T) {
+	dir := t.TempDir()
+	var evicted []Key
+	c, err := Open(Config{
+		Dir:  dir,
+		Caps: map[Kind]int64{Originals: 0, Embedded: 0, Proxies: 0},
+		OnEvict: func(kind Kind, key Key) {
+			if kind == Originals {
+				evicted = append(evicted, key)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Cap(Originals) != 0 || c.Cap(Embedded) != 0 || c.Cap(Proxies) != 0 || c.Cap(Thumbs) != Unlimited {
+		t.Fatalf("unexpected caps: orig=%d emb=%d prox=%d thumbs=%d",
+			c.Cap(Originals), c.Cap(Embedded), c.Cap(Proxies), c.Cap(Thumbs))
+	}
+
+	// Adopt always refuses when Originals cap is 0 (even for 0-byte files).
+	data := []byte("original-raw-bytes")
+	key := Key{SHA: shaOf(data), Ext: "dng"}
+	src := filepath.Join(t.TempDir(), "in.dng")
+	if err := os.WriteFile(src, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Adopt(src, key); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("Adopt with 0 cap = %v, want ErrNoRoom", err)
+	}
+	empty := filepath.Join(t.TempDir(), "empty.dng")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Adopt(empty, Key{SHA: shaOf(nil), Ext: "dng"}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("Adopt(empty) with 0 cap = %v, want ErrNoRoom", err)
+	}
+
+	// GetOrFetch keeps the entry on disk while pinned and evicts it immediately on Release.
+	h, err := c.GetOrFetch(context.Background(), Originals, key, func(_ context.Context, w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("GetOrFetch with 0 cap: %v", err)
+	}
+	if _, err := os.Stat(h.Path()); err != nil {
+		t.Fatalf("pinned file missing while held: %v", err)
+	}
+	if st := c.Stats(Originals); st.Entries != 1 || st.PinnedEntries != 1 {
+		t.Fatalf("stats while pinned: %+v", st)
+	}
+	h.Release()
+	if st := c.Stats(Originals); st.Entries != 0 || st.Bytes != 0 {
+		t.Fatalf("stats after release with 0 cap: %+v", st)
+	}
+	if _, err := os.Stat(h.Path()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("evicted file still on disk: %v", err)
+	}
+	if len(evicted) != 1 || evicted[0].SHA != key.SHA {
+		t.Fatalf("OnEvict = %+v, want [%s]", evicted, key.SHA)
+	}
+}

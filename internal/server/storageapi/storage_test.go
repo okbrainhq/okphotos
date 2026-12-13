@@ -240,8 +240,11 @@ func TestCacheEndpoints(t *testing.T) {
 		if km["kind"] == "thumbs" && (km["count"].(float64) != 2 || km["evictable"] != false || km["cap_bytes"] != nil) {
 			t.Fatalf("thumbs: %v", km)
 		}
-		if km["kind"] == "originals" && (km["count"].(float64) != 2 || km["cap_bytes"] == nil) {
-			t.Fatalf("originals: %v", km)
+		if km["kind"] == "originals" && (km["count"].(float64) != 0 || km["bytes"].(float64) != 0 || km["cap_bytes"].(float64) != 0) {
+			t.Fatalf("originals with default 0 cap: %v", km)
+		}
+		if km["kind"] == "embedded" && (km["count"].(float64) != 0 || km["cap_bytes"].(float64) != 0) {
+			t.Fatalf("embedded with default 0 cap: %v", km)
 		}
 	}
 	if strings.Join(names, ",") != "thumbs,previews,embedded,originals,proxies" {
@@ -254,6 +257,17 @@ func TestCacheEndpoints(t *testing.T) {
 	wantParam(t, e.fails(400, "bad_request", "POST", "/api/storage/cache/evict", map[string]any{"kinds": []string{"thumbs"}}), "kinds")
 	wantParam(t, e.fails(400, "bad_request", "POST", "/api/storage/cache/evict", map[string]any{}), "kinds")
 	wantParam(t, e.fails(400, "bad_request", "POST", "/api/storage/cache/evict", map[string]any{"kinds": []string{"originals"}, "target_bytes": -1}), "target_bytes")
+	// Raise the originals cap and import one more photo so originals has a cached entry to evict.
+	e.ok(200, "PUT", "/api/settings", map[string]any{"cache": map[string]any{"originals_cap_bytes": 1_000_000_000}})
+	src := t.TempDir()
+	writeJPEGs(t, src, 1, 99)
+	e.importDir(src, "2026/trip")
+	e.waitStored()
+	e.eventually("third photo stored and cached", func() bool {
+		c := e.ok(200, "GET", "/api/storage/cache", nil)
+		k := c["kinds"].([]any)[3].(map[string]any)
+		return k["count"].(float64) == 1 && k["bytes"].(float64) > 0
+	})
 	r := e.ok(200, "POST", "/api/storage/cache/evict", map[string]any{"kinds": []string{"originals", "previews"}})
 	if r["freed_bytes"].(float64) <= 0 || r["by_kind"].(map[string]any)["originals"].(float64) <= 0 {
 		t.Fatalf("evict: %v", r)
@@ -262,6 +276,16 @@ func TestCacheEndpoints(t *testing.T) {
 	if k := c["kinds"].([]any)[3].(map[string]any); k["bytes"].(float64) != 0 {
 		t.Fatalf("originals after evict: %v", k)
 	}
+	// Evicting an original also syncs assets.local_state back to "none".
+	e.eventually("local_state synced to none after evict", func() bool {
+		items := e.ok(200, "GET", "/api/assets", nil)["items"].([]any)
+		for _, it := range items {
+			if it.(map[string]any)["local"] != "none" {
+				return false
+			}
+		}
+		return len(items) == 3
+	})
 	e.eventually("a cache event after the evict", func() bool {
 		for _, ev := range e.events.named("cache") {
 			if k := ev.data["kinds"].([]any)[3].(map[string]any); k["bytes"].(float64) == 0 {
@@ -280,7 +304,8 @@ func TestSettings(t *testing.T) {
 	}
 	wantParam(t, e.fails(400, "bad_request", "PUT", "/api/settings", map[string]any{"apply": map[string]any{"policy": "x"}}), "apply.policy")
 	wantParam(t, e.fails(400, "bad_request", "PUT", "/api/settings", map[string]any{"bogus": 1}), "bogus")
-	wantParam(t, e.fails(400, "bad_request", "PUT", "/api/settings", map[string]any{"cache": map[string]any{"previews_cap_bytes": 5}}), "cache.previews_cap_bytes")
+	wantParam(t, e.fails(400, "bad_request", "PUT", "/api/settings", map[string]any{"cache": map[string]any{"previews_cap_bytes": -1}}), "cache.previews_cap_bytes")
+	wantParam(t, e.fails(400, "bad_request", "PUT", "/api/settings", map[string]any{"cache": map[string]any{"inbox_min_free_bytes": 5}}), "cache.inbox_min_free_bytes")
 	e.fails(400, "invalid_json", "PUT", "/api/settings", "[1]")
 	e.fails(415, "unsupported_media_type", "PUT", "/api/settings", nil)
 	e.setRoots()

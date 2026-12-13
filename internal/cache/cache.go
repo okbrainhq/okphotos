@@ -51,6 +51,8 @@ type Config struct {
 	Caps map[Kind]int64
 	// Index mirrors the entries; nil means NewMemIndex().
 	Index Index
+	// OnEvict, when set, is called (outside the cache lock) after an entry is evicted or removed.
+	OnEvict func(kind Kind, key Key)
 }
 
 // Cache is the SSD cache. It is safe for concurrent use.
@@ -63,6 +65,7 @@ type Cache struct {
 	caps     [numKinds]int64
 	pins     map[pinKey]int
 	inflight map[pinKey]*flight
+	onEvict  func(kind Kind, key Key)
 
 	// test hooks
 	renameFn func(oldpath, newpath string) error
@@ -89,6 +92,7 @@ func Open(cfg Config) (*Cache, error) {
 		idx:      cfg.Index,
 		pins:     map[pinKey]int{},
 		inflight: map[pinKey]*flight{},
+		onEvict:  cfg.OnEvict,
 		renameFn: os.Rename,
 	}
 	if c.idx == nil {
@@ -126,12 +130,43 @@ func Open(cfg Config) (*Cache, error) {
 		return nil, err
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.idx.Replace(entries)
+	var evicted []Entry
 	for _, k := range Kinds {
-		c.evictLocked(k, c.caps[k])
+		_, ev := c.evictLocked(k, c.caps[k])
+		evicted = append(evicted, ev...)
 	}
+	fn := c.onEvict
+	c.mu.Unlock()
+	notifyEvicted(fn, evicted)
 	return c, nil
+}
+
+// SetOnEvict installs or clears the callback invoked after entries are evicted or removed.
+func (c *Cache) SetOnEvict(fn func(kind Kind, key Key)) {
+	c.mu.Lock()
+	c.onEvict = fn
+	c.mu.Unlock()
+}
+
+// Cap returns the configured byte cap of kind (Unlimited when eviction is disabled, 0 when
+// entries are kept only while pinned).
+func (c *Cache) Cap(kind Kind) int64 {
+	if !kind.valid() {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.caps[kind]
+}
+
+func notifyEvicted(fn func(kind Kind, key Key), entries []Entry) {
+	if fn == nil {
+		return
+	}
+	for _, e := range entries {
+		fn(e.Kind, e.Key)
+	}
 }
 
 // Dir returns the absolute cache directory.
@@ -248,8 +283,10 @@ func (h *Handle) Open() (*os.File, error) { return os.Open(h.entry.Path) }
 func (h *Handle) Release() {
 	h.once.Do(func() {
 		h.c.mu.Lock()
-		h.c.unpinLocked(h.pk)
+		evicted := h.c.unpinLocked(h.pk)
+		fn := h.c.onEvict
 		h.c.mu.Unlock()
+		notifyEvicted(fn, evicted)
 	})
 }
 
@@ -258,14 +295,15 @@ func (c *Cache) newHandle(e Entry) *Handle {
 	return &Handle{c: c, pk: pinKey{e.Kind, e.Name}, entry: e}
 }
 
-func (c *Cache) unpinLocked(pk pinKey) {
+func (c *Cache) unpinLocked(pk pinKey) []Entry {
 	n := c.pins[pk] - 1
 	if n > 0 {
 		c.pins[pk] = n
-		return
+		return nil
 	}
 	delete(c.pins, pk)
-	c.evictLocked(pk.kind, c.caps[pk.kind])
+	_, evicted := c.evictLocked(pk.kind, c.caps[pk.kind])
+	return evicted
 }
 
 // Pin pins (kind, key) whether or not the entry exists yet, so that once it is written it
@@ -343,19 +381,27 @@ func (c *Cache) Contains(kind Kind, key Key) bool {
 // Remove deletes an entry of any kind (including a thumbnail). ErrPinned if it is pinned;
 // a missing entry is not an error.
 func (c *Cache) Remove(kind Kind, key Key) error {
-	name, err := kind.Name(key)
+	key, err := kind.normalize(key)
 	if err != nil {
 		return err
 	}
+	name := kind.name(key)
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.pins[pinKey{kind, name}] > 0 {
+		c.mu.Unlock()
 		return ErrPinned
 	}
 	if err := os.Remove(c.path(kind, name)); err != nil && !os.IsNotExist(err) {
+		c.mu.Unlock()
 		return fmt.Errorf("cache: %w", err)
 	}
+	_, existed := c.idx.Lookup(kind, name)
 	c.idx.Remove(kind, name)
+	fn := c.onEvict
+	c.mu.Unlock()
+	if existed && fn != nil {
+		fn(kind, key)
+	}
 	return nil
 }
 
@@ -363,15 +409,15 @@ func (c *Cache) Remove(kind Kind, key Key) error {
 
 // evictLocked removes least-recently-used unpinned entries of kind until its total is at or
 // below target. It never touches a pinned entry (I5) and never evicts Thumbs. Returns the bytes
-// freed.
-func (c *Cache) evictLocked(kind Kind, target int64) int64 {
+// freed and the removed entries.
+func (c *Cache) evictLocked(kind Kind, target int64) (int64, []Entry) {
 	if !kind.Evictable() || target < 0 {
-		return 0
+		return 0, nil
 	}
 	total, _ := c.idx.Totals(kind)
 	need := total - target
 	if need <= 0 {
-		return 0
+		return 0, nil
 	}
 	var victims []Entry
 	c.idx.Oldest(kind, func(e Entry) bool {
@@ -383,14 +429,16 @@ func (c *Cache) evictLocked(kind Kind, target int64) int64 {
 		return need > 0
 	})
 	var freed int64
+	var removed []Entry
 	for _, v := range victims {
 		if err := os.Remove(c.path(kind, v.Name)); err != nil && !os.IsNotExist(err) {
 			continue // keep it indexed: it still uses the space
 		}
 		c.idx.Remove(kind, v.Name)
 		freed += v.Bytes
+		removed = append(removed, v)
 	}
-	return freed
+	return freed, removed
 }
 
 // Evict removes least-recently-used unpinned entries of kind until it holds at most
@@ -404,8 +452,11 @@ func (c *Cache) Evict(kind Kind, targetBytes int64) (int64, error) {
 		targetBytes = 0
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.evictLocked(kind, targetBytes), nil
+	freed, evicted := c.evictLocked(kind, targetBytes)
+	fn := c.onEvict
+	c.mu.Unlock()
+	notifyEvicted(fn, evicted)
+	return freed, nil
 }
 
 // SetCap changes the cap of an evictable kind (Unlimited to disable) and evicts down to it.
@@ -417,9 +468,11 @@ func (c *Cache) SetCap(kind Kind, capBytes int64) error {
 		capBytes = Unlimited
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.caps[kind] = capBytes
-	c.evictLocked(kind, capBytes)
+	_, evicted := c.evictLocked(kind, capBytes)
+	fn := c.onEvict
+	c.mu.Unlock()
+	notifyEvicted(fn, evicted)
 	return nil
 }
 

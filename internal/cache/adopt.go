@@ -40,7 +40,7 @@ func (c *Cache) Adopt(src string, key Key) (Entry, error) {
 
 	c.mu.Lock()
 	capb := c.caps[Originals]
-	room := capb == Unlimited || size <= capb-c.pinnedBytesLocked(Originals, name)
+	room := capb == Unlimited || (capb > 0 && size <= capb-c.pinnedBytesLocked(Originals, name))
 	c.mu.Unlock()
 	if !room {
 		return Entry{}, ErrNoRoom
@@ -57,8 +57,10 @@ func (c *Cache) Adopt(src string, key Key) (Entry, error) {
 	if err == nil {
 		e := Entry{Kind: Originals, Key: key, Name: name, Bytes: size, LastUsed: c.now()}
 		c.idx.Add(e)
-		c.evictLocked(Originals, c.caps[Originals])
+		_, evicted := c.evictLocked(Originals, c.caps[Originals])
+		fn := c.onEvict
 		c.mu.Unlock()
+		notifyEvicted(fn, evicted)
 		_ = syncDir(dir)
 		_ = syncDir(filepath.Dir(src))
 		e.Path = final

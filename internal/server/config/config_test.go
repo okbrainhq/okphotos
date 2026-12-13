@@ -52,8 +52,8 @@ func TestOpenCreatesDefaults(t *testing.T) {
 	}
 	// The settings object has exactly the shape of docs/API.md section 10.
 	want := `{"apply":{"policy":"manual","at":"02:00","idle_minutes":15},"auto_demote":false,"verify":"hash",` +
-		`"transfers_per_root":2,"watchdog_seconds":30,"cache":{"originals_cap_bytes":100000000000,` +
-		`"previews_cap_bytes":20000000000,"embedded_cap_bytes":10000000000,"proxies_cap_bytes":20000000000,` +
+		`"transfers_per_root":2,"watchdog_seconds":30,"cache":{"originals_cap_bytes":0,` +
+		`"previews_cap_bytes":1000000000,"embedded_cap_bytes":0,"proxies_cap_bytes":1000000000,` +
 		`"inbox_min_free_bytes":20000000000},"backup":{"schedule":{"mode":"daily","at":"03:00",` +
 		`"interval_minutes":null,"after_apply":false},"retention":{"daily":7,"weekly":4,"monthly":12}},` +
 		`"deep_verify":{"mode":"off","at":"01:00","slice_minutes":60}}`
@@ -254,6 +254,11 @@ func TestSettingsMerge(t *testing.T) {
 	if err != nil || big.Cache.OriginalsCapBytes != 9007199254740993 {
 		t.Fatalf("large integer lost precision: %d %v", big.Cache.OriginalsCapBytes, err)
 	}
+	zero, err := base.Merge([]byte(`{"cache":{"originals_cap_bytes":0,"previews_cap_bytes":0,"embedded_cap_bytes":0,"proxies_cap_bytes":0}}`))
+	if err != nil || zero.Cache.OriginalsCapBytes != 0 || zero.Cache.PreviewsCapBytes != 0 ||
+		zero.Cache.EmbeddedCapBytes != 0 || zero.Cache.ProxiesCapBytes != 0 {
+		t.Fatalf("zero caps rejected: %+v %v", zero.Cache, err)
+	}
 	for body, param := range map[string]string{
 		`{"apply":{"policy":"never"}}`:                          "apply.policy",
 		`{"apply":{"at":"24:00"}}`:                              "apply.at",
@@ -267,7 +272,9 @@ func TestSettingsMerge(t *testing.T) {
 		`{"colour":"red"}`:                                      "colour",
 		`{"transfers_per_root":0}`:                              "transfers_per_root",
 		`{"watchdog_seconds":601}`:                              "watchdog_seconds",
-		`{"cache":{"previews_cap_bytes":1000}}`:                 "cache.previews_cap_bytes",
+		`{"cache":{"previews_cap_bytes":-1}}`:                   "cache.previews_cap_bytes",
+		`{"cache":{"originals_cap_bytes":-1}}`:                  "cache.originals_cap_bytes",
+		`{"cache":{"inbox_min_free_bytes":1000}}`:               "cache.inbox_min_free_bytes",
 		`{"cache":{"inbox_min_free_bytes":-1}}`:                 "cache.inbox_min_free_bytes",
 		`{"backup":{"schedule":{"mode":"interval"}}}`:           "backup.schedule.interval_minutes",
 		`{"backup":{"schedule":{"interval_minutes":14}}}`:       "backup.schedule.interval_minutes",
@@ -298,9 +305,9 @@ func paramOf(err error) string {
 }
 
 func TestOriginalsCapFor(t *testing.T) {
-	for free, want := range map[int64]int64{1000 * GB: 100 * GB, 200 * GB: 50 * GB, 0: GiB} {
-		if got := OriginalsCapFor(free); got != want {
-			t.Errorf("OriginalsCapFor(%d) = %d, want %d", free, got, want)
+	for _, free := range []int64{1000 * GB, 200 * GB, 0} {
+		if got := OriginalsCapFor(free); got != 0 {
+			t.Errorf("OriginalsCapFor(%d) = %d, want 0", free, got)
 		}
 	}
 }

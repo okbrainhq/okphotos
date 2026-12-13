@@ -369,6 +369,9 @@ func (e *Engine) storeUnpin(op *Op, root fsx.Volume, dst string, a *asset) error
 		default:
 			return err
 		}
+		if dir := filepath.Dir(inbox); dir != e.inbox {
+			_ = os.Remove(dir) // best effort: drops the empty inbox/<import-id>/ once drained
+		}
 	}
 	err := e.advance(op, StepUnpin, func(n *Op) { n.State = StateDone }, func(tx *catalog.Tx, _ *Op) error {
 		return tx.Conn().Exec("UPDATE assets SET local_state = ? WHERE id = ? AND tier <> ''", local, a.ID)
@@ -542,6 +545,11 @@ func (e *Engine) stepTier(op *Op, a *asset) error {
 		if err == nil {
 			// The copy phase of this operation is over; the local copy is no longer needed.
 			e.releasePin(op.ID)
+			if !e.cache.Contains(cache.Originals, originalKey(a)) {
+				_ = e.cat.Update(bg, func(tx *catalog.Tx) error {
+					return tx.Conn().Exec("UPDATE assets SET local_state = 'none' WHERE id = ? AND local_state = 'cached'", a.ID)
+				})
+			}
 		}
 		return err
 
@@ -577,7 +585,13 @@ func (e *Engine) stepTier(op *Op, a *asset) error {
 
 	case StepDone:
 		e.releasePin(op.ID)
-		return e.advance(op, StepDone, func(n *Op) { n.State = StateDone }, nil)
+		localNone := !e.cache.Contains(cache.Originals, originalKey(a))
+		return e.advance(op, StepDone, func(n *Op) { n.State = StateDone }, func(tx *catalog.Tx, _ *Op) error {
+			if !localNone {
+				return nil
+			}
+			return tx.Conn().Exec("UPDATE assets SET local_state = 'none' WHERE id = ? AND local_state = 'cached'", a.ID)
+		})
 	}
 	return permanent(CodeInternal, "%s has no step %q", op.Kind, op.Step)
 }

@@ -10,11 +10,11 @@ import {errorText, notice, getPatient, unavailableState} from "../storage/shared
 import {formField, numberInput, timeInput, showFieldError, clearFieldErrors} from "../storage/form.js";
 
 const CAPS = [
-  ["originals_cap_bytes", "Originals cache", "Fetched originals (Develop, export)"],
-  ["previews_cap_bytes", "Previews cache", "Rendered 2048 px previews"],
-  ["embedded_cap_bytes", "Embedded previews cache", "Camera previews"],
-  ["proxies_cap_bytes", "Proxies cache", "Develop proxies"],
-  ["inbox_min_free_bytes", "Inbox: keep free on the STATE disk", "Import pauses below this"],
+  ["originals_cap_bytes", "Originals cache", "Fetched originals (Develop, export); 0 = on-demand only (removed after upload/use)", 0],
+  ["previews_cap_bytes", "Previews cache", "Rendered 2048 px previews; 0 = on-demand only", 0],
+  ["embedded_cap_bytes", "Embedded previews cache", "Camera previews; 0 = on-demand only", 0],
+  ["proxies_cap_bytes", "Proxies cache", "Develop proxies; 0 = disabled", 0],
+  ["inbox_min_free_bytes", "Inbox: keep free on the STATE disk", "Import pauses below this; at least 1 GiB (1.08 GB)", 1.08],
 ];
 
 export function createGeneralForm(ctx, {keys = {}} = {}) {
@@ -29,7 +29,7 @@ export function createGeneralForm(ctx, {keys = {}} = {}) {
   const deepMode = segmented([{value: "off", label: "Off"}, {value: "nightly", label: "Nightly slice"}], {label: "Deep verify schedule", onChange: () => paintPolicy()});
   const deepAt = timeInput({label: "Deep verify time"});
   const deepSlice = numberInput({min: 5, max: 600, label: "Deep verify slice minutes"});
-  const caps = new Map(CAPS.map(([k, label]) => [k, numberInput({min: 1.08, step: "any", label: `${label} in GB`})]));
+  const caps = new Map(CAPS.map(([k, label, _hint, min]) => [k, numberInput({min, step: "any", label: `${label} in GB`})]));
 
   const f = {
     policy: formField("Apply policy", policy, {param: "apply.policy", hint: "Manual: review and click Apply. Copies of new imports always start at once."}),
@@ -43,7 +43,7 @@ export function createGeneralForm(ctx, {keys = {}} = {}) {
     deepAt: formField("Deep verify at (local)", deepAt, {param: "deep_verify.at"}),
     deepSlice: formField("Slice (minutes)", deepSlice, {param: "deep_verify.slice_minutes", hint: "5 to 600"}),
   };
-  const capFields = new Map(CAPS.map(([k, label, hint]) => [k, formField(`${label} (GB)`, caps.get(k), {param: `cache.${k}`, hint: `${hint}; at least 1 GiB (1.08 GB)`})]));
+  const capFields = new Map(CAPS.map(([k, label, hint]) => [k, formField(`${label} (GB)`, caps.get(k), {param: `cache.${k}`, hint})]));
   const weakNote = el("p.attention.st-weak", {hidden: true}, "size only compares sizes: a copy with the right size and wrong bytes passes. Choose it only if hashing through the mount is too slow.");
   verify.addEventListener("change", () => { weakNote.hidden = verify.value !== "size"; });
   const status = el("span.st-form-status.muted");

@@ -335,3 +335,25 @@ func TestProxyWriteDoesNotHoldRenders(t *testing.T) {
 	pe.waitProxy(t)
 	pe.close(*o.Session)
 }
+
+func TestZeroCapSkipsProxyWrite(t *testing.T) {
+	pe := newProxyEnv(t, func(o *Options) { o.ProxyWriteDelay = time.Millisecond })
+	if err := pe.ssd.SetCap(cache.Proxies, 0); err != nil {
+		t.Fatal(err)
+	}
+	id := pe.newAsset()
+	o := pe.open(id)
+	if st, _, _ := pe.frame(*o.Session, nil, view(0, 0, 1, 1, 48, 32)); st != 200 {
+		t.Fatalf("frame status %d", st)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if s := pe.ssd.Stats(cache.Proxies); s.Entries != 0 || s.Bytes != 0 {
+		t.Fatalf("proxy written despite 0 cap: %+v", s)
+	}
+	select {
+	case ev := <-pe.written:
+		t.Fatalf("unexpected proxy write event with 0 cap: %+v", ev)
+	default:
+	}
+	pe.close(*o.Session)
+}
