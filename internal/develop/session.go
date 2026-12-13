@@ -117,19 +117,33 @@ func (s *session) warm(params []byte) {
 	defer s.m.wg.Done()
 	m := s.m
 	a := s.asset
-	lens := imaging.DefaultParamsValue().LensFlags()
-	if params != nil {
-		if p, err := imaging.ParseParams(params); err == nil {
-			lens = p.LensFlags()
+	lens := previewLens(params)
+	// A delayed proxy write can finish after the original preview was built.
+	// Prefer the exact in-memory base to reopening and verifying the whole proxy.
+	if src := m.sources.peek(m.opts.Source.Key(&a)); src != nil {
+		if src.isDone() && src.err == nil {
+			flags := lens
+			if params == nil {
+				flags = previewLens(src.defaults)
+			}
+			if be := m.cachedPreview(src, flags); be != nil {
+				defer m.sources.release(src)
+				if !s.adoptSource(src) {
+					m.bases.release(be)
+					s.markOpened()
+					s.markReady()
+					return
+				}
+				s.finishWarm(be, true)
+				return
+			}
 		}
+		m.sources.release(src)
 	}
 	// A proxy of the preview base (WP-E3): ready without the original.
-	if src := m.openProxy(s.ctx, &a, lens, params == nil); src != nil {
+	if src := m.openProxy(s.ctx, &a, lens, params == nil, false); src != nil {
 		defer m.sources.release(src)
-		if params == nil {
-			lens = src.proxy.Lens
-		}
-		if s.warmFromProxy(src, lens) {
+		if s.warmFromProxy(src, src.proxy.Lens) {
 			return
 		}
 	}
@@ -151,33 +165,52 @@ func (s *session) warm(params []byte) {
 	s.setState(stateDecoding, nil)
 	s.markOpened()
 
-	p, err := imaging.ParseParams(params)
 	if params == nil {
-		p, err = imaging.ParseParams(src.defaults)
+		lens = previewLens(src.defaults)
 	}
-	if err != nil {
-		p = imaging.DefaultParamsValue() // a stored edit the core refuses still shows the photo
-	}
-	be, err := m.previewBase(s.ctx, src, p.LensFlags())
+	be, err := m.previewBase(s.ctx, src, lens)
 	if err != nil {
 		s.fail(err)
 		return
 	}
+	s.finishWarm(be, true)
+}
+
+// cachedPreview takes a foreground reference only on an exact, ready hit.
+func (m *Module) cachedPreview(src *sourceEntry, lens uint32) *baseEntry {
+	key := baseKey{src.key, m.firstPreviewScale(src), lens}
+	m.bases.mu.Lock()
+	defer m.bases.mu.Unlock()
+	if e := m.bases.entries[key]; e != nil && e.base != nil {
+		e.hint = false
+		e.refs++
+		return e
+	}
+	return nil
+}
+
+func (s *session) finishWarm(be *baseEntry, full bool) {
+	m := s.m
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		m.bases.release(be)
+		s.markOpened()
 		s.markReady()
 		return
 	}
 	s.preview = be
 	s.state = stateReady
-	s.fullRes = true
+	s.fullRes = full
 	s.mu.Unlock()
+	s.markOpened()
 	s.markReady()
-	m.pub.Publish(events.Develop(s.id, stateReady, nil, true))
-	// A base that was still cached was not built now: write its proxy if there is none.
-	m.ensureProxy(be)
+	m.pub.Publish(events.Develop(s.id, stateReady, nil, full))
+	// An unused prediction did not schedule a proxy write. Only do it once
+	// selected, with a live reference even if the session closes immediately.
+	if be.src.proxy == nil {
+		m.ensureProxy(be)
+	}
 }
 
 // warmFromProxy makes the session ready from the proxy src (referenced by the caller). It
@@ -190,7 +223,11 @@ func (s *session) warmFromProxy(src *sourceEntry, lens uint32) bool {
 		return true
 	}
 	// full_res is known before the base: open answers once the source is open (markOpened).
-	full := m.available(&s.asset)
+	full := m.initialFullRes(&s.asset)
+	if be := m.cachedPreview(src, lens); be != nil {
+		s.finishWarm(be, full)
+		return true
+	}
 	s.mu.Lock()
 	s.fullRes = full
 	s.mu.Unlock()
@@ -206,27 +243,13 @@ func (s *session) warmFromProxy(src *sourceEntry, lens uint32) bool {
 		s.mu.Lock()
 		if s.src == src {
 			s.src = nil
+			m.sources.release(src) // the session's reference, unless shut already took it
 		}
-		s.mu.Unlock()
-		m.sources.release(src) // the session's reference
-		s.mu.Lock()
 		s.fullRes = true
 		s.mu.Unlock()
 		return false
 	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		m.bases.release(be)
-		s.markReady()
-		return true
-	}
-	s.preview = be
-	s.state = stateReady
-	s.fullRes = full
-	s.mu.Unlock()
-	s.markReady()
-	m.pub.Publish(events.Develop(s.id, stateReady, nil, full))
+	s.finishWarm(be, full)
 	return true
 }
 

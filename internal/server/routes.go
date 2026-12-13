@@ -59,6 +59,7 @@ var planned = []struct {
 	{"PUT", "/api/assets/{id}/edit", "C3", true},
 	{"GET", "/api/assets/{id}/edit/history", "C3", true},
 	{"POST", "/api/develop/open", "C3", true},
+	{"POST", "/api/develop/prefetch", "C3", true},
 	{"POST", "/api/develop/close", "C3", true},
 	{"POST", "/api/develop/render", "C3", true},
 	{"POST", "/api/develop/histogram", "C3", true},

@@ -118,13 +118,14 @@ type CacheSource struct {
 // Available implements AvailableSource: the inbox copy, the cached original, or Fetch with
 // an online root.
 func (s CacheSource) Available(a *catalog.Asset) bool {
+	return s.local(a) || s.Fetch != nil && s.Online != nil && s.Online(a)
+}
+
+func (s CacheSource) local(a *catalog.Asset) bool {
 	if s.Inbox != nil && a.Tier == "" && s.Inbox(a) != "" {
 		return true
 	}
-	if s.Cache.Contains(cache.Originals, originalKey(a)) {
-		return true
-	}
-	return s.Fetch != nil && s.Online != nil && s.Online(a)
+	return s.Cache.Contains(cache.Originals, originalKey(a))
 }
 
 // Key implements Source.
@@ -163,7 +164,13 @@ func (s CacheSource) acquire(ctx context.Context, a *catalog.Asset, fetch func(c
 			return Original{}, &RootOfflineError{Root: rootOf(a)}
 		}
 		h, err = s.Cache.GetOrFetch(ctx, cache.Originals, key, func(ctx context.Context, w io.Writer) error {
-			return fetch(ctx, a, w)
+			// Root transfers (including okdisk) may only check ctx before
+			// starting. Stop at the next write and never commit a partial file.
+			err := fetch(ctx, a, fetchWriter{ctx, w})
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
 		})
 	}
 	if err != nil {
@@ -177,4 +184,16 @@ func rootOf(a *catalog.Asset) string {
 		return "working"
 	}
 	return a.Tier
+}
+
+type fetchWriter struct {
+	ctx context.Context
+	io.Writer
+}
+
+func (w fetchWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return w.Writer.Write(p)
 }
