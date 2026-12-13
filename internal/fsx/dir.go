@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -64,7 +65,7 @@ type Config struct {
 	Path         RootPath
 	LibraryID    string // 32 lowercase hex characters
 	Role         Role
-	Transfers    int           // concurrent Put and Fetch calls; 0 means DefaultTransfers
+	Transfers    int           // concurrent Put and Fetch calls; 0 selects the host/root default
 	StallTimeout time.Duration // watchdog: time without progress; 0 means DefaultStallTimeout
 	MarkerTTL    time.Duration // how long a marker check is trusted; 0 means DefaultMarkerTTL
 }
@@ -84,6 +85,9 @@ func (c *Config) validate() error {
 	}
 	if c.Transfers == 0 {
 		c.Transfers = DefaultTransfers
+		if c.Path.IsOKDisk() && runtime.GOMAXPROCS(0) >= 8 {
+			c.Transfers = 6
+		}
 	}
 	if c.StallTimeout == 0 {
 		c.StallTimeout = DefaultStallTimeout
@@ -116,10 +120,11 @@ type State struct {
 
 // Dir is a Root over a directory path.
 type Dir struct {
-	cfg   Config
-	root  string // cleaned absolute path
-	hooks hooks  // nil in production; set by Faulty
-	sem   chan struct{}
+	cfg                    Config
+	root                   string // cleaned absolute path
+	hooks                  hooks  // nil in production; set by Faulty
+	sem                    chan struct{}
+	fetchQueue, writeQueue chan struct{}
 
 	// onOpen, when set (tests), sees the flags of every open(2) on the root.
 	onOpen func(path string, flag int)
@@ -147,13 +152,15 @@ func Open(cfg Config) (*Dir, error) {
 		return nil, err
 	}
 	return &Dir{
-		cfg:     cfg,
-		root:    cfg.Path.p,
-		sem:     make(chan struct{}, cfg.Transfers),
-		status:  StatusOffline,
-		since:   time.Now(),
-		reason:  "not checked yet",
-		stallCh: make(chan struct{}),
+		cfg:        cfg,
+		root:       cfg.Path.p,
+		sem:        make(chan struct{}, cfg.Transfers),
+		fetchQueue: make(chan struct{}, 1),
+		writeQueue: make(chan struct{}, 1),
+		status:     StatusOffline,
+		since:      time.Now(),
+		reason:     "not checked yet",
+		stallCh:    make(chan struct{}),
 	}, nil
 }
 
@@ -281,6 +288,43 @@ func (d *Dir) admit(o callOpts) (chan struct{}, error) {
 	return d.stallCh, nil
 }
 
+// TransferLimit reports the effective shared cap, including server re-reads.
+func (d *Dir) TransferLimit() int { return cap(d.sem) }
+
+// For OKDisk let just one waiter per class approach the shared semaphore.
+// A fetch need not queue behind every store worker (or vice versa). No idle
+// slot is reserved, and a watchdog-abandoned call keeps its real slot until
+// its underlying I/O exits. Local volumes keep their single FIFO.
+func (d *Dir) acquire(ctx context.Context, method string, stall <-chan struct{}) error {
+	if d.cfg.Path.IsOKDisk() {
+		gate := d.writeQueue
+		if method == "fetch" {
+			gate = d.fetchQueue
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-stall:
+			return ErrStalled
+		case gate <- struct{}{}:
+		}
+		defer func() { <-gate }()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-stall:
+		return ErrStalled
+	case d.sem <- struct{}{}:
+		// A ready semaphore can win the select against an already cancelled caller.
+		if err := ctx.Err(); err != nil {
+			<-d.sem
+			return err
+		}
+		return nil
+	}
+}
+
 // run executes fn under the marker check, the transfer limit and the watchdog.
 func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error {
 	stallCh, err := d.admit(o)
@@ -291,12 +335,11 @@ func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error 
 		o.ctx = context.Background()
 	}
 	if o.transfer {
-		select {
-		case <-o.ctx.Done():
-			return o.ctx.Err()
-		case d.sem <- struct{}{}:
-		case <-stallCh:
-			return d.wrap(method, rel, "", ErrStalled)
+		if err := d.acquire(o.ctx, method, stallCh); err != nil {
+			if err == ErrStalled {
+				return d.wrap(method, rel, "", err)
+			}
+			return err
 		}
 		d.mu.Lock()
 		stalled := d.blocked > 0

@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -572,12 +574,27 @@ func (c *Cache) dropOlderRevsLocked(kind Kind, key Key) {
 // ---- directories --------------------------------------------------------------------------
 
 // syncDir fsyncs a directory so that renames and creations in it are durable.
-func syncDir(dir string) error {
+func syncDir(dir string) error { return syncCacheDir(dir, Originals) }
+
+// On macOS File.Sync requests a hardware cache flush. Keep that barrier for
+// every file before publication and every originals directory. Regenerable
+// JPEG directory entries need fsync but not another device-wide flush per
+// mkdir and rename: a lost name after power failure is a cache miss.
+func syncCacheDir(dir string, kind Kind) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	err = d.Sync()
+	if runtime.GOOS == "darwin" && (kind == Thumbs || kind == Previews || kind == Embedded) {
+		for {
+			err = syscall.Fsync(int(d.Fd()))
+			if err != syscall.EINTR {
+				break
+			}
+		}
+	} else {
+		err = d.Sync()
+	}
 	if cerr := d.Close(); err == nil {
 		err = cerr
 	}
@@ -586,18 +603,20 @@ func syncDir(dir string) error {
 
 // mkdirDurable creates dir and any missing parents below the cache directory, fsyncing the
 // parent of every directory it creates.
-func (c *Cache) mkdirDurable(dir string) error {
+func (c *Cache) mkdirDurable(dir string) error { return c.mkdirFor(dir, Originals) }
+
+func (c *Cache) mkdirFor(dir string, kind Kind) error {
 	if _, err := os.Stat(dir); err == nil {
 		return nil
 	}
 	parent := filepath.Dir(dir)
 	if parent != dir && strings.HasPrefix(parent, c.dir) && parent != c.dir {
-		if err := c.mkdirDurable(parent); err != nil {
+		if err := c.mkdirFor(parent, kind); err != nil {
 			return err
 		}
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
 		return err
 	}
-	return syncDir(parent)
+	return syncCacheDir(parent, kind)
 }

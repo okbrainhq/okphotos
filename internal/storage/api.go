@@ -1044,7 +1044,7 @@ func (e *Engine) WaitSettled(ctx context.Context) error {
 		e.syncNew()
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		p := e.scanLocked(e.clock.Now())
+		p := e.candidatesLocked(e.clock.Now(), 1)
 		return len(e.active) == 0 && len(p.run) == 0 && len(p.block) == 0
 	})
 }

@@ -130,7 +130,7 @@ func (w *Writer) commit(underLock func(Entry)) (Entry, error) {
 	c := w.c
 	final := c.path(w.kind, w.name)
 	dir := filepath.Dir(final)
-	if err := c.mkdirDurable(dir); err != nil {
+	if err := c.mkdirFor(dir, w.kind); err != nil {
 		return fail(fmt.Errorf("cache: %w", err))
 	}
 	c.mu.Lock()
@@ -150,7 +150,7 @@ func (w *Writer) commit(underLock func(Entry)) (Entry, error) {
 	notifyEvicted(fn, evicted)
 	// The entry is complete under its name; an fsync error leaves only the durability of the
 	// rename in doubt, and a cache entry lost in a crash is fetched again.
-	_ = syncDir(dir)
+	_ = syncCacheDir(dir, w.kind)
 	e.Path = final
 	return e, nil
 }

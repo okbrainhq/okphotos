@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"io"
 	"os"
 	"path/filepath"
 )
@@ -19,13 +18,25 @@ var ErrNoPreview = errors.New("ingest: no preview")
 // (RAW and TIFF, extracted by okphotoctl in a child process) or from the file itself (JPEG). The
 // source is only read. Other formats give ErrNoPreview.
 func (in *Ingester) ScanThumbnail(ctx context.Context, s *Scan, index int) ([]byte, error) {
-	sn := s.Snapshot()
-	if index < 0 || index >= len(sn.Items) {
+	// Copy just this entry, not the entire scan per visible thumbnail.
+	s.mu.Lock()
+	if index < 0 || index >= len(s.items) {
+		s.mu.Unlock()
 		return nil, ErrNoPreview
 	}
-	it := sn.Items[index]
+	it := s.items[index]
+	s.mu.Unlock()
 	if it.Size == 0 {
 		return nil, ErrNoPreview
+	}
+	select {
+	case in.thumbSlots <- struct{}{}:
+		defer func() { <-in.thumbSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	abs := filepath.Join(s.Source, filepath.FromSlash(it.Rel))
 	switch {
@@ -45,24 +56,36 @@ func (in *Ingester) ScanThumbnail(ctx context.Context, s *Scan, index int) ([]by
 		}
 		return thumbnailOf(f, o, in.cfg.Encoder)
 	case it.Format.containerParsed() && s.InRoot == nil:
+		// The scan already probed orientation. Re-probe changed files, but
+		// never render an entire TIFF for a camera-preview-only request.
+		o, preview := it.orientation, it.Preview
+		if st, err := os.Lstat(abs); err != nil || !st.Mode().IsRegular() {
+			return nil, ErrNoPreview
+		} else if o == 0 || st.Size() != it.Size || !st.ModTime().Equal(it.MTime) {
+			m, err := in.ctl.meta(ctx, abs)
+			if err != nil {
+				return nil, previewError(err)
+			}
+			o, preview = m.Orientation, m.Preview != nil
+		}
+		if !preview {
+			return nil, ErrNoPreview
+		}
 		tmp, err := os.MkdirTemp("", "okphotos-scan-")
 		if err != nil {
 			return nil, err
 		}
 		defer os.RemoveAll(tmp)
-		fd, err := in.ctl.decodeFirst(ctx, abs, filepath.Join(tmp, "p.jpg"))
-		if err != nil {
-			return nil, err
+		out := filepath.Join(tmp, "p.jpg")
+		if err := in.ctl.preview(ctx, abs, out); err != nil {
+			return nil, previewError(err)
 		}
-		if fd.preview == "" {
-			return nil, ErrNoPreview
-		}
-		f, err := os.Open(fd.preview)
+		f, err := os.Open(out)
 		if err != nil {
 			return nil, err
 		}
 		defer f.Close()
-		return thumbnailOf(f, fd.meta.Orientation, in.cfg.Encoder)
+		return thumbnailOf(f, o, in.cfg.Encoder)
 	}
 	return nil, ErrNoPreview
 }
@@ -74,7 +97,7 @@ func thumbnailOf(f *os.File, o int, enc Encoder) ([]byte, error) {
 	if enc == nil {
 		enc = EncodeC
 	}
-	data, err := io.ReadAll(f)
+	data, err := readRenditionInput(f)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNoPreview, err)
 	}
@@ -92,4 +115,12 @@ func thumbnailOf(f *os.File, o int, enc Encoder) ([]byte, error) {
 	tw, th := fitSize(b.Dx(), b.Dy(), ThumbSize)
 	var t *image.RGBA = orient(toRGBA(img, tw, th), o)
 	return enc(t, thumbQuality)
+}
+
+func previewError(err error) error {
+	var de *DecodeError
+	if errors.As(err, &de) {
+		return ErrNoPreview
+	}
+	return err
 }

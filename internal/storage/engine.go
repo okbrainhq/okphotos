@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -74,7 +75,7 @@ type Config struct {
 	// Settings returns the current settings. Nil: the defaults (manual, verify by hash).
 	Settings func() Settings
 
-	// Workers is the number of operations in flight at once (default 4). The transfer limit
+	// Workers is the number of operations in flight at once (default 4; up to 10 on fast OKDisk hosts). The transfer limit
 	// per root is fsx's.
 	Workers int
 	// Clock replaces the clock (tests).
@@ -168,6 +169,15 @@ func New(cfg Config) (*Engine, error) {
 	}
 	if cfg.Workers <= 0 {
 		cfg.Workers = 4
+		// Overlap metadata, commits and unpin with transfers, without changing
+		// the actual root limits. Don't increase pressure on a one-lane disk.
+		if runtime.GOMAXPROCS(0) >= 8 {
+			for _, v := range []fsx.Volume{cfg.Working, cfg.Picked} {
+				if d, ok := v.(interface{ TransferLimit() int }); ok && v.Path().IsOKDisk() && d.TransferLimit() > 1 {
+					cfg.Workers = max(cfg.Workers, min(8, d.TransferLimit())+2)
+				}
+			}
+		}
 	}
 	if cfg.Events == nil {
 		cfg.Events = events.Discard

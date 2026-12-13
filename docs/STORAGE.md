@@ -228,8 +228,12 @@ type Root interface {
   root is marked `stalled` (reported as offline to callers, as `stalled` to the UI), no new call
   starts on it, and the blocked call is left to finish or fail in the background. The root returns
   to online when no call on it is blocked any more and a fresh marker check passes.
-- **Concurrency.** At most two transfers (`Put`, `Fetch`) per root at a time by default
-  (configurable). Small files such as sidecars share the same limit.
+- **Concurrency.** The service passes `transfers_per_root` (default **2**) explicitly.
+  Only direct fsx callers leaving the limit at zero get automatic sizing: 6 for OKDisk
+  with GOMAXPROCS >= 8, otherwise 2. Puts, fetches, sidecars and OKDisk verification
+  hashes share the root limit. A stalled transfer holds its slot until I/O actually exits.
+  Extra storage workers overlap other steps; they do not raise this limit. Store checkpoints
+  commit independently on the serialized catalog writer before the next step can run.
 - **Error classes.** Every error is one of:
 
   | Class | Errors | What the caller does |
