@@ -17,7 +17,7 @@ import {count, plural} from "../lib/format.js";
 import * as M from "./library/model.js";
 import {AssetSource} from "./library/data.js";
 import {createGrid} from "./library/grid.js";
-import {createFilmstrip, createViewer} from "./library/views.js";
+import {createFilmstrip, createViewer, previewWarmer} from "./library/views.js";
 import {createLeftPanel, createRightPanel} from "./library/panels.js";
 import {createFilterBar} from "./library/filterbar.js";
 import {starClick, flagClick} from "./library/cells.js";
@@ -45,6 +45,7 @@ export default {
     instance?.dispose();
     instance = null;
   },
+  developHash() { return instance?.developHash(); },
   onRoute(route) { instance?.onRoute(route); },
 };
 
@@ -95,15 +96,28 @@ function createLibrary(root, ctx) {
 
   // ---- data --------------------------------------------------------------------------------------
   const source = new AssetSource(api, {onItems: (changed) => {
-    grid.repaint(changed);
-    film.repaint(changed);
-    if (state.view !== "grid") showView();
-    if (selection.active != null && changed.has(selection.active)) paintStatus();
+    if (state.view === "grid") grid.repaint(changed);
+    else {
+      film.repaint(changed);
+      viewer.repaint(changed);
+    }
+    if (changed.has(selection.active) || state.view === "loupe") warmNearby();
     checkReady();
   }});
 
   const thumbURL = (a) => api.thumbURL(a);
   const previewURL = (a) => api.previewURL(a);
+
+  const nearby = previewWarmer();
+  function warmNearby() {
+    const i = selection.active == null ? -1 : source.indexOf(selection.active);
+    // Grid → loupe is common. In loupe prefer the next and previous photos.
+    const indexes = i < 0 ? [] : state.view === "grid" ? [i] : state.view === "loupe" ? [i + 1, i - 1] : [];
+    nearby.update(indexes.map((j) => {
+      const a = source.get(source.ids[j]);
+      return a && a.kind !== "video" ? previewURL(a) : null;
+    }));
+  }
 
   // ---- DOM ---------------------------------------------------------------------------------------
   const grid = createGrid({
@@ -199,6 +213,7 @@ function createLibrary(root, ctx) {
 
   function onRoute(route) {
     if (route.hash === lastHash) return;
+    clearTimeout(hashTimer);
     const next = initialState(route);
     if (next.id != null && next.id !== selection.active) selection.single(next.id);
     apply(next, {fromRoute: true});
@@ -208,11 +223,12 @@ function createLibrary(root, ctx) {
   function apply(next, {fromRoute = false, push = false, t0 = performance.now(), keepActive = true} = {}) {
     const prev = state;
     state = next;
-    const queryChanged = M.apiQuery(prev) !== M.apiQuery(next) || !source.query;
+    const queryChanged = M.apiQuery(prev) !== M.apiQuery(next) || source.query == null;
     paintChrome();
     if (prev.view !== next.view) showView();
     if (!fromRoute || location.hash !== M.routeHash({...state, id: selection.active})) writeHash({push: push && !fromRoute});
     if (queryChanged) {
+      nearby.clear();
       // The grid first: facet counts are asked for once the cells in view are painted.
       clearTimeout(facetsTimer);
       facetsAfterReady = true;
@@ -235,14 +251,15 @@ function createLibrary(root, ctx) {
     try {
       r = await source.fetchIds(query, {quiet: true});
     } catch (err) {
-      if (loading === me && err?.name !== "AbortError") loading = null;
+      if (loading !== me) return;
+      loading = null;
       if (err?.name === "AbortError" || disposed) return;
       facetsAfterReady = false;
       showError(err);
       return;
     }
-    if (loading === me) loading = null;
-    if (disposed) return;
+    if (disposed || loading !== me) return;
+    loading = null;
     // Where the view is now (the user may have scrolled while the list was loading).
     const anchor = keep ? grid.anchor() : null;
     source.commit(r);
@@ -255,12 +272,12 @@ function createLibrary(root, ctx) {
       grid.reset(anchor);
     } else {
       const idx = keepActive && selection.active != null ? source.indexOf(selection.active) : -1;
-      grid.reset(null, {top: true});
-      if (idx >= 0) grid.scrollToIndex(idx, {center: true});
+      grid.reset(null, {top: true, center: idx});
     }
     paintEmpty();
-    film.reset();
-    if (selection.active != null) film.reveal(source.indexOf(selection.active));
+    if (state.view !== "grid") film.reset(selection.active == null ? -1 : source.indexOf(selection.active));
+    loadDetailSoon();
+    warmNearby();
     paintStatus();
     showView();
     readyWait = {t0, query, keep};
@@ -273,7 +290,9 @@ function createLibrary(root, ctx) {
     const g = grid.geometry;
     const top = grid.node.scrollTop;
     const r = M.visibleRange(top, grid.node.clientHeight, g, 0);
-    for (let i = r.first; i <= r.last; i++) if (!source.get(source.ids[i])) return;
+    if (state.view === "grid") {
+      for (let i = r.first; i <= r.last; i++) if (!source.get(source.ids[i])) return;
+    } else if (selection.active != null && !source.fresh(selection.active)) return;
     const w = readyWait;
     readyWait = null;
     requestAnimationFrame(() => {
@@ -356,19 +375,21 @@ function createLibrary(root, ctx) {
     clearTimeout(detailTimer);
     const id = selection.active;
     if (!force && id === detailId) return;
+    detailCtl?.abort();
+    detailId = null;
+    if (id == null) { right.setAsset(null); return; }
     detailTimer = setTimeout(() => loadDetail(id), 120);
   }
   async function loadDetail(id) {
     detailCtl?.abort();
     detailId = id;
-    if (id == null) { right.setAsset(null); return; }
     const ctl = new AbortController();
     detailCtl = ctl;
     try {
       const r = await api.get(`/api/assets/${id}`, {signal: ctl.signal, quiet: true});
-      if (!ctl.signal.aborted && !disposed) right.setAsset(r.asset, {targets: markTargets().length});
+      if (!ctl.signal.aborted && !disposed && id === selection.active) right.setAsset(r.asset, {targets: markTargets().length});
     } catch (err) {
-      if (err?.name !== "AbortError" && !disposed) right.setAsset(null);
+      if (!ctl.signal.aborted && !disposed && id === selection.active) right.setAsset(null);
     }
   }
 
@@ -393,6 +414,7 @@ function createLibrary(root, ctx) {
 
   function paintStatus() {
     if (loadError) return;
+    paintSelection();
     const shown = source.matched;
     const total = source.total;
     countNode.replaceChildren(
@@ -401,6 +423,9 @@ function createLibrary(root, ctx) {
     countNode.dataset.shown = String(shown ?? "");
     countNode.dataset.total = String(total ?? "");
     setTip(countNode, `${count(shown)} photos shown of ${count(total)} in ${sourceName()}${source.truncated ? " (list truncated at 1,000,000)" : ""}`);
+  }
+
+  function paintSelection() {
     const n = selection.size;
     setText(selNode, n > 1 ? `${count(n)} selected` : "");
     if (selection.active != null) lastActiveIndex = Math.max(0, source.indexOf(selection.active));
@@ -444,6 +469,7 @@ function createLibrary(root, ctx) {
     node.dataset.view = v;
     grid.node.hidden = v !== "grid" || !!loadError;
     viewer.node.hidden = v === "grid";
+    const enteringFilm = film.node.hidden && v !== "grid";
     film.node.hidden = v === "grid";
     if (v === "grid") { grid.update(); return; }
     if (selection.active == null && source.count) {
@@ -453,6 +479,7 @@ function createLibrary(root, ctx) {
       paintStatus();
       loadDetailSoon();
     }
+    if (enteringFilm) film.reset(source.indexOf(selection.active));
     if (v === "loupe") viewer.show("loupe", [selection.active], selection.active);
     else if (v === "compare") viewer.show("compare", compareIds(), selection.active);
     else viewer.show("survey", surveyIds(), selection.active);
@@ -464,8 +491,10 @@ function createLibrary(root, ctx) {
     if (v === state.view) { showView(); return; }
     viewer.reset();
     apply({...M.cloneState(state), view: v}, {push});
+    warmNearby();
     requestAnimationFrame(() => {
-      if (v === "grid" && selection.active != null) grid.scrollToIndex(source.indexOf(selection.active));
+      if (disposed || state.view !== v) return;
+      if (v === "grid") grid.scrollToIndex(source.indexOf(selection.active));
       else film.reveal(source.indexOf(selection.active));
     });
     (v === "grid" ? grid.node : viewer.node).focus({preventScroll: true});
@@ -480,15 +509,17 @@ function createLibrary(root, ctx) {
   }
 
   function afterMove({reveal = true} = {}) {
-    grid.repaintSelection();
-    film.repaint();
     const idx = source.indexOf(selection.active);
-    if (reveal) {
-      if (state.view === "grid") grid.scrollToIndex(idx);
-      film.reveal(idx);
+    if (state.view === "grid") {
+      grid.repaintSelection();
+      if (reveal) grid.scrollToIndex(idx);
+    } else {
+      showView();
+      film.repaintSelection();
+      if (reveal) film.reveal(idx);
     }
-    if (state.view !== "grid") showView();
-    paintStatus();
+    warmNearby();
+    paintSelection();
     loadDetailSoon();
     writeHashSoon();
   }
@@ -555,9 +586,8 @@ function createLibrary(root, ctx) {
 
   function repaintMarks(ids) {
     const set = new Set(ids);
-    grid.repaint(set);
-    film.repaint(set);
-    if (state.view !== "grid") viewer.repaint();
+    if (state.view === "grid") grid.repaint(set);
+    else { film.repaint(set); viewer.repaint(set); }
   }
 
   // Applies a marks write to `ids` at once (prediction), then sends it and reconciles with the
@@ -596,6 +626,7 @@ function createLibrary(root, ctx) {
       }
       for (const [id, f] of before) source.settle(id, f); // ids the server did not list
       if (!undo && entry.items.length) undoStack.push(entry);
+      if (disposed) return !failed;
       repaintMarks(undo ? write.map((it) => it.id) : ids);
       if (selection.active != null && (undo ? writes.has(selection.active) : ids.includes(selection.active))) loadDetailSoon(true);
       return !failed;
@@ -748,7 +779,7 @@ function createLibrary(root, ctx) {
     const ids = markTargets();
     ctx.ui.contextMenu(e, [
       {label: "Open in loupe", glyph: "loupe", keys: "E", run: () => setView("loupe")},
-      {label: "Open in Develop", glyph: "develop", keys: "D", disabled: a?.develop && !a.develop.ok, run: () => openDevelop()},
+      {label: "Open in Develop", glyph: "develop", keys: "D", disabled: a?.develop && !a.develop.ok, run: () => ctx.navigate("#develop")},
       "-",
       {label: "Flag as pick", glyph: "flag", keys: "P", run: () => mark({flag: "pick"}, {ids})},
       {label: "Flag as reject", glyph: "reject", keys: "X", run: () => mark({flag: "reject"}, {ids})},
@@ -765,10 +796,10 @@ function createLibrary(root, ctx) {
     import("./export/dialog.js").then((x) => x.openExport(ctx, {from: "library", ids: markTargets(), filter, filterCount: source.count}));
   }
 
-  function openDevelop() {
-    const id = selection.active;
-    if (id == null) return;
-    ctx.navigate(`#develop?id=${id}`);
+  function developHash() {
+    clearTimeout(hashTimer);
+    writeHash(); // Back must restore even a move made inside the debounce window.
+    return M.developHash(state, selection, source);
   }
 
   // ---- keys ------------------------------------------------------------------------------------------
@@ -780,7 +811,7 @@ function createLibrary(root, ctx) {
   reg("N", "Survey view", "Views", () => setView("survey"));
   reg("Enter", "Loupe ↔ grid", "Views", () => setView(state.view === "grid" ? "loupe" : "grid"));
   reg("Esc", "Back to the grid", "Views", () => setView("grid"), {when: () => state.view !== "grid"});
-  reg("D", "Open the photo in Develop", "Views", () => openDevelop());
+  reg("D", "Open the photo in Develop", "Views", () => ctx.navigate("#develop"));
   reg("P", "Flag as pick", "Marks", () => mark({flag: "pick"}, {advance: true}));
   reg("X", "Flag as reject", "Marks", () => mark({flag: "reject"}, {advance: true}));
   reg("U", "Remove flag", "Marks", () => mark({flag: "none"}, {advance: true}));
@@ -815,6 +846,7 @@ function createLibrary(root, ctx) {
 
   // ---- events ----------------------------------------------------------------------------------------
 
+  let summaryTimer = 0;
   let refreshTimer = 0;
   let refreshFolders = false;
   function refreshSoon({foldersToo = false} = {}) {
@@ -831,6 +863,20 @@ function createLibrary(root, ctx) {
   }
   ctx.events.on("assets", (d) => {
     if (Array.isArray(d.ids)) source.invalidate(d.ids); else source.invalidateAll();
+    if (!M.needsListRefresh(state, d.reason)) {
+      // SSE echoes local writes but may also carry remote changes. Revalidate only
+      // requested summaries, never discard the index, scroll anchor or selection.
+      clearTimeout(summaryTimer);
+      summaryTimer = setTimeout(() => {
+        if (state.view === "grid") grid.update();
+        else { film.update(); showView(); }
+      }, 100);
+      if (d.reason !== "thumbs") {
+        loadFacetsSoon();
+        if (!d.ids || d.ids.includes(selection.active)) loadDetailSoon(true);
+      }
+      return;
+    }
     if (d.reason === "keywords") loadKeywords();
     if (d.reason === "collections") loadCollections();
     refreshSoon({foldersToo: ["import", "trash", "move", "restore"].includes(d.reason)});
@@ -850,13 +896,17 @@ function createLibrary(root, ctx) {
   async function start() {
     ctx.css(CSS);
     await cssReady(CSS);
+    if (disposed) return;
     root.append(node);
     ctx.setTitle("Library");
     bar.node.hidden = !prefs.bar;
     leftPanel.hidden = !prefs.left;
     rightPanel.hidden = !prefs.right;
     grid.setSize(prefs.size);
-    if (state.id != null && !selection.has(state.id)) selection.single(state.id);
+    if (state.id != null) {
+      if (selection.has(state.id)) selection.active = state.id;
+      else selection.single(state.id);
+    }
     paintChrome();
     showView();
     writeHash();
@@ -882,10 +932,14 @@ function createLibrary(root, ctx) {
     clearTimeout(detailTimer);
     facetsCtl?.abort();
     detailCtl?.abort();
+    clearTimeout(summaryTimer);
+    nearby.clear();
+    film.dispose();
+    viewer.reset();
     source.dispose();
     grid.dispose();
     if (globalThis.okphotosLibrary?.source === source) delete globalThis.okphotosLibrary;
   }
 
-  return {start, dispose, onRoute};
+  return {start, dispose, onRoute, developHash};
 }

@@ -299,7 +299,7 @@ try {
     // D opens Develop with the photo.
     const aid = await lib("T.active()");
     await page.press("d");
-    await page.waitFor(`location.hash === '#develop?id=${aid}'`, {what: "D → #develop?id="});
+    await page.waitFor(`location.hash.startsWith('#develop?') && new URLSearchParams(location.hash.split('?')[1]).get('id') === '${aid}'`, {what: "D → #develop?id="});
     await page.waitFor("okphotos.keyboard.module === 'develop'", {what: "Develop mounted"});
     await page.press("g");
     await page.waitFor("location.hash.startsWith('#library/grid') && !!globalThis.okphotosLibrary && !!document.querySelector('.lib')?.dataset.ready", {what: "G from Develop back to the Library"});

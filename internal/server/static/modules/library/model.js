@@ -182,6 +182,32 @@ export const apiQuery = (state, opts) => {
   return s ? `?${s}` : "";
 };
 
+// Use the live focus, not a debounced URL, selection anchor or first visible cell.
+// A bounded selection becomes the Sync strip; otherwise keep the effective catalog order.
+export function developHash(state, selection, source) {
+  const id = selection.active;
+  if (id == null) return null;
+  const pairs = [["id", String(id)], ...apiPairs(state)];
+  if (selection.size > 1 && selection.size <= 5000 && selection.has(id)) {
+    const ids = [...selection.ids].sort((a, b) => source.indexOf(a) - source.indexOf(b));
+    pairs.push(["ids", ids.join(",")]);
+  } else if (pairs.length === 1) {
+    // Distinguish All Photos from a standalone #develop?id=... (folder fallback).
+    pairs.push(["sort", state.sort]);
+  }
+  return "#develop?" + encodePairs(pairs);
+}
+
+// Only re-query membership/order when a summary change could affect it.
+export function needsListRefresh(state, reason) {
+  const f = state.filter;
+  if (reason === "thumbs") return false;
+  if (reason === "edit") return !state.off && !!(f.edited || f.pending);
+  if (reason === "storage") return !state.off && !!(f.tier.length || f.pending);
+  if (reason !== "marks") return true;
+  return state.sort.startsWith("rating:") || (!state.off && !!(f.rating || f.flag.length || f.label.length || f.pending || f.tier.length));
+}
+
 // The route hash of a state: the filter parameters even while they are switched off (so turning
 // them back on restores them), plus the UI-only `filters=off`, `lock=1` and `id`.
 export function routeHash(state) {

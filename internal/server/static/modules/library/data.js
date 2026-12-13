@@ -20,6 +20,8 @@ export class AssetSource {
     this.epoch = 0;           // bumping it makes every cached summary stale (still shown)
     this.stale = new Set();
     this.inflight = new Set();
+    this.superseded = new Set();
+    this.batches = new AbortController();
     this.wanted = [];
     this.running = 0;
     this.overrides = new Map(); // id → {fields, count}
@@ -101,21 +103,27 @@ export class AssetSource {
     const epoch = this.epoch;
     const changed = new Set();
     try {
-      const r = await this.api.post("/api/assets/batch", {ids}, {quiet: true});
+      const r = await this.api.post("/api/assets/batch", {ids}, {quiet: true, signal: this.batches.signal});
+      if (this.disposed) return;
+      // An SSE invalidation can race this response (even while a cell has no
+      // cached summary yet). Discard and requeue just those summaries.
+      const stale = (id) => epoch !== this.epoch || this.superseded.has(id);
+      this.wanted.push(...ids.filter(stale));
       this.stats.batches++;
       const got = new Set();
       for (const a of r.items) {
         got.add(a.id);
+        if (stale(a.id)) continue;
         this.put(a, epoch);
         changed.add(a.id);
       }
       this.stats.fetched += r.items.length;
       // Unknown ids (removed meanwhile): keep a tombstone so they are not asked for again.
-      for (const id of ids) if (!got.has(id)) { this.cache.set(id, {a: null, epoch}); changed.add(id); }
+      for (const id of ids) if (!got.has(id) && !stale(id)) { this.stale.delete(id); this.cache.set(id, {a: null, epoch}); changed.add(id); }
     } catch (err) {
       if (err?.name !== "AbortError" && !this.disposed) console.warn("library: batch failed", err?.message || err);
     } finally {
-      for (const id of ids) this.inflight.delete(id);
+      for (const id of ids) { this.inflight.delete(id); this.superseded.delete(id); }
       this.running--;
     }
     if (this.disposed) return;
@@ -147,6 +155,7 @@ export class AssetSource {
   // The request behind one override answered. `fields` are the server's values (or the
   // pre-request values on failure); they win once no newer request for the id is pending.
   settle(id, fields) {
+    if (this.inflight.has(id)) this.superseded.add(id);
     const o = this.overrides.get(id);
     if (o) {
       o.count--;
@@ -157,11 +166,17 @@ export class AssetSource {
     if (e?.a) this.cache.set(id, {a: {...e.a, ...fields}, epoch: e.epoch});
   }
 
-  invalidate(ids) { for (const id of ids) if (this.cache.has(id)) this.stale.add(id); }
+  invalidate(ids) {
+    for (const id of ids) {
+      if (this.cache.has(id)) this.stale.add(id);
+      if (this.inflight.has(id)) this.superseded.add(id);
+    }
+  }
   invalidateAll() { this.epoch++; this.stale.clear(); }
 
   dispose() {
     this.disposed = true;
+    this.batches.abort();
     this.idsCtl?.abort();
   }
 }

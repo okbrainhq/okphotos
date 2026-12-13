@@ -63,6 +63,11 @@ export function startShell({mode = "real"} = {}) {
   MODULES.forEach((m, i) => {
     const a = el("a.module-tab", {href: `#${m.id}`, dataset: {module: m.id}}, icon(m.glyph), el("span", m.title));
     setTip(a, m.summary, `${keyboard.format(`Mod+Alt+${i + 1}`)}`);
+    if (m.id === "develop") a.addEventListener("click", (e) => {
+      if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.defaultPrevented) return;
+      e.preventDefault();
+      navigate("#develop");
+    });
     tabButtons.set(m.id, a);
     tabs.append(a);
   });
@@ -220,7 +225,8 @@ export function startShell({mode = "real"} = {}) {
   let generation = 0;
 
   function navigate(to, {replace = false} = {}) {
-    const hash = typeof to === "string" ? (to.startsWith("#") ? to : `#${to}`) : formatHash(to);
+    let hash = typeof to === "string" ? (to.startsWith("#") ? to : `#${to}`) : formatHash(to);
+    if (hash === "#develop" && current?.id === "library") hash = current.def?.developHash?.() || hash;
     if (hash === location.hash) return route();
     if (replace) { history.replaceState(null, "", hash); route(); } else location.hash = hash;
   }
