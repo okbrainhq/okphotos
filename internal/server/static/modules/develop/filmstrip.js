@@ -80,3 +80,84 @@ export function buildFilmstrip({thumbURL, onSelect, onStep}) {
     },
   };
 }
+
+// Retain the order, not thousands of DOM nodes. The same list drives the
+// window and speculation, so looking past a window never needs another GET.
+export function createStripLoader(api, strip) {
+  let order = [], scope = null, paintedScope = null;
+  let ctl, timer, ready = false, upcoming = null, warmed = [], warmedAt = 0;
+
+  function cancel() {
+    clearTimeout(timer);
+    ctl?.abort();
+    ready = false;
+    upcoming = null;
+  }
+
+  // Both conditions are required, regardless of which finishes first: the
+  // current render has painted and the strip for this route is installed.
+  function schedule() {
+    if (!ready || !upcoming) return;
+    if (performance.now() - warmedAt > 30000) warmed = [];
+    const ids = upcoming.filter((id) => !warmed.includes(id));
+    const next = upcoming;
+    upcoming = null;
+    if (!ids.length) return;
+    const {signal} = ctl;
+    timer = setTimeout(async () => {
+      try {
+        await api.raw("POST", "/api/develop/prefetch", {asset_ids: ids}, {quiet: true, signal});
+        if (!signal.aborted) { warmed = next; warmedAt = performance.now(); }
+      } catch { /* speculative, including older daemons */ }
+    }, 100);
+  }
+
+  async function load(id, ids, filter) {
+    // A filter-only route change does not invalidate the current canvas.
+    clearTimeout(timer);
+    ctl?.abort();
+    upcoming = null;
+    ctl = new AbortController();
+    const opts = {quiet: true, signal: ctl.signal};
+    const key = JSON.stringify(ids.length ? ids : filter);
+    try {
+      if (paintedScope !== key) {
+        paintedScope = null;
+        strip.set([], id);
+      }
+      if (scope !== key) {
+        const all = ids.length ? ids : filter ? (await api.get(`/api/assets/ids${api.query(filter)}`, opts)).ids : [];
+        if (opts.signal.aborted) return;
+        scope = key;
+        order = all;
+        warmed = [];
+      }
+      const at = order.indexOf(id);
+      if (paintedScope === key && !strip.nearEdge(id)) {
+        strip.setCurrent(id);
+      } else {
+        const offset = Math.max(0, at - 48);
+        const window = order.slice(offset, offset + 96);
+        if (!window.length) return;
+        const {items} = await api.post("/api/assets/batch", {ids: window}, opts);
+        if (opts.signal.aborted) return;
+        const byId = new Map(items.map((a) => [a.id, a]));
+        strip.set(window.map((n) => byId.get(n)).filter(Boolean), id, {offset, total: order.length});
+        paintedScope = key;
+      }
+      if (at < 0) return;
+      upcoming = [];
+      for (let i = at + 1; i < Math.min(order.length, at + 49) && upcoming.length < 3; i++) {
+        const n = order[i];
+        if (!Number.isSafeInteger(n) || n <= 0 || n === id || upcoming.includes(n)) continue;
+        const a = strip.items.find((item) => item.id === n);
+        if (a?.develop?.ok === false || (a?.kind && a.kind !== "raw")) continue;
+        upcoming.push(n);
+      }
+      schedule();
+    } catch {
+      if (!opts.signal.aborted && paintedScope !== key) strip.set([], id);
+    }
+  }
+  return {load, cancel, painted() { ready = true; schedule(); }};
+}

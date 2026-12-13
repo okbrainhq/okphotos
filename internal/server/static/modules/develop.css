@@ -29,6 +29,8 @@ section.module[data-module=develop] > .page { overflow: auto; flex: 1; }
 .dev-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: zoom-in; touch-action: none; }
 .dev-stage.panning .dev-canvas { cursor: grabbing; }
 .dev-stage[data-tool=wb] .dev-canvas { cursor: crosshair; }
+.dev-opening { position: absolute; inset: 0; pointer-events: none; }
+.dev-opening img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: var(--bg); }
 .dev-stage-msg {
   position: absolute; inset: 0; margin: auto; width: fit-content; height: fit-content; max-width: min(520px, 90%);
   display: grid; justify-items: center; gap: 8px; text-align: center; padding: 22px 26px;

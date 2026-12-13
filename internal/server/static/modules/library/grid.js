@@ -69,8 +69,11 @@ export function createGrid({source, selection, thumbURL, onClick, onOpen, onAct,
       cell.dataset.id = String(id);
       setSrc(cell, null);
       cell._want = null;
+      cell._asset = undefined;
     }
     const a = source.get(id);
+    if (cell._asset === a && cell._src === cell._want) { paintSel(cell); return; }
+    cell._asset = a;
     paintBadges(cell._badges, a);
     paintMarks(cell._marks, a);
     const key = a ? `${a.name}|${a.kind}|${a.edit_rev}|${a.label}` : "";
@@ -98,6 +101,7 @@ export function createGrid({source, selection, thumbURL, onClick, onOpen, onAct,
 
   function update() {
     raf = 0;
+    if (scroller.hidden) return;
     const top = scroller.scrollTop;
     const h = scroller.clientHeight;
     const now = performance.now();
@@ -124,7 +128,7 @@ export function createGrid({source, selection, thumbURL, onClick, onOpen, onAct,
       paintCell(cell, i);
     }
     for (const cell of free) {
-      if (!cell.hidden) { cell.hidden = true; setSrc(cell, null); cell._index = -1; }
+      if (!cell.hidden) { cell.hidden = true; cell._asset = undefined; setSrc(cell, null); cell._index = -1; }
     }
     stats.maxCells = Math.max(stats.maxCells, all);
     // Summaries: what is in view first, then two screens either way.
@@ -210,11 +214,14 @@ export function createGrid({source, selection, thumbURL, onClick, onOpen, onAct,
   }
 
   // After the id list changed: keep the anchor photo where it was, else the scroll position.
-  function reset(anchorInfo = null, {top = false} = {}) {
+  function reset(anchorInfo = null, {top = false, center = -1} = {}) {
     g = gridGeometry(scroller.clientWidth || 800, size, source.count);
     applyGeometry();
     for (const cell of active.values()) { cell._index = -1; cell._key = null; }
-    if (top) scroller.scrollTop = 0;
+    if (center >= 0 && !scroller.hidden) {
+      scroller.scrollTop = cellPosition(center, g).y - (scroller.clientHeight - g.cellH) / 2;
+      lastT = 0; // restoring a deep selection is not a fling
+    } else if (top) scroller.scrollTop = 0;
     else if (anchorInfo) {
       const idx = source.indexOf(anchorInfo.id);
       scroller.scrollTop = idx >= 0 ? cellPosition(idx, g).y - anchorInfo.offset : anchorInfo.scrollTop;
@@ -227,9 +234,11 @@ export function createGrid({source, selection, thumbURL, onClick, onOpen, onAct,
     if (i < 0 || i >= source.count) return;
     const p = cellPosition(i, g);
     const h = scroller.clientHeight;
+    if (scroller.hidden) return;
     if (center) scroller.scrollTop = p.y - (h - g.cellH) / 2;
     else if (p.y < scroller.scrollTop + g.pad) scroller.scrollTop = p.y - g.pad;
     else if (p.y + g.cellH > scroller.scrollTop + h - g.pad) scroller.scrollTop = p.y + g.cellH - h + g.pad;
+    else return; // no scrolling: selection styling alone was enough
     if (raf) { cancelAnimationFrame(raf); raf = 0; }
     update();
   }

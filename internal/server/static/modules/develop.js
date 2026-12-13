@@ -31,7 +31,7 @@ import {createCropTool} from "./develop/crop-tool.js";
 import {buildPanels} from "./develop/panels.js";
 import {histogramView} from "./develop/histogram.js";
 import {buildLeft} from "./develop/left.js";
-import {buildFilmstrip} from "./develop/filmstrip.js";
+import {buildFilmstrip, createStripLoader} from "./develop/filmstrip.js";
 import {chooseGroups, presetDialog, DEFAULT_COPY_GROUPS} from "./develop/dialogs.js";
 import {chartCard} from "./develop/chart.js";
 
@@ -88,7 +88,7 @@ function createDevelop(root, ctx) {
     tool: null, draft: null, angleBase: null,
     before: false, clipping: false,
     paintedSeq: -1, lastFinalKey: null, baseState: null,
-    loadToken: 0, mode: "empty", selection: [], stripKey: null,
+    loadToken: 0, mode: "empty", selection: [],
     stopped: false, presets: null,
   };
 
@@ -148,6 +148,8 @@ function createDevelop(root, ctx) {
     el("div.dev-heading", title, sub),
     el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, clipBtn, el("span.sep"), saveBadge, exportBtn));
 
+  const stripLoader = createStripLoader(api, strip);
+  const opening = el("div.dev-opening");
   const stageMsg = el("div.dev-stage-msg", {hidden: true, role: "status"});
   const beforeBadge = el("span.dev-before-badge", {hidden: true}, "Before");
   const baseBadge = el("span.dev-base-badge", {hidden: true}, spinner("Loading"), el("span", "Loading"));
@@ -156,7 +158,7 @@ function createDevelop(root, ctx) {
   const offlineBadge = el("span.dev-offline-badge", {hidden: true, role: "status",
     title: "The original is not on this machine and its storage root is offline. Editing and saving work; 1:1 and export need the original."},
     "Preview only · original offline");
-  view.node.append(beforeBadge, baseBadge, offlineBadge, toolHint, stageMsg);
+  view.node.append(opening, beforeBadge, baseBadge, offlineBadge, toolHint, stageMsg);
   function paintFullRes() { offlineBadge.hidden = !(S.session && S.caps?.develop && S.caps.full_res === false); }
 
   const leftPanel = sidebar(left.node, {side: "left", width: 240, min: 200, max: 420, storageKey: "okphotos.develop.left", label: "Develop: presets and history"});
@@ -190,9 +192,11 @@ function createDevelop(root, ctx) {
       job.tDecoded = now();
       if (S.stopped || job.payload.token !== S.loadToken || job.seq <= S.paintedSeq) { bitmap.close?.(); return; }
       S.paintedSeq = job.seq;
+      if (openingKey) clearOpening();
       const v = job.payload.body.view;
       view.present({bitmap, rect: {x: v.x, y: v.y, w: v.w, h: v.h}, w: r.w, h: r.h, seq: job.seq, geomKey: job.payload.geomKey, place: job.payload.place, pixels});
       job.tPainted = now();
+      stripLoader.painted();
       view.canvas.dataset.seq = String(job.seq);
       view.canvas.dataset.frames = String(Number(view.canvas.dataset.frames || 0) + 1);
       stageMsg.hidden = true;
@@ -304,7 +308,8 @@ function createDevelop(root, ctx) {
       try {
         const open = await api.post("/api/develop/open", {id: S.id}, {quiet: true});
         if (token !== S.loadToken) return;
-        S.session = open.session;
+        showOpening(open);
+    S.session = open.session;
         if (open.capabilities) { S.caps = open.capabilities; paintFullRes(); }
         S.lastFinalKey = null;
         requestRender();
@@ -319,6 +324,7 @@ function createDevelop(root, ctx) {
   }
 
   function showStageMessage(text, err = null) {
+    clearOpening();
     stageMsg.hidden = false;
     stageMsg.replaceChildren(el("span.tile", icon(err ? "warn" : "info")), el("strong", text), err ? el("p.muted", `${err.code ? `${err.code}: ` : ""}${err.message || err}`) : null);
   }
@@ -390,6 +396,7 @@ function createDevelop(root, ctx) {
 
   // Geometry first: the render request takes its size and the frame its placement from it.
   function afterChange() {
+    if (openingKey) clearOpening();
     updateGeometry();
     panels.sync(S.params, S.caps, {asShot: S.caps?.wb_as_shot});
     paintHistory();
@@ -461,6 +468,7 @@ function createDevelop(root, ctx) {
 
   // ---- white-balance picker --------------------------------------------------------------------------
   function setTool(t) {
+    if (t) clearOpening();
     S.tool = t;
     view.setTool(t);
     view.setInset(t === "crop" ? 18 : 0);
@@ -798,11 +806,43 @@ function createDevelop(root, ctx) {
     root.dataset.state = mode;
   }
 
+  // Separate from the editable canvas. Only a current revision may cover the
+  // empty canvas, never a rendered frame, a tool overlay or an error.
+  let openingKey = null;
+  function clearOpening() {
+    openingKey = null;
+    for (const img of opening.children) img.removeAttribute("src");
+    opening.replaceChildren();
+  }
+  function showOpening(a) {
+    if (!a?.sha || a.edit_rev == null || S.paintedSeq >= 0 || S.stopped) return;
+    const key = `${S.id}:${a.sha}:${a.edit_rev}`;
+    if (key === openingKey) return;
+    clearOpening();
+    openingKey = key;
+    for (const url of [api.thumbURL(a), api.previewURL(a)]) {
+      if (!url) continue;
+      const img = el("img", {alt: "", decoding: "async", hidden: true});
+      img.onload = () => {
+        if (img.parentNode !== opening) return;
+        img.hidden = false;
+        if (S.mode === "loading") stageMsg.hidden = true;
+      };
+      opening.append(img);
+      img.src = url;
+    }
+  }
+
+  let detailCtl;
   async function openPhoto(id) {
     const token = ++S.loadToken;
+    stripLoader.cancel();
+    detailCtl?.abort();
+    detailCtl = new AbortController();
+    clearOpening();
     setMode("loading");
-    await closePhoto();
-    if (token !== S.loadToken || S.stopped) return;
+    const closing = closePhoto();
+    strip.setCurrent(id);
     Object.assign(S, {id, asset: null, open: null, caps: null, params: null, defaults: null, history: null, saved: [], before: false, paintedSeq: -1, lastFinalKey: null});
     setBefore(false);
     if (S.tool) setTool(null);
@@ -811,16 +851,32 @@ function createDevelop(root, ctx) {
     setText(title, `Photo ${id}`);
     setText(sub, "");
     paintSave("idle");
-    setMode("loading");
     stageMsg.hidden = false;
     stageMsg.replaceChildren(spinner(), el("span.muted", "Opening…"));
     lastPhoto = {id, search: routeSearch(S.route, id)};
     root.dataset.id = String(id);
 
-    const detailP = api.get(`/api/assets/${id}`, {quiet: true}).then((r) => r.asset, (err) => ({error: err}));
+    // Metadata can supply a cheap preview while open/decode runs, but a slow
+    // detail request must not hold up the first render (or a stale close).
+    const current = () => token === S.loadToken && !S.stopped;
+    const detail = api.get(`/api/assets/${id}`, {quiet: true, signal: detailCtl.signal}).then((r) => {
+      if (!current() || r.asset.id !== id) return;
+      const a = r.asset;
+      if (S.saver && S.saver.rev > a.edit_rev) a.edit_rev = S.saver.rev;
+      setAsset(a);
+      if (S.mode === "loading") showOpening(a);
+      if (S.mode === "unsupported") showUnsupportedPreview(a);
+    }, () => {});
+    await closing;
+    if (!current()) return;
     let open;
     try {
-      open = await api.post("/api/develop/open", {id}, {quiet: true});
+      const request = api.post("/api/develop/open", {id}, {quiet: true});
+      // Explicit selections and filters do not depend on folder metadata.
+      if (!loadStrip(S.asset)) detail.then(() => {
+        if (current() && !loadStrip(S.asset)) strip.set([], id);
+      });
+      open = await request;
       // While a remote original is in flight the defaults are placeholders. Open joins
       // the same session and waits for its source; don't start an edit with generic colour
       // (or the wrong crop) just because the first request timed out waiting for it.
@@ -834,35 +890,32 @@ function createDevelop(root, ctx) {
       }
     } catch (err) {
       if (open?.session) api.post("/api/develop/close", {session: open.session}, {quiet: true}).catch(() => {});
-      if (token !== S.loadToken) return;
-      const asset = await detailP;
-      if (!asset.error) setAsset(asset);
+      if (!current()) return;
       setMode("error");
       showStageMessage(err?.code === "not_implemented" ? "Develop is not available from the daemon yet." : err?.code === "root_offline" ? "The original is on a storage root that is offline." : "This photo could not be opened.", err);
       debug.push("errors", {where: "open", code: err?.code, message: err?.message});
-      loadStrip(null);
       return;
     }
-    const asset = await detailP;
-    if (token !== S.loadToken || S.stopped) {
+    if (!current()) {
       // Moved on while it opened (holding Right in the filmstrip): free the session at once.
       if (open?.session) api.post("/api/develop/close", {session: open.session}, {quiet: true}).catch(() => {});
       return;
     }
-    if (!asset.error) setAsset(asset);
     S.open = open;
     S.caps = open.capabilities;
     S.sha = open.sha;
-    loadStrip(asset.error ? null : asset);
     if (!open.capabilities?.develop) {
       setMode("unsupported");
       const reason = open.capabilities?.reason || "other";
       stageMsg.hidden = false;
       const msg = {jpeg: "JPEG files are not developed in v1.", tiff: "TIFF files are not developed in v1.", video: "Videos cannot be developed.", other: "This file cannot be developed.", unsupported_raw: "This RAW format has no decoder in v1.", damaged: "This file is damaged."}[reason] || "This file cannot be developed.";
-      const preview = asset.error ? null : el("img.dev-preview", {alt: asset.name || "", src: api.previewURL(asset) || ""});
-      stageMsg.replaceChildren(preview, el("strong", msg), el("p.muted", `Reason: ${reason}`));
+      clearOpening();
+      stageMsg.replaceChildren(el("strong", msg), el("p.muted", `Reason: ${reason}`));
+      if (S.asset) showUnsupportedPreview(S.asset);
+      stripLoader.painted();
       return;
     }
+    showOpening(open);
     S.session = open.session;
     paintFullRes();
     S.defaults = fullParams(open.defaults);
@@ -933,39 +986,24 @@ function createDevelop(root, ctx) {
   }
 
   // The filmstrip and the selection for Sync, from the route (see the header).
-  async function loadStrip(asset) {
+  function loadStrip(asset) {
     const params = S.route.params;
-    const ids = (params.get("ids") || "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    const ids = [...new Set((params.get("ids") || "").split(",").map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
     const filter = {};
     for (const k of FILTER_KEYS) if (params.has(k)) filter[k] = params.get(k);
-    const key = JSON.stringify([ids, filter, Object.keys(filter).length || ids.length ? null : asset?.folder_id ?? null]);
     S.selection = ids;
     left.setSync(others().length);
-    if (key === S.stripKey && !strip.nearEdge(S.id)) { strip.setCurrent(S.id); return; }
-    S.stripKey = key;
-    try {
-      let items = [];
-      let windowInfo = null;
-      if (ids.length) {
-        const list = ids.slice(0, 5000);
-        for (let i = 0; i < list.length; i += 1000) {
-          items = items.concat((await api.post("/api/assets/batch", {ids: list.slice(i, i + 1000)}, {quiet: true})).items);
-        }
-      } else if (Object.keys(filter).length || asset?.folder_id) {
-        // The whole ordered id list (API.md 4.3), then the summaries of a window around the photo.
-        const scope = Object.keys(filter).length ? filter : {folder: asset.folder_id};
-        const all = (await api.get(`/api/assets/ids${api.query(scope)}`, {quiet: true})).ids;
-        const at = all.indexOf(S.id);
-        const from = Math.max(0, (at < 0 ? 0 : at) - 300);
-        const win = all.slice(from, from + 600);
-        for (let i = 0; i < win.length; i += 1000) items = items.concat((await api.post("/api/assets/batch", {ids: win.slice(i, i + 1000)}, {quiet: true})).items);
-        windowInfo = {offset: from, total: all.length};
-      }
-      if (S.stripKey !== key) return;
-      strip.set(items, S.id, windowInfo);
-    } catch {
-      if (S.stripKey === key) strip.set([], S.id);
+    if (!ids.length && !Object.keys(filter).length) {
+      if (!asset) return false;
+      if (asset.folder_id) filter.folder = asset.folder_id;
     }
+    stripLoader.load(S.id, ids, Object.keys(filter).length ? filter : null);
+    return true;
+  }
+
+  function showUnsupportedPreview(a) {
+    const src = api.previewURL(a);
+    if (src) stageMsg.prepend(el("img.dev-preview", {alt: a.name || "", src}));
   }
 
   // ---- start page (no photo) -----------------------------------------------------------------------
@@ -1007,6 +1045,7 @@ function createDevelop(root, ctx) {
     }
     // A photo that failed to open is retried when it is navigated to again.
     if (id !== S.id || S.mode === "empty" || S.mode === "error") return openPhoto(id);
+    lastPhoto = {id, search: routeSearch(r, id)};
     loadStrip(S.asset);
   }
 
@@ -1111,11 +1150,15 @@ function createDevelop(root, ctx) {
     async start() {
       setMode("empty");
       editor.hidden = true;
+      const initial = route(ctx.route);
       loadPresets();
-      await route(ctx.route);
+      await initial;
     },
     async stop() {
       S.stopped = true;
+      stripLoader.cancel();
+      detailCtl?.abort();
+      clearOpening();
       S.loadToken++;
       chart?.stop();
       clearTimeout(assetsTimer);

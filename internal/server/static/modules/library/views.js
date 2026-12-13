@@ -33,11 +33,16 @@ export function createFilmstrip({source, selection, thumbURL, onClick, onOpen, o
     paintMarks(cell._marks, a);
     const url = a ? thumbURL(a) : null;
     if (url !== cell._src) { cell._src = url; if (url) cell._img.src = url; else cell._img.removeAttribute("src"); }
+    paintSel(cell);
+  }
+  function paintSel(cell) {
+    const id = cell._id;
     cell.classList.toggle("selected", selection.has(id));
     cell.classList.toggle("active", selection.active === id);
   }
   function update() {
     raf = 0;
+    if (node.hidden) return;
     const left = node.scrollLeft;
     const w = node.clientWidth || 800;
     const n = source.count;
@@ -68,9 +73,12 @@ export function createFilmstrip({source, selection, thumbURL, onClick, onOpen, o
 
   return {
     node,
-    reset() {
+    update,
+    dispose() { if (raf) cancelAnimationFrame(raf); },
+    repaintSelection() { for (const c of active.values()) paintSel(c); },
+    reset(i) {
       sizer.style.width = `${source.count * FW + 8}px`;
-      for (const c of active.values()) c._index = -1;
+      if (i >= 0) node.scrollLeft = 4 + i * FW - (node.clientWidth - FW) / 2;
       update();
     },
     repaint(ids = null) { for (const c of active.values()) if (!ids || ids.has(c._id)) paint(c, c._index); },
@@ -78,7 +86,8 @@ export function createFilmstrip({source, selection, thumbURL, onClick, onOpen, o
       if (i < 0) return;
       const x = 4 + i * FW;
       const w = node.clientWidth;
-      if (x < node.scrollLeft || x + FW > node.scrollLeft + w) node.scrollLeft = x - (w - FW) / 2;
+      if (x >= node.scrollLeft && x + FW <= node.scrollLeft + w) return;
+      node.scrollLeft = x - (w - FW) / 2;
       if (raf) { cancelAnimationFrame(raf); raf = 0; }
       update();
     },
@@ -90,34 +99,38 @@ export function createFilmstrip({source, selection, thumbURL, onClick, onOpen, o
 
 // A photo frame: the thumbnail at once, the preview over it when it has loaded.
 function photoFrame(cls = "") {
-  const thumb = el("img.lib-photo-thumb", {alt: "", draggable: "false"});
-  const full = el("img.lib-photo-full", {alt: "", draggable: "false", decoding: "async"});
   const note = el("span.lib-photo-note");
-  const node = el("div.lib-photo", {class: cls || null}, thumb, full, note);
+  const node = el("div.lib-photo", {class: cls || null}, note);
   let cur = null;
-  // A rendition that fails (404 no_preview, 503 while its root is offline) is hidden, never the
-  // browser's broken-image glyph; with neither the thumbnail nor the preview the frame says so.
-  const failed = {thumb: false, full: false};
-  const noPreview = () => { if (failed.full && (failed.thumb || !thumb.getAttribute("src"))) note.textContent = "No preview"; };
-  full.addEventListener("load", () => { full.hidden = false; node.classList.add("full"); });
-  full.addEventListener("error", () => { if (!full.getAttribute("src")) return; full.hidden = true; failed.full = true; noPreview(); });
-  thumb.addEventListener("load", () => { thumb.hidden = false; });
-  thumb.addEventListener("error", () => { if (!thumb.getAttribute("src")) return; thumb.hidden = true; failed.thumb = true; noPreview(); });
+  let images = [];
   node.show = (a, {thumbURL, previewURL}) => {
-    const key = a ? `${a.id}:${a.edit_rev}` : null;
+    const key = a ? `${a.id}:${a.sha}:${a.edit_rev}` : null;
     if (key === cur) return;
     cur = key;
+    // Never reuse an image still decoding another photo. A detached load/error
+    // (including A → B → A) cannot promote the wrong preview or hide its thumb.
+    for (const img of images) { img.onload = img.onerror = null; img.removeAttribute("src"); img.remove(); }
+    images = [];
     node.classList.remove("full");
-    note.textContent = "";
-    failed.thumb = failed.full = false;
-    thumb.hidden = full.hidden = false;
-    full.removeAttribute("src"); // abandons a preview still loading
-    const t = a ? thumbURL(a) : null;
-    const p = a ? previewURL(a) : null;
-    if (t) thumb.src = t; else thumb.removeAttribute("src");
-    if (p) full.src = p;
-    if (a && !t && !p) note.textContent = a.kind === "video" ? "Video: no preview" : "No preview";
     node.dataset.id = a ? String(a.id) : "";
+    note.textContent = "";
+    if (!a) return;
+    let pending = 0;
+    for (const [kind, url] of [["thumb", thumbURL(a)], ["full", previewURL(a)]]) {
+      if (!url) continue;
+      const img = el(`img.lib-photo-${kind}`, {alt: "", draggable: "false", decoding: "async", hidden: true});
+      images.push(img);
+      pending++;
+      img.onload = () => {
+        if (!images.includes(img)) return;
+        img.hidden = false;
+        if (kind === "full") node.classList.add("full");
+      };
+      img.onerror = () => { if (images.includes(img) && !--pending) note.textContent = "No preview"; };
+      node.insertBefore(img, note);
+      img.src = url;
+    }
+    if (!pending) note.textContent = a.kind === "video" ? "Video: no preview" : "No preview";
   };
   return node;
 }
@@ -213,12 +226,38 @@ export function createViewer({source, selection, thumbURL, previewURL, onAct, on
     });
     source.want(ids.filter((x) => x != null));
   }
-  function repaint() {
+  function repaint(changed) {
     for (const p of panes) {
+      if (changed && !changed.has(p.id)) continue;
       const a = p.id == null ? null : source.get(p.id);
       p.frame.show(a, {thumbURL, previewURL});
       p.info.paint(a, p.id == null ? -1 : source.indexOf(p.id), source.count);
     }
   }
-  return {node, show, repaint, reset() { layoutKey = ""; }};
+  return {node, show, repaint, reset() { for (const p of panes) p.frame.show(null, {}); layoutKey = ""; }};
+}
+
+// Keep at most two low-priority renditions, and only once focus settles.
+// These images are never attached to a pane; the browser shares the URL cache.
+export function previewWarmer() {
+  const images = new Map();
+  let timer;
+  function update(urls) {
+    clearTimeout(timer);
+    const wanted = [...new Set(urls.filter(Boolean))].slice(0, 2);
+    for (const [url, img] of images) if (!wanted.includes(url)) {
+      img.removeAttribute("src");
+      images.delete(url);
+    }
+    if (wanted.some((url) => !images.has(url))) timer = setTimeout(() => {
+      for (const url of wanted) if (!images.has(url)) {
+        const img = new Image();
+        img.fetchPriority = "low";
+        img.decoding = "async";
+        images.set(url, img);
+        img.src = url;
+      }
+    }, 90);
+  }
+  return {update, clear: () => update([])};
 }
