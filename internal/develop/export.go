@@ -4,16 +4,14 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
+	"okphotos/internal/cache"
 	"okphotos/internal/catalog"
 	"okphotos/internal/imaging"
 	"okphotos/internal/jobs"
@@ -324,105 +322,6 @@ func makeDest(dest string, dirMode os.FileMode) *server.HTTPError {
 	return server.NewError(http.StatusForbidden, "fs_denied", "cannot create "+dest+": "+err.Error())
 }
 
-// runExport is the export job: one asset after the other, progress per asset. Each asset and its
-// edit are read in a short use of the catalog, never held across a render (a restore may swap
-// the catalog while the job runs).
-func (m *Module) runExport(ctx context.Context, t *jobs.Task, ids []int64, o exportOpts) (any, error) {
-	start := time.Now()
-	t.SetUnit(jobs.UnitAssets)
-	res := &exportResult{Dest: o.dest, Skipped: []pasteSkipped{}, Failed: []exportFailed{}, Files: []string{}}
-	res.GPURequested = o.format == imaging.ExportJPEG && !o.noGPU
-	defer func() { res.ElapsedMS = time.Since(start).Milliseconds() }()
-	total := int64(len(ids))
-	t.Infof("export of %d assets to %s", total, o.dest)
-	for i, id := range ids {
-		if err := ctx.Err(); err != nil {
-			return res, err
-		}
-		var a catalog.Asset
-		var edit catalog.Edit
-		err := m.useCatalog(func(cat *catalog.Catalog) error {
-			var err error
-			if a, err = cat.Asset(ctx, id); err != nil {
-				return err
-			}
-			edit, err = cat.GetEdit(ctx, id)
-			return err
-		})
-		if err != nil {
-			if ctx.Err() != nil {
-				return res, ctx.Err()
-			}
-			code, msg := exportErrorCode(err)
-			res.Failed = append(res.Failed, exportFailed{id, code, msg})
-			t.Progress(int64(i+1), total, "")
-			continue
-		}
-		t.Progress(int64(i), total, a.Name)
-		if a.DevelopReason != "" {
-			res.Skipped = append(res.Skipped, pasteSkipped{id, "unsupported_file"})
-			t.Progress(int64(i+1), total, a.Name)
-			continue
-		}
-		name, skip := outputName(o, a.Name)
-		if skip {
-			res.Skipped = append(res.Skipped, pasteSkipped{id, "dest_exists"})
-			t.Progress(int64(i+1), total, a.Name)
-			continue
-		}
-		var stats exportStats
-		err = m.exportOne(ctx, &a, edit.Params, o, name, &stats)
-		if err != nil {
-			if ctx.Err() != nil {
-				return res, ctx.Err()
-			}
-			code, msg := exportErrorCode(err)
-			t.Errorf("%s (asset %d): %s", a.Name, id, msg)
-			res.Failed = append(res.Failed, exportFailed{id, code, msg})
-		} else {
-			res.Exported++
-			if stats.gpuTiles > 0 {
-				res.GPUAccelerated++
-			}
-			if stats.copied {
-				res.Copied++
-			}
-			if len(res.Files) < 1000 {
-				res.Files = append(res.Files, name)
-			}
-		}
-		t.Progress(int64(i+1), total, a.Name)
-	}
-	t.Infof("exported %d, skipped %d, failed %d", res.Exported, len(res.Skipped), len(res.Failed))
-	return res, nil
-}
-
-// outputName is the asset name with the format's extension, made unique under on_conflict
-// suffix; skip reports an existing file under on_conflict skip.
-func outputName(o exportOpts, assetName string) (name string, skip bool) {
-	stem := strings.TrimSuffix(assetName, path.Ext(assetName))
-	name = stem + o.ext
-	exists := func(n string) bool {
-		_, err := os.Lstat(filepath.Join(o.dest, n))
-		return err == nil
-	}
-	if !exists(name) {
-		return name, false
-	}
-	switch o.onConflict {
-	case "skip":
-		return name, true
-	case "replace":
-		return name, false
-	}
-	for i := 2; ; i++ {
-		n := fmt.Sprintf("%s-%d%s", stem, i, o.ext)
-		if !exists(n) {
-			return n, false
-		}
-	}
-}
-
 // Print sharpening (API.md 6.6, sharpen "print"): the edit's sharpening, stronger and wider,
 // because ink on paper softens what a screen shows crisply.
 const (
@@ -430,16 +329,8 @@ const (
 	printRadius = 1.5 // times the edit's radius, at most 3 output pixels
 )
 
-// exportOne writes a camera JPEG or a rendered image to a hidden temporary file,
-// then renames it into place. Both paths share conflict handling and permissions.
-func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte, o exportOpts, name string, stats *exportStats) (err error) {
-	src := m.sources.get(m.opts.Source.Key(a), func(ctx context.Context) (Original, error) {
-		return m.opts.Source.Acquire(ctx, a)
-	})
-	defer m.sources.release(src)
-	if err := src.wait(ctx); err != nil {
-		return err
-	}
+// renderExport runs only on the ordered consumer. The source is already open.
+func (m *Module) renderExport(ctx context.Context, src *sourceEntry, params []byte, o exportOpts, tmp *os.File, stats *exportStats) error {
 	doc := params
 	if doc == nil {
 		doc = src.defaults
@@ -452,21 +343,15 @@ func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte,
 		amount, radius := p.Sharpen()
 		p.SetSharpen(amount*printAmount, radius*printRadius)
 	}
-	tmp, err := os.CreateTemp(o.dest, ".okp-export-*.part")
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			tmp.Close()
-			os.Remove(tmp.Name())
-		}
-	}()
 	bw := bufio.NewWriterSize(tmp, 1<<20)
 	eo := imaging.ExportOptions{NoGPU: o.noGPU, GPUTiles: &stats.gpuTiles,
 		Format: o.format, MaxWidth: o.longEdge, MaxHeight: o.longEdge, Quality: o.quality,
 		Subsampling: o.subsampling, NoEXIF: o.metadata == "none", NoGPS: o.metadata == "no_gps", NoSharpen: o.sharpen == "none"}
 	if err = m.pool.acquire(ctx); err != nil {
+		return err
+	}
+	defer m.pool.release()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	// Only an absent edit means untouched. In particular, {"v":1} is an explicit
@@ -483,26 +368,13 @@ func (m *Module) exportOne(ctx context.Context, a *catalog.Asset, params []byte,
 	} else {
 		err = src.img.Export(ctx, p, eo, bw)
 	}
-	m.pool.release()
 	if err != nil {
 		return err
 	}
-	if err = bw.Flush(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if mode := m.opts.ExportFileMode; mode != 0 {
-		if err = tmp.Chmod(mode); err != nil {
-			return err
-		}
-	}
-	if err = tmp.Close(); err != nil {
-		return err
-	}
-	if err = os.Rename(tmp.Name(), filepath.Join(o.dest, name)); err != nil {
-		os.Remove(tmp.Name())
-		return err
-	}
-	return nil
+	return bw.Flush()
 }
 
 // exportErrorCode maps a per-asset failure to an API code and message (API.md 11).
@@ -515,7 +387,7 @@ func exportErrorCode(err error) (string, string) {
 		return "root_offline", ro.Error()
 	case errors.As(err, &nf):
 		return "asset_not_found", "the asset no longer exists"
-	case errors.Is(err, errCacheFull):
+	case errors.Is(err, errCacheFull), errors.Is(err, cache.ErrNoRoom):
 		return "unavailable", err.Error()
 	case errors.Is(err, syscall.ENOSPC):
 		return "no_space", "no space left on the destination"
@@ -533,8 +405,9 @@ func exportErrorCode(err error) (string, string) {
 		return "decode_failed", ce.Msg
 	}
 	var pe *fs.PathError
-	if errors.As(err, &pe) {
-		return "io_error", pe.Error()
+	var le *os.LinkError
+	if errors.As(err, &pe) || errors.As(err, &le) {
+		return "io_error", err.Error()
 	}
 	return "internal_error", err.Error()
 }

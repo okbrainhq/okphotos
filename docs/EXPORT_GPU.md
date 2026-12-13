@@ -53,6 +53,39 @@ still measures best-of-three. `test_lens` checks exact float bytes before JPEG
 encoding on 34 small windows when the backend is available. The require flag
 makes a missing backend an error; normally a CPU-only test run needs no GPU.
 
+## Batch exports (`POST /api/export`)
+
+The job keeps the current original and **one** lookahead on machines with at
+least 8 GiB RAM and two Go execution slots. Both opens can be in flight, but
+only the ordered consumer renders, encodes and writes. This keeps the LAN busy
+without multiplying the core's threaded CPU work, full-resolution bases or
+Metal submissions per job. The usual Develop render pool still applies. Smaller
+or unknown memory budgets use serial opens. On an originals-cache capacity
+failure the job releases the lookahead and retries serially. Cancellation stops
+job-owned opens, not shared Develop opens, and drains pins and temporary files.
+Progress and results follow request order, not acquisition completion order.
+The camera JPEG eligibility rules, privacy filters, render options and CPU
+fallback are unchanged.
+
+Overlapping jobs share a case-folded directory index, including through aliases.
+Names are consumed only on successful publication. `suffix` tries `-2`, `-3`, …;
+`skip` leaves an occupied name alone. `replace` can replace a unique existing
+name from the initial scan, retaining its spelling. Further collisions with
+batch outputs, ambiguous spellings or newly arrived files get a suffix instead
+of overwriting another photo. New names use exclusive rename on macOS or an
+atomic hard link; unsupported destinations fail rather than risk a clobber.
+
+**Local M4 check (10 cores, 16 GiB):** `BenchmarkExportBatch` exports eight
+1800×1200 synthetic JPEGs per job to the internal SSD, with 40 ms injected per
+original. Median of three runs of three jobs each: **544 ms serial → 283 ms
+pipelined** per job (1.92×). This measures overlap, not OkDisk throughput or
+Metal acceleration. With the same Go/CGO environment as `make test-go`:
+
+```sh
+go test ./internal/develop -run '^$' -bench '^BenchmarkExportBatch$' -benchtime=3x -count=3
+go test -race ./internal/develop
+```
+
 ## Scope and measurements
 
 Only stage 5 of a JPEG export's private scale-1 base is accelerated. The backend
