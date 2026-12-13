@@ -295,6 +295,8 @@ func TestReconcileThroughHTTP(t *testing.T) {
 	dir, roots := scratch(t)
 	d := startInProcess(t, dir, roots)
 	d.setRoots()
+	// This test exercises restoring a deleted working copy from the SSD originals cache.
+	d.ok(200, "PUT", "/api/settings", map[string]any{"cache": map[string]any{"originals_cap_bytes": 1_000_000_000}})
 	writeJPEGs(t, filepath.Join(dir, "src", "a"), 3)
 	sc := d.scan(filepath.Join(dir, "src"), "Rec")
 	imp := d.ok(202, "POST", "/api/import", map[string]any{"scan_id": sc})

@@ -64,15 +64,18 @@ func (c *Cache) GetOrFetch(ctx context.Context, kind Kind, key Key, fetch FetchF
 			return nil, f.err
 		case <-ctx.Done():
 			c.mu.Lock()
+			var evicted []Entry
 			select {
 			case <-f.done:
 				if f.err == nil {
-					c.unpinLocked(pk)
+					evicted = c.unpinLocked(pk)
 				}
 			default:
 				f.waiters--
 			}
+			fn := c.onEvict
 			c.mu.Unlock()
+			notifyEvicted(fn, evicted)
 			return nil, ctx.Err()
 		}
 	}

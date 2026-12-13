@@ -6,7 +6,8 @@ const hhmm = (v) => (typeof v === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(v
 const int = (lo, hi) => (v) => (isInt(v) && v >= lo && v <= hi ? null : `must be an integer from ${lo} to ${hi}`);
 const oneOf = (...vals) => (v) => (vals.includes(v) ? null : `must be one of ${vals.join(", ")}`);
 const bool = (v) => (typeof v === "boolean" ? null : "must be true or false");
-const cap = (v) => (isInt(v) && v >= GIB ? null : "must be an integer of at least 1 GiB");
+const cap = (v) => (isInt(v) && v >= 0 ? null : "must be a non-negative integer");
+const minGib = (v) => (isInt(v) && v >= GIB ? null : "must be an integer of at least 1 GiB");
 
 const SCHEMA = {
   apply: {policy: oneOf("manual", "scheduled", "idle"), at: hhmm, idle_minutes: int(1, 1440)},
@@ -14,7 +15,7 @@ const SCHEMA = {
   verify: oneOf("hash", "size"),
   transfers_per_root: int(1, 8),
   watchdog_seconds: int(5, 600),
-  cache: {originals_cap_bytes: cap, previews_cap_bytes: cap, embedded_cap_bytes: cap, proxies_cap_bytes: cap, inbox_min_free_bytes: cap},
+  cache: {originals_cap_bytes: cap, previews_cap_bytes: cap, embedded_cap_bytes: cap, proxies_cap_bytes: cap, inbox_min_free_bytes: minGib},
   backup: {
     schedule: {mode: oneOf("daily", "interval", "off"), at: hhmm,
       interval_minutes: (v) => (v === null ? null : int(15, 10080)(v)), after_apply: bool},
@@ -30,8 +31,8 @@ export function defaultSettings() {
     verify: "hash",
     transfers_per_root: 2,
     watchdog_seconds: 30,
-    cache: {originals_cap_bytes: 100000000000, previews_cap_bytes: 20000000000, embedded_cap_bytes: 10000000000,
-      proxies_cap_bytes: 20000000000, inbox_min_free_bytes: 20000000000},
+    cache: {originals_cap_bytes: 0, previews_cap_bytes: 1000000000, embedded_cap_bytes: 0,
+      proxies_cap_bytes: 1000000000, inbox_min_free_bytes: 20000000000},
     backup: {schedule: {mode: "daily", at: "03:00", interval_minutes: null, after_apply: false}, retention: {daily: 7, weekly: 4, monthly: 12}},
     deep_verify: {mode: "off", at: "01:00", slice_minutes: 60},
   };

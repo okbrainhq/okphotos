@@ -765,7 +765,8 @@ func (r *runner) describe(ctx context.Context, f *fileRow, inboxPath string) (me
 		orientation = meta.Orientation
 	}
 	c := cfg.Cache
-	haveRend := c.Contains(cache.Thumbs, cache.Key{SHA: key, Rev: newAssetRev}) && c.Contains(cache.Previews, cache.Key{SHA: key, Rev: newAssetRev})
+	haveRend := c.Contains(cache.Thumbs, cache.Key{SHA: key, Rev: newAssetRev}) &&
+		(c.Cap(cache.Previews) == 0 || c.Contains(cache.Previews, cache.Key{SHA: key, Rev: newAssetRev}))
 	if !haveRend {
 		var rend *Renditions
 		// WP-A4 HOOK: rendered previews for RAWs whose embedded JPEG is missing or small.
@@ -806,12 +807,14 @@ func (r *runner) describe(ctx context.Context, f *fileRow, inboxPath string) (me
 			if _, err := c.Put(cache.Thumbs, cache.Key{SHA: key, Rev: newAssetRev}, bytes.NewReader(rend.Thumb)); err != nil {
 				r.p.Warnf("%s: thumbnail not cached: %v", f.rel, err)
 			}
-			if _, err := c.Put(cache.Previews, cache.Key{SHA: key, Rev: newAssetRev}, bytes.NewReader(rend.Preview)); err != nil {
-				r.p.Warnf("%s: preview not cached: %v", f.rel, err)
+			if c.Cap(cache.Previews) != 0 {
+				if _, err := c.Put(cache.Previews, cache.Key{SHA: key, Rev: newAssetRev}, bytes.NewReader(rend.Preview)); err != nil {
+					r.p.Warnf("%s: preview not cached: %v", f.rel, err)
+				}
 			}
 		}
 	}
-	if embedded != "" && !c.Contains(cache.Embedded, cache.Key{SHA: key}) {
+	if embedded != "" && c.Cap(cache.Embedded) != 0 && !c.Contains(cache.Embedded, cache.Key{SHA: key}) {
 		if fh, err := os.Open(embedded); err == nil {
 			if _, err := c.Put(cache.Embedded, cache.Key{SHA: key}, fh); err != nil {
 				r.p.Warnf("%s: embedded JPEG not cached: %v", f.rel, err)

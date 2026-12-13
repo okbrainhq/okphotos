@@ -71,20 +71,15 @@ const (
 	GiB = 1 << 30
 )
 
-// DefaultOriginalsCap is the originals cache cap before a library exists. When the library is
-// created the cap becomes OriginalsCapFor(free space of CACHE) (docs/API.md 10).
-const DefaultOriginalsCap = 100 * GB
+// DefaultOriginalsCap is the default originals cache cap: 0 (on-demand only), so originals stay
+// on the storage roots (e.g. WebDAV) and are fetched only while pinned in Develop, export or
+// tier moves, then deleted when released.
+const DefaultOriginalsCap = 0
 
-// OriginalsCapFor returns min(100 GB, a quarter of freeBytes), but at least 1 GiB.
-func OriginalsCapFor(freeBytes int64) int64 {
-	c := int64(DefaultOriginalsCap)
-	if q := freeBytes / 4; q < c {
-		c = q
-	}
-	if c < GiB {
-		c = GiB
-	}
-	return c
+// OriginalsCapFor returns the default originals cap for a new library given freeBytes of CACHE.
+// Originals default to on-demand only (0) so local SSD usage stays minimal.
+func OriginalsCapFor(_ int64) int64 {
+	return DefaultOriginalsCap
 }
 
 // inboxReserve leaves a quarter of the initially available space free, with
@@ -105,9 +100,9 @@ func DefaultSettings() Settings {
 		WatchdogSeconds:  30,
 		Cache: CacheSettings{
 			OriginalsCapBytes: DefaultOriginalsCap,
-			PreviewsCapBytes:  20 * GB,
-			EmbeddedCapBytes:  10 * GB,
-			ProxiesCapBytes:   20 * GB,
+			PreviewsCapBytes:  1 * GB,
+			EmbeddedCapBytes:  0,
+			ProxiesCapBytes:   1 * GB,
 			InboxMinFreeBytes: defaultInboxReserve,
 		},
 		Backup: BackupSettings{
@@ -152,6 +147,12 @@ func (s Settings) Validate() error {
 		}
 		return nil
 	}
+	nonNegBytes := func(param string, v int64) error {
+		if v < 0 {
+			return bad(param, "must be 0 or more")
+		}
+		return nil
+	}
 	checks := []error{
 		oneOf("apply.policy", s.Apply.Policy, "manual", "scheduled", "idle"),
 		clock("apply.at", s.Apply.At),
@@ -159,10 +160,10 @@ func (s Settings) Validate() error {
 		oneOf("verify", s.Verify, "hash", "size"),
 		intRange("transfers_per_root", s.TransfersPerRoot, 1, 8),
 		intRange("watchdog_seconds", s.WatchdogSeconds, 5, 600),
-		minBytes("cache.originals_cap_bytes", s.Cache.OriginalsCapBytes),
-		minBytes("cache.previews_cap_bytes", s.Cache.PreviewsCapBytes),
-		minBytes("cache.embedded_cap_bytes", s.Cache.EmbeddedCapBytes),
-		minBytes("cache.proxies_cap_bytes", s.Cache.ProxiesCapBytes),
+		nonNegBytes("cache.originals_cap_bytes", s.Cache.OriginalsCapBytes),
+		nonNegBytes("cache.previews_cap_bytes", s.Cache.PreviewsCapBytes),
+		nonNegBytes("cache.embedded_cap_bytes", s.Cache.EmbeddedCapBytes),
+		nonNegBytes("cache.proxies_cap_bytes", s.Cache.ProxiesCapBytes),
 		minBytes("cache.inbox_min_free_bytes", s.Cache.InboxMinFreeBytes),
 		oneOf("backup.schedule.mode", s.Backup.Schedule.Mode, "daily", "interval", "off"),
 		clock("backup.schedule.at", s.Backup.Schedule.At),

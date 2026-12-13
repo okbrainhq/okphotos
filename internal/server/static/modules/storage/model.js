@@ -228,8 +228,10 @@ export const clone = (x) => JSON.parse(JSON.stringify(x ?? null));
 export const GB = 1e9;
 export const GIB = 1073741824;
 export function gbToBytes(text) {
-  const v = Number(String(text).trim());
-  if (!Number.isFinite(v) || v <= 0) return null;
+  const s = String(text ?? "").trim();
+  if (!s) return null;
+  const v = Number(s);
+  if (!Number.isFinite(v) || v < 0) return null;
   return Math.round(v * GB);
 }
 export const bytesToGb = (n) => (n == null ? "" : String(Math.round((n / GB) * 100) / 100));

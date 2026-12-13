@@ -211,6 +211,7 @@ func Register(srv *server.Server, opt Options) (*Service, error) {
 
 	s.api.SetPlanSource(s.planEvent)
 	s.lib.SetStatusHook(s.statusHook)
+	s.cache.SetOnEvict(s.onCacheEvict)
 	srv.OnInput(s.touch)
 	for _, r := range s.routes() {
 		srv.Handle(r.method, r.pattern, r.h)
@@ -231,6 +232,7 @@ func (s *Service) shutdown() {
 	s.closed = true
 	s.mu.Unlock()
 	s.cancel()
+	s.cache.SetOnEvict(nil)
 	s.bk.Close()
 	s.closeSession()
 	s.wg.Wait()

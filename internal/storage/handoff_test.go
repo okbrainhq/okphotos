@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"okphotos/internal/cache"
 	"okphotos/internal/catalog"
 	"okphotos/internal/jobs"
 	"okphotos/internal/storage"
@@ -240,5 +241,40 @@ func TestAfterBatchHook(t *testing.T) {
 	must(t, lib.Eng.WaitIdle(ctx))
 	expect(res.BatchID, 1)
 	expect(b1, 2)
+	converged(t, lib)
+}
+
+func TestZeroCapStoreAndPromoteLeavesNoLocalOriginals(t *testing.T) {
+	ctx := ctxT(t)
+	lib := newLib(t, storagetest.Options{})
+	must(t, lib.Cache.SetCap(cache.Originals, 0))
+
+	ids := stored(t, lib, photo("a.DNG", 1, 5000), photo("b.DNG", 2, 7000))
+	if st := lib.Cache.Stats(cache.Originals); st.Entries != 0 || st.Bytes != 0 {
+		t.Fatalf("after store with 0 cap, originals cache not empty: %+v", st)
+	}
+	for _, id := range ids {
+		a := asset(t, lib, id)
+		if a.Tier != "working" || a.LocalState != "none" {
+			t.Fatalf("after store: asset %d tier=%q local=%q, want working/none", id, a.Tier, a.LocalState)
+		}
+		inbox := storage.InboxFile(lib.StateDir(), a.ImportID, a.SHA, a.Name)
+		if _, err := os.Stat(inbox); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("inbox copy still present: %v", err)
+		}
+	}
+	converged(t, lib)
+
+	// Promoting fetches on demand, copies to picked, verifies, releases working, and drops the local copy.
+	must(t, lib.Flag(ctx, ids[0], "pick"))
+	_, err := lib.ApplyAll(ctx)
+	must(t, err)
+	if st := lib.Cache.Stats(cache.Originals); st.Entries != 0 || st.Bytes != 0 {
+		t.Fatalf("after promote with 0 cap, originals cache not empty: %+v", st)
+	}
+	a := asset(t, lib, ids[0])
+	if a.Tier != "picked" || a.LocalState != "none" {
+		t.Fatalf("after promote: tier=%q local=%q, want picked/none", a.Tier, a.LocalState)
+	}
 	converged(t, lib)
 }

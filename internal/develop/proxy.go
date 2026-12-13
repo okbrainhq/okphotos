@@ -46,7 +46,7 @@ func (m *Module) proxySHA(src *sourceEntry) string {
 
 // wantsProxy reports whether a base of src at scale is the one to keep as its proxy.
 func (m *Module) wantsProxy(src *sourceEntry, scale int) bool {
-	return m.proxySHA(src) != "" && scale >= 2 && scale == m.firstPreviewScale(src)
+	return m.proxySHA(src) != "" && m.opts.Proxies.Cap(cache.Proxies) != 0 && scale >= 2 && scale == m.firstPreviewScale(src)
 }
 
 // firstPreviewScale is the scale previewBase tries first for src.

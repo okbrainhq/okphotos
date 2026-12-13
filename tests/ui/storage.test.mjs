@@ -114,8 +114,12 @@ describe("settings and paths", () => {
     assert.ok(M.checkInt(14, 15, 10080));
     assert.ok(M.checkInt(1.5, 1, 8));
     assert.equal(M.gbToBytes("100"), 1e11);
+    assert.equal(M.gbToBytes("0"), 0);
+    assert.equal(M.gbToBytes(""), null);
+    assert.equal(M.gbToBytes("-1"), null);
     assert.equal(M.gbToBytes("x"), null);
     assert.equal(M.bytesToGb(2e10), "20");
+    assert.equal(M.bytesToGb(0), "0");
   });
 
   test("root paths: absolute and clean, different, none inside another", () => {

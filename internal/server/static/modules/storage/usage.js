@@ -54,14 +54,16 @@ export function createUsage(ctx, {roots}) {
     if (!cache) return;
     const rows = cache.kinds.map((k) => {
       const bar = progressBar({label: `${k.kind} cache`});
-      if (k.cap_bytes) bar.set({done: k.bytes, total: k.cap_bytes, tone: k.bytes > k.cap_bytes * 0.95 ? "attention" : ""});
+      if (k.cap_bytes > 0) bar.set({done: k.bytes, total: k.cap_bytes, tone: k.bytes > k.cap_bytes * 0.95 ? "attention" : ""});
+      else if (k.cap_bytes === 0) bar.set({done: k.bytes > 0 ? 1 : 0, total: 1});
       else bar.set({done: 0, total: 1});
       const evict = k.evictable ? button("Evict", () => evict(k), {kind: "small quiet", glyph: "trash", disabled: k.bytes - k.pinned_bytes <= 0}) : null;
       if (evict) evict.dataset.kind = k.kind;
+      const capLabel = k.cap_bytes === 0 ? " (on-demand only)" : k.cap_bytes != null ? ` of ${bytes(k.cap_bytes)}` : " (no cap)";
       return el("div.st-cache-row", {dataset: {kind: k.kind}},
         el("div.st-cache-head", el("strong", k.kind), el("span.muted", KIND_TEXT[k.kind] || ""), el("span.st-spacer"), evict),
         bar,
-        el("div.st-tier-nums", el("span", `${bytes(k.bytes)}${k.cap_bytes ? ` of ${bytes(k.cap_bytes)}` : " (no cap)"}`), el("span.muted", `${count(k.count)} files`), k.pinned_bytes ? el("span.muted", `${bytes(k.pinned_bytes)} pinned`) : null));
+        el("div.st-tier-nums", el("span", `${bytes(k.bytes)}${capLabel}`), el("span.muted", `${count(k.count)} files`), k.pinned_bytes ? el("span.muted", `${bytes(k.pinned_bytes)} pinned`) : null));
     });
     const inbox = cache.inbox;
     const disk = (name, d) => el("div.st-disk", el("strong", name), el("span.muted", d.path), el("span", `${bytes(d.free_bytes)} free of ${bytes(d.total_bytes)}`));

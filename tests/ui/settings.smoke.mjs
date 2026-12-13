@@ -98,10 +98,11 @@ try {
     await page.eval("document.querySelector('.st-save-settings').click()");
     await page.waitFor("/5 to 600/.test(document.querySelector('[data-param=watchdog_seconds] .st-field-error').textContent)", {what: "watchdog error"});
     await page.eval(setInput("[data-param=watchdog_seconds] input", "45"));
-    await page.eval(setInput("[data-param=\"cache.previews_cap_bytes\"] input", "0.5"));
+    await page.eval(setInput("[data-param=\"cache.inbox_min_free_bytes\"] input", "0.5"));
     await page.eval("document.querySelector('.st-save-settings').click()");
-    await page.waitFor("/cache.previews_cap_bytes/.test(document.querySelector('[data-param=\"cache.previews_cap_bytes\"] .st-field-error').textContent)", {what: "server 400 on the cap field"});
-    assert(await q("document.activeElement === document.querySelector('[data-param=\"cache.previews_cap_bytes\"] input')"), "focus on the field");
+    await page.waitFor("/cache.inbox_min_free_bytes/.test(document.querySelector('[data-param=\"cache.inbox_min_free_bytes\"] .st-field-error').textContent)", {what: "server 400 on the inbox reserve field"});
+    assert(await q("document.activeElement === document.querySelector('[data-param=\"cache.inbox_min_free_bytes\"] input')"), "focus on the field");
+    await page.eval(setInput("[data-param=\"cache.inbox_min_free_bytes\"] input", "20"));
     await page.eval(setInput("[data-param=\"cache.previews_cap_bytes\"] input", "25"));
     await page.eval("document.querySelector('[data-param=\"apply.policy\"] [data-value=idle]').click()");
     await page.eval(setInput("[data-param=\"apply.idle_minutes\"] input", "30"));
@@ -113,7 +114,7 @@ try {
     const put = (await page.requests(t0)).find((r) => r.method === "PUT" && r.path === "/api/settings");
     assert(JSON.stringify(put.body) === JSON.stringify({apply: {policy: "idle", idle_minutes: 30}, auto_demote: true, watchdog_seconds: 45, cache: {previews_cap_bytes: 25e9}}), JSON.stringify(put.body));
     const s = (await page.api("GET", "/api/settings")).data;
-    assert(s.apply.policy === "idle" && s.auto_demote === true && s.cache.previews_cap_bytes === 25e9 && s.cache.originals_cap_bytes === 1e11, JSON.stringify(s));
+    assert(s.apply.policy === "idle" && s.auto_demote === true && s.cache.previews_cap_bytes === 25e9 && s.cache.originals_cap_bytes === 0, JSON.stringify(s));
   });
 
   await h.check("STATE and CACHE locations are shown", async () => {
