@@ -27,13 +27,14 @@ const FileName = "config.json"
 const Version = 1
 
 // Roles are the storage root roles in contract order.
-var Roles = []string{"working", "picked", "backup"}
+var Roles = []string{"working", "picked", "backup", "previews"}
 
 // Roots are the configured storage root paths; nil means unset.
 type Roots struct {
-	Working *string `json:"working"`
-	Picked  *string `json:"picked"`
-	Backup  *string `json:"backup"`
+	Working  *string `json:"working"`
+	Picked   *string `json:"picked"`
+	Backup   *string `json:"backup"`
+	Previews *string `json:"previews,omitempty"`
 }
 
 // Get returns the path of a role ("" when unset or the role is unknown).
@@ -46,6 +47,8 @@ func (r Roots) Get(role string) string {
 		p = r.Picked
 	case "backup":
 		p = r.Backup
+	case "previews":
+		p = r.Previews
 	}
 	if p == nil {
 		return ""
@@ -66,6 +69,8 @@ func (r *Roots) Set(role, path string) {
 		r.Picked = v
 	case "backup":
 		r.Backup = v
+	case "previews":
+		r.Previews = v
 	}
 }
 
@@ -92,7 +97,7 @@ func (f File) clone() File {
 		v := *p
 		return &v
 	}
-	c.Roots = Roots{Working: cp(f.Roots.Working), Picked: cp(f.Roots.Picked), Backup: cp(f.Roots.Backup)}
+	c.Roots = Roots{Working: cp(f.Roots.Working), Picked: cp(f.Roots.Picked), Backup: cp(f.Roots.Backup), Previews: cp(f.Roots.Previews)}
 	c.TempDir = cp(f.TempDir)
 	if f.Settings.Backup.Schedule.IntervalMinutes != nil {
 		v := *f.Settings.Backup.Schedule.IntervalMinutes

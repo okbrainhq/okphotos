@@ -6,7 +6,9 @@
 export const SYNC_KINDS = ["promote", "demote", "move", "sidecar_put", "trash"];
 export const REPAIR_KINDS = ["restore", "adopt", "forget", "remove_part", "release_duplicate"];
 export const TIER_ROLES = ["working", "picked"];
-export const ROLES = ["working", "picked", "backup"];
+export const REQUIRED_ROLES = ["working", "picked", "backup"];
+export const OPTIONAL_ROLES = ["previews"];
+export const ROLES = ["working", "picked", "backup", "previews"];
 
 // Group kinds as people read them (API.md 8.2, 8.6; PLAN 6.6).
 export const KIND_META = {
@@ -259,9 +261,9 @@ function diskKey(s) {
     return `okdisk://${host}:${port}/${path}`;
   } catch { return null; }
 }
-export function checkRootPath(p) {
+export function checkRootPath(p, {optional = false} = {}) {
   const s = String(p || "").trim();
-  if (!s) return "A path is required.";
+  if (!s) return optional ? null : "A path is required.";
   if (s.startsWith("okdisk://")) return diskKey(s) ? null : "Use okdisk://host:8773/Share or a clean subfolder (no trailing slash).";
   if (!s.startsWith("/")) return "Use an absolute path or okdisk://host/Share.";
   if (s.length > 1 && s.endsWith("/")) return "Remove the trailing slash.";

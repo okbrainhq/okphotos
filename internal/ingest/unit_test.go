@@ -237,12 +237,13 @@ func TestSourcesListsHome(t *testing.T) {
 }
 
 // A source inside a tier root is reported for "add in place"; roots, STATE and CACHE below a
-// source are skipped; a source inside the backup root is refused.
+// source are skipped; a source inside the backup or previews root is refused.
 func TestRootsAndLocalDirs(t *testing.T) {
 	base := t.TempDir()
 	work := filepath.Join(base, "src", "photos")
 	backup := filepath.Join(base, "backup")
-	for _, d := range []string{filepath.Join(work, "2026", "trip"), backup, filepath.Join(base, "src", "other")} {
+	previews := filepath.Join(base, "previews")
+	for _, d := range []string{filepath.Join(work, "2026", "trip"), backup, filepath.Join(previews, "sub"), filepath.Join(base, "src", "other")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -251,13 +252,22 @@ func TestRootsAndLocalDirs(t *testing.T) {
 	os.WriteFile(filepath.Join(base, "src", "other", "b.bin"), []byte("b"), 0o644)
 	wr, _ := fsx.ParseRootPath(work)
 	br, _ := fsx.ParseRootPath(backup)
-	e := newEnv(t, func(c *Config) { c.Roots = map[fsx.Role]fsx.RootPath{fsx.RoleWorking: wr, fsx.RoleBackup: br} })
+	pr, _ := fsx.ParseRootPath(previews)
+	e := newEnv(t, func(c *Config) {
+		c.Roots = map[fsx.Role]fsx.RootPath{fsx.RoleWorking: wr, fsx.RoleBackup: br, fsx.RolePreviews: pr}
+	})
 	r, err := e.in.CheckSource(filepath.Join(work, "2026"))
 	if err != nil || r == nil || r.Role != "working" || r.Folder != "2026" {
 		t.Fatalf("in root: %+v %v", r, err)
 	}
 	if _, err := e.in.CheckSource(backup); !errors.Is(err, ErrSourceInLocal) {
 		t.Fatalf("backup root: %v", err)
+	}
+	if _, err := e.in.CheckSource(previews); !errors.Is(err, ErrSourceInLocal) {
+		t.Fatalf("previews root: %v", err)
+	}
+	if _, err := e.in.CheckSource(filepath.Join(previews, "sub")); !errors.Is(err, ErrSourceInLocal) {
+		t.Fatalf("previews subdir: %v", err)
 	}
 	s, err := e.in.Scan(context.Background(), ScanRequest{Source: filepath.Join(base, "src"), DestFolder: "X"}, nil)
 	if err != nil {

@@ -171,7 +171,7 @@ function createImport(root, ctx) {
     if (phase === "importing") return;
     if (path) {
       dest.setSource(path);
-      if (listing?.in_root?.role !== "backup") dest.suggest(M.suggestDest(path));
+      if (listing?.in_root?.role !== "backup" && listing?.in_root?.role !== "previews") dest.suggest(M.suggestDest(path));
     }
     if (scan && (phase === "review" || phase === "setup") && path !== scan.source) dropScan("The source changed: scan again.");
     if (phase === "done" && path) resetFlow({keepFields: true});
@@ -232,7 +232,7 @@ function createImport(root, ctx) {
       }
     }
     if (dest.problem) { dest.input.focus(); return; }
-    if (src.listing?.path === source && src.listing.in_root?.role === "backup") { src.showError("The backup root cannot be imported from."); src.input.focus(); return; }
+    if (src.listing?.path === source && (src.listing.in_root?.role === "backup" || src.listing.in_root?.role === "previews")) { src.showError(`The ${src.listing.in_root.role} root cannot be imported from.`); src.input.focus(); return; }
     stopPoll();
     items.reset(null);
     sel.setItems([]);
@@ -444,7 +444,7 @@ function createImport(root, ctx) {
 
   async function startInPlace() {
     const ir = sourceInRoot();
-    if (!ir || ir.role === "backup" || phase === "importing" || phase === "scanning") return;
+    if (!ir || (ir.role !== "working" && ir.role !== "picked") || phase === "importing" || phase === "scanning") return;
     const folder = ir.folder;
     let r;
     try {
@@ -776,7 +776,7 @@ function createImport(root, ctx) {
     lockNote.textContent = phase === "scanning" ? "Locked while the scan runs (cancel it with Esc)." : "Locked while the import runs.";
     // Add in place: the source is inside a tier root.
     const ir = sourceInRoot();
-    const offer = !!ir && ir.role !== "backup" && (phase === "setup" || phase === "review");
+    const offer = !!ir && (ir.role === "working" || ir.role === "picked") && (phase === "setup" || phase === "review");
     inPlaceBox.hidden = !offer;
     if (offer) {
       const b = button("Add in place", () => startInPlace(), {glyph: "plus", title: "Catalogue the files where they are (POST /api/import/in-place)"});

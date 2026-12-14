@@ -18,8 +18,33 @@ const STEPS = {
   move: ["mkdir", "rename", "rename_sidecar", "commit"],
   trash: ["mkdir", "rename", "rename_sidecar", "commit"],
 };
-const ROLES = ["working", "picked", "backup"];
+const CORE_ROLES = ["working", "picked", "backup"];
+const ROLES = ["working", "picked", "backup", "previews"];
 const GIB = 1073741824;
+
+function diskKey(s) {
+  const match = /^okdisk:\/\/(\[[a-f\d:.]+\]|[a-z\d.-]+)(?::(\d+))?\/(.+)$/i.exec(s);
+  if (!match || /[?#]|%2f/i.test(s)) return null;
+  const port = Number(match[2] || 8773);
+  if (port < 1 || port > 65535) return null;
+  const host = match[1].toLowerCase();
+  if (!host.startsWith("[") && host.split(".").some((part) => !part || part.length > 63 || /^-|-$/.test(part))) return null;
+  try {
+    if (host.startsWith("[")) new URL(`http://${host}`);
+    const path = decodeURIComponent(match[3]);
+    if (/[\\\x00-\x1f\x7f-\x9f]/.test(path) || path.split("/").some((part) => !part || part === "." || part === "..")) return null;
+    return `okdisk://${host}:${port}/${path}`;
+  } catch { return null; }
+}
+const isRootLocation = (p) => typeof p === "string" && (p.startsWith("okdisk://") ? !!diskKey(p) : isCleanAbs(p));
+const rootKey = (p) => (p && p.startsWith("okdisk://") ? diskKey(p) : p);
+const rootsOverlap = (a, b) => {
+  const ka = rootKey(a);
+  const kb = rootKey(b);
+  if (!ka || !kb) return false;
+  if (ka.startsWith("okdisk://") !== kb.startsWith("okdisk://")) return false;
+  return ka === kb || ka.startsWith(`${kb}/`) || kb.startsWith(`${ka}/`);
+};
 
 export class Storage {
   constructor(m) {
@@ -61,7 +86,7 @@ export class Storage {
 
   configureDefault(libraryId) {
     const paths = {working: "/mnt/mock/photos", picked: "/mnt/mock/photos-picked", backup: "/mnt/mock/okphotos-backup"};
-    for (const role of ROLES) {
+    for (const role of CORE_ROLES) {
       Object.assign(this.roots[role], {path: paths[role], state: "online", error: null});
       this.markers.set(paths[role], {library_id: libraryId, role, created_at: "2026-01-02T10:00:00Z"});
     }
@@ -75,7 +100,7 @@ export class Storage {
     const r = this.roots[role];
     let assets = 0;
     let bytes = 0;
-    if (role !== "backup" && this.lib) {
+    if ((role === "working" || role === "picked") && this.lib) {
       const code = TIERS.indexOf(role);
       for (const i of this.lib.live()) if (this.lib.tier[i] === code) { assets++; bytes += this.lib.size[i]; }
     }
@@ -95,12 +120,14 @@ export class Storage {
     r.error = state === "online" ? null : error ?? (state === "offline" ? "marker missing" : state === "stalled" ? "stalled in Put for 30 s" : null);
     r.since = ts(this.m.now());
     this.m.bus.emit("root", {role, path: r.path, state: r.state, since: r.since, error: r.error});
-    if (state === "online") this.resumeBlocked();
-    this.planChanged();
+    if (role === "working" || role === "picked") {
+      if (state === "online") this.resumeBlocked();
+      this.planChanged();
+    }
   }
 
   putRoots(body) {
-    const allowed = ["working", "picked", "backup", "create_markers", "config_only"];
+    const allowed = ["working", "picked", "backup", "previews", "create_markers", "config_only"];
     for (const k of Object.keys(body)) if (!allowed.includes(k)) throw badRequest(k, `unknown field "${k}"`);
     if (body.create_markers !== undefined && typeof body.create_markers !== "boolean") throw badRequest("create_markers", "create_markers must be true or false");
     if (body.config_only !== undefined && typeof body.config_only !== "boolean") throw badRequest("config_only", "config_only must be true or false");
@@ -112,21 +139,43 @@ export class Storage {
     const paths = {};
     const localDirs = [this.m.stateDir, this.m.cacheDir, this.effectiveTempPath()];
     if (this.m.tempDir) localDirs.push(this.m.tempDir);
-    for (const role of ROLES) {
+    for (const role of CORE_ROLES) {
       const p = body[role];
-      if (p === undefined) throw badRequest(role, `${role} is required: all three paths are set together`);
-      if (typeof p !== "string" || !isCleanAbs(p)) throw invalid(role, "not_absolute", `${role} must be an absolute, clean path`);
-      const st = fsx.stat(p);
-      if (!st) throw invalid(role, "not_found", `${p} does not exist`);
-      if (!st.dir) throw invalid(role, "not_dir", `${p} is not a directory`);
-      if (!st.writable && !(configOnly && role === "backup" && st.readable)) throw invalid(role, "not_writable", `${p} is not writable`);
+      if (p === undefined) throw badRequest(role, `${role} is required`);
+      if (!isRootLocation(p)) throw invalid(role, "not_absolute", `${role} must be an absolute, clean path or an okdisk://host/Share URI`);
+      paths[role] = p;
+    }
+    if ("previews" in body) {
+      if (body.previews !== null) {
+        if (typeof body.previews !== "string") throw badRequest("previews", "previews must be a string or null");
+        if (!isRootLocation(body.previews)) throw invalid("previews", "not_absolute", "previews must be an absolute, clean path or an okdisk://host/Share URI");
+        paths.previews = body.previews;
+      } else {
+        paths.previews = null;
+      }
+    } else {
+      paths.previews = this.roots.previews.path;
+    }
+    const configured = ROLES.filter((r) => !!paths[r]);
+    for (const role of configured) {
+      const p = paths[role];
+      if (p.startsWith("okdisk://")) continue;
+      if (!this.m.libraryId || p !== this.roots[role].path) {
+        const st = fsx.stat(p);
+        if (!st) throw invalid(role, "not_found", `${p} does not exist`);
+        if (!st.dir) throw invalid(role, "not_dir", `${p} is not a directory`);
+        if (!st.writable && !(configOnly && role === "backup" && st.readable)) throw invalid(role, "not_writable", `${p} is not writable`);
+      }
       for (const inner of localDirs) {
         if (inner && (isInside(p, inner) || isInside(inner, p))) throw invalid(role, "inside_state", `${p} overlaps the state, cache or temp directory`);
       }
-      paths[role] = p;
     }
-    for (const a of ROLES) for (const b of ROLES) {
-      if (a !== b && isInside(paths[b], paths[a])) throw invalid(b, "overlap", "the three paths must be different and none may contain another");
+    for (let i = 0; i < configured.length; i++) {
+      for (let j = i + 1; j < configured.length; j++) {
+        const a = configured[i];
+        const b = configured[j];
+        if (rootsOverlap(paths[a], paths[b])) throw invalid(b, "overlap", "storage paths must be different and none may contain another");
+      }
     }
     const missing = [];
     const foreign = [];
@@ -134,23 +183,25 @@ export class Storage {
     let saveOnly = configOnly;
     if (!this.m.libraryId) {
       const markedRoles = [];
+      const markedSet = new Set();
       const markedIds = new Set();
-      for (const role of ROLES) {
+      for (const role of configured) {
         const mk = this.markers.get(paths[role]);
         if (mk) {
           if (mk.role !== role) foreign.push(role);
-          else { markedRoles.push(role); markedIds.add(mk.library_id); }
+          else { markedRoles.push(role); markedSet.add(role); markedIds.add(mk.library_id); }
         } else {
           missing.push(role);
         }
       }
       if (!foreign.length && markedIds.size > 1) foreign.push(...markedRoles);
       if (!foreign.length && !configOnly) {
-        if (markedRoles.length === ROLES.length && !missing.length) saveOnly = true;
+        const coreAllMarked = CORE_ROLES.every((r) => markedSet.has(r));
+        if (coreAllMarked) saveOnly = true;
         else if (markedRoles.length > 0) foreign.push(...markedRoles);
       }
     } else {
-      for (const role of ROLES) {
+      for (const role of configured) {
         const mk = this.markers.get(paths[role]);
         if (mk) {
           if (mk.role !== role || mk.library_id !== this.m.libraryId) foreign.push(role);
@@ -159,7 +210,7 @@ export class Storage {
           if (paths[role] !== this.roots[role].path) {
             const code = TIERS.indexOf(role);
             let stored = 0;
-            if (role !== "backup") for (const i of this.lib.live()) if (this.lib.tier[i] === code) { stored++; break; }
+            if (role === "working" || role === "picked") for (const i of this.lib.live()) if (this.lib.tier[i] === code) { stored++; break; }
             if (stored) inUse.push(role);
           }
         }
@@ -173,11 +224,16 @@ export class Storage {
     if (saveOnly) {
       for (const role of ROLES) {
         const r = this.roots[role];
-        const mk = this.markers.get(paths[role]);
-        r.path = paths[role];
-        r.state = mk && mk.role === role ? "online" : "offline";
-        r.error = mk && mk.role === role ? null : "marker missing";
-        r.since = ts(this.m.now());
+        const p = paths[role] || null;
+        if (!p) {
+          r.path = null; r.state = "unset"; r.error = null; r.probe = null; r.since = ts(this.m.now());
+        } else {
+          const mk = this.markers.get(p);
+          r.path = p;
+          r.state = mk && mk.role === role ? "online" : "offline";
+          r.error = mk && mk.role === role ? null : "marker missing";
+          r.since = ts(this.m.now());
+        }
         this.m.bus.emit("root", {role, path: r.path, state: r.state, since: r.since, error: r.error});
       }
       this.m.bus.emit("settings", {});
@@ -186,12 +242,20 @@ export class Storage {
     if (!this.m.libraryId) this.m.createLibrary();
     const changed = [];
     for (const role of ROLES) {
-      if (!this.markers.has(paths[role])) {
-        this.markers.set(paths[role], {library_id: this.m.libraryId, role, created_at: ts(this.m.now())});
-      }
+      const p = paths[role] || null;
       const r = this.roots[role];
-      if (r.path !== paths[role] || r.state !== "online") {
-        r.path = paths[role];
+      if (!p) {
+        if (r.path !== null || r.state !== "unset") {
+          r.path = null; r.state = "unset"; r.error = null; r.probe = null; r.since = ts(this.m.now());
+          this.m.bus.emit("root", {role, path: null, state: "unset", since: r.since, error: null});
+        }
+        continue;
+      }
+      if (!this.markers.has(p)) {
+        this.markers.set(p, {library_id: this.m.libraryId, role, created_at: ts(this.m.now())});
+      }
+      if (r.path !== p || r.state !== "online") {
+        r.path = p;
         r.state = "online";
         r.error = null;
         r.since = ts(this.m.now());
@@ -276,7 +340,7 @@ export class Storage {
 
   probe(body) {
     for (const k of Object.keys(body)) if (k !== "role") throw badRequest(k, `unknown field "${k}"`);
-    if (!ROLES.includes(body.role)) throw badRequest("role", "role must be working, picked or backup");
+    if (!ROLES.includes(body.role)) throw badRequest("role", "role must be working, picked, backup or previews");
     const role = body.role;
     if (!this.online(role)) throw fail(503, "root_offline", `the ${role} root is not online`, {root: role});
     const names = ["mkdir", "put_small", "put_large", "fetch_small", "fetch_large", "mtime", "rename", "remove", "free_space"];
@@ -302,6 +366,20 @@ export class Storage {
         write_mbps: ok ? 7.0 : null, read_mbps: ok ? 15.2 : null, free_bytes_hint: role === "backup" ? 1.6e12 : 8e11};
       this.roots[role].probe = result;
       return result;
+    }});
+    return {job_id: job.id};
+  }
+
+  buildPreviews(body) {
+    for (const k of Object.keys(body || {})) throw badRequest(k, `unknown field "${k}"`);
+    if (!this.online("previews")) throw fail(503, "root_offline", "the previews root is not online", {root: "previews"});
+    const total = 12;
+    const job = this.m.jobs.start("previews_build", {total, unit: "photos", run: async (ctx) => {
+      for (let i = 1; i <= total; i++) {
+        ctx.progress(i, total, `building preview ${i} of ${total}`);
+        await ctx.sleep(25);
+      }
+      return {built: total, skipped: 0, failed: 0};
     }});
     return {job_id: job.id};
   }

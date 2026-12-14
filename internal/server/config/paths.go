@@ -86,7 +86,7 @@ func ValidateRoots(r Roots, stateDir, cacheDir string) error {
 	for _, role := range Roles {
 		p := r.Get(role)
 		if p == "" {
-			if role == "working" && r.Working != nil || role == "picked" && r.Picked != nil || role == "backup" && r.Backup != nil {
+			if role == "working" && r.Working != nil || role == "picked" && r.Picked != nil || role == "backup" && r.Backup != nil || role == "previews" && r.Previews != nil {
 				return &FieldError{Param: role, Reason: "not_absolute", Message: "the " + role + " root path is empty"}
 			}
 			continue

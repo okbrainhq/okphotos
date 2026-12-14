@@ -32,7 +32,7 @@ export function createUsage(ctx, {roots}) {
 
   function paintTiers() {
     const status = ctx.store.get().status?.library;
-    const rows = roots.roots.filter((r) => r.role !== "backup").map((r) => {
+    const rows = roots.roots.filter((r) => r.role === "working" || r.role === "picked").map((r) => {
       const free = r.free_bytes_hint;
       const bar = progressBar({label: `${r.role} usage`});
       if (free != null && r.bytes != null) bar.set({done: r.bytes, total: r.bytes + free});

@@ -97,10 +97,16 @@ func TestPutRootsErrors(t *testing.T) {
 		t.Fatal("library created by a refused PUT")
 	}
 
-	// Success creates the library and probes each root; a repeat changes nothing.
+	// Success creates the library and probes each configured root; optional previews stays unset.
 	roots := e.setRoots()
 	for _, r := range roots["roots"].([]any) {
 		rm := r.(map[string]any)
+		if rm["role"] == "previews" {
+			if rm["state"] != "unset" || rm["path"] != nil || rm["probe"] != nil {
+				t.Fatalf("expected unset previews root: %v", rm)
+			}
+			continue
+		}
 		pr := rm["probe"].(map[string]any)
 		if pr["ok"] != true || pr["role"] != rm["role"] || pr["path"] != rm["path"] || len(pr["steps"].([]any)) < 8 {
 			t.Fatalf("probe: %v", pr)
@@ -317,4 +323,177 @@ func TestMixedOKDiskRootsRequireConsent(t *testing.T) {
 	uri := "okdisk://" + srv.Listener.Addr().String() + "/Photos/picked"
 	e.fails(409, "marker_missing", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"picked": uri}))
 	e.fails(400, "root_invalid", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"picked": uri + "/.."}))
+}
+
+func TestPreviewsRootLifecycle(t *testing.T) {
+	e := newEnv(t, envOpt{})
+	if e.svc.PreviewVolume() != nil {
+		t.Fatal("PreviewVolume non-nil before library")
+	}
+
+	// Existing 3-root setup works unchanged with previews unset.
+	e.setRoots()
+	if e.svc.PreviewVolume() != nil {
+		t.Fatal("PreviewVolume non-nil when previews unset")
+	}
+	if m := e.fails(503, "root_offline", "POST", "/api/storage/roots/probe", map[string]any{"role": "previews"}); m["root"] != "previews" {
+		t.Fatalf("probe unset previews: %v", m)
+	}
+
+	// Validation errors for previews: empty, relative, wrong type, overlap, inside STATE.
+	wantParam(t, e.fails(400, "root_invalid", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": ""})), "previews")
+	wantParam(t, e.fails(400, "root_invalid", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": "rel"})), "previews")
+	wantParam(t, e.fails(400, "bad_request", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": 7})), "previews")
+	if m := e.fails(400, "root_invalid", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": e.roots["working"]})); m["reason"] != "overlap" {
+		t.Fatalf("overlap with working: %v", m)
+	}
+	if m := e.fails(400, "root_invalid", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": e.state})); m["reason"] != "inside_state" {
+		t.Fatalf("inside STATE: %v", m)
+	}
+
+	// Unmarked previews folder requires explicit create_markers confirmation (never auto-inits).
+	prevDir := filepath.Join(e.dir, "roots", "previews")
+	if err := os.MkdirAll(prevDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m := e.fails(409, "marker_missing", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": prevDir}))
+	if roles, _ := json.Marshal(m["roles"]); string(roles) != `["previews"]` {
+		t.Fatalf("roles: %s", roles)
+	}
+	if _, err := os.Stat(filepath.Join(prevDir, ".okphotos")); !os.IsNotExist(err) {
+		t.Fatal("marker auto-written into previews without create_markers")
+	}
+	if e.svc.PreviewVolume() != nil {
+		t.Fatal("PreviewVolume set after refused PUT")
+	}
+
+	// Foreign marker on previews (another library or another role) is refused.
+	foreignPrev := filepath.Join(e.dir, "foreign-previews")
+	if err := os.MkdirAll(foreignPrev, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var fp fsx.RootPath
+	_ = fp.UnmarshalText([]byte(foreignPrev))
+	if _, err := fsx.InitRoot(fsx.Config{Path: fp, LibraryID: fsx.NewLibraryID(), Role: fsx.RolePreviews}); err != nil {
+		t.Fatal(err)
+	}
+	m = e.fails(409, "root_foreign", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": foreignPrev, "create_markers": true}))
+	if roles, _ := json.Marshal(m["roles"]); string(roles) != `["previews"]` {
+		t.Fatalf("foreign roles: %s", roles)
+	}
+
+	// Confirmed create_markers initializes previews, opens PreviewVolume, and probes only previews.
+	put := e.ok(200, "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": prevDir, "create_markers": true}))
+	pjs := put["probe_jobs"].([]any)
+	if len(pjs) != 1 || pjs[0].(map[string]any)["role"] != "previews" {
+		t.Fatalf("probe_jobs: %v", pjs)
+	}
+	pres := e.waitDone(pjs[0].(map[string]any)["job_id"].(string))
+	if pres["ok"] != true || pres["role"] != "previews" {
+		t.Fatalf("previews probe result: %v", pres)
+	}
+	vol := e.svc.PreviewVolume()
+	if vol == nil || vol.Online() != nil || vol.State().Marker == nil || vol.State().Marker.Role != fsx.RolePreviews {
+		t.Fatalf("PreviewVolume = %v", vol)
+	}
+
+	// Previews is NOT stored in catalog settings (not part of backups/recovery).
+	var catPrev string
+	e.catalogSetting("root.previews", &catPrev)
+	if catPrev != "" {
+		t.Fatalf("unexpected catalog root.previews setting: %q", catPrev)
+	}
+
+	// Import from previews root is refused; GET /api/fs/list reports in_root.role == "previews".
+	e.fails(409, "source_in_state", "POST", "/api/import/scan", map[string]any{"source": prevDir, "dest_folder": "X"})
+	fl := e.ok(200, "GET", "/api/fs/list?path="+prevDir, nil)
+	if ir, _ := fl["in_root"].(map[string]any); ir == nil || ir["role"] != "previews" {
+		t.Fatalf("fs/list in_root: %v", fl["in_root"])
+	}
+
+	// Previews root going offline emits root event but does NOT emit plan events / trigger tier reconciliation.
+	plansBefore := len(e.events.named("plan"))
+	back := hideMarker(t, prevDir)
+	time.Sleep(30 * time.Millisecond)
+	e.eventually("previews offline event", func() bool {
+		for _, ev := range e.events.named("root") {
+			if ev.data["role"] == "previews" && ev.data["state"] == "offline" {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(100 * time.Millisecond)
+	if plansAfter := len(e.events.named("plan")); plansAfter != plansBefore {
+		t.Fatalf("previews offline triggered %d plan events", plansAfter-plansBefore)
+	}
+	back()
+	e.eventually("previews online again", func() bool {
+		rs := e.ok(200, "GET", "/api/storage/roots", nil)["roots"].([]any)
+		return rs[3].(map[string]any)["state"] == "online"
+	})
+
+	// Omitting previews in a 3-root PUT preserves the configured previews root.
+	again := e.ok(200, "PUT", "/api/storage/roots", e.rootsBody(nil))
+	if len(again["probe_jobs"].([]any)) != 0 || e.svc.PreviewVolume() == nil {
+		t.Fatalf("omitting previews dropped it: %v", again)
+	}
+
+	// Moving previews to another empty folder is allowed even when assets exist (not root_in_use).
+	writeJPEGs(t, filepath.Join(e.dir, "src", "a"), 1, 9)
+	e.importDir(filepath.Join(e.dir, "src"), "In")
+	prevDir2 := filepath.Join(e.dir, "roots", "previews-2")
+	if err := os.MkdirAll(prevDir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.fails(409, "marker_missing", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": prevDir2}))
+	moved := e.ok(200, "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": prevDir2, "create_markers": true}))
+	for _, pj := range moved["probe_jobs"].([]any) {
+		e.waitDone(pj.(map[string]any)["job_id"].(string))
+	}
+	if e.svc.PreviewVolume() == nil {
+		t.Fatal("PreviewVolume nil after move")
+	}
+
+	// Restart preserves previews root and its probe result.
+	e.restart()
+	if e.svc.PreviewVolume() == nil {
+		t.Fatal("PreviewVolume nil after restart")
+	}
+	rs := e.ok(200, "GET", "/api/storage/roots", nil)["roots"].([]any)
+	if len(rs) != 4 || rs[3].(map[string]any)["role"] != "previews" || rs[3].(map[string]any)["path"] != prevDir2 || rs[3].(map[string]any)["probe"] == nil {
+		t.Fatalf("previews after restart: %v", rs)
+	}
+
+	// Explicit null unsets previews and makes PreviewVolume() nil.
+	cleared := e.ok(200, "PUT", "/api/storage/roots", map[string]any{
+		"working": e.roots["working"], "picked": e.roots["picked"], "backup": e.roots["backup"], "previews": nil,
+	})
+	if len(cleared["probe_jobs"].([]any)) != 0 || e.svc.PreviewVolume() != nil {
+		t.Fatalf("expected unset previews after null: %v", cleared)
+	}
+	if p := cleared["roots"].([]any)[3].(map[string]any); p["state"] != "unset" || p["path"] != nil {
+		t.Fatalf("previews root after clear: %v", p)
+	}
+
+	// OKDisk previews URI requires consent when marker missing and rejects invalid URI.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-OKDisk-API", "1")
+		switch r.URL.Path {
+		case "/_okdisk/v1/stat":
+			w.Write([]byte(`{"dir":true,"size":0,"mtime":0}`))
+		case "/_okdisk/v1/file":
+			w.WriteHeader(404)
+			w.Write([]byte(`{"error":"missing"}`))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	uri := "okdisk://" + srv.Listener.Addr().String() + "/Photos/previews"
+	m = e.fails(409, "marker_missing", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": uri}))
+	if roles, _ := json.Marshal(m["roles"]); string(roles) != `["previews"]` {
+		t.Fatalf("okdisk previews marker_missing roles: %s", roles)
+	}
+	e.fails(400, "root_invalid", "PUT", "/api/storage/roots", e.rootsBody(map[string]any{"previews": uri + "/.."}))
 }

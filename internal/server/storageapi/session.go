@@ -212,7 +212,7 @@ func (s *Service) monitor(ss *session, role fsx.Role, v fsx.Volume) {
 			if st.Status != last.Status || st.Reason != last.Reason {
 				last = st
 				s.pub.Publish(events.Root(rootEvent(string(role), ss.paths[role], st)))
-				if role != fsx.RoleBackup {
+				if role == fsx.RoleWorking || role == fsx.RolePicked {
 					s.api.PlanChanged()
 				}
 			}

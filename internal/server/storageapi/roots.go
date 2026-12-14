@@ -59,7 +59,7 @@ func (s *Service) rootsBody(ctx context.Context) (map[string]any, error) {
 	if id := s.lib.ID(); id != "" {
 		libID = id
 	}
-	roots := make([]rootJSON, 0, 3)
+	roots := make([]rootJSON, 0, len(fsx.Roles))
 	for _, role := range fsx.Roles {
 		rj := rootJSON{Role: string(role), State: "unset", Since: events0(s.started), Transfers: f.Settings.TransfersPerRoot}
 		if p := f.Roots.Get(string(role)); p != "" {
@@ -190,20 +190,22 @@ func (s *Service) markerFailure(role fsx.Role, path fsx.RootPath, action string,
 	return msg + ". See the daemon log."
 }
 
-// PUT /api/storage/roots {working, picked, backup, create_markers, config_only} (docs/API.md 8.1).
-// With config_only: true (only when no library exists yet), validates and saves just the three
-// storage paths into config.json without creating an empty catalog or writing markers, so
-// existing catalog backups can be listed and restored safely after losing var/. Otherwise the
-// first successful call creates the library (unless all three folders already carry matching
+// PUT /api/storage/roots {working, picked, backup, previews?, create_markers, config_only} (docs/API.md 8.1).
+// With config_only: true (only when no library exists yet), validates and saves just the storage
+// paths into config.json without creating an empty catalog or writing markers, so existing
+// catalog backups can be listed and restored safely after losing var/. Otherwise the first
+// successful call creates the library (unless all three core folders already carry matching
 // markers of the same existing library, in which case only config.json is saved so an empty
-// catalog is never created over an existing library).
+// catalog is never created over an existing library). The optional previews root may be omitted
+// (keeps its current value), null (unsets it), or a valid root location.
 func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Params) {
 	var req struct {
-		Working       *string `json:"working"`
-		Picked        *string `json:"picked"`
-		Backup        *string `json:"backup"`
-		CreateMarkers *bool   `json:"create_markers"`
-		ConfigOnly    *bool   `json:"config_only"`
+		Working       *string         `json:"working"`
+		Picked        *string         `json:"picked"`
+		Backup        *string         `json:"backup"`
+		Previews      json.RawMessage `json:"previews"`
+		CreateMarkers *bool           `json:"create_markers"`
+		ConfigOnly    *bool           `json:"config_only"`
 	}
 	if herr := server.CheckQuery(r); herr != nil {
 		server.WriteError(w, herr)
@@ -213,11 +215,31 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 		server.WriteError(w, herr)
 		return
 	}
-	want := map[fsx.Role]*string{fsx.RoleWorking: req.Working, fsx.RolePicked: req.Picked, fsx.RoleBackup: req.Backup}
-	for _, role := range fsx.Roles {
-		if want[role] == nil {
+	coreRoles := []fsx.Role{fsx.RoleWorking, fsx.RolePicked, fsx.RoleBackup}
+	reqCore := map[fsx.Role]*string{fsx.RoleWorking: req.Working, fsx.RolePicked: req.Picked, fsx.RoleBackup: req.Backup}
+	for _, role := range coreRoles {
+		if reqCore[role] == nil {
 			server.WriteError(w, server.BadRequest(string(role), "the "+string(role)+" path is required"))
 			return
+		}
+	}
+	var (
+		previewsSet bool
+		previewsVal *string
+	)
+	if len(req.Previews) > 0 {
+		previewsSet = true
+		if string(req.Previews) != "null" {
+			var p string
+			if err := json.Unmarshal(req.Previews, &p); err != nil {
+				server.WriteError(w, server.BadRequest("previews", "previews must be a string or null"))
+				return
+			}
+			if p == "" {
+				server.WriteError(w, rootInvalid(fsx.RolePreviews, fsx.ReasonNotAbsolute, "the previews path must be a clean absolute path or an okdisk://host/Share URI"))
+				return
+			}
+			previewsVal = &p
 		}
 	}
 	create := req.CreateMarkers != nil && *req.CreateMarkers
@@ -238,10 +260,28 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 			"a library already exists; save folders without config_only to update its roots"))
 		return
 	}
+	want := map[fsx.Role]string{
+		fsx.RoleWorking: *req.Working,
+		fsx.RolePicked:  *req.Picked,
+		fsx.RoleBackup:  *req.Backup,
+	}
+	if previewsSet {
+		if previewsVal != nil {
+			want[fsx.RolePreviews] = *previewsVal
+		}
+	} else {
+		want[fsx.RolePreviews] = cur.Roots.Get(string(fsx.RolePreviews))
+	}
 	paths := map[fsx.Role]fsx.RootPath{}
 	changed := map[fsx.Role]bool{}
+	curSess := s.current()
 	for _, role := range fsx.Roles {
-		p := *want[role]
+		p := want[role]
+		curP := cur.Roots.Get(string(role))
+		if p == "" {
+			changed[role] = curP != ""
+			continue
+		}
 		if !fsx.ValidRootLocation(p) {
 			server.WriteError(w, rootInvalid(role, fsx.ReasonNotAbsolute, "the "+string(role)+" path must be a clean absolute path or an okdisk://host/Share URI"))
 			return
@@ -252,18 +292,23 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 			return
 		}
 		paths[role] = rp
-		changed[role] = newLib || cur.Roots.Get(string(role)) != p
+		changed[role] = newLib || curP != p
+		if !changed[role] && !newLib && create && role == fsx.RolePreviews && previewsSet &&
+			curSess != nil && curSess.vols[role] != nil && errors.Is(curSess.vols[role].Online(), fsx.ErrMarkerMissing) {
+			changed[role] = true
+		}
 	}
 	// A path that did not change is not checked again: its root may be offline right now.
 	for _, role := range fsx.Roles {
-		if !changed[role] {
+		rp, ok := paths[role]
+		if !ok || !changed[role] {
 			continue
 		}
 		var err error
 		if configOnly && role == fsx.RoleBackup {
-			err = fsx.CheckRootDirReadable(paths[role])
+			err = fsx.CheckRootDirReadable(rp)
 		} else {
-			err = fsx.CheckRootDir(paths[role])
+			err = fsx.CheckRootDir(rp)
 		}
 		if err != nil {
 			var pe *fsx.RootPathError
@@ -293,11 +338,16 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 	saveOnly := configOnly
 	if newLib {
 		markedRoles := []string{}
+		markedSet := map[fsx.Role]bool{}
 		markedIDs := map[string][]string{}
 		for _, role := range fsx.Roles {
-			ins, err := fsx.InspectRoot(paths[role], role)
+			rp, ok := paths[role]
+			if !ok {
+				continue
+			}
+			ins, err := fsx.InspectRoot(rp, role)
 			if err != nil {
-				msg := s.markerFailure(role, paths[role], "read", err)
+				msg := s.markerFailure(role, rp, "read", err)
 				server.WriteError(w, rootInvalid(role, "marker_unreadable", msg))
 				return
 			}
@@ -306,6 +356,7 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 				foreign = append(foreign, string(role))
 			case ins.Marker != nil:
 				markedRoles = append(markedRoles, string(role))
+				markedSet[role] = true
 				markedIDs[ins.Marker.LibraryID] = append(markedIDs[ins.Marker.LibraryID], string(role))
 			case ins.Missing:
 				missing = append(missing, string(role))
@@ -315,13 +366,15 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 			foreign = append(foreign, markedRoles...)
 		}
 		if len(foreign) == 0 && !configOnly {
+			coreAllMarked := markedSet[fsx.RoleWorking] && markedSet[fsx.RolePicked] && markedSet[fsx.RoleBackup]
 			switch {
-			case len(markedRoles) == len(fsx.Roles) && len(missing) == 0:
-				// All three folders already carry matching markers of one existing library: save
-				// just the storage paths without creating an empty catalog over the existing library.
+			case coreAllMarked:
+				// All three core folders already carry matching markers of one existing library:
+				// save just the storage paths without creating an empty catalog over the existing
+				// library or auto-writing a marker for an unmarked optional previews folder.
 				saveOnly = true
 			case len(markedRoles) > 0:
-				// Mixing an existing library's marked folder with unmarked folders during new
+				// Mixing an existing library's marked folder with unmarked core folders during new
 				// library creation is refused as root_foreign.
 				foreign = append(foreign, markedRoles...)
 			}
@@ -344,12 +397,13 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 			return
 		}
 		for _, role := range fsx.Roles {
-			if !changed[role] {
+			rp, ok := paths[role]
+			if !ok || !changed[role] {
 				continue
 			}
-			st, err := checkMarker(paths[role], libID, role)
+			st, err := checkMarker(rp, libID, role)
 			if err != nil {
-				msg := s.markerFailure(role, paths[role], "read", err)
+				msg := s.markerFailure(role, rp, "read", err)
 				server.WriteError(w, rootInvalid(role, "marker_unreadable", msg))
 				return
 			}
@@ -382,7 +436,7 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 	if saveOnly {
 		_, err := s.cfg.Update(func(f *config.File) error {
 			for _, role := range fsx.Roles {
-				f.Roots.Set(string(role), *want[role])
+				f.Roots.Set(string(role), want[role])
 			}
 			return nil
 		})
@@ -390,6 +444,13 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 			s.fail(w, r, s.configError(err))
 			return
 		}
+		s.mu.Lock()
+		for _, role := range fsx.Roles {
+			if want[role] == "" {
+				delete(s.probes, role)
+			}
+		}
+		s.mu.Unlock()
 		s.publishRoots(nil)
 		s.pub.Publish(eventsSettings())
 		body, err := s.rootsBody(ctx)
@@ -424,7 +485,7 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 		}
 		_, err := s.cfg.Update(func(f *config.File) error {
 			for _, role := range fsx.Roles {
-				f.Roots.Set(string(role), *want[role])
+				f.Roots.Set(string(role), want[role])
 			}
 			if newLib {
 				// docs/API.md 10: the originals cap is fixed when the library is created.
@@ -438,6 +499,13 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 			s.fail(w, r, s.configError(err))
 			return
 		}
+		s.mu.Lock()
+		for _, role := range fsx.Roles {
+			if want[role] == "" {
+				delete(s.probes, role)
+			}
+		}
+		s.mu.Unlock()
 		if newLib {
 			_ = s.applyCaps(s.cfg.Get().Settings)
 		}
@@ -497,7 +565,7 @@ func (s *Service) postProbe(w http.ResponseWriter, r *http.Request, _ server.Par
 		return
 	}
 	if req.Role == nil || !fsx.Role(*req.Role).Valid() {
-		server.WriteError(w, server.BadRequest("role", "role must be working, picked or backup"))
+		server.WriteError(w, server.BadRequest("role", "role must be working, picked, backup or previews"))
 		return
 	}
 	job, herr := s.startProbe(fsx.Role(*req.Role))

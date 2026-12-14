@@ -439,5 +439,81 @@ func TestLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("after release: %v", err)
 	}
-	_ = again.Release()
+	if err := again.Release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPreviewsRootConfig(t *testing.T) {
+	state, cache := dirs(t)
+	base := t.TempDir()
+
+	// Legacy 3-root config.json (no "previews" field) loads cleanly with Previews == nil.
+	legacy := `{"version":1,"roots":{"working":"` + filepath.Join(base, "w") + `","picked":"` + filepath.Join(base, "p") + `","backup":"` + filepath.Join(base, "b") + `"},"settings":` + defaultSettingsJSON(t) + `}`
+	if err := os.WriteFile(filepath.Join(state, FileName), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(state, cache)
+	if err != nil {
+		t.Fatalf("legacy 3-root config: %v", err)
+	}
+	if s.Get().Roots.Previews != nil || s.Get().Roots.Get("previews") != "" {
+		t.Fatalf("expected unset previews, got %+v", s.Get().Roots)
+	}
+
+	// Setting an okdisk:// previews root persists and reloads.
+	uri := "okdisk://nas:8773/Photos/previews"
+	f, err := s.Update(func(f *File) error {
+		f.Roots.Set("previews", uri)
+		return nil
+	})
+	if err != nil || f.Roots.Get("previews") != uri {
+		t.Fatalf("set previews okdisk: %+v %v", f.Roots, err)
+	}
+	s2, err := Open(state, cache)
+	if err != nil || s2.Get().Roots.Get("previews") != uri {
+		t.Fatalf("reopen previews okdisk: %v", err)
+	}
+
+	// Validation: empty string, invalid URI, overlap with other roots (local & okdisk), inside STATE/CACHE, temp_dir overlap.
+	for _, tc := range []struct {
+		name          string
+		roots         Roots
+		param, reason string
+	}{
+		{"empty previews", Roots{Previews: ptr("")}, "previews", "not_absolute"},
+		{"relative previews", Roots{Previews: ptr("previews")}, "previews", "not_absolute"},
+		{"bad okdisk previews", Roots{Previews: ptr("okdisk://nas/P/..")}, "previews", "not_absolute"},
+		{"overlap with working", Roots{Working: ptr(base + "/w"), Previews: ptr(base + "/w/previews")}, "previews", "overlap"},
+		{"overlap with backup okdisk", Roots{Backup: ptr("okdisk://nas/Photos"), Previews: ptr("okdisk://NAS:8773/Photos/previews")}, "previews", "overlap"},
+		{"inside STATE", Roots{Previews: ptr(filepath.Join(state, "previews"))}, "previews", "inside_state"},
+		{"contains CACHE", Roots{Previews: ptr(filepath.Dir(cache))}, "previews", "inside_state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateRoots(tc.roots, state, cache)
+			var fe *FieldError
+			if !errors.As(err, &fe) || fe.Param != tc.param || fe.Reason != tc.reason {
+				t.Fatalf("got %v, want %s/%s", err, tc.param, tc.reason)
+			}
+		})
+	}
+	if err := ValidateTempDirPath(ptr(filepath.Join(base, "prev", "tmp")), state, cache, Roots{Previews: ptr(filepath.Join(base, "prev"))}); err == nil {
+		t.Fatal("temp_dir overlapping previews accepted")
+	}
+
+	// Unsetting previews omits it from config.json again.
+	if _, err := s2.Update(func(f *File) error { f.Roots.Set("previews", ""); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(state, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := doc["roots"].(map[string]any)["previews"]; exists {
+		t.Fatalf("unset previews should be omitted from config.json: %s", raw)
+	}
 }

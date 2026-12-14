@@ -17,10 +17,10 @@ func TestNoLibrary(t *testing.T) {
 		t.Fatalf("library_id: %v", roots)
 	}
 	rs := roots["roots"].([]any)
-	if len(rs) != 3 {
+	if len(rs) != 4 {
 		t.Fatalf("roots: %v", rs)
 	}
-	for i, role := range []string{"working", "picked", "backup"} {
+	for i, role := range []string{"working", "picked", "backup", "previews"} {
 		r := rs[i].(map[string]any)
 		if r["role"] != role || r["state"] != "unset" || r["path"] != nil || r["probe"] != nil || r["marker"] != nil {
 			t.Fatalf("root %d: %v", i, r)
@@ -74,6 +74,12 @@ func TestEndToEnd(t *testing.T) {
 	}
 	for _, r := range body["roots"].([]any) {
 		rm := r.(map[string]any)
+		if rm["role"] == "previews" {
+			if rm["state"] != "unset" || rm["path"] != nil || rm["probe"] != nil {
+				t.Fatalf("optional previews after 3-root PUT: %v", rm)
+			}
+			continue
+		}
 		if rm["state"] != "online" || rm["probe"] == nil || rm["probe"].(map[string]any)["ok"] != true {
 			t.Fatalf("root after PUT: %v", rm)
 		}
@@ -227,6 +233,12 @@ func TestEndToEnd(t *testing.T) {
 	}
 	for _, r := range roots["roots"].([]any) {
 		rm := r.(map[string]any)
+		if rm["role"] == "previews" {
+			if rm["state"] != "unset" || rm["path"] != nil {
+				t.Fatalf("previews root after 3-root restore: %v", rm)
+			}
+			continue
+		}
 		if rm["state"] != "online" || rm["path"] != e.roots[rm["role"].(string)] {
 			t.Fatalf("root after restore: %v", rm)
 		}

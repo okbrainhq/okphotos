@@ -187,7 +187,7 @@ function statusBody(m) {
     const lastOk = m.backup.snapshots.find((s) => s.state === "ok");
     library = {
       library_id: m.libraryId, schema: 1, assets, picked, trashed, inbox: {count: inboxCount, bytes: inboxBytes},
-      roots: ["working", "picked", "backup"].map((role) => ({role, path: m.storage.roots[role].path, state: m.storage.roots[role].state})),
+      roots: ["working", "picked", "backup", "previews"].map((role) => ({role, path: m.storage.roots[role].path, state: m.storage.roots[role].state})),
       pending_ops: plan.totals.count + plan.in_flight.store + plan.in_flight.ops,
       held_demotions: demote.held ? demote.count : 0,
       running_jobs: m.jobs.active().length,
@@ -269,6 +269,7 @@ const ROUTES = [
   ["GET", "/api/storage/roots", (c, m) => m.storage.rootsBody(), {nolib: true, q: []}],
   ["PUT", "/api/storage/roots", (c, m) => m.storage.putRoots(c.body), {nolib: true}],
   ["POST", "/api/storage/roots/probe", (c, m) => accepted(m.storage.probe(c.body))],
+  ["POST", "/api/storage/previews/build", (c, m) => accepted(m.storage.buildPreviews(c.body))],
   ["GET", "/api/storage/plan", (c, m) => m.storage.getPlan(c.query), {q: ["plan_id"]}],
   ["GET", "/api/storage/plan/items", (c, m) => m.storage.planItems(c.query), {q: ["plan_id", "kind", "after", "limit"]}],
   ["POST", "/api/storage/apply", (c, m) => accepted(m.storage.apply(c.body))],

@@ -22,7 +22,7 @@ export function fsErrorText(err, path) {
     case "fs_not_found": return `${path} does not exist.`;
     case "fs_denied": return `${path} is not readable (permission denied).`;
     case "fs_not_dir": return `${path} is a file, not a folder.`;
-    case "source_in_state": return err.message || "The source is inside OKPhotos' own STATE, CACHE or backup folder.";
+    case "source_in_state": return err.message || "The source is inside OKPhotos' own STATE, CACHE, backup or previews folder.";
     case "network": return "The daemon does not answer.";
     default: return err?.message || String(err);
   }
@@ -142,8 +142,8 @@ export function createSource({api, signal, onChoose, onListing, onSubmitted, onL
     if (r.in_root) {
       rootNote.hidden = false;
       rootNote.replaceChildren(icon("storage"), el("span",
-        r.in_root.role === "backup"
-          ? "This is inside the backup root: it cannot be imported."
+        r.in_root.role === "backup" || r.in_root.role === "previews"
+          ? `This is inside the ${r.in_root.role} root: it cannot be imported.`
           : `Inside the ${r.in_root.role} root${r.in_root.folder ? ` (library folder ${r.in_root.folder})` : ""}: files here are already stored. Use “Add in place” instead of copying them.`));
       rootNote.dataset.role = r.in_root.role;
     } else rootNote.hidden = true;

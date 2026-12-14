@@ -133,6 +133,10 @@ describe("settings and paths", () => {
     assert.ok(M.checkRootPath("/mnt//photos"));
     assert.ok(M.checkRootPath("/mnt/../photos"));
     assert.ok(M.checkRootPath(""));
+    assert.equal(M.checkRootPath("", {optional: true}), null);
+    assert.equal(M.checkRootPath("okdisk://nas:8773/Photos/previews", {optional: true}), null);
+    assert.equal(M.overlapProblem({working: "/a", picked: "/b", backup: "/c", previews: null}), null);
+    assert.equal(M.overlapProblem({working: "okdisk://nas/Photos", picked: "/b", backup: "/c", previews: "okdisk://NAS:8773/Photos/previews"}).role, "previews");
     assert.equal(M.overlapProblem({working: "/a", picked: "/b", backup: "/c"}), null);
     assert.equal(M.overlapProblem({working: "/a", picked: "/a/b", backup: "/c"}).role, "picked");
     assert.match(M.overlapProblem({working: "/a", picked: "/a", backup: "/c"}).text, /Same folder/);
@@ -292,5 +296,69 @@ describe("mock: storage hooks used by the D5 browser pass", () => {
     assert.ok(d.result.bytes_hashed < d.progress.total, "the second run hashed only the rest");
     assert.ok((await api.ok("GET", `/api/jobs/${id2}`)).log.some((l) => /resuming/.test(l.msg)));
     mock.control.dispose();
+  });
+});
+
+describe("mock: optional previews root and Build Missing Previews", () => {
+  test("previews is unset by default, requires create_markers, blocks import, skips plan events, and supports /api/storage/previews/build", async () => {
+    const mock = await createMock({assets: 200, speed: 50});
+    const api = client(mock);
+    try {
+      const r0 = await api.ok("GET", "/api/storage/roots");
+      assert.deepEqual(r0.roots.map((r) => r.role), ["working", "picked", "backup", "previews"]);
+      assert.equal(r0.roots[3].state, "unset");
+      assert.equal(r0.roots[3].path, null);
+
+      // Building previews while unset answers 503 root_offline.
+      const off = await api.call("POST", "/api/storage/previews/build", {});
+      assert.equal(off.status, 503);
+      assert.equal(off.data.error, "root_offline");
+
+      // Setting previews without create_markers asks for confirmation.
+      const base = {working: "/mnt/mock/photos", picked: "/mnt/mock/photos-picked", backup: "/mnt/mock/okphotos-backup"};
+      const needMk = await api.call("PUT", "/api/storage/roots", {...base, previews: "/mnt/mock/okphotos-previews"});
+      assert.equal(needMk.status, 409);
+      assert.equal(needMk.data.error, "marker_missing");
+      assert.deepEqual(needMk.data.roles, ["previews"]);
+
+      // Confirming creates marker and probes only previews.
+      const set = await api.ok("PUT", "/api/storage/roots", {...base, previews: "/mnt/mock/okphotos-previews", create_markers: true});
+      assert.equal(set.probe_jobs.length, 1);
+      assert.equal(set.probe_jobs[0].role, "previews");
+      await api.waitJob(set.probe_jobs[0].job_id);
+
+      // Import from previews root is refused.
+      const scan = await api.call("POST", "/api/import/scan", {source: "/mnt/mock/okphotos-previews", dest_folder: "X"});
+      assert.equal(scan.status, 409);
+      assert.equal(scan.data.error, "source_in_state");
+
+      // Taking previews offline does not emit plan events (wait for initial inbox store ops to settle first).
+      for (let k = 0; k < 200; k++) {
+        const st = await api.ok("GET", "/api/status");
+        if (st.library.inbox.count === 0) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      const planEvents = [];
+      const unsub = mock.control.state.bus.subscribe((type) => { if (type === "plan") planEvents.push(type); });
+      mock.control.setRootState("previews", "offline");
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(planEvents.length, 0);
+      mock.control.setRootState("previews", "online");
+      unsub();
+
+      // Build Missing Previews starts a 202 {job_id} job and finishes cleanly.
+      const built = await api.ok("POST", "/api/storage/previews/build", {}, 202);
+      assert.ok(built.job_id);
+      const bj = await api.waitJob(built.job_id);
+      assert.equal(bj.state, "done");
+
+      // Clearing previews with null unsets it cleanly.
+      const cleared = await api.ok("PUT", "/api/storage/roots", {...base, previews: null});
+      assert.equal(cleared.roots[3].state, "unset");
+      assert.equal(cleared.roots[3].path, null);
+    } finally {
+      mock.control.dispose();
+    }
   });
 });
