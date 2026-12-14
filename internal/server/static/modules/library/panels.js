@@ -11,6 +11,7 @@ import {createFoldersSection} from "./folders.js";
 
 export function createLeftPanel({
   onSource, onRecursive, onSaved, onSaveCurrent, onSavedMenu, onCollectionMenu,
+  onQuickClear, onQuickMenu,
   onCreateFolder = null, onRenameFolder = null, onMoveFolder = null, onFolderMenu = null,
 }) {
   const foldersSec = createFoldersSection({
@@ -23,17 +24,35 @@ export function createLeftPanel({
   });
   const folders = foldersSec.node;
 
+  const quickCountNode = el("span.lib-tree-count", "0");
+  const quickBtn = el("button.lib-tree-row.lib-quick", {type: "button", dataset: {source: "quick"}}, icon("collection"), el("span.lib-tree-name", "Quick Collection"), quickCountNode);
+  setTip(quickBtn, "Temporary Quick Collection for this session · press B to add or remove selected photos");
+  quickBtn.addEventListener("click", () => onSource({quick: true}));
+  quickBtn.addEventListener("contextmenu", (e) => { e.preventDefault(); onQuickMenu?.(e); });
+  const quickClearBtn = iconButton("x", "Clear Quick Collection (photos are not deleted)", () => onQuickClear?.(), {cls: "small quiet lib-quick-clear"});
+  quickClearBtn.hidden = true;
+  const quickRow = el("div.lib-quick-row", quickBtn, quickClearBtn);
+
   const colList = el("div.lib-tree", {role: "list", "aria-label": "Collections"});
-  const collections = panelSection("Collections", colList, {id: "lib-collections"});
+  const collections = panelSection("Collections", el("div", quickRow, colList), {id: "lib-collections"});
 
   const savedList = el("div.lib-tree", {role: "list", "aria-label": "Saved filters"});
   const saveBtn = iconButton("plus", "Save the current filter", () => onSaveCurrent(), {cls: "small"});
   const saved = panelSection("Saved filters", savedList, {id: "lib-saved", actions: [saveBtn]});
 
   const node = el("div.lib-left", folders, collections, saved);
-  let current = {folder: null, collection: null, recursive: true, savedId: null};
+  let current = {folder: null, collection: null, quick: false, recursive: true, savedId: null};
 
   function setFolders(d) { foldersSec.setFolders(d); }
+
+  let quickCount = 0;
+  function paintQuick() {
+    setText(quickCountNode, count(quickCount));
+    quickBtn.setAttribute("aria-label", `Quick Collection, ${count(quickCount)} ${quickCount === 1 ? "photo" : "photos"}`);
+    if (current.quick) quickBtn.setAttribute("aria-current", "true"); else quickBtn.removeAttribute("aria-current");
+    quickClearBtn.hidden = quickCount === 0;
+  }
+  function setQuickCount(n) { quickCount = Math.max(0, Number(n) || 0); paintQuick(); }
 
   let cols = [];
   function paintCollections() {
@@ -85,6 +104,7 @@ export function createLeftPanel({
   function setCurrent(c) {
     current = c;
     foldersSec.setCurrent(c);
+    paintQuick();
     paintCollections();
     paintSaved();
   }
@@ -94,7 +114,7 @@ export function createLeftPanel({
   function expandFolder(folderId) { foldersSec.expand(folderId); }
   function startFolderRename(folderId) { return foldersSec.startRename(folderId); }
 
-  return {node, setFolders, setCollections, setSaved, setCurrent, reveal, expandFolder, startFolderRename};
+  return {node, setFolders, setCollections, setSaved, setCurrent, setQuickCount, reveal, expandFolder, startFolderRename};
 }
 
 // ---- right panel -----------------------------------------------------------------------------------

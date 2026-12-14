@@ -11,7 +11,7 @@ import {marksNode, paintMarks, badgesNode, paintBadges} from "./cells.js";
 const FAST = 3;          // px per ms: above this, thumbnails wait
 const SETTLE_MS = 90;    // after the last fast scroll event
 
-export function createGrid({source, selection, thumbURL, onClick, onOpen, onAct, onContext, onRange}) {
+export function createGrid({source, selection, thumbURL, onClick, onOpen, onAct, onContext, onRange, inQuick = () => false}) {
   const sizer = el("div.lib-grid-sizer");
   const empty = el("div.lib-grid-empty", {hidden: true});
   const scroller = el("div.lib-grid", {tabindex: "0", role: "grid", "aria-label": "Photos", "aria-multiselectable": "true"}, sizer, empty);
@@ -32,13 +32,14 @@ export function createGrid({source, selection, thumbURL, onClick, onOpen, onAct,
     const img = el("img", {alt: "", draggable: "false", decoding: "async"});
     const kindNote = el("span.lib-cell-note");
     const num = el("span.lib-num");
+    const qc = el("span.lib-qc-dot", {hidden: true, dataset: {tip: "In Quick Collection (B)"}});
     const badges = badgesNode();
     const marks = marksNode();
     const cell = el("div.lib-cell", {role: "gridcell"},
-      el("div.lib-cell-head", num, badges),
+      el("div.lib-cell-head", num, qc, badges),
       el("div.lib-cell-img", img, kindNote),
       el("div.lib-cell-foot", marks));
-    Object.assign(cell, {_img: img, _note: kindNote, _num: num, _badges: badges, _marks: marks, _index: -1, _id: null, _src: null, _want: null, _x: -1, _y: -1});
+    Object.assign(cell, {_img: img, _note: kindNote, _num: num, _qc: qc, _badges: badges, _marks: marks, _index: -1, _id: null, _src: null, _want: null, _x: -1, _y: -1});
     scroller.append(cell);
     return cell;
   }
@@ -97,6 +98,8 @@ export function createGrid({source, selection, thumbURL, onClick, onOpen, onAct,
     if (cell._sel !== sel) { cell._sel = sel; cell.classList.toggle("selected", sel); cell.setAttribute("aria-selected", String(sel)); }
     const act = selection.active === id;
     if (cell._act !== act) { cell._act = act; cell.classList.toggle("active", act); }
+    const q = id != null && inQuick(id);
+    if (cell._inQuick !== q) { cell._inQuick = q; cell.classList.toggle("in-quick", q); cell._qc.hidden = !q; }
   }
 
   function update() {

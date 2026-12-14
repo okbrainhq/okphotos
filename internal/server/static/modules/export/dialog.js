@@ -194,7 +194,7 @@ function createDialog(ctx, target, attachId) {
     settings = M.fitSettings(settings, caps);
     const t = target || {};
     const ids = t.ids || [];
-    const hasFilter = t.from === "library" && t.filter != null;
+    const hasFilter = t.from === "library" && (t.filter != null || Array.isArray(t.viewIds));
     scopeValue = ids.length ? "ids" : hasFilter ? "filter" : "ids";
 
     // photos
@@ -317,7 +317,11 @@ function createDialog(ctx, target, attachId) {
 
   function currentTarget() {
     const t = target || {};
-    return scopeValue === "filter" ? {scope: "filter", filter: t.filter, count: t.filterCount} : {scope: "ids", ids: t.ids || []};
+    if (scopeValue === "filter") {
+      if (Array.isArray(t.viewIds)) return {scope: "ids", ids: t.viewIds};
+      return {scope: "filter", filter: t.filter, count: t.filterCount};
+    }
+    return {scope: "ids", ids: t.ids || []};
   }
 
   async function browse() {

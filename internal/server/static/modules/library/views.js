@@ -3,12 +3,13 @@
 // views show the rendered preview (/img/preview) over the thumbnail, which is usually cached
 // already, and abandon a preview load when the photo changes.
 import {el} from "../../lib/dom.js";
+import {iconButton, setTip} from "../../lib/components.js";
 import {marksNode, paintMarks, badgesNode, paintBadges} from "./cells.js";
 
 // ---- filmstrip ---------------------------------------------------------------------------------
 
 const FW = 104; // cell pitch
-export function createFilmstrip({source, selection, thumbURL, onClick, onOpen, onAct}) {
+export function createFilmstrip({source, selection, thumbURL, onClick, onOpen, onAct, inQuick = () => false}) {
   const sizer = el("div.lib-film-sizer");
   const node = el("div.lib-film", {tabindex: "-1", "aria-label": "Filmstrip"}, sizer);
   const active = new Map();
@@ -39,6 +40,7 @@ export function createFilmstrip({source, selection, thumbURL, onClick, onOpen, o
     const id = cell._id;
     cell.classList.toggle("selected", selection.has(id));
     cell.classList.toggle("active", selection.active === id);
+    cell.classList.toggle("in-quick", id != null && inQuick(id));
   }
   function update() {
     raf = 0;
@@ -139,17 +141,20 @@ function infoBar() {
   const name = el("strong.lib-info-name");
   const meta = el("span.lib-info-meta");
   const pos = el("span.lib-info-pos");
+  const qc = el("span.lib-qc-badge", {hidden: true, dataset: {tip: "In Quick Collection (B)"}}, "QC");
   const marks = marksNode();
   const badges = badgesNode();
-  const node = el("div.lib-info", el("div.lib-info-text", name, meta), el("div.lib-info-marks", marks, badges, pos));
-  node.paint = (a, index, count) => {
+  const node = el("div.lib-info", el("div.lib-info-text", name, meta), el("div.lib-info-marks", marks, qc, badges, pos));
+  node.paint = (a, index, count, quick = false) => {
     name.textContent = a ? a.name : "…";
     meta.textContent = a ? [a.captured_at ? a.captured_at.replace("T", " ") : "no capture time", a.model || null, a.iso ? `ISO ${a.iso}` : null,
       a.aperture ? `f/${a.aperture}` : null, a.shutter ? shutterText(a.shutter) : null, a.focal ? `${a.focal} mm` : null].filter(Boolean).join(" · ") : "";
     pos.textContent = index >= 0 ? `${(index + 1).toLocaleString("en-US")} / ${count.toLocaleString("en-US")}` : "";
+    qc.hidden = !quick;
     paintMarks(marks, a);
     paintBadges(badges, a);
     node.dataset.id = a ? String(a.id) : "";
+    node.dataset.quick = quick ? "1" : "";
   };
   return node;
 }
@@ -162,7 +167,7 @@ export function shutterText(s) {
 
 // The loupe, compare and survey views share one stage. `show(view, state)` rebuilds the layout
 // when the view or the photos change and repaints marks in place otherwise.
-export function createViewer({source, selection, thumbURL, previewURL, onAct, onPick}) {
+export function createViewer({source, selection, thumbURL, previewURL, onAct, onPick, inQuick = () => false}) {
   const node = el("div.lib-viewer", {tabindex: "-1"});
   let view = null;
   let panes = []; // [{frame, info, id, role}]
@@ -220,7 +225,7 @@ export function createViewer({source, selection, thumbURL, previewURL, onAct, on
       p.id = id;
       const a = id == null ? null : source.get(id);
       p.frame.show(a, {thumbURL, previewURL});
-      p.info.paint(a, id == null ? -1 : source.indexOf(id), source.count);
+      p.info.paint(a, id == null ? -1 : source.indexOf(id), source.count, id != null && inQuick(id));
       p.node.classList.toggle("active", id != null && id === focus);
       p.node.hidden = id == null && kind !== "loupe";
     });
@@ -231,10 +236,48 @@ export function createViewer({source, selection, thumbURL, previewURL, onAct, on
       if (changed && !changed.has(p.id)) continue;
       const a = p.id == null ? null : source.get(p.id);
       p.frame.show(a, {thumbURL, previewURL});
-      p.info.paint(a, p.id == null ? -1 : source.indexOf(p.id), source.count);
+      p.info.paint(a, p.id == null ? -1 : source.indexOf(p.id), source.count, p.id != null && inQuick(p.id));
     }
   }
   return {node, show, repaint, reset() { for (const p of panes) p.frame.show(null, {}); layoutKey = ""; }};
+}
+
+// Fullscreen single-photo overlay (F / top-left icon): reuses photoFrame and infoBar so
+// preview promotion, marks and Quick Collection state match the loupe.
+export function createFullscreenViewer({source, thumbURL, previewURL, onAct, onExit, inQuick = () => false}) {
+  const frame = photoFrame("lib-fs-photo");
+  const info = infoBar();
+  const exitBtn = iconButton("fullscreen-exit", "Exit fullscreen", () => onExit?.(), {cls: "small lib-fs-exit"});
+  setTip(exitBtn, "Exit fullscreen", "F / Esc");
+  const node = el("div.lib-fullscreen", {hidden: true, tabindex: "-1", role: "region", "aria-label": "Fullscreen photo"}, exitBtn, frame, info);
+  let curId = null;
+
+  node.addEventListener("click", (e) => {
+    const act = e.target.closest("[data-act]");
+    if (act && curId != null) onAct?.(curId, act.dataset.act, act.dataset.star ? Number(act.dataset.star) : null);
+  });
+
+  function show(id) {
+    curId = id ?? null;
+    const a = curId == null ? null : source.get(curId);
+    frame.show(a, {thumbURL, previewURL});
+    info.paint(a, curId == null ? -1 : source.indexOf(curId), source.count, curId != null && inQuick(curId));
+    if (curId != null) source.want([curId]);
+  }
+  function repaint(changed = null) {
+    if (curId == null) return;
+    if (changed && !changed.has(curId)) return;
+    const a = source.get(curId);
+    frame.show(a, {thumbURL, previewURL});
+    info.paint(a, source.indexOf(curId), source.count, inQuick(curId));
+  }
+  function reset() {
+    curId = null;
+    frame.show(null, {});
+    info.paint(null, -1, 0, false);
+  }
+
+  return {node, exitBtn, show, repaint, reset};
 }
 
 // Keep at most two low-priority renditions, and only once focus settles.
