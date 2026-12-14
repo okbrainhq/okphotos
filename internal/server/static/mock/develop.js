@@ -186,6 +186,19 @@ export class Develop {
     return e.params ? parseParams(e.params) : this.defaultsFor(s.id);
   }
 
+  prefetch(body) {
+    for (const k of Object.keys(body)) if (k !== "asset_ids") throw badRequest(k, `unknown field "${k}"`);
+    if (!Array.isArray(body.asset_ids) || body.asset_ids.length < 1 || body.asset_ids.length > 3) {
+      throw badRequest("asset_ids", "expected one to three asset IDs");
+    }
+    const seen = new Set();
+    for (const id of body.asset_ids) {
+      if (!isInt(id) || id <= 0 || seen.has(id)) throw badRequest("asset_ids", "IDs must be distinct and positive");
+      seen.add(id);
+    }
+    return {status: 204};
+  }
+
   open(body) {
     for (const k of Object.keys(body)) if (k !== "id") throw badRequest(k, `unknown field "${k}"`);
     if (!isInt(body.id)) throw badRequest("id", "id must be an asset id");

@@ -31,7 +31,7 @@ try {
 
   await h.check("paths are checked before saving; rule violations land on the field of their role", async () => {
     await page.eval(setInput(".st-rootrow[data-role=working] input", "/mnt/nas/nothere"));
-    await page.waitFor("/does not exist/.test(document.querySelector('.st-rootrow[data-role=working] .st-precheck').textContent)", {what: "precheck: missing"});
+    await page.waitFor("/Folder not found or storage unavailable\\./.test(document.querySelector('.st-rootrow[data-role=working] .st-precheck').textContent)", {what: "precheck: missing"});
     await page.eval(setInput(".st-rootrow[data-role=working] input", "/mnt/nas/photos"));
     await page.waitFor("/Folder found/.test(document.querySelector('.st-rootrow[data-role=working] .st-precheck').textContent)", {what: "precheck: found"});
     await page.eval(setInput(".st-rootrow[data-role=picked] input", "relative/picked"));

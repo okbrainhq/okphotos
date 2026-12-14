@@ -241,6 +241,7 @@ const ROUTES = [
   ["GET", "/api/assets/{id}/edit", (c, m) => m.develop.getEdit(assetId(c.params.id)), {q: []}],
   ["PUT", "/api/assets/{id}/edit", (c, m) => m.develop.putEdit(assetId(c.params.id), c.body)],
   ["GET", "/api/assets/{id}/edit/history", (c, m) => m.develop.history(assetId(c.params.id), c.query), {q: "*"}],
+  ["POST", "/api/develop/prefetch", (c, m) => m.develop.prefetch(c.body)],
   ["POST", "/api/develop/open", (c, m) => m.develop.open(c.body)],
   ["POST", "/api/develop/close", (c, m) => m.develop.close(c.body)],
   ["POST", "/api/develop/render", async (c, m) => ({raw: await m.develop.render(c.body, c.signal)})],
@@ -492,6 +493,7 @@ export async function createMock(options = {}) {
       return new Response(head ? null : r.body, {status: r.status ?? 200, headers: {"Content-Type": r.type, "Cache-Control": "no-store", ...r.headers}});
     }
     if (out && out.status === 202) return jsonResponse(202, out.json, head);
+    if (out && out.status === 204) return new Response(null, {status: 204, headers: {"Cache-Control": "no-store"}});
     return jsonResponse(200, out, head);
   }
 

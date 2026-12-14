@@ -127,7 +127,11 @@ async function openLibrary(page, url) {
   await page.goto(url);
   await page.waitFor("document.documentElement.dataset.backend === 'mock' && !!globalThis.okphotosLibrary && !!document.querySelector('.lib')?.dataset.ready", {timeout: 30000, what: "library ready"});
   await page.eval(HELPERS);
-  await page.waitFor("!!document.querySelector('.lib-cell.loaded')", {what: "a thumbnail"});
+  if (await page.eval("window.__lib.view() === 'grid'")) {
+    await page.waitFor("!!document.querySelector('.lib-cell.loaded')", {what: "a thumbnail"});
+  } else {
+    await page.waitFor("!!document.querySelector('.lib-viewer .lib-photo.full')", {what: "loupe preview"});
+  }
 }
 
 try {
@@ -506,13 +510,14 @@ try {
     const before = await lib(`(() => { const g = document.querySelector('.lib-grid'); const cells = [...document.querySelectorAll('.lib-cell:not([hidden])')].sort((a, b) => a._index - b._index); const c = cells[Math.floor(cells.length / 2)]; T.click(c.querySelector('.lib-cell-img')); T.click(cells[Math.floor(cells.length / 2) + 2].querySelector('.lib-cell-img'), {shiftKey: true}); return {top: g.scrollTop, sel: [...L.selection.ids].sort().join(), active: L.selection.active, target: cells[Math.floor(cells.length / 2) + 1]._id}; })()`);
     const ready0 = await page.eval("document.querySelector('.lib').dataset.ready");
     await lib(`T.marks({ids: [${before.target}], rating: 5, label: 'purple'})`);
-    await page.waitFor(`window.__lib.cell(${before.target})?.querySelector('.lib-marks').dataset.rating === '5' && document.querySelector('.lib').dataset.ready !== '${ready0}'`, {what: "the event's change painted"});
+    await page.waitFor(`window.__lib.cell(${before.target})?.querySelector('.lib-marks')?.dataset.rating === '5' && window.__lib.cell(${before.target})?.querySelector('.lib-label-chip')?.dataset.label === 'purple' && window.__lib.L().source.fresh(${before.target})`, {what: "the event's change painted"});
+    assert(await page.eval("document.querySelector('.lib').dataset.ready") === ready0, "marks SSE repainted in place without reloading the id list");
     let after = await lib("({top: document.querySelector('.lib-grid').scrollTop, sel: [...L.selection.ids].sort().join(), active: L.selection.active})");
     assert(Math.abs(after.top - before.top) < 2 && after.sel === before.sel && after.active === before.active, `marks event: ${JSON.stringify({before, after})}`);
-    // "Many changed" and a reconnect: refetch everything, keep the place.
-    const ready1 = await page.eval("document.querySelector('.lib').dataset.ready");
+    // "Many changed" (summary-only when no tier/pending filter is active) and a reconnect: refetch and keep the place.
+    const batches1 = await lib("L.source.stats.batches");
     await lib("(okphotosMock.control.emit('assets', {reason: 'storage', ids: null, folder_ids: []}), okphotosMock.control.emit('folders', {reason: 'counts'}), true)");
-    await page.waitFor(`document.querySelector('.lib').dataset.ready !== '${ready1}'`, {what: "refetch after ids: null"});
+    await page.waitFor(`window.__lib.L().source.stats.batches > ${batches1} && window.__lib.L().source.fresh(${before.target})`, {what: "refetch after ids: null"});
     after = await lib("({top: document.querySelector('.lib-grid').scrollTop, sel: [...L.selection.ids].sort().join(), active: L.selection.active})");
     assert(Math.abs(after.top - before.top) < 2 && after.sel === before.sel, `ids:null event: ${JSON.stringify({before, after})}`);
     const ready2 = await page.eval("document.querySelector('.lib').dataset.ready");
