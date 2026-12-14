@@ -37,9 +37,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     const uint8_t *extra = nul ? nul + 1 : data + size;
     size_t extra_len = nul ? size - json_len - 1 : 0;
 
-    okp_params p;
+    okp_params *p = malloc(sizeof *p);
+    if (!p) abort();
     okp_err err;
-    if (okp_params_parse((const char *)data, json_len, &p, &err) != OKP_OK) return 0;
+    if (okp_params_parse((const char *)data, json_len, p, &err) != OKP_OK) {
+        free(p);
+        return 0;
+    }
 
     uint8_t ctl[8] = {0};
     memcpy(ctl, extra, extra_len < sizeof ctl ? extra_len : sizeof ctl);
@@ -67,18 +71,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     size_t bpp = okp_pixfmt_bytes(fmt), stride = (size_t)view.out_w * bpp;
     uint8_t *out = malloc(stride * view.out_h);
     if (!out) abort();
-    if (okp_render(g_base, &p, &view, fmt, out, stride, NULL, &err) != OKP_OK) abort();
+    if (okp_render(g_base, p, &view, fmt, out, stride, NULL, &err) != OKP_OK) abort();
     if (fmt == OKP_PIX_RGBA8) {
         for (size_t i = 0; i < (size_t)view.out_w * view.out_h; i++)
             if (out[i * 4 + 3] != 255) abort();
     }
     free(out);
     uint32_t hist[4][256];
-    if (okp_histogram(g_base, &p, hist, &err) != OKP_OK) abort();
+    if (okp_histogram(g_base, p, hist, &err) != OKP_OK) abort();
     uint64_t sum = 0;
     for (int i = 0; i < 256; i++) sum += hist[3][i];
     if (sum == 0) abort();
 
     if (dirty) memcpy(g_base->px, g_clean, floats * sizeof(float));
+    free(p);
     return 0;
 }

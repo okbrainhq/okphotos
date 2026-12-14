@@ -246,9 +246,11 @@ static int cmd_params(okp_ctx *ctx, int argc, char **argv)
         okp_close(img);
     } else if (strcmp(argv[0], "check") == 0) {
         if (argc < 2) return usage("params check needs JSON, @FILE or -");
-        okp_params p;
-        if ((rc = load_params(argv[1], &p)) != 0) return rc;
-        if (okp_params_json(&p, 0, &buf, &err) != OKP_OK) rc = core_error(&err);
+        okp_params *p = malloc(sizeof *p);
+        if (!p) return plain_error(OKP_E_NOMEM, "out of memory");
+        if ((rc = load_params(argv[1], p)) == 0 && okp_params_json(p, 0, &buf, &err) != OKP_OK)
+            rc = core_error(&err);
+        free(p);
     } else {
         return usage("params needs 'default' or 'check'");
     }
@@ -286,18 +288,25 @@ static int cmd_render(okp_ctx *ctx, int argc, char **argv)
     }
     if (has_flag(argc, argv, "--no-crop")) view.flags |= OKP_VIEW_NO_CROP;
 
-    okp_params params;
-    if ((rc = load_params(opt(argc, argv, "--params"), &params)) != 0) return rc;
+    okp_params *params = malloc(sizeof *params);
+    if (!params) return plain_error(OKP_E_NOMEM, "out of memory");
+    if ((rc = load_params(opt(argc, argv, "--params"), params)) != 0) {
+        free(params);
+        return rc;
+    }
     okp_image *img = NULL;
-    if ((rc = open_source(ctx, argv[0], &img)) != 0) return rc;
+    if ((rc = open_source(ctx, argv[0], &img)) != 0) {
+        free(params);
+        return rc;
+    }
 
     okp_err err;
     okp_base *base = NULL;
     uint8_t *px = NULL;
     FILE *f = NULL;
     uint32_t dw = 0, dh = 0;
-    if (okp_base_build(img, (int)scale, okp_params_lens_flags(&params), NULL, &base, &err) != OKP_OK ||
-        okp_render_size(base, &params, view.flags, &dw, &dh, &err) != OKP_OK) {
+    if (okp_base_build(img, (int)scale, okp_params_lens_flags(params), NULL, &base, &err) != OKP_OK ||
+        okp_render_size(base, params, view.flags, &dw, &dh, &err) != OKP_OK) {
         rc = core_error(&err);
         goto done;
     }
@@ -323,7 +332,7 @@ static int cmd_render(okp_ctx *ctx, int argc, char **argv)
         rc = plain_error(OKP_E_NOMEM, "out of memory");
         goto done;
     }
-    if (okp_render(base, &params, &view, fmt, px, stride, NULL, &err) != OKP_OK) {
+    if (okp_render(base, params, &view, fmt, px, stride, NULL, &err) != OKP_OK) {
         rc = core_error(&err);
         goto done;
     }
@@ -343,6 +352,7 @@ done:
     okp_pixels_free(px);
     okp_base_free(base);
     okp_close(img);
+    free(params);
     return rc;
 }
 
@@ -352,15 +362,22 @@ static int cmd_histogram(okp_ctx *ctx, int argc, char **argv)
     unsigned long scale = 8;
     int rc;
     if ((rc = opt_uint(argc, argv, "--scale", 8, &scale)) != 0) return rc;
-    okp_params params;
-    if ((rc = load_params(opt(argc, argv, "--params"), &params)) != 0) return rc;
+    okp_params *params = malloc(sizeof *params);
+    if (!params) return plain_error(OKP_E_NOMEM, "out of memory");
+    if ((rc = load_params(opt(argc, argv, "--params"), params)) != 0) {
+        free(params);
+        return rc;
+    }
     okp_image *img = NULL;
-    if ((rc = open_source(ctx, argv[0], &img)) != 0) return rc;
+    if ((rc = open_source(ctx, argv[0], &img)) != 0) {
+        free(params);
+        return rc;
+    }
     okp_err err;
     okp_base *base = NULL;
     static uint32_t hist[4][256];
-    if (okp_base_build(img, (int)scale, okp_params_lens_flags(&params), NULL, &base, &err) != OKP_OK ||
-        okp_histogram(base, &params, hist, &err) != OKP_OK) {
+    if (okp_base_build(img, (int)scale, okp_params_lens_flags(params), NULL, &base, &err) != OKP_OK ||
+        okp_histogram(base, params, hist, &err) != OKP_OK) {
         rc = core_error(&err);
     } else {
         static const char *const NAMES[4] = {"r", "g", "b", "luma"};
@@ -374,6 +391,7 @@ static int cmd_histogram(okp_ctx *ctx, int argc, char **argv)
     }
     okp_base_free(base);
     okp_close(img);
+    free(params);
     return rc;
 }
 
@@ -408,10 +426,17 @@ static int cmd_export(okp_ctx *ctx, int argc, char **argv)
     else return usage("--metadata must be all, no_gps or none");
     if (has_flag(argc, argv, "--no-icc")) opts.flags |= OKP_EXPORT_NO_ICC;
     if (has_flag(argc, argv, "--no-sharpen")) opts.flags |= OKP_EXPORT_NO_SHARPEN;
-    okp_params params;
-    if ((rc = load_params(opt(argc, argv, "--params"), &params)) != 0) return rc;
+    okp_params *params = malloc(sizeof *params);
+    if (!params) return plain_error(OKP_E_NOMEM, "out of memory");
+    if ((rc = load_params(opt(argc, argv, "--params"), params)) != 0) {
+        free(params);
+        return rc;
+    }
     okp_image *img = NULL;
-    if ((rc = open_source(ctx, argv[0], &img)) != 0) return rc;
+    if ((rc = open_source(ctx, argv[0], &img)) != 0) {
+        free(params);
+        return rc;
+    }
     /* Write under a temporary name so a failed export leaves no partial file behind. */
     size_t n = strlen(out) + 8;
     char *tmp = malloc(n);
@@ -424,7 +449,7 @@ static int cmd_export(okp_ctx *ctx, int argc, char **argv)
         rc = plain_error(OKP_E_IO, "cannot create the output file");
     } else {
         okp_err err;
-        int status = okp_export(img, &params, &opts, write_file, &of, &err);
+        int status = okp_export(img, params, &opts, write_file, &of, &err);
         int closed = fclose(of.f) == 0;
         if (status != OKP_OK) {
             rc = core_error(&err);
@@ -438,6 +463,7 @@ static int cmd_export(okp_ctx *ctx, int argc, char **argv)
     }
     free(tmp);
     okp_close(img);
+    free(params);
     return rc;
 }
 

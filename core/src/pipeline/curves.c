@@ -164,17 +164,17 @@ double okp__spline_eval(const okp__spline *s, double x)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-int okp__curve_build(okp__curve *c, const okp_params *p)
+int okp__curve_build_raw(okp__curve *c, uint32_t look, float contrast, const okp_curve *curve_rgb)
 {
-    if (p->look == OKP_LOOK_LINEAR && p->contrast == 0.0f && !p->curve_rgb.n) return 1;
+    if (look == OKP_LOOK_LINEAR && contrast == 0.0f && !curve_rgb->n) return 1;
     okp__spline rgb;
-    okp__spline_init(&rgb, &p->curve_rgb);
-    const int display_ops = p->contrast != 0.0f || rgb.n;
+    okp__spline_init(&rgb, curve_rgb);
+    const int display_ops = contrast != 0.0f || rgb.n;
     for (int i = 0; i <= OKP__CURVE_LUT_N + 1; i++) {
         double u = (double)(i > OKP__CURVE_LUT_N ? OKP__CURVE_LUT_N : i) / OKP__CURVE_LUT_N;
-        double v = clamp01d(okp__look_curve(p->look, u * u));
+        double v = clamp01d(okp__look_curve(look, u * u));
         if (display_ops) {
-            double e = okp__contrast_curve(p->contrast, okp__srgb_oetf(v));
+            double e = okp__contrast_curve(contrast, okp__srgb_oetf(v));
             v = okp__srgb_eotf(clamp01d(okp__spline_eval(&rgb, e)));
         }
         c->lut[i] = (float)v;
@@ -182,13 +182,19 @@ int okp__curve_build(okp__curve *c, const okp_params *p)
     return 0;
 }
 
-int okp__channel_curves_build(okp__channel_curves *c, const okp_params *p)
+int okp__curve_build(okp__curve *c, const okp_params *p)
 {
-    if (!p->curve_r.n && !p->curve_g.n && !p->curve_b.n) return 1;
+    return okp__curve_build_raw(c, p->look, p->contrast, &p->curve_rgb);
+}
+
+int okp__channel_curves_build_raw(okp__channel_curves *c, const okp_curve *cr, const okp_curve *cg,
+                                  const okp_curve *cb)
+{
+    if (!cr->n && !cg->n && !cb->n) return 1;
     okp__spline ch[3];
-    okp__spline_init(&ch[0], &p->curve_r);
-    okp__spline_init(&ch[1], &p->curve_g);
-    okp__spline_init(&ch[2], &p->curve_b);
+    okp__spline_init(&ch[0], cr);
+    okp__spline_init(&ch[1], cg);
+    okp__spline_init(&ch[2], cb);
     for (int i = 0; i <= OKP__CURVE_LUT_N + 1; i++) {
         double u = (double)(i > OKP__CURVE_LUT_N ? OKP__CURVE_LUT_N : i) / OKP__CURVE_LUT_N;
         double e = okp__srgb_oetf(u * u);
@@ -196,6 +202,11 @@ int okp__channel_curves_build(okp__channel_curves *c, const okp_params *p)
             c->lut[k][i] = ch[k].n ? (float)okp__srgb_eotf(clamp01d(okp__spline_eval(&ch[k], e))) : (float)(u * u);
     }
     return 0;
+}
+
+int okp__channel_curves_build(okp__channel_curves *c, const okp_params *p)
+{
+    return okp__channel_curves_build_raw(c, &p->curve_r, &p->curve_g, &p->curve_b);
 }
 
 static inline float clamp01f(float v)

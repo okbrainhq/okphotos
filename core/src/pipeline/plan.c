@@ -11,6 +11,7 @@
 int okp__plan_build(okp__plan *plan, const okp_base *base, const okp_params *p, okp_err *err)
 {
     if (!plan || !base || !p) return okp__fail(err, OKP_E_INVALID, "render plan: NULL argument");
+    plan->layers = NULL;
     if (p->look > OKP_LOOK_LINEAR) return okp__fail(err, OKP_E_INVALID, "render plan: unknown look %u", (unsigned)p->look);
     if (p->wb_mode > OKP_WB_FLASH)
         return okp__fail(err, OKP_E_INVALID, "render plan: unknown white balance mode %u", (unsigned)p->wb_mode);
@@ -42,5 +43,12 @@ int okp__plan_build(okp__plan *plan, const okp_base *base, const okp_params *p, 
     if (!okp__curve_build(&plan->curve, p)) plan->stages |= OKP__ST_CURVE;
     if (!okp__channel_curves_build(&plan->channel_curves, p)) plan->stages |= OKP__ST_CHANNEL_CURVES;
     if (!okp__colour_build(&plan->colour, p)) plan->stages |= OKP__ST_COLOUR;
-    return OKP_OK;
+    return okp__layers_plan_build(&plan->layers, base, p, wb, err);
+}
+
+void okp__plan_free(okp__plan *plan)
+{
+    if (!plan) return;
+    okp__layers_plan_free(plan->layers);
+    plan->layers = NULL;
 }

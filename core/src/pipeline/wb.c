@@ -84,13 +84,14 @@ static int auto_matrix(const okp_base *base, double m[3][3])
     return same;
 }
 
-int okp__wb_matrix(const okp_base *base, const okp_params *params, double m[3][3])
+int okp__wb_matrix_ex(const okp_base *base, const char *profile, uint32_t wb_mode, float wb_temp,
+                      float wb_tint, double m[3][3])
 {
     double temp = 0.0, tint = 0.0;
     int as_shot = 0;
-    switch (params->wb_mode) {
+    switch (wb_mode) {
     case OKP_WB_AUTO:        return auto_matrix(base->camera_overview ? base->camera_overview : base, m);
-    case OKP_WB_CUSTOM:      temp = params->wb_temp; tint = params->wb_tint; break;
+    case OKP_WB_CUSTOM:      temp = wb_temp; tint = wb_tint; break;
     /* The presets of docs/PARAMS.md section 3. */
     case OKP_WB_DAYLIGHT:    temp = 5500.0; tint = 10.0; break;
     case OKP_WB_CLOUDY:      temp = 6500.0; tint = 10.0; break;
@@ -108,9 +109,14 @@ int okp__wb_matrix(const okp_base *base, const okp_params *params, double m[3][3
      * lowers blue: a warmer picture.
      */
     double flat[9];
-    int same = okp__image_stage7(base->img, params->profile, as_shot, temp, tint, flat);
+    int same = okp__image_stage7(base->img, profile, as_shot, temp, tint, flat);
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) m[i][j] = flat[i * 3 + j];
     if (same) identity(m);
     return same;
+}
+
+int okp__wb_matrix(const okp_base *base, const okp_params *params, double m[3][3])
+{
+    return okp__wb_matrix_ex(base, params->profile, params->wb_mode, params->wb_temp, params->wb_tint, m);
 }

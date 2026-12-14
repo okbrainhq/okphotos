@@ -35,6 +35,9 @@ Every key with its **generic default**:
 ```
 
 This is exactly what `okp_params_default(NULL, …)` and `okphotoctl params default` print.
+The optional top-level `layers` array (section 2.1) sits **last**, after `sharpen`, and is
+omitted whenever it is empty — including in the full form and in `okp_params_default`, so
+documents without layers are byte-for-byte unchanged.
 
 ## 2. Fields
 
@@ -69,6 +72,43 @@ Numbers may be integers or decimals unless the table says "integer". Ranges are 
 | `lens.ca` | boolean | true | Apply the file's chromatic-aberration correction. |
 | `sharpen.amount` | 0 to 150 | 40 | Sharpening strength; 0 turns it off. |
 | `sharpen.radius` | 0.5 to 3 | 1 | Sharpening radius in output pixels. |
+| `layers` | array of 0–8 layer objects (optional, last) | `[]` (omitted) | Non-destructive Develop brush layers, bottom-first (section 2.1). Photo-local (section 8). |
+
+### 2.1 Brush layers (`layers`)
+
+Non-destructive local adjustments masked by painted brush strokes. Layers are stored bottom-first
+(at most **8** layers per document, `OKP_MAX_LAYERS`). Global `profile`, `look`, `crop`, `rotate`,
+`flip_h`, `lens` and output `sharpen` stay global and never appear inside a layer.
+
+```json
+{
+  "name": "Layer 1",
+  "visible": true,
+  "adjustments": {"exposure": 0.5},
+  "strokes": [
+    {"erase": false, "size": 0.1, "feather": 0.5, "points": [[0.5, 0.4], [0.6, 0.45]]}
+  ]
+}
+```
+
+| Key | Type and range | Default | Meaning |
+|---|---|---|---|
+| `name` | valid UTF-8 string, 1–63 bytes (no NUL) | `"Layer <i+1>"` | Display name (1-based index when omitted on input). Always written in canonical form. |
+| `visible` | boolean | `true` | `false` disables the layer completely (bit-exact no-op). Always written. |
+| `adjustments` | sparse object of local keys below | `{}` | Subset of v1 keys (no `v`, `profile`, `look`, `crop`, `rotate`, `flip_h`, `lens`, `sharpen`, `layers`): `wb`, `exposure`, `contrast`, `highlights`, `shadows`, `whites`, `blacks`, `curve`, `vibrance`, `saturation`, `hsl` — same ranges, key order, normalisation and defaults as section 2. Neutral defaults (including `wb.mode: "as_shot"` = inherit) do nothing. Always written (`{}` when empty in canonical form). |
+| `strokes` | array of stroke objects | `[]` | Ordered paint and erase strokes defining the layer's mask. Always written. |
+| `strokes[].erase` | boolean | `false` | `false` paints (`mask = max(mask, alpha)`); `true` erases (`mask *= 1 - alpha`). Always written. |
+| `strokes[].size` | 0.001 to 1 | `0.1` | Brush diameter as a fraction of the **shorter uncropped upright side** (true circles regardless of aspect ratio). Always written. |
+| `strokes[].feather` | 0 to 1 | `0.5` | Fractional soft outer band width: `0` is a hard disk (`d <= R`), `1` fades softly from centre to edge, using cubic smoothstep `u^2 (3 - 2u)` across `[R(1 - feather), R]`. Always written. |
+| `strokes[].points` | array of ≥ 1 `[x, y]` pairs, each `0..1` | required | Control points in normalised **uncropped upright** image coordinates. 1 point is a circular dab; 2+ points form continuous connected segments combined by `max` within the stroke. |
+
+- **Document-wide limits:** at most **256** strokes (`OKP_MAX_STROKES`) and **8192** points
+  (`OKP_MAX_STROKE_POINTS`) summed across all layers. The UI simplifies freehand strokes before
+  sending them.
+- **Mask alignment and stacking:** strokes stay locked to the upright image across `crop`,
+  `crop.angle`, `rotate`, `flip_h`, zoom views, tiles and export. Active layers are evaluated
+  bottom-to-top against the current underlying result and blended strictly where `mask > 0`.
+  Hidden, empty/erase-only, or all-neutral layers and unpainted pixels are untouched.
 
 **Curves.** A curve is an array of 2 to 16 control points `[x, y]`, both in 0..1, with `x`
 strictly increasing. It maps display-referred input to output (0 = black, 1 = white) through a
@@ -188,11 +228,15 @@ be partial (`{"lens": {"ca": false}}`).
 
 **Canonical form** (`okp_params_json`, `imaging.CanonicalParams`, `okphotoctl params check`):
 
-- keys in the order of section 1, no whitespace;
+- keys in the order of section 1 (`layers` last), no whitespace;
 - `v` is always written;
 - a top-level scalar equal to its generic default is omitted;
 - a nested object (`wb`, `curve`, `hsl`, `crop`, `lens`, `sharpen`) is omitted when every member
   equals its generic default, and otherwise written **whole**, with all its members;
+- `layers` is omitted whenever it is empty — even in `OKP_PARAMS_JSON_FULL`. When non-empty, each
+  layer writes `name`, `visible`, `adjustments`, `strokes` in that order, each stroke writes
+  `erase`, `size`, `feather`, `points` in that order, and `adjustments` follows the same key order
+  and default-omission rules as the top-level keys (omitting neutral keys in canonical form);
 - numbers use the shortest decimal form that reads back as the same 32-bit float (`0.5`, `5500`,
   `-3.25`).
 
@@ -259,5 +303,7 @@ rectangles in render requests are fractions of the developed image.
   ships with a converter for stored version-1 edits.
 - Adding a key, widening a range or adding an enum value is a contract change to this file,
   `okphoto.h` (`okp_params`, `OKP_ABI_VERSION`) and `params.c` in one `contract:` commit.
-- Paste, sync and presets work on groups of keys (API.md 6.5). Each top-level key belongs to
-  exactly one group.
+- Paste, sync and presets work on groups of keys (API.md 6.5). Every global top-level key except
+  `v` belongs to exactly one group. `layers` is **photo-local** and belongs to no group (not even
+  `["all"]`): paste/sync/presets never copy or store `layers` and always preserve a target's own
+  `layers`.

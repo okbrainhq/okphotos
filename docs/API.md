@@ -825,7 +825,9 @@ For an asset with no stored edit, `params` and `updated_at` are `null`.
 Response: the same shape as `GET`, with the new `edit_rev` and normalised `params`. If the
 normalised params equal the stored ones nothing changes and the current state is returned.
 Otherwise `edit_rev` and `meta_rev` bump, a history entry is appended, and `assets` (`reason:
-"edit"`) and `plan` events follow. Errors: `404 asset_not_found`, `400 bad_params`,
+"edit"`) and `plan` events follow. Optional Develop brush `layers` (PARAMS.md 2.1) are validated,
+canonicalised, stored in the catalog, edit history and `.okp` sidecars, and rendered by Develop,
+histogram and export endpoints. Errors: `404 asset_not_found`, `400 bad_params`,
 `409 unsupported_file` when the asset's `develop.ok` is false (extra `reason`).
 
 **GET /api/assets/{id}/edit/history** `?limit=` (1 to 500, default 100) →
@@ -1001,7 +1003,11 @@ no `seq`); `x`, `y` outside 0..1 or `flags` other than `"no_crop"` are `400 bad_
 
 ### 6.5 Paste, sync and presets
 
-Parameter groups, used by paste, sync and presets. Each PARAMS.md field belongs to one group.
+Parameter groups, used by paste, sync and presets. Each global PARAMS.md field (except `v`)
+belongs to one group. Develop brush `layers` (PARAMS.md 2.1) are **photo-local** and belong to no
+group (not even `["all"]`): paste/sync never copies `layers` from the source and always preserves
+each target's own `layers`, presets strip `layers` when saved, and `"layers"` in `groups` is
+rejected (`400 bad_request`, `param: "groups"`).
 
 | Group | Fields |
 |---|---|

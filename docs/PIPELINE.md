@@ -444,7 +444,7 @@ core/src/decode/            A2: dng_packed.c, arw2_lossy.c; A2b: lj92.c, arw_los
 core/src/profile/           A3: generated profile table, matching, dual-illuminant maths
 core/src/pipeline/          params.c, chart.c, base.c (A4); stages 7-13 (A5): stages.h (the kernel
                             boundary), render.c (driver), plan.c, colourspace.c, wb.c, tone.c,
-                            curves.c, colour.c, resample.c, output.c
+                            curves.c, colour.c, layers.c, resample.c, output.c
 core/src/geometry/          developed.c (the mapping of section 6), lens.c (A7), warp, resample
 core/src/encode/            jpeg.c, resize.c (A8a); export.c, icc.c, exif_write.c, tiff.c,
                             sharpen.c, stream.c (A8b; okp_export.h is their internal API)
@@ -798,7 +798,7 @@ the kernels row by row on planar float32 scratch:
 
 ```
 resample (12) → matrix (7 + 8) → tone_local, tone (9) → curve or clamp (10) → channel curves (10)
-             → colour (11) → to_display (13a) → encode (13b)
+             → colour (11) → [brush layers (22)] → to_display (13a) → encode (13b)
 ```
 
 A stage whose params are neutral is skipped. With look `linear` and everything else at its
@@ -2000,3 +2000,72 @@ of room under its budget at this load; a SIMD stage 5 (section 19.8) is still wh
 export needs most, and it was not needed to keep this budget.
 
 For the optional CUDA JPEG warp, updated CPU timings and the Metal port plan, see [EXPORT_GPU.md](EXPORT_GPU.md).
+
+## 22. Develop brush layers (`core/src/pipeline/layers.c`)
+
+Non-destructive local adjustments masked by painted brush strokes (wire contract in
+`docs/PARAMS.md` section 2.1; tests in `core/tests/test_params.c` and `core/tests/test_layers.c`).
+
+### 22.1 Storage and ABI
+
+`okp_params` stays a flat POD struct (no pointers; `OKP_ABI_VERSION` bumped to 2) holding up to
+`OKP_MAX_LAYERS` (8) layers, a shared pool of `OKP_MAX_STROKES` (256) strokes and
+`OKP_MAX_STROKE_POINTS` (8192) `[x, y]` float32 points (~76 KiB total). Internal library paths
+heap-allocate temporary `okp_params` rather than placing them on worker stacks. When
+`layer_count == 0` (or when every layer is hidden, paintless/erase-only, or all-neutral),
+`plan->layers` is `NULL`, zero extra scratch memory is allocated, and the render path is
+bit-identical to the layer-free pipeline.
+
+### 22.2 Upright isotropic coordinate mapping and mask rasterisation
+
+`okp__sampler_init` records an affine map from output pixel centres `(ox, oy)` into **isotropic
+shorter-side upright coordinates** `[0, up_w / S] × [0, up_h / S]` where `S = min(up_w, up_h)`
+(via `okp__geom_dev_to_upright` in `core/src/geometry/developed.c`). Stroke points are converted
+to the same metric space once per plan, so a brush diameter `size` has exact radius `R = size / 2`
+along both axes (true circles on non-square images) and stays locked to the image through EXIF
+orientation 1–8, `crop`, `crop.angle`, `rotate`, `flip_h`, zoom sub-views, `OKP_VIEW_NO_CROP`,
+scale-1 tiled bases and export strips. Masks are clipped to `[0, up_w] × [0, up_h]` so pixels
+outside a straightened frame stay black.
+
+Each stroke is compiled into segments grouped in 16-segment chunks with bounding boxes
+(`layer_chunk`, `layer_seg`). For each output row `oy`:
+
+- A slab line-vs-AABB test (`clip_row_box`) trims the row to the image bounds, the layer's paint
+  union AABB, each stroke AABB, each chunk AABB and each segment AABB.
+- Within a stroke, squared distance to a single-point dab or connected polyline segments is
+  combined by `min(d^2)` (exact continuous capsule envelope / `max` over infinitely many dabs).
+- Feather falloff maps `d <= R(1 - feather)` to `1`, `d >= R` to `0`, and `u = (R - d) / (R * feather)`
+  through cubic smoothstep `u^2 (3 - 2u)`; `feather == 0` is a hard disk (`d <= R`).
+- Strokes combine sequentially per layer: paint sets `mask = max(mask, alpha)`; erase sets
+  `mask *= (1 - alpha)` (leading erase strokes before the first paint stroke are skipped).
+
+### 22.3 Sequential layer evaluation, export and trade-offs
+
+Active layers execute in bottom-to-top stack order on the current underlying **display-linear
+Rec.2020** row between global stage 11 (`colour`) and stage 13 (`to_display`), using `5 * row_len`
+floats of per-thread scratch (3 layer RGB planes + `mask` + `d2`) allocated only when
+`plan->layers != NULL`. For each active layer's tight non-zero mask span `[nz0, nz1)`:
+
+1. Copy underlying `(r, g, b)` into the layer scratch span.
+2. Run active local kernels through `job->k` (reusing the context's AVX2/NEON or scalar kernels):
+   - **Matrix (WB + exposure):** if `wb_mode != as_shot`, relative WB matrix
+     `M_wb(layer) * inv(M_wb(global))` (snapped to identity within `1e-6`), scaled by
+     `2^exposure`. `wb_mode: "as_shot"` inherits the global WB without changing it.
+   - **Tone (`highlights`, `shadows`, `whites`, `blacks`):** global luminance table (`okp__tone_build`)
+     on the current underlying Rec.2020 luminance.
+   - **Curve (`contrast`, `curve.rgb`):** `okp__curve_build_raw` with `OKP_LOOK_LINEAR` (look stays
+     global), or hue-preserving `clamp01` when neutral.
+   - **Channel curves (`curve.r/g/b`):** in sRGB primaries, matching global stage 10.
+   - **Colour (`hsl`, `vibrance`, `saturation`):** in Oklab, matching global stage 11.
+3. Blend strictly where `mask > 0`: `cur + mask * (adj - cur)` (exact copy when `mask >= 1`).
+
+`okp_histogram` and `okp_export` (both its axis-aligned `okp__render_rows` fast path and its
+affine `okp_render` path) share the same `okp__plan` and `okp__layers_apply_row`, so unsharpened
+16-bit exports match `okp_render` sample for sample. Metal/CUDA GPU export acceleration only
+offloads stage 5 (base lens warp) and stays independent and compatible with brush layers.
+
+**Known trade-offs:** because layers run after global stage 10 (`curve`/`clamp01`) so that
+overlapping layers compose strictly in stack order over the global look, scene headroom above 1.0
+is already rolled off/clamped before local exposure or highlights run; and local `highlights` /
+`shadows` use `okp__tone_build`'s luminance curve rather than the pre-global `tone_grid` guided
+filter.

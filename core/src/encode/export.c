@@ -242,7 +242,7 @@ static int render_view(exporter *x, uint32_t y0, uint32_t n, int *done)
         r.job.dst = (uint8_t *)x->strip;
         r.job.stride = (size_t)x->W0 * 6;
         r.job.cancel = x->cancel;
-        r.scratch_floats = okp__render_scratch_floats(&s);
+        r.scratch_floats = okp__render_scratch_floats(&s, x->plan);
         rc = okp__pool_ranges(x->pool, n, 4, x->threads, rows_range, &r, x->cancel);
         if (rc == OKP_E_CANCELLED) okp__fail(x->err, rc, "cancelled");
         else if (rc != OKP_OK) okp__fail(x->err, rc, "out of memory");
@@ -853,6 +853,7 @@ static void teardown(exporter *x)
     okp__axis_free(&x->ay);
     okp__aligned_free(x->strip);
     okp__aligned_free(x->window);
+    okp__plan_free(x->plan);
     okp__aligned_free(x->plan);
     okp_base_free(x->base);
     for (int c = 0; c < 3; c++) free(x->trc[c]);

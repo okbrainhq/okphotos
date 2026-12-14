@@ -204,6 +204,12 @@ int okp__geom_init(okp__geom *g, uint32_t base_w, uint32_t base_h, uint32_t orie
                    const okp_params *params, uint32_t view_flags, okp_err *err);
 /*
  * Maps a point of the developed image, in normalised coordinates (0..1 on each axis), to
+ * continuous upright pixel coordinates [0, g->up_w] x [0, g->up_h] (after EXIF orientation,
+ * before crop/rotate/flip).
+ */
+void okp__geom_dev_to_upright(const okp__geom *g, double u, double v, double *ux, double *uy);
+/*
+ * Maps a point of the developed image, in normalised coordinates (0..1 on each axis), to
  * continuous base pixel coordinates, where pixel (i, j) covers [i, i+1) x [j, j+1) and its
  * centre is (i + 0.5, j + 0.5). The result can lie outside the base when the crop angle pushes
  * a corner out; callers treat such samples as black.
