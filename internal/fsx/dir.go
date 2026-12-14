@@ -298,7 +298,7 @@ func (d *Dir) TransferLimit() int { return cap(d.sem) }
 func (d *Dir) acquire(ctx context.Context, method string, stall <-chan struct{}) error {
 	if d.cfg.Path.IsOKDisk() {
 		gate := d.writeQueue
-		if method == "fetch" {
+		if method == "fetch" || method == "batch" {
 			gate = d.fetchQueue
 		}
 		select {
@@ -327,12 +327,15 @@ func (d *Dir) acquire(ctx context.Context, method string, stall <-chan struct{})
 
 // run executes fn under the marker check, the transfer limit and the watchdog.
 func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error {
+	if o.ctx == nil {
+		o.ctx = context.Background()
+	}
+	if err := o.ctx.Err(); err != nil {
+		return err
+	}
 	stallCh, err := d.admit(o)
 	if err != nil {
 		return d.wrap(method, rel, "", err)
-	}
-	if o.ctx == nil {
-		o.ctx = context.Background()
 	}
 	if o.transfer {
 		if err := d.acquire(o.ctx, method, stallCh); err != nil {
@@ -351,11 +354,9 @@ func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error 
 	}
 	c := &call{d: d, method: method, rel: rel}
 	remote := d.Path().IsOKDisk()
-	if remote {
-		ctx, cancel := context.WithCancel(o.ctx)
-		defer cancel()
-		c.ctx = ctx
-	}
+	ctx, cancel := context.WithCancel(o.ctx)
+	defer cancel()
+	c.ctx = ctx
 	c.tick()
 	if d.hooks != nil {
 		d.hooks.beginCall(d, method, rel)
@@ -460,7 +461,8 @@ func (d *Dir) finish(c *call) {
 // needsMarkerRecheck: errors after which the marker is read again before answering.
 func needsMarkerRecheck(err error) bool {
 	if errors.Is(err, ErrOffline) || errors.Is(err, ErrStalled) || errors.Is(err, errAbandoned) ||
-		errors.Is(err, ErrExists) || errors.Is(err, ErrBadPath) {
+		errors.Is(err, ErrExists) || errors.Is(err, ErrBadPath) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false // an unmounted (empty) directory cannot produce these
 	}
 	var ue userError

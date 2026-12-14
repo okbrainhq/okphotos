@@ -73,7 +73,10 @@ func (c *call) request(op, rel, to string, body io.Reader, size int64) (*http.Re
 	if rel != "" && !safeName(rel) || to != "" && !safeName(to) {
 		return nil, ErrBadPath
 	}
-	q := url.Values{"root": {cfg.Path.share}, "path": {rel}}
+	q := url.Values{"root": {cfg.Path.share}}
+	if op != "batch" {
+		q.Set("path", rel)
+	}
 	if to != "" {
 		q.Set("to", to)
 	}
@@ -85,6 +88,8 @@ func (c *call) request(op, rel, to string, body io.Reader, size int64) (*http.Re
 	switch op {
 	case "stat", "file", "hash", "walk":
 		method, want = http.MethodGet, 200
+	case "batch":
+		method, want = http.MethodPost, 200
 	}
 	req, err := http.NewRequestWithContext(c.ctx, method, "http://"+cfg.Path.endpoint+"/_okdisk/v1/"+op+"?"+q.Encode(), body)
 	if err != nil {
@@ -92,6 +97,9 @@ func (c *call) request(op, rel, to string, body io.Reader, size int64) (*http.Re
 	}
 	req.ContentLength = size
 	req.Header.Set(diskHeader, "1")
+	if op == "batch" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := diskClient.Do(req)
 	if err != nil {
 		if c.ctx.Err() != nil {
@@ -184,14 +192,18 @@ func checkEOF(src io.Reader) error {
 	return err
 }
 func (c *call) putRemote(rel string, src io.Reader, size int64) error {
+	return c.uploadRemote("put", rel, src, size)
+}
+
+func (c *call) uploadRemote(op, rel string, src io.Reader, size int64) error {
 	if size == 0 {
 		if err := checkEOF(src); err != nil {
 			return userError{err}
 		}
-		return c.post("put", rel, "", nil, 0)
+		return c.post(op, rel, "", nil, 0)
 	}
 	u := &upload{c: c, src: src, remaining: size}
-	err := c.post("put", rel, "", u, size)
+	err := c.post(op, rel, "", u, size)
 	u.Close()
 	if u.err != nil {
 		return u.err

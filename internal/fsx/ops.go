@@ -1,6 +1,7 @@
 package fsx
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -228,6 +229,10 @@ func (d *Dir) readNames(dirAbs string) ([]string, error) {
 // hashing. It returns the SHA-256 and the byte count. Fewer (or more) bytes than the open file's
 // size is ErrShortRead. An error from dst is returned as it is, inside an *Error.
 func (d *Dir) Fetch(rel string, dst io.Writer) (sha [32]byte, n int64, err error) {
+	return d.fetchCtx(context.Background(), rel, dst)
+}
+
+func (d *Dir) fetchCtx(ctx context.Context, rel string, dst io.Writer) (sha [32]byte, n int64, err error) {
 	if err := ValidRel(rel); err != nil {
 		return sha, 0, d.wrap("fetch", rel, "", err)
 	}
@@ -236,7 +241,10 @@ func (d *Dir) Fetch(rel string, dst io.Writer) (sha [32]byte, n int64, err error
 	}
 	var sum [32]byte
 	var result int64
-	err = d.run("fetch", rel, callOpts{transfer: true}, func(c *call) error {
+	err = d.run("fetch", rel, callOpts{ctx: ctx, transfer: true}, func(c *call) error {
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
 		if d.Path().IsOKDisk() {
 			var e error
 			sum, result, e = c.fetchRemote(rel, dst)
@@ -282,6 +290,9 @@ func (d *Dir) Fetch(rel string, dst io.Writer) (sha [32]byte, n int64, err error
 		}
 		buf := make([]byte, bs)
 		for {
+			if err := c.ctx.Err(); err != nil {
+				return err
+			}
 			var m int
 			var eof bool
 			if err := c.step("fetch.read", abs, func(in inject) error {
