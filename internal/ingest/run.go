@@ -133,6 +133,7 @@ type runner struct {
 	ids           []int64
 	folderIDs     map[int64]bool
 	newFolder     bool
+	anyInserted   bool
 	flushedAt     time.Time
 }
 
@@ -1004,6 +1005,7 @@ func (r *runner) noteAsset(id, folderID int64, newFolder bool) {
 	}
 	r.folderIDs[folderID] = true
 	r.newFolder = r.newFolder || newFolder
+	r.anyInserted = true
 	flush := len(r.ids) >= events.MaxAssetIDs || time.Since(r.flushedAt) >= time.Second
 	r.mu.Unlock()
 	if flush {
@@ -1019,7 +1021,11 @@ func (r *runner) flushAssets(final bool) {
 		folders = append(folders, id)
 	}
 	newFolder := r.newFolder
+	anyInserted := r.anyInserted
 	r.ids, r.folderIDs, r.newFolder, r.flushedAt = nil, nil, false, time.Now()
+	if final {
+		r.anyInserted = false
+	}
 	r.mu.Unlock()
 	if newFolder {
 		r.in.cfg.Events.Publish(events.Folders(events.FoldersImport))
@@ -1028,7 +1034,7 @@ func (r *runner) flushAssets(final bool) {
 		sort.Slice(folders, func(i, j int) bool { return folders[i] < folders[j] })
 		r.in.cfg.Events.Publish(events.Assets(events.ReasonImport, ids, folders))
 	}
-	if final && newFolder {
+	if final && (newFolder || anyInserted) {
 		r.in.cfg.Events.Publish(events.Folders(events.FoldersCounts))
 	}
 }

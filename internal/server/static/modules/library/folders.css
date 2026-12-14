@@ -1,0 +1,48 @@
+/* modules/library/folders.css - Library Folders inline rename, row actions, errors and drag-drop. */
+.lib-folders-body { display: grid; }
+.lib-folder-row { cursor: pointer; }
+.lib-folder-row.is-editing { cursor: default; background: var(--hover); border-left-color: var(--bright); }
+.lib-folder-row.is-dragging { opacity: .45; }
+.lib-folder-row.lib-folder-drop-ok, .lib-all.lib-folder-drop-ok {
+  background: var(--amber-wash); border-left-color: var(--amber); outline: 1px solid var(--amber); outline-offset: -1px;
+}
+.lib-folder-row.lib-folder-drop-bad, .lib-all.lib-folder-drop-bad {
+  background: var(--red-wash); border-left-color: var(--red); outline: 1px solid var(--red); outline-offset: -1px;
+}
+
+.lib-folder-edit {
+  flex: 1; min-width: 0; width: 100%; min-height: 20px; height: 22px; padding: 0 5px;
+  font-size: 12.5px; font-weight: 500; background: var(--bg); color: var(--bright);
+  border: 1px solid var(--border-hi);
+}
+.lib-folder-edit[aria-invalid="true"] { border-color: var(--red); background: var(--red-wash); }
+
+.lib-folder-more {
+  min-height: 20px; width: 20px; padding: 0; border: 0; background: transparent;
+  opacity: 0; flex: none;
+}
+.lib-folder-row:hover .lib-folder-more,
+.lib-folder-row:focus-within .lib-folder-more,
+.lib-folder-row[aria-current] .lib-folder-more { opacity: 1; }
+.lib-folder-more:hover:not(:disabled) { color: var(--bright); background: var(--panel); border: 0; }
+
+.lib-folder-root-drop {
+  display: flex; align-items: center; gap: 6px; margin: 2px 4px 4px; padding: 4px 8px;
+  font-size: 11.5px; color: var(--muted); background: var(--panel); border: 1px dashed var(--border-hi);
+}
+.lib-folder-root-drop svg { width: 13px; height: 13px; color: var(--amber); }
+.lib-folder-root-drop.lib-folder-drop-ok { color: var(--bright); border-color: var(--amber); background: var(--amber-wash); }
+.lib-folder-root-drop.lib-folder-drop-bad { color: var(--red); border-color: var(--red); background: var(--red-wash); }
+
+.lib-folder-error {
+  display: flex; align-items: flex-start; gap: 6px; margin: 4px 4px 6px; padding: 6px 6px 6px 8px;
+  font-size: 11.5px; color: var(--red); background: var(--red-wash); border: 1px solid var(--red);
+}
+.lib-folder-error-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.lib-folder-error-x { width: 18px !important; min-height: 18px !important; padding: 0; color: var(--red); }
+.lib-folder-error-x svg { width: 11px; height: 11px; }
+
+.lib-folder-dialog { display: grid; gap: 10px; }
+.lib-folder-moving { font-size: 12.5px; color: var(--muted); }
+.lib-folder-preview { font-size: 12px; overflow-wrap: anywhere; }
+.lib-folder-note { font-size: 12px; }
