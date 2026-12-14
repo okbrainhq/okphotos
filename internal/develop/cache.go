@@ -20,7 +20,7 @@ import (
 type sourceEntry struct {
 	key    string
 	refs   int                // guarded by sourceCache.mu
-	cancel context.CancelFunc // speculative acquire; cancel only after the last reference leaves
+	cancel context.CancelFunc // child of Module.ctx; cancel only after the last reference leaves
 	done   chan struct{}
 
 	// Set before done is closed, read-only afterwards.
@@ -73,12 +73,9 @@ func newSourceCache(m *Module) *sourceCache {
 var errModuleClosed = errors.New("develop: shutting down")
 
 // get returns a referenced entry for key, starting to open it with acquire when it is new. It
-// does not wait for the open; use wait.
+// does not wait for the open; use wait. The acquire runs under a child of Module.ctx that is
+// canceled only when Module.Close runs or the last reference leaves while the open is in flight.
 func (c *sourceCache) get(key string, acquire func(ctx context.Context) (Original, error)) *sourceEntry {
-	return c.getShared(key, acquire, false)
-}
-
-func (c *sourceCache) getShared(key string, acquire func(context.Context) (Original, error), hint bool) *sourceEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.entries[key]; e != nil {
@@ -86,17 +83,20 @@ func (c *sourceCache) getShared(key string, acquire func(context.Context) (Origi
 		return e
 	}
 	e := &sourceEntry{key: key, refs: 1, done: make(chan struct{})}
-	if c.m.ctx.Err() != nil {
+	c.m.mu.Lock()
+	closed := c.m.closed || c.m.ctx.Err() != nil
+	if !closed {
+		c.m.wg.Add(1)
+	}
+	c.m.mu.Unlock()
+	if closed {
 		e.err = errModuleClosed
 		close(e.done)
 		return e
 	}
 	c.entries[key] = e
-	c.m.wg.Add(1)
-	ctx := c.m.ctx
-	if hint {
-		ctx, e.cancel = context.WithCancel(ctx)
-	}
+	ctx, cancel := context.WithCancel(c.m.ctx)
+	e.cancel = cancel
 	go c.open(ctx, e, acquire)
 	return e
 }
@@ -136,7 +136,11 @@ func (c *sourceCache) open(ctx context.Context, e *sourceEntry, acquire func(ctx
 		}
 	}
 	if err == nil {
-		defaults, err = img.DefaultParams()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else {
+			defaults, err = img.DefaultParams()
+		}
 		if err == nil {
 			wb = readWBAsShot(img)
 		} else {
@@ -154,11 +158,14 @@ func (c *sourceCache) open(ctx context.Context, e *sourceEntry, acquire func(ctx
 	if (err != nil || orphan) && c.entries[e.key] == e {
 		delete(c.entries, e.key) // a failed open is retried by the next get
 	}
-	close(e.done)
+	if !orphan {
+		close(e.done)
+	}
 	c.mu.Unlock()
 	if orphan {
 		img.Close()
 		orig.release()
+		close(e.done)
 	}
 }
 
@@ -264,17 +271,19 @@ func (c *sourceCache) release(e *sourceEntry) {
 	if abandoned {
 		// Do not let a new selection join a canceled download. GetOrFetch
 		// serializes any retry against the old transfer while it unwinds.
-		delete(c.entries, e.key)
+		if c.entries[e.key] == e {
+			delete(c.entries, e.key)
+		}
 		e.cancel()
 	}
 	free := e.refs == 0 && e.isDone() && e.err == nil
-	if free {
+	if free && c.entries[e.key] == e {
 		delete(c.entries, e.key)
 	}
 	c.mu.Unlock()
 	if abandoned {
 		<-e.done
-	} // keep the speculative lane bounded even during cancellation
+	} // wait for the canceled acquire and cleanup to unwind before freeing caller slots
 	if free {
 		e.img.Close()
 		e.orig.release()

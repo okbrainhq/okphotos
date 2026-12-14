@@ -109,7 +109,7 @@ func (m *Module) prefetchOne(ctx context.Context, a *catalog.Asset, params []byt
 	if ctx.Err() != nil {
 		return
 	}
-	src := m.sources.getShared(m.opts.Source.Key(a), func(ctx context.Context) (Original, error) { return m.opts.Source.Acquire(ctx, a) }, true)
+	src := m.sources.get(m.opts.Source.Key(a), func(ctx context.Context) (Original, error) { return m.opts.Source.Acquire(ctx, a) })
 	defer m.sources.release(src)
 	if src.wait(ctx) != nil || ctx.Err() != nil {
 		return

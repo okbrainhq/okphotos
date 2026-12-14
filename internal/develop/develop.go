@@ -202,10 +202,11 @@ type Module struct {
 	jobs    Jobs
 	exclude func() []string // directories an export may not write into
 
-	pool      *pool
-	sources   *sourceCache
-	bases     *baseCache
-	proxySlot chan struct{} // one proxy write at a time
+	pool           *pool
+	sources        *sourceCache
+	bases          *baseCache
+	proxySlot      chan struct{} // one proxy write at a time
+	renditionSlots chan struct{} // bounds concurrent rendition source fetches/opens
 
 	prefetchSlot  chan struct{}
 	prefetchQueue chan struct{}
@@ -240,6 +241,7 @@ func New(core *imaging.Context, pub events.Publisher, jm Jobs, opts Options) *Mo
 	m.prefetchQueue = make(chan struct{}, 2)
 	m.pool = newPool(opts.Workers)
 	m.proxySlot = make(chan struct{}, 1)
+	m.renditionSlots = make(chan struct{}, opts.Workers)
 	m.sources = newSourceCache(m)
 	m.bases = newBaseCache(m, opts.BaseCacheBytes)
 	m.pool.yield = m.bases.yieldPrefetch

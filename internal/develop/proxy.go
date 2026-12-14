@@ -167,13 +167,13 @@ func (m *Module) openProxy(ctx context.Context, a *catalog.Asset, lens uint32, u
 	if !m.opts.Proxies.Contains(cache.Proxies, key) {
 		return nil
 	}
-	src := m.sources.getShared("proxy:"+sha, func(context.Context) (Original, error) {
+	src := m.sources.get("proxy:"+sha, func(context.Context) (Original, error) {
 		h, err := m.opts.Proxies.Get(cache.Proxies, key)
 		if err != nil {
 			return Original{}, err
 		}
 		return Original{Path: h.Path(), Proxy: true, Release: h.Release}, nil
-	}, hint)
+	})
 	if err := src.wait(ctx); err != nil {
 		m.sources.release(src)
 		if !hint && !errors.Is(err, cache.ErrNotFound) && ctx.Err() == nil {
