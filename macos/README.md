@@ -34,12 +34,12 @@ Prerequisites on macOS 11+: Xcode Command Line Tools (`clang`, `codesign`, `icon
 
 ```sh
 git checkout main
-make macos-app          # builds build/macos/OKPhotos.app (core + okphotosd + launcher + icon)
-open build/macos/OKPhotos.app
+make build              # builds core + okphotosd + tools + build/OKPhotos.app (or: make macos-app)
+open build/OKPhotos.app
 ```
 
-To install locally after building, copy `build/macos/OKPhotos.app` into `/Applications` (or run it
-directly from `build/macos/OKPhotos.app`). The app is built for the host Mac's architecture only
+To install locally after building, copy `build/OKPhotos.app` into `/Applications` (or run it
+directly from `build/OKPhotos.app`). The app is built for the host Mac's architecture only
 (no universal binary). Every binary in the bundle links system libraries only (`/usr/lib`,
 `/System/Library`), enforced by `otool -L` in `bundle.sh` and the root `Makefile`.
 
@@ -70,7 +70,7 @@ To run an isolated scratch instance without touching your real library, settings
 
 ```sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/okphotos-menu.XXXXXXXX")
-open -n build/macos/OKPhotos.app --args --state-root "$scratch/app" --port 18780
+open -n build/OKPhotos.app --args --state-root "$scratch/app" --port 18780
 ```
 
 ## Non-GUI checks and manual verification

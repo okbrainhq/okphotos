@@ -1,7 +1,7 @@
 #!/bin/bash
 # Static package checks: never execute the bundle or its helpers (ported from OKDisk, WP-E4).
 set -euo pipefail
-out=${1:-build/macos}
+out=${1:-build}
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/okphotos-icons.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 fail() { printf '%s\n' "$*" >&2; exit 1; }
