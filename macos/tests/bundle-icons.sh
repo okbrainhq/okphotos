@@ -24,9 +24,9 @@ check_key CFBundlePackageType APPL
 check_key LSUIElement true
 check_key LSMultipleInstancesProhibited true
 check_key CFBundleIconFile "$icon"
-for helper in okphotosd okphotoctl; do
-    [[ -x "$app/Contents/Helpers/$helper" ]] || fail "$app: missing Contents/Helpers/$helper"
-    otool -L "$app/Contents/Helpers/$helper" | awk 'NR > 1 && $1 !~ /^\/usr\/lib\// && $1 !~ /^\/System\/Library\// { print "Non-system dylib:", $1 > "/dev/stderr"; bad = 1 } END { exit bad }'
+for bin in "Contents/MacOS/OKPhotos" "Contents/Helpers/okphotosd" "Contents/Helpers/okphotoctl"; do
+    [[ -x "$app/$bin" ]] || fail "$app: missing $bin"
+    otool -L "$app/$bin" | awk -v bin="$bin" 'NR > 1 && $1 !~ /^\/usr\/lib\// && $1 !~ /^\/System\/Library\// { print "Non-system dylib in " bin ":", $1 > "/dev/stderr"; bad = 1 } END { exit bad }'
 done
 resource="$app/Contents/Resources/$icon"
 resources=("$app"/Contents/Resources/*.icns)

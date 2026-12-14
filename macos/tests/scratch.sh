@@ -26,4 +26,4 @@ mkdir "$scratch/Relocated Apps"
 /usr/bin/ditto "$source/OKPhotos.app" "$scratch/Relocated Apps/OKPhotos.app"
 /usr/bin/codesign --verify --deep --strict "$scratch/Relocated Apps/OKPhotos.app"
 xcrun clang -Wall -Wextra -Werror macos/tests/fixture.c -o "$scratch/fixture"
-(cd "$scratch" && "$build/lifecycle" "$scratch" "$scratch/fixture")
+(cd "$scratch" && "$build/lifecycle" "$scratch" "$scratch/fixture" "$mode")

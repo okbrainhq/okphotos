@@ -23,8 +23,9 @@ xdg-open http://127.0.0.1:8780/   # Linux
 ```
 
 Checked on 2026-12-11 from `git archive` of this branch into an empty directory: build, `make
-run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: `make dist`
-(Linux tarball with a systemd user unit, packaging/linux/README).
+run`, `GET /api/status`, the Library shell in headless Chromium. Installed/desktop use: `make dist`
+(Linux tarball with a systemd user unit, `packaging/linux/README`) or on macOS `make macos-app` and
+`open build/macos/OKPhotos.app` (menu bar app, `macos/README.md`).
 
 ## Milestones
 
@@ -32,7 +33,7 @@ run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: 
 |---|---|---|
 | **M1 "Library and storage"** (wave 3) | merged; met on scratch directories and synthetic imports | storage gate (crash and fault matrices, I1–I8, end-to-end import → apply → backup → restore), C4 `TestEndToEnd` over HTTP, UI journey on the daemon. Not verified: the owner's real roots (`make test-roots` has run only on local folders), a real import into a real library |
 | **M2 "Develop"** (wave 4) | merged; met | sample tests on real files (lens geometry, export of every sample, proxies), bench gate (every 7.7 budget enforced and met, below), UI Develop passes on the daemon (synthetic DNGs) |
-| **M3 "Polish"** (wave 5) | merged; partly verified | Linux packaging: `make test-dist`. RCD and stage 9: synthetic tests plus sample comparisons. Not verified: the macOS app (never built on a Mac), A2b decoders on camera-written files |
+| **M3 "Polish"** (wave 5) | merged; partly verified | Linux packaging: `make test-dist`. macOS menu bar app build + non-GUI checks: `make test-macos` (interactive GUI walkthrough not automated). RCD and stage 9: synthetic tests plus sample comparisons. Not verified: A2b decoders on camera-written files |
 
 ## Work packages (PLAN 11, plus the wave 5 upgrades)
 
@@ -72,7 +73,7 @@ run`, `GET /api/status`, the Library shell in headless Chromium. Installed use: 
 | E1 | storage gate, test-roots, budgets | met; test-roots only on local folders | `tests/harness`, `tests/gate/invariants.txt`, `tests/bench/budgets.txt` |
 | E2 | visual and interaction pass | met (Chromium only, raw DevTools protocol) | `tests/ui/*.smoke.mjs`, `tests/ui/CHECKLIST.md` |
 | E3 | proxies for instant and offline Develop | met | `test_proxy.c`; TestSamplesProxyRoundTrip, TestSamplesDevelopProxy; `proxy.smoke.mjs` (badge) |
-| E4 | macOS app; Linux tarball, unit, desktop entry | Linux met; macOS not verified | `make test-dist`; `macos/tests` never run (`macos/README.md`) |
+| E4 | macOS app; Linux tarball, unit, desktop entry | Linux met; macOS build + non-GUI checks met (GUI walkthrough manual) | `make test-dist`; `make test-macos`, `make test-macos-launcher` (`macos/README.md`) |
 
 ## Gates on the final commit
 
@@ -99,7 +100,7 @@ rows predate it.
 | `make test-dist` | pass | 32 s | |
 | `make test-import-drive OKPHOTOS_DRIVE=/mnt/Arunoda002` | pass | 8 min 25 s (test 486 s) | 2026-12-11 on `main` 7e6bb1a, run alone: 5 folders, 1,568 files imported, 90.0 GB in 7 min 56 s (189 MB/s). Damaged folder: 848 files, 62.1 GB (the earlier "732 files" was its import count), 732 imported, 121 flagged (116 empty, 5 truncated), 119 intact twins imported, 0 failed, a second scan adds nothing; Q2 74, A7C II 263, RX100 VII 49, A7 IV film scans 450 (+1 damaged) files, 0 failed. Drive `ro` before and after (`findmnt`), its listing unchanged; scratch library under `~/data` removed |
 | `make test-roots` | not run | – | needs the owner's three directories (below) |
-| `make test-macos`, `make macos-app` | not run | – | need a Mac |
+| `make test-macos`, `make macos-app` | pass | ~20 s | verified on macOS arm64 (bundle, icons, system dylibs, ad-hoc signature, AppKit status button, relocated daemon + helper lifecycle); interactive GUI clicks not run |
 
 ## Budgets not enforced (`tests/bench/budgets.txt`)
 
@@ -123,9 +124,7 @@ rows predate it.
 - **A2b on real files**: no camera-written lossless JPEG DNG, uncompressed ARW or Sony lossless
   file exists; put them in `$OKPHOTOS_SAMPLES/extra/` and run `make test-samples` (SAMPLES.md).
 - **Sony M/S reduced-size raws** are not decoded (`OKP_E_UNSUPPORTED`, core/src/decode/arw_lossless.c).
-- **macOS**: the browser-based daemon, CLI, NEON kernels and Metal export have been
-  exercised on Apple M4. The optional desktop targets (`make macos-app` and
-  `make test-macos`) are separate and not covered by that verification.
+- **macOS**: the browser-based daemon, CLI, NEON kernels, Metal export, and menu bar app build/non-GUI checks (`make macos-app`, `make test-macos`, `make test-macos-launcher`) have been verified on Apple Silicon. Interactive GUI clicks on the live status bar menu remain manual (`macos/README.md`).
 - **UI tests** run in headless Chromium only (no Safari, Firefox, HiDPI, touch); some rows of
   tests/ui/CHECKLIST.md are checked by hand.
 - **RCD lateral CA**: 0.156 px of lateral CA remains at scale 1 (0.045 px with MHC), bounded by

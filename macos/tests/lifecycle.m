@@ -39,6 +39,49 @@ static uint16_t scratchPort(void) {
     return port;
 }
 
+static BOOL portFree(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return NO;
+    int on = 1;
+    struct sockaddr_in address = { .sin_len = sizeof(address), .sin_family = AF_INET,
+        .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    BOOL ok = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0 &&
+              bind(fd, (struct sockaddr *)&address, sizeof(address)) == 0 &&
+              listen(fd, 1) == 0;
+    close(fd);
+    return ok;
+}
+
+static NSDictionary *fetchStatus(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return nil;
+    struct sockaddr_in address = { .sin_len = sizeof(address), .sin_family = AF_INET,
+        .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) { close(fd); return nil; }
+    char req[128];
+    int len = snprintf(req, sizeof(req),
+        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n", port);
+    if (len <= 0 || send(fd, req, (size_t)len, 0) != len) { close(fd); return nil; }
+    NSMutableData *raw = [NSMutableData data];
+    char buf[4096];
+    for (;;) {
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        [raw appendBytes:buf length:(NSUInteger)n];
+    }
+    close(fd);
+    NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
+    NSRange split = [raw rangeOfData:sep options:0 range:NSMakeRange(0, raw.length)];
+    if (split.location == NSNotFound) return nil;
+    NSString *head = [[NSString alloc] initWithData:[raw subdataWithRange:NSMakeRange(0, split.location)]
+                                           encoding:NSUTF8StringEncoding];
+    if (![head hasPrefix:@"HTTP/1.1 200 "]) return nil;
+    NSData *body = [raw subdataWithRange:NSMakeRange(NSMaxRange(split), raw.length - NSMaxRange(split))];
+    id json = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
+    return [json isKindOfClass:NSDictionary.class] ? json : nil;
+}
+
 static OPLauncher *launcher(NSURL *root, uint16_t port, NSArray *command, double start, double stop) {
     OPLauncher *l = [[OPLauncher alloc] initWithRoot:root port:port command:command startGrace:start stopGrace:stop];
     [launchers addObject:l];
@@ -62,7 +105,7 @@ static void assertMode(NSURL *url, mode_t mode) {
 
 // Ported from OKDisk's macos/tests/lifecycle.m (WP-E4). Exercises the launcher with the real
 // relocated bundle (integrated: okphotosd and okphotoctl) or with stand-ins, then with fixture.c.
-static void testBundle(NSURL *scratch, OPConfigFactory makeConfig, uint16_t defaultPort) {
+static void testBundle(NSURL *scratch, OPConfigFactory makeConfig, uint16_t defaultPort, BOOL integrated) {
     NSURL *app = [scratch URLByAppendingPathComponent:@"Relocated Apps/OKPhotos.app"];
     NSURL *root = [scratch URLByAppendingPathComponent:@"OKPhotos State"];
     NSBundle *bundle = [NSBundle bundleWithURL:app];
@@ -107,6 +150,17 @@ static void testBundle(NSURL *scratch, OPConfigFactory makeConfig, uint16_t defa
         CHECK(l.browserURL.port.unsignedIntegerValue == c.port && [l.browserURL.host isEqualToString:@"127.0.0.1"], @"Browser URL is the owned loopback UI");
         assertMode(c.root, 0700);
         assertMode(l.logURL, 0600);
+        if (integrated) {
+            NSDictionary *status = fetchStatus(c.port);
+            CHECK([status[@"app"] isEqualToString:@"okphotos"], @"GET /api/status must identify okphotos");
+            CHECK([status[@"port"] unsignedIntegerValue] == c.port, @"GET /api/status must report the managed port");
+            CHECK([status[@"state_dir"] hasSuffix:@"/OKPhotos State/state"] &&
+                  [status[@"cache_dir"] hasSuffix:@"/OKPhotos State/cache"], @"GET /api/status must report scratch STATE and CACHE");
+            CHECK([status[@"core"][@"stub"] isEqual:@NO], @"Bundled daemon must include the real imaging core");
+            NSString *log = [NSString stringWithContentsOfURL:l.logURL encoding:NSUTF8StringEncoding error:NULL];
+            CHECK([log containsString:@"okphotosd listening on"] && ![log containsString:@"okphotoctl not found"],
+                  @"Bundled daemon must find its relocated okphotoctl helper");
+        }
         if (!round) {
             OPLauncher *duplicate = launcher(c.root, scratchPort(), c.command, 2, 1);
             [duplicate start];
@@ -118,13 +172,13 @@ static void testBundle(NSURL *scratch, OPConfigFactory makeConfig, uint16_t defa
         [l start];
         CHECK(l.pid == child && l.phase == OPStopping, @"No overlapping restart during stop");
         phase(l, OPStopped, 21);
-        CHECK(l.pid == 0 && l.browserURL == nil, @"Stop reaps the child");
+        CHECK(l.pid == 0 && l.browserURL == nil && portFree(c.port), @"Stop reaps the child and releases the port");
     }
     [l start];
     CHECK(l.phase == OPStarting, @"Started a new child for startup cancellation");
     [l stop];
     phase(l, OPStopped, 21);
-    CHECK(l.pid == 0 && l.browserURL == nil, @"Stop also works before readiness");
+    CHECK(l.pid == 0 && l.browserURL == nil && portFree(c.port), @"Stop also works before readiness");
     printf("OKPhotos relocated bundle: busy port, readiness, stop/restart and private state passed\n");
 }
 
@@ -137,6 +191,9 @@ static void testFixture(NSURL *scratch, NSString *fixture, NSString *mode) {
     if ([mode isEqualToString:@"crash"]) {
         phase(l, OPFailed, 3);
         CHECK([l.detail containsString:@"23"] && l.pid == 0 && l.browserURL == nil, @"Report startup crash without adopting a UI");
+    } else if ([mode isEqualToString:@"locked"]) {
+        phase(l, OPFailed, 3);
+        CHECK([l.detail containsString:@"Another OKPhotos"] && l.pid == 0 && l.browserURL == nil, @"Report library-lock exit status 3");
     } else if ([mode isEqualToString:@"slow"]) {
         NSURL *marker = [root URLByAppendingPathComponent:@"listening"];
         BOOL listened = waitFor(1.5, ^BOOL{ return [NSFileManager.defaultManager fileExistsAtPath:marker.path]; });
@@ -159,14 +216,15 @@ static void testFixture(NSURL *scratch, NSString *fixture, NSString *mode) {
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc != 3) return 2;
+        if (argc != 3 && argc != 4) return 2;
         umask(0077);
         launchers = [NSMutableArray array];
         NSURL *scratch = [NSURL fileURLWithFileSystemRepresentation:argv[1] isDirectory:YES relativeToURL:nil];
         NSString *fixture = [NSString stringWithUTF8String:argv[2]];
+        BOOL integrated = argc == 4 && strcmp(argv[3], "integrated") == 0;
         @try {
-            testBundle(scratch, OPPhotosConfig, 8780);
-            for (NSString *mode in @[@"slow", @"stall", @"ignore", @"crash"]) testFixture(scratch, fixture, mode);
+            testBundle(scratch, OPPhotosConfig, 8780, integrated);
+            for (NSString *mode in @[@"slow", @"stall", @"ignore", @"crash", @"locked"]) testFixture(scratch, fixture, mode);
         } @catch (NSException *failure) {
             fprintf(stderr, "%s\n", failure.reason.UTF8String);
             for (OPLauncher *l in launchers) [l stop];

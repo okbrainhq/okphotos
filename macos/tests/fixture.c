@@ -27,7 +27,8 @@ int main(int argc, char **argv) {
     if (argc != 3) return 2;
     const char *mode = argv[1];
     if (strcmp(mode, "slow") != 0 && strcmp(mode, "stall") != 0 &&
-        strcmp(mode, "ignore") != 0 && strcmp(mode, "crash") != 0) {
+        strcmp(mode, "ignore") != 0 && strcmp(mode, "crash") != 0 &&
+        strcmp(mode, "locked") != 0) {
         return 2;
     }
 
@@ -40,6 +41,9 @@ int main(int argc, char **argv) {
 
     if (strcmp(mode, "crash") == 0) {
         return 23;
+    }
+    if (strcmp(mode, "locked") == 0) {
+        return 3;
     }
     if (strcmp(mode, "ignore") == 0) {
         signal(SIGTERM, SIG_IGN);
