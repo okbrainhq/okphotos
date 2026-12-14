@@ -183,13 +183,26 @@ export function startShell({mode = "real"} = {}) {
     statusTimer = setTimeout(async () => { await refreshStatus(); poll(); }, store.get().events === "open" ? 30000 : 5000);
   };
   const events = connectEvents();
+  const seenDoneRestoreJobs = new Set();
+  let hadHello = false;
   events.on("state", (s) => { store.set({events: s}); poll(); });
   events.on("hello", (data) => {
     const jobs = new Map();
-    for (const j of data.jobs || []) jobs.set(j.id, j);
+    let newDoneRestore = false;
+    for (const j of data.jobs || []) {
+      jobs.set(j.id, j);
+      if ((j?.kind === "restore" || j?.kind === "catalog_rebuild") && j?.state === "done") {
+        if (!seenDoneRestoreJobs.has(j.id)) {
+          seenDoneRestoreJobs.add(j.id);
+          if (hadHello) newDoneRestore = true;
+        }
+      }
+    }
+    hadHello = true;
     // Keep finished jobs we already know about (the activity list shows them).
     for (const [id, j] of store.get().jobs) if (!jobs.has(id) && j.state !== "queued" && j.state !== "running") jobs.set(id, j);
     store.set({status: data.status, connection: "online", jobs});
+    if (newDoneRestore) undoHistory.clear("restore");
   });
   events.on("job", ({job}) => {
     const prev = store.get().jobs.get(job.id);
@@ -198,7 +211,10 @@ export function startShell({mode = "real"} = {}) {
     // Bound the map: drop the oldest finished jobs beyond 200.
     if (jobs.size > 200) for (const [id, j] of jobs) { if (jobs.size <= 200) break; if (j.state !== "running" && j.state !== "queued") jobs.delete(id); }
     store.set({jobs});
-    if ((job?.kind === "restore" || job?.kind === "catalog_rebuild") && job?.state === "done") undoHistory.clear("restore");
+    if ((job?.kind === "restore" || job?.kind === "catalog_rebuild") && job?.state === "done") {
+      seenDoneRestoreJobs.add(job.id);
+      undoHistory.clear("restore");
+    }
     if (!prev || prev.state !== job.state) refreshSoon();
   });
   events.on("assets", (d) => { if (d?.reason === "restore") undoHistory.clear("restore"); });

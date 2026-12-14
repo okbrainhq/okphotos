@@ -35,7 +35,7 @@ import {buildFilmstrip, createStripLoader, createStripSelection} from "./develop
 import {chooseGroups, presetDialog, DEFAULT_COPY_GROUPS} from "./develop/dialogs.js";
 import {chartCard} from "./develop/chart.js";
 import {
-  createDevelopEditEntry, createDevelopBatchEntry, fetchEditsMap, normalizeEditDoc, sameEditDoc,
+  createDevelopEditEntry, executeDevelopPaste, sameEditDoc,
 } from "../lib/history.js";
 
 const FILTER_KEYS = ["folder", "recursive", "stacks", "trashed", "rating", "flag", "label", "tier", "pending", "camera", "lens", "kind", "edited", "damaged", "from", "to", "iso", "focal", "aperture", "keyword", "collection", "q", "sort"];
@@ -796,52 +796,61 @@ function createDevelop(root, ctx) {
   async function pasteTo(ids, {params, groups}, what) {
     const targets = [...new Set((ids || []).filter((id) => Number.isSafeInteger(id) && id > 0))];
     if (!targets.length) return;
-    const afterOp = ctx.history.currentOp();
-    const slot = ctx.history.reserve();
-    try {
-      await afterOp;
-      await Promise.all(targets.map((id) => ctx.history.flushAsset(id)));
-      const beforeMap = await fetchEditsMap(api, targets);
-      let updated = [];
-      let skipped = [];
-      for (let i = 0; i < targets.length; i += 10000) {
-        const res = await api.post("/api/edits/paste", {params, to: targets.slice(i, i + 10000), groups}, {quiet: true});
-        updated = updated.concat(res.updated);
-        skipped = skipped.concat(res.skipped);
-      }
-      for (const u of updated.slice(0, 200)) strip.update({id: u.id, edit_rev: u.edit_rev});
-      const unsupported = skipped.filter((s) => s.reason === "unsupported_file").length;
-      const unchanged = skipped.filter((s) => s.reason === "unchanged").length;
-      const otherSkipped = skipped.length - unsupported - unchanged;
-      const details = [unchanged ? `${unchanged} unchanged` : null, unsupported ? `${unsupported} cannot be developed` : null, otherSkipped ? `${otherSkipped} skipped` : null].filter(Boolean).join(", ");
-      ctx.ui.toast(updated.length
-        ? {kind: "success", id: "dev-sync", title: `${what} applied to ${updated.length} photo${updated.length === 1 ? "" : "s"}`, message: details}
-        : {kind: unsupported && !unchanged ? "warn" : "info", id: "dev-sync", title: unsupported && unsupported === skipped.length ? "No selected photos can be developed" : "No photos updated", message: details});
+    let painted = 0;
+    const {updated, skipped, records, failedCount, error, afterError} = await executeDevelopPaste({
+      api,
+      history: ctx.history,
+      ids: targets,
+      params,
+      groups,
+      what,
+      nameFor: (id) => strip.items.find((a) => a.id === id)?.name || `Photo ${id}`,
+      onChunkUpdated: (chunkUpdated) => {
+        for (const u of chunkUpdated) {
+          if (painted >= 200) break;
+          strip.update({id: u.id, edit_rev: u.edit_rev});
+          painted++;
+        }
+      },
+    });
+    const unsupported = skipped.filter((s) => s.reason === "unsupported_file").length;
+    const unchanged = skipped.filter((s) => s.reason === "unchanged").length;
+    const otherSkipped = skipped.length - unsupported - unchanged;
+    const details = [
+      unchanged ? `${unchanged} unchanged` : null,
+      unsupported ? `${unsupported} cannot be developed` : null,
+      otherSkipped ? `${otherSkipped} skipped` : null,
+    ].filter(Boolean).join(", ");
+    if (error) {
       if (updated.length) {
-        const afterMap = await fetchEditsMap(api, updated.map((u) => u.id));
-        const records = [];
-        for (const u of updated) {
-          if (!beforeMap.has(u.id) || !afterMap.has(u.id)) continue;
-          const beforeDoc = normalizeEditDoc(beforeMap.get(u.id).params);
-          const afterDoc = normalizeEditDoc(afterMap.get(u.id).params);
-          if (sameEditDoc(beforeDoc, afterDoc)) continue;
-          const item = strip.items.find((a) => a.id === u.id);
-          records.push({id: u.id, name: item?.name || `Photo ${u.id}`, before: beforeDoc, after: afterDoc});
-        }
-        if (records.length) {
-          const base = what === "Settings" ? "Sync settings" : what;
-          const label = `${base} (${records.length} ${records.length === 1 ? "photo" : "photos"})`;
-          slot.commit(createDevelopBatchEntry({api, history: ctx.history, label, targets: records}));
-        } else {
-          slot.cancel();
-        }
+        const msg = [
+          details || null,
+          `${failedCount} not synced (${error?.message || String(error)})`,
+          records.length ? "Applied changes can be undone." : null,
+        ].filter(Boolean).join(". ");
+        ctx.ui.toast({
+          kind: "warn",
+          id: "dev-sync",
+          title: `${what} partially applied to ${updated.length} photo${updated.length === 1 ? "" : "s"}`,
+          message: msg,
+        });
       } else {
-        slot.cancel();
+        ctx.ui.toast({kind: "error", id: "dev-sync", title: "Sync failed", message: error?.message || String(error)});
       }
-    } catch (err) {
-      slot.cancel();
-      ctx.ui.toast({kind: "error", id: "dev-sync", title: "Sync failed", message: err?.message || String(err)});
+      return;
     }
+    if (afterError && updated.length && !records.length) {
+      ctx.ui.toast({
+        kind: "warn",
+        id: "dev-sync",
+        title: `${what} applied to ${updated.length} photo${updated.length === 1 ? "" : "s"}`,
+        message: [details || null, "Undo history could not be recorded for this sync."].filter(Boolean).join(". "),
+      });
+      return;
+    }
+    ctx.ui.toast(updated.length
+      ? {kind: "success", id: "dev-sync", title: `${what} applied to ${updated.length} photo${updated.length === 1 ? "" : "s"}`, message: details}
+      : {kind: unsupported && !unchanged ? "warn" : "info", id: "dev-sync", title: unsupported && unsupported === skipped.length ? "No selected photos can be developed" : "No photos updated", message: details});
   }
 
   // ---- saving ---------------------------------------------------------------------------------------

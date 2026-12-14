@@ -12,7 +12,7 @@ const STATIC = join(here, "..", "..", "internal", "server", "static");
 const {
   createGlobalHistory, catalogKey, normalizeEditDoc, sameEditDoc, marksActionLabel,
   createMarksEntry, createKeywordsEntry, createCollectionEntry, createQuickCollectionEntry,
-  createDevelopEditEntry, createDevelopBatchEntry,
+  createDevelopEditEntry, createDevelopBatchEntry, executeDevelopPaste,
 } = await import(join(STATIC, "lib", "history.js"));
 const {createKeyboard, isTyping} = await import(join(STATIC, "lib", "keys.js"));
 const {QuickCollection} = await import(join(STATIC, "modules", "library", "model.js"));
@@ -452,6 +452,107 @@ test("develop background undo/redo and batch Sync as ONE step with partial confl
     for (const c of undoCalls) {
       assert.ok(!forbidden.test(c.path), `undo/redo must never call ${c.method} ${c.path}`);
     }
+  } finally {
+    mock.control.dispose();
+  }
+});
+
+test("executeDevelopPaste only tracks targets matching returned edit_rev and keeps earlier chunk successes undoable when a later chunk fails", async () => {
+  const mock = await createMock({assets: 40, speed: 50});
+  try {
+    const baseApi = mockApi(mock);
+    const rawIds = (await baseApi.get("/api/assets/ids?kind=raw")).ids.slice(0, 5);
+    const [p1, p2, p3, p4, p5] = rawIds;
+
+    // Seed distinct baseline edits.
+    await baseApi.put(`/api/assets/${p1}/edit`, {params: {v: 1, contrast: 10}});
+    await baseApi.put(`/api/assets/${p2}/edit`, {params: {v: 1, contrast: 20}});
+    await baseApi.put(`/api/assets/${p3}/edit`, {params: {v: 1, shadows: 15}});
+    await baseApi.put(`/api/assets/${p4}/edit`, {params: null});
+    await baseApi.put(`/api/assets/${p5}/edit`, {params: {v: 1, blacks: -10}});
+
+    // Scenario 1: Concurrent edit lands on p2 AFTER POST /api/edits/paste and BEFORE afterMap GET,
+    // AND an intervening concurrent edit lands on p3 BETWEEN beforeMap GET and POST /api/edits/paste.
+    let pasteDone = false;
+    let injectedBefore = false;
+    let injectedAfter = false;
+    const raceApi = mockApi(mock, async ({method, path}) => {
+      if (method === "POST" && path === "/api/edits/paste" && !injectedBefore) {
+        injectedBefore = true;
+        // Intervening edit on p3 bumps its edit_rev before paste runs!
+        await baseApi.put(`/api/assets/${p3}/edit`, {params: {v: 1, shadows: 15, vibrance: 33}});
+        pasteDone = true;
+        return undefined; // let POST /api/edits/paste proceed
+      }
+      if (pasteDone && !injectedAfter && method === "GET" && path === `/api/assets/${p2}/edit`) {
+        injectedAfter = true;
+        // Later concurrent edit on p2 bumps its edit_rev after paste returned!
+        await baseApi.put(`/api/assets/${p2}/edit`, {params: {v: 1, exposure: 0.9, saturation: 44}});
+        return undefined; // GET now returns newer edit_rev !== paste's edit_rev
+      }
+      return undefined;
+    });
+
+    const h = createGlobalHistory();
+    const res1 = await executeDevelopPaste({
+      api: raceApi,
+      history: h,
+      ids: [p1, p2, p3],
+      params: {v: 1, exposure: 1.4},
+      groups: ["tone"],
+      what: "Settings",
+    });
+    assert.equal(res1.error, null);
+    assert.equal(res1.updated.length, 3);
+    assert.equal(res1.records.length, 1, "only p1 matched both before+1 and after edit_rev");
+    assert.equal(res1.records[0].id, p1);
+    assert.equal(res1.untrackable, 2);
+    assert.equal(h.undoCount, 1);
+
+    // Undoing MUST revert p1 ONLY and NEVER silently undo p2's or p3's concurrent edits!
+    const u1 = await h.undo();
+    assert.equal(u1.status, "applied");
+    assert.deepEqual((await baseApi.get(`/api/assets/${p1}/edit`)).params, {v: 1, contrast: 10});
+    assert.deepEqual((await baseApi.get(`/api/assets/${p2}/edit`)).params, {v: 1, exposure: 0.9, saturation: 44}, "p2 later concurrent edit preserved");
+    assert.equal((await baseApi.get(`/api/assets/${p3}/edit`)).params.vibrance, 33, "p3 intervening concurrent edit preserved");
+
+    // Scenario 2: Multi-chunk paste where chunk 1 ([p4, p5]) succeeds and chunk 2 ([p1]) fails.
+    let pasteCalls = 0;
+    const chunkFailApi = mockApi(mock, async ({method, path}) => {
+      if (method === "POST" && path === "/api/edits/paste") {
+        pasteCalls++;
+        if (pasteCalls === 2) throw new ApiError(503, "unavailable", "daemon restarting");
+      }
+      return undefined;
+    });
+
+    const res2 = await executeDevelopPaste({
+      api: chunkFailApi,
+      history: h,
+      ids: [p4, p5, p1],
+      params: {v: 1, exposure: 1.8},
+      groups: ["tone"],
+      what: "Settings",
+      chunkSize: 2,
+    });
+    assert.ok(res2.error, "chunk 2 error reported");
+    assert.equal(res2.failedCount, 1);
+    assert.deepEqual(res2.updated.map((u) => u.id), [p4, p5]);
+    assert.deepEqual(res2.records.map((r) => r.id), [p4, p5], "chunk 1 successes stay undoable");
+    assert.equal(h.undoCount, 1);
+    assert.equal((await baseApi.get(`/api/assets/${p4}/edit`)).params.exposure, 1.8);
+    assert.equal((await baseApi.get(`/api/assets/${p5}/edit`)).params.exposure, 1.8);
+    assert.deepEqual((await baseApi.get(`/api/assets/${p1}/edit`)).params, {v: 1, contrast: 10}, "chunk 2 target untouched");
+
+    // ONE undo reverts chunk 1 successes cleanly, ONE redo reapplies them.
+    const u2 = await h.undo();
+    assert.equal(u2.status, "applied");
+    assert.equal((await baseApi.get(`/api/assets/${p4}/edit`)).params, null);
+    assert.deepEqual((await baseApi.get(`/api/assets/${p5}/edit`)).params, {v: 1, blacks: -10});
+    const r2 = await h.redo();
+    assert.equal(r2.status, "applied");
+    assert.equal((await baseApi.get(`/api/assets/${p4}/edit`)).params.exposure, 1.8);
+    assert.equal((await baseApi.get(`/api/assets/${p5}/edit`)).params.exposure, 1.8);
   } finally {
     mock.control.dispose();
   }

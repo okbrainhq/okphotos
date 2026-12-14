@@ -999,3 +999,87 @@ export function createDevelopBatchEntry({api, history, label, targets}) {
     redo: () => apply("redo"),
   };
 }
+
+// Execute chunked POST /api/edits/paste and record ONE global Undo/Redo step for verified updates.
+// Only tracks successful posts whose fetched afterDoc matches the returned edit_rev (and whose
+// edit_rev immediately followed the captured before state) so later or intervening concurrent edits
+// can never be silently undone. If a later chunk fails, earlier chunk successes stay undoable.
+export async function executeDevelopPaste({
+  api,
+  history,
+  ids,
+  params,
+  groups,
+  what = "Settings",
+  nameFor = (id) => `Photo ${id}`,
+  onChunkUpdated = null,
+  chunkSize = 10000,
+}) {
+  const targets = [...new Set((ids || []).filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (!targets.length) {
+    return {updated: [], skipped: [], records: [], failedCount: 0, error: null, afterError: null, untrackable: 0};
+  }
+  const afterOp = history.currentOp();
+  const slot = history.reserve();
+  const updated = [];
+  const skipped = [];
+  const records = [];
+  let failedCount = 0;
+  let error = null;
+  let afterError = null;
+  let untrackable = 0;
+  try {
+    await afterOp;
+    await Promise.all(targets.map((id) => history.flushAsset(id)));
+    for (let i = 0; i < targets.length; i += chunkSize) {
+      const chunk = targets.slice(i, i + chunkSize);
+      let beforeMap;
+      let res;
+      try {
+        beforeMap = await fetchEditsMap(api, chunk);
+        res = await api.post("/api/edits/paste", {params, to: chunk, groups}, {quiet: true});
+      } catch (err) {
+        error = err;
+        failedCount = targets.length - i;
+        break;
+      }
+      const chunkUpdated = Array.isArray(res?.updated) ? res.updated : [];
+      const chunkSkipped = Array.isArray(res?.skipped) ? res.skipped : [];
+      updated.push(...chunkUpdated);
+      skipped.push(...chunkSkipped);
+      if (chunkUpdated.length) {
+        onChunkUpdated?.(chunkUpdated);
+        let afterMap = null;
+        try {
+          afterMap = await fetchEditsMap(api, chunkUpdated.map((u) => u.id));
+        } catch (err) {
+          afterError = err;
+        }
+        if (afterMap) {
+          for (const u of chunkUpdated) {
+            const before = beforeMap.get(u.id);
+            const after = afterMap.get(u.id);
+            if (!before || !after) { untrackable++; continue; }
+            if (typeof u.edit_rev !== "number" || after.edit_rev !== u.edit_rev) { untrackable++; continue; }
+            if (typeof before.edit_rev === "number" && u.edit_rev !== before.edit_rev + 1) { untrackable++; continue; }
+            const beforeDoc = normalizeEditDoc(before.params);
+            const afterDoc = normalizeEditDoc(after.params);
+            if (sameEditDoc(beforeDoc, afterDoc)) continue;
+            records.push({id: u.id, name: nameFor(u.id), before: beforeDoc, after: afterDoc});
+          }
+        }
+      }
+    }
+    if (records.length) {
+      const base = what === "Settings" ? "Sync settings" : what;
+      const label = `${base} (${records.length} ${records.length === 1 ? "photo" : "photos"})`;
+      slot.commit(createDevelopBatchEntry({api, history, label, targets: records}));
+    } else {
+      slot.cancel();
+    }
+    return {updated, skipped, records, failedCount, error, afterError, untrackable};
+  } catch (err) {
+    slot.cancel();
+    return {updated, skipped, records, failedCount: targets.length - updated.length - skipped.length, error: err, afterError, untrackable};
+  }
+}

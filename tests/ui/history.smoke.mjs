@@ -77,8 +77,9 @@ try {
   const rawList = await d.api("GET", "/api/assets?kind=raw&sort=name:asc&limit=20");
   assert(rawList.status === 200, `list assets: ${JSON.stringify(rawList)}`);
   const raws = rawList.data.items.filter((a) => a.develop?.ok !== false);
-  assert(raws.length >= 4, `need at least 4 developable RAWs, got ${raws.length}`);
-  const [p1, p2, p3, p4] = raws.map((a) => a.id);
+  assert(raws.length >= 6, `need at least 6 developable RAWs, got ${raws.length}`);
+  const [p1, p2, p3, p4, p5, p6] = raws.map((a) => a.id);
+  const folderId = raws[0].folder_id;
 
   const page = await h.page(`${d.base}/?mock=0#library/grid?sort=name:asc`, {
     width: 1280,
@@ -418,6 +419,90 @@ try {
     await page.waitFor("[...document.querySelectorAll('.toast')].some((t) => /skipped/i.test(t.textContent))", {what: "skip warning toast"});
   });
 
+  await h.check("Develop filmstrip Ctrl/Cmd+click and Shift+click multi-selection: sync with first, Undo and Redo all targets as one, source and unselected unchanged", async () => {
+    const clickStripCell = async (id, mods = []) => {
+      const r = await page.eval(`(() => {
+        const c = document.querySelector('.filmstrip-cell[data-id="${id}"]');
+        if (!c) return null;
+        c.scrollIntoView({block: "nearest", inline: "nearest"});
+        const b = c.getBoundingClientRect();
+        return {x: b.x + b.width / 2, y: b.y + b.height / 2};
+      })()`);
+      assert(r, `filmstrip cell ${id} not found`);
+      const modifiers = (mods.includes("Alt") ? 1 : 0) | (mods.includes("Control") ? 2 : 0) | (mods.includes("Meta") ? 4 : 0) | (mods.includes("Shift") ? 8 : 0);
+      await page.send("Input.dispatchMouseEvent", {type: "mousePressed", x: r.x, y: r.y, button: "left", buttons: 1, clickCount: 1, modifiers});
+      await page.send("Input.dispatchMouseEvent", {type: "mouseReleased", x: r.x, y: r.y, button: "left", buttons: 0, clickCount: 1, modifiers});
+    };
+
+    // Seed distinct baseline edits across all 6 photos in the folder:
+    // p1 = source, p2/p3 = Shift range targets, p5 = Ctrl/Cmd toggle target, p4/p6 = unselected.
+    await d.api("PUT", `/api/assets/${p1}/edit`, {params: null});
+    await d.api("PUT", `/api/assets/${p2}/edit`, {params: {v: 1, contrast: 12}});
+    await d.api("PUT", `/api/assets/${p3}/edit`, {params: null});
+    await d.api("PUT", `/api/assets/${p4}/edit`, {params: {v: 1, shadows: 22}});
+    await d.api("PUT", `/api/assets/${p5}/edit`, {params: {v: 1, blacks: -14}});
+    await d.api("PUT", `/api/assets/${p6}/edit`, {params: {v: 1, saturation: 18}});
+
+    // Open Develop on p1 with folder scope (no ids= param): filmstrip starts with single selection [p1].
+    await page.eval(`location.hash = '#develop?id=${p1}&folder=${folderId}&sort=name:asc'`);
+    await page.waitFor(`okDevelop.state?.mode === 'edit' && okDevelop.state.id === ${p1}`, {timeout: 25000, what: "Develop opened p1 on folder strip"});
+    await devIdle();
+    await page.waitFor(`!!document.querySelector('.filmstrip-cell[data-id="${p6}"]')`, {timeout: 15000, what: "all 6 filmstrip cells rendered"});
+    assert(await page.eval(`JSON.stringify(okDevelop.state.selection) === JSON.stringify([${p1}]) && document.querySelector('[data-action=sync]').disabled === true`), "starts with single selection and disabled Sync");
+
+    // Shift+click p3 -> selects range [p1, p2, p3], keeping first-selected p1 as active source.
+    await clickStripCell(p3, ["Shift"]);
+    await page.waitFor(`okDevelop.state.selection.length === 3`, {what: "Shift+click range selected"});
+    assert(await page.eval(`okDevelop.state.id === ${p1} && JSON.stringify(okDevelop.state.selection) === JSON.stringify([${p1}, ${p2}, ${p3}])`), "Shift+click keeps p1 first-active");
+
+    // Ctrl/Cmd+click p5 -> adds p5 so selection is [p1, p2, p3, p5], p4 & p6 stay unselected.
+    await clickStripCell(p5, [MOD]);
+    await page.waitFor(`okDevelop.state.selection.length === 4`, {what: "Mod+click added p5"});
+    assert(await page.eval(`okDevelop.state.id === ${p1} && JSON.stringify(okDevelop.state.selection) === JSON.stringify([${p1}, ${p2}, ${p3}, ${p5}])`), "Mod+click keeps p1 first-active");
+    assert(await page.eval("document.querySelector('.filmstrip-selected').textContent === '4 selected' && document.querySelector('[data-action=sync]').disabled === false"), "filmstrip shows 4 selected and Sync enabled");
+
+    // Edit active source p1 (pending/unsaved) and immediately click Sync… to test flush + sync with first.
+    await page.eval("okDevelop.instance.setParam('exposure', 1.75)");
+    const countBeforeSync = await page.eval("okphotos.history.undoCount");
+    await page.click("[data-action=sync]");
+    await page.waitFor("!!document.querySelector('dialog.sync-dialog[open]')", {what: "sync dialog open"});
+    assert(await page.eval("/Sync settings to 3 photos/.test(document.querySelector('dialog.sync-dialog').textContent)"), "sync dialog targets 3 other selected photos");
+    await page.eval("[...document.querySelectorAll('dialog.sync-dialog button')].find((b) => b.textContent === 'None').click()");
+    await page.eval("document.querySelector('dialog.sync-dialog input[data-group=tone]').click()");
+    await mod(page, "Enter");
+    await page.waitFor("[...document.querySelectorAll('.toast')].some((t) => /Settings applied to 3 photos/.test(t.textContent))", {timeout: 15000, what: "sync applied to 3 targets"});
+    await settle();
+
+    // Verify: ONE global step, source flushed, selected targets updated, unselected untouched.
+    assert(await page.eval(`okphotos.history.undoCount === ${countBeforeSync + 1}`), "filmstrip multi-select Sync recorded as ONE global step");
+    assert((await editOf(p1)).params?.exposure === 1.75, "source p1 flushed and kept");
+    for (const id of [p2, p3, p5]) {
+      assert((await editOf(id)).params?.exposure === 1.75, `target ${id} synced`);
+    }
+    assert((await editOf(p4)).params?.shadows === 22 && !(await editOf(p4)).params?.exposure, "unselected p4 unchanged after sync");
+    assert((await editOf(p6)).params?.saturation === 18 && !(await editOf(p6)).params?.exposure, "unselected p6 unchanged after sync");
+
+    // ONE Undo reverts ALL 3 targets together; source p1 and unselected p4/p6 stay UNCHANGED!
+    await mod(page, "z");
+    await settle();
+    assert((await editOf(p1)).params?.exposure === 1.75, "source p1 unchanged after Sync undo");
+    assert((await editOf(p2)).params?.contrast === 12 && !(await editOf(p2)).params?.exposure, `p2 reverted: ${JSON.stringify((await editOf(p2)).params)}`);
+    assert((await editOf(p3)).params === null, `p3 reverted to null: ${JSON.stringify((await editOf(p3)).params)}`);
+    assert((await editOf(p5)).params?.blacks === -14 && !(await editOf(p5)).params?.exposure, `p5 reverted: ${JSON.stringify((await editOf(p5)).params)}`);
+    assert((await editOf(p4)).params?.shadows === 22 && !(await editOf(p4)).params?.exposure, "unselected p4 unchanged after undo");
+    assert((await editOf(p6)).params?.saturation === 18 && !(await editOf(p6)).params?.exposure, "unselected p6 unchanged after undo");
+
+    // ONE Redo reapplies ALL 3 targets together; source p1 and unselected p4/p6 stay UNCHANGED!
+    await page.press("y", {mods: ["Control"]});
+    await settle();
+    assert((await editOf(p1)).params?.exposure === 1.75, "source p1 unchanged after Sync redo");
+    for (const id of [p2, p3, p5]) {
+      assert((await editOf(id)).params?.exposure === 1.75, `target ${id} redone`);
+    }
+    assert((await editOf(p4)).params?.shadows === 22 && !(await editOf(p4)).params?.exposure, "unselected p4 unchanged after redo");
+    assert((await editOf(p6)).params?.saturation === 18 && !(await editOf(p6)).params?.exposure, "unselected p6 unchanged after redo");
+  });
+
   await h.check("keyboard shortcuts guard native inputs, textareas, contentEditable and modal dialogs", async () => {
     await page.eval("location.hash = '#library/grid?sort=name:asc'");
     await page.waitFor("!!globalThis.okphotosLibrary && !!document.querySelector('.lib[data-ready]')", {timeout: 15000, what: "library ready"});
@@ -517,20 +602,47 @@ try {
     assert(foldersAfter.some((p) => p.includes("NoUndoFolder")), "Mod+Z must not undo folder creation");
   });
 
-  await h.check("catalog scoping: real backup restore and catalog change clear global Undo/Redo stack", async () => {
+  await h.check("catalog scoping: real backup restore, same-library Settings recovery and catalog change clear global Undo/Redo stack", async () => {
     // Take a backup on the scratch daemon.
     const bk = await d.api("POST", "/api/backup/run", {});
     assert(bk.status === 202, `backup run: ${JSON.stringify(bk)}`);
     const bkJob = await d.job(bk.data.job_id);
     assert(bkJob.state === "done", `backup job: ${JSON.stringify(bkJob)}`);
+    const libIdBefore = (await d.api("GET", "/api/status")).data.library.library_id;
 
-    // Ensure non-empty undo stack before restore.
+    // 1. Same-library recovery via Settings UI clears global Undo/Redo stack.
     await selectIds([p4]);
     await page.press("2");
     await page.eval("okphotosLibrary.markQueue()");
-    assert(await page.eval("okphotos.history.canUndo === true"), "undo stack populated before restore");
+    assert(await page.eval("okphotos.history.canUndo === true"), "undo stack populated before Settings recovery");
 
-    // Restore the backup on the daemon (emits restore events & swaps catalog).
+    await page.eval("location.hash = '#settings'");
+    await page.waitFor("document.querySelector('.st-settings-recovery')?.dataset.state === 'ready' && !document.querySelector('.st-recovery-restore')?.disabled", {timeout: 20000, what: "Settings recovery card ready"});
+    await page.eval("document.querySelector('.st-recovery-restore').click()");
+    await page.waitFor("!!document.querySelector('dialog[open] .st-confirm-btn')", {what: "Settings recovery confirm dialog"});
+    await page.eval(`(() => {
+      const inp = document.querySelector('dialog[open] input');
+      if (inp) { inp.value = 'REPLACE'; inp.dispatchEvent(new Event('input', {bubbles: true})); }
+      document.querySelector('dialog[open] .st-confirm-btn').click();
+    })()`);
+    await page.waitFor("document.querySelector('.st-settings-recovery')?.dataset.outcome === 'done'", {timeout: 30000, what: "Settings recovery completed"});
+    await page.waitFor("okphotos.history.undoCount === 0 && okphotos.history.redoCount === 0 && document.querySelector('.history-undo').disabled", {timeout: 15000, what: "history cleared on Settings recovery"});
+    assert((await d.api("GET", "/api/status")).data.library.library_id === libIdBefore, "same library_id preserved across Settings recovery");
+
+    // Wait for any verify job triggered by Settings recovery before continuing.
+    const jobsAfterSettings = (await d.api("GET", "/api/jobs?limit=5")).data.jobs || [];
+    for (const j of jobsAfterSettings) {
+      if (j.state === "queued" || j.state === "running") await d.job(j.id);
+    }
+
+    // 2. Restore via Backup endpoint (same library) also clears stack.
+    await page.eval("location.hash = '#library/grid?sort=name:asc'");
+    await page.waitFor("!!globalThis.okphotosLibrary && !!document.querySelector('.lib[data-ready]')", {timeout: 15000, what: "library ready after Settings recovery"});
+    await selectIds([p4]);
+    await page.press("3");
+    await page.eval("okphotosLibrary.markQueue()");
+    assert(await page.eval("okphotos.history.canUndo === true"), "undo stack populated before backup restore");
+
     const rest = await d.api("POST", "/api/backup/restore", {root: d.roots.backup, snapshot: bkJob.result.snapshot.name, replace: true});
     assert(rest.status === 202, `restore: ${JSON.stringify(rest)}`);
     const restJob = await d.job(rest.data.job_id);
@@ -539,7 +651,7 @@ try {
 
     await page.waitFor("okphotos.history.undoCount === 0 && okphotos.history.redoCount === 0 && document.querySelector('.history-undo').disabled", {timeout: 15000, what: "history cleared on restore"});
 
-    // Also verify catalog change (library_id transition) clears stack.
+    // 3. Catalog change (library_id transition) clears stack.
     await page.waitFor("!!globalThis.okphotosLibrary && !!document.querySelector('.lib[data-ready]')", {timeout: 15000, what: "library ready after restore"});
     await selectIds([p4]);
     await page.press("4");
