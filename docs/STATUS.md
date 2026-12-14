@@ -15,7 +15,7 @@ three storage folders in Settings. New configurations reserve a quarter of free 
 check **Inbox: keep free on the STATE disk** before importing.
 
 ```sh
-make build                        # C core, okphotoctl, okphotosd (needs a C compiler, Go and SQLite)
+make build                        # C core, okphotoctl, okphotosd, goldendiff, and on macOS build/OKPhotos.app (needs a C compiler, Go and SQLite)
 make run                          # daemon on http://127.0.0.1:8780/, STATE/CACHE in ./var (override STATE= CACHE= PORT=)
 # From another terminal, open the browser UI:
 open http://127.0.0.1:8780/       # macOS
@@ -24,8 +24,8 @@ xdg-open http://127.0.0.1:8780/   # Linux
 
 Checked on 2026-12-11 from `git archive` of this branch into an empty directory: build, `make
 run`, `GET /api/status`, the Library shell in headless Chromium. Installed/desktop use: `make dist`
-(Linux tarball with a systemd user unit, `packaging/linux/README`) or on macOS `make macos-app` and
-`open build/macos/OKPhotos.app` (menu bar app, `macos/README.md`).
+(Linux tarball with a systemd user unit, `packaging/linux/README`) or on macOS `make build` (or
+`make macos-app`) and `open build/OKPhotos.app` (menu bar app, `macos/README.md`).
 
 ## Milestones
 

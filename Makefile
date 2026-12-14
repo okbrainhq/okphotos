@@ -1,7 +1,7 @@
 # OKPhotos: root build, test and run entry points (PLAN.md sections 5 and 10).
 #
-#   make build             C core (build/libokphoto.a, build/okphotoctl), daemon (build/okphotosd)
-#                          and tools (build/goldendiff)
+#   make build             C core (build/libokphoto.a, build/okphotoctl), daemon (build/okphotosd),
+#                          tools (build/goldendiff), and on macOS the signed app (build/OKPhotos.app)
 #   make test              QUICK BASELINE: C unit tests + `go vet` + `go test ./...` with scratch
 #                          directories. Passing it does NOT mean the gates below pass.
 #   make run               build, then start the daemon on 127.0.0.1:$(PORT) with state in var/
@@ -27,7 +27,7 @@
 #   make dist              Linux: build/dist/okphotos-$(VERSION)-linux-<arch>.tar.gz     [WP-E4]
 #   make test-dist         Linux: tarball reproducible, install to a scratch prefix, run the
 #                          installed daemon as its systemd unit would, uninstall  (packaging/)
-#   make macos-app         macOS: build/macos/OKPhotos.app (menu bar launcher, signed ad hoc)
+#   make macos-app         macOS: build/OKPhotos.app (menu bar launcher, signed ad hoc; also in `make build`)
 #   make test-macos        macOS: bundle, icon, menu button and launcher lifecycle checks (macos/)
 #
 # How later work packages plug in WITHOUT editing this file:
@@ -91,6 +91,9 @@ GO_SRC := $(shell find cmd internal tools -type f \( -name '*.go' -o -path '*/st
 all: build
 
 build: core daemon tools
+ifeq ($(HOST_OS),Darwin)
+build: macos-app
+endif
 
 daemon: $(BUILD)/okphotosd
 tools: $(BUILD)/goldendiff
