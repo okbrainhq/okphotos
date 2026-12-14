@@ -23,6 +23,9 @@ import {createFolderController} from "./library/folders.js";
 import {createFilterBar} from "./library/filterbar.js";
 import {starClick, flagClick} from "./library/cells.js";
 import {exportMenuItem} from "./export/presets.js";
+import {
+  createMarksEntry, createKeywordsEntry, createCollectionEntry, createQuickCollectionEntry, marksActionLabel,
+} from "../lib/history.js";
 
 const CSS = "./static/modules/library.css";
 const FOLDERS_CSS = "./static/modules/library/folders.css";
@@ -36,7 +39,7 @@ const SORTS = [
 ];
 
 // Survives leaving and re-entering the module (an ES module is loaded once).
-const kept = {state: null, selection: null, undo: new M.MarkHistory(), quick: null};
+const kept = {state: null, selection: null, quick: null};
 let instance = null;
 
 function safeSessionStorage() {
@@ -76,8 +79,7 @@ function createLibrary(root, ctx) {
   let state = initialState(ctx.route);
   const selection = kept.selection || new M.Selection();
   kept.selection = selection;
-  const undoStack = kept.undo;
-  const quick = kept.quick || new M.QuickCollection(safeSessionStorage());
+  const quick = ctx.quick || kept.quick || new M.QuickCollection(safeSessionStorage());
   kept.quick = quick;
   const inQuick = (id) => quick.has(id);
   const browserHistory = globalThis.history;
@@ -810,56 +812,66 @@ function createLibrary(root, ctx) {
   }
 
   // Applies a marks write to `ids` at once (prediction), then sends it and reconciles with the
-  // server's answer. Requests go out one after another, so undo and predictions stay in order.
-  function mark(write, {ids = markTargets(), advance = false, undo = false} = {}) {
+  // server's answer. Requests go out one after another, and each write reserves a slot in the
+  // global session history so cross-module undo/redo stays strictly chronological.
+  function mark(write, {ids = markTargets(), advance = false} = {}) {
     if (!ids.length) { ctx.ui.toast({kind: "info", id: "lib-nothing", title: "No photo selected", timeout: 1500}); return Promise.resolve(); }
     const t0 = performance.now();
     const before = new Map();
-    const writes = undo ? new Map(write.map((it) => [it.id, it])) : null;
-    for (const id of (undo ? [...writes.keys()] : ids)) {
+    for (const id of ids) {
       const a = source.get(id);
       if (!a) continue;
       before.set(id, pickFields(a));
-      const w = undo ? writes.get(id) : write;
-      source.override(id, M.predictMarks(a, w));
+      source.override(id, M.predictMarks(a, write));
     }
-    repaintMarks(undo ? [...writes.keys()] : ids);
+    repaintMarks(ids);
     metrics.marks.push({paintMs: performance.now() - t0});
     if (metrics.marks.length > 50) metrics.marks.shift();
-    if (advance && ctx.keys.capsLock && ids.length === 1 && !undo) move(1);
+    if (advance && ctx.keys.capsLock && ids.length === 1) move(1);
+    const afterOp = ctx.history.currentOp();
+    const slot = ctx.history.reserve();
     const job = markQueue.then(async () => {
-      const list = undo ? write : ids;
-      const entry = {items: []};
+      await afterOp;
+      const beforeItems = [];
+      const afterItems = [];
       let failed = false;
-      for (let k = 0; k < list.length; k += MARK_CHUNK) {
-        const chunk = list.slice(k, k + MARK_CHUNK);
-        const body = undo ? {items: chunk} : {ids: chunk, ...write};
+      for (let k = 0; k < ids.length; k += MARK_CHUNK) {
+        const chunk = ids.slice(k, k + MARK_CHUNK);
         try {
-          const r = await api.post("/api/assets/marks", body);
-          for (const a of r.assets) { source.settle(a.id, pickFields(a)); before.delete(a.id); }
-          entry.items.push(...M.undoItems(r));
-        } catch (err) {
+          const r = await api.post("/api/assets/marks", {ids: chunk, ...write});
+          for (const a of r.assets) {
+            source.settle(a.id, pickFields(a));
+            before.delete(a.id);
+            const p = a.prev;
+            if (p && (p.rating !== a.rating || p.flag !== a.flag || p.label !== a.label)) {
+              beforeItems.push({id: a.id, rating: p.rating, flag: p.flag, label: p.label});
+              afterItems.push({id: a.id, rating: a.rating, flag: a.flag, label: a.label});
+            }
+          }
+        } catch {
           failed = true;
-          for (const it of chunk) { const id = undo ? it.id : it; if (before.has(id)) { source.settle(id, before.get(id)); before.delete(id); } }
+          for (const id of chunk) { if (before.has(id)) { source.settle(id, before.get(id)); before.delete(id); } }
         }
       }
       for (const [id, f] of before) source.settle(id, f); // ids the server did not list
-      if (!undo && entry.items.length) undoStack.push(entry);
+      if (beforeItems.length) {
+        slot.commit(createMarksEntry({
+          api,
+          history: ctx.history,
+          label: marksActionLabel(write, beforeItems.length),
+          before: beforeItems,
+          after: afterItems,
+        }));
+      } else {
+        slot.cancel();
+      }
       if (disposed) return !failed;
-      repaintMarks(undo ? write.map((it) => it.id) : ids);
-      if (selection.active != null && (undo ? writes.has(selection.active) : ids.includes(selection.active))) loadDetailSoon(true);
+      repaintMarks(ids);
+      if (selection.active != null && ids.includes(selection.active)) loadDetailSoon(true);
       return !failed;
     });
     markQueue = job.catch(() => false);
     return job;
-  }
-
-  async function undo() {
-    await markQueue;
-    const e = undoStack.pop();
-    if (!e) { ctx.ui.toast({kind: "info", id: "lib-undo", title: "Nothing to undo", timeout: 1800}); return; }
-    const ok = await mark(e.items, {undo: true, ids: e.items.map((it) => it.id)});
-    if (ok) ctx.ui.toast({kind: "info", id: "lib-undo", title: `Undid the last mark on ${plural(e.items.length, "photo")}`, timeout: 2200});
   }
 
   function cellAct(id, act, n) {
@@ -909,6 +921,11 @@ function createLibrary(root, ctx) {
     if (st.status) quick.setCatalog(M.catalogKey(st.status, st.mode));
   }
 
+  function recordQuick(action, changed, {cleared = false} = {}) {
+    if (!changed?.length) return;
+    ctx.history.push(createQuickCollectionEntry({quick, history: ctx.history, action, ids: changed, cleared}));
+  }
+
   function toggleQuick(ids = markTargets()) {
     const ordered = [...new Set(ids)].sort((a, b) => source.indexOf(a) - source.indexOf(b));
     if (!ordered.length) {
@@ -920,8 +937,10 @@ function createLibrary(root, ctx) {
     paintQuickUI();
     repaintQuick(res.changed);
     if (res.action === "add") {
+      recordQuick("add", res.changed);
       ctx.ui.toast({kind: "info", id: "lib-quick", title: res.changed.length === 1 ? "Added to Quick Collection" : `Added ${count(res.changed.length)} photos to Quick Collection`, message: `${plural(res.count, "photo")} in Quick Collection`, timeout: 1800});
     } else if (res.action === "remove") {
+      recordQuick("remove", res.changed);
       ctx.ui.toast({kind: "info", id: "lib-quick", title: res.changed.length === 1 ? "Removed from Quick Collection" : `Removed ${count(res.changed.length)} photos from Quick Collection`, message: `${plural(res.count, "photo")} in Quick Collection`, timeout: 1800});
     }
     if (state.quick) reload({keep: true});
@@ -933,6 +952,7 @@ function createLibrary(root, ctx) {
     ensureQuickCatalog();
     const res = quick.remove(ids);
     if (!res.changed.length) return;
+    recordQuick("remove", res.changed);
     paintQuickUI();
     repaintQuick(res.changed);
     ctx.ui.toast({kind: "info", id: "lib-quick", title: res.changed.length === 1 ? "Removed from Quick Collection" : `Removed ${count(res.changed.length)} photos from Quick Collection`, message: "Photos stay in your library.", timeout: 2000});
@@ -941,8 +961,10 @@ function createLibrary(root, ctx) {
 
   function clearQuick() {
     ensureQuickCatalog();
+    const prevIds = quick.ids;
     const n = quick.clear();
     if (!n) return;
+    recordQuick("remove", prevIds, {cleared: true});
     paintQuickUI();
     repaintQuick();
     ctx.ui.toast({kind: "info", id: "lib-quick", title: `Cleared Quick Collection (${plural(n, "photo")})`, message: "Photos stay in your library.", timeout: 2200});
@@ -955,8 +977,8 @@ function createLibrary(root, ctx) {
     const removable = ids.filter((id) => quick.has(id));
     ctx.ui.contextMenu(e, [
       {label: "Show Quick Collection", glyph: "collection", run: () => setSource({quick: true})},
-      {label: `Add ${count(addable.length)} selected`, glyph: "plus", disabled: !addable.length, run: () => { ensureQuickCatalog(); const r = quick.add(addable); paintQuickUI(); repaintQuick(r.changed); if (state.quick) reload({keep: true}); }},
-      {label: `Remove ${count(removable.length)} selected`, glyph: "minus", disabled: !removable.length, run: () => { ensureQuickCatalog(); const r = quick.remove(removable); paintQuickUI(); repaintQuick(r.changed); if (state.quick) reload({keep: true}); }},
+      {label: `Add ${count(addable.length)} selected`, glyph: "plus", disabled: !addable.length, run: () => { ensureQuickCatalog(); const r = quick.add(addable); recordQuick("add", r.changed); paintQuickUI(); repaintQuick(r.changed); if (state.quick) reload({keep: true}); }},
+      {label: `Remove ${count(removable.length)} selected`, glyph: "minus", disabled: !removable.length, run: () => { ensureQuickCatalog(); const r = quick.remove(removable); recordQuick("remove", r.changed); paintQuickUI(); repaintQuick(r.changed); if (state.quick) reload({keep: true}); }},
       "-",
       {label: "Clear Quick Collection", glyph: "x", disabled: quick.size === 0, run: () => clearQuick()},
     ], {label: "Quick Collection"});
@@ -1056,17 +1078,90 @@ function createLibrary(root, ctx) {
     ], {label: `Collection ${c.name}`});
   }
   async function collectionAssets(c, body) {
-    const r = await api.post(`/api/collections/${c.id}/assets`, body);
-    ctx.ui.toast({kind: "success", title: `${c.name}: ${r.added ? `${count(r.added)} added` : `${count(r.removed)} removed`}`, timeout: 2200});
-    loadCollections();
+    const afterOp = ctx.history.currentOp();
+    const slot = ctx.history.reserve();
+    try {
+      await afterOp;
+      let memberSet = new Set();
+      try {
+        const cur = await api.get(`/api/assets/ids?collection=${c.id}&stacks=expand`, {quiet: true});
+        memberSet = new Set(cur?.ids || []);
+      } catch { /* fall back to requested ids if pre-read fails */ }
+      const addedIds = [...new Set(body.add || [])].filter((id) => !memberSet.has(id));
+      const removedIds = [...new Set(body.remove || [])].filter((id) => memberSet.has(id));
+      const r = await api.post(`/api/collections/${c.id}/assets`, body);
+      if (((r.added || 0) + (r.removed || 0) > 0) && (addedIds.length || removedIds.length)) {
+        slot.commit(createCollectionEntry({
+          api,
+          history: ctx.history,
+          collectionId: c.id,
+          collectionName: c.name,
+          addedIds,
+          removedIds,
+        }));
+      } else {
+        slot.cancel();
+      }
+      if (!disposed) {
+        ctx.ui.toast({kind: "success", title: `${c.name}: ${r.added ? `${count(r.added)} added` : `${count(r.removed)} removed`}`, timeout: 2200});
+        loadCollections();
+        loadDetailSoon(true);
+        if (state.collection === c.id) reload({keep: true});
+      }
+    } catch {
+      slot.cancel();
+    }
   }
 
   async function keywordsChange(body) {
     const ids = markTargets();
     if (!ids.length) return;
-    await api.post("/api/assets/keywords", {ids, ...body});
-    loadDetailSoon(true);
-    loadKeywords();
+    const afterOp = ctx.history.currentOp();
+    const slot = ctx.history.reserve();
+    try {
+      await afterOp;
+      const kwList = (await api.get("/api/keywords", {quiet: true}).catch(() => ({keywords}))).keywords || [];
+      if (body.add?.length) {
+        const rawName = String(body.add[0] || "").trim();
+        if (!rawName) { slot.cancel(); return; }
+        const existing = kwList.find((k) => String(k.name).toLowerCase() === rawName.toLowerCase()) || null;
+        let memberSet = new Set();
+        if (existing) {
+          const cur = await api.get(`/api/assets/ids?keyword=${existing.id}&stacks=expand`, {quiet: true}).catch(() => null);
+          memberSet = new Set(cur?.ids || []);
+        }
+        const changedIds = ids.filter((id) => !memberSet.has(id));
+        const r = await api.post("/api/assets/keywords", {ids, add: [rawName]});
+        const canonicalName = r.keywords?.[0]?.name || existing?.name || rawName;
+        if (changedIds.length) {
+          slot.commit(createKeywordsEntry({api, history: ctx.history, op: "add", keywordName: canonicalName, assetIds: changedIds}));
+        } else {
+          slot.cancel();
+        }
+      } else if (body.remove?.length) {
+        const kwId = body.remove[0];
+        const existing = kwList.find((k) => k.id === kwId) || keywords.find((k) => k.id === kwId) || null;
+        let memberSet = new Set();
+        const cur = await api.get(`/api/assets/ids?keyword=${kwId}&stacks=expand`, {quiet: true}).catch(() => null);
+        memberSet = new Set(cur?.ids || []);
+        const changedIds = ids.filter((id) => memberSet.has(id));
+        const r = await api.post("/api/assets/keywords", {ids, remove: [kwId]});
+        const canonicalName = r.keywords?.[0]?.name || existing?.name || null;
+        if (changedIds.length && canonicalName) {
+          slot.commit(createKeywordsEntry({api, history: ctx.history, op: "remove", keywordName: canonicalName, assetIds: changedIds}));
+        } else {
+          slot.cancel();
+        }
+      } else {
+        slot.cancel();
+      }
+      if (!disposed) {
+        loadDetailSoon(true);
+        loadKeywords();
+      }
+    } catch {
+      slot.cancel();
+    }
   }
 
   function cellMenu(id, e) {
@@ -1129,7 +1224,8 @@ function createLibrary(root, ctx) {
   reg("[", "Lower stars by one", "Marks", () => mark({rating_delta: -1}, {advance: true}));
   reg("]", "Raise stars by one (picks)", "Marks", () => mark({rating_delta: 1}, {advance: true}));
   reg(["6", "7", "8", "9"], "Label red, yellow, green, blue (again: clear)", "Marks", (e, combo) => labelKey(M.LABEL_KEYS[combo]));
-  reg("Mod+Z", "Undo the last mark", "Marks", () => { undo(); });
+  reg("Mod+Z", "Undo the last mark or edit", "Marks", () => { ctx.history.undo(); });
+  reg(isMac ? ["Mod+Shift+Z", "Ctrl+Y", "Mod+Y"] : ["Mod+Shift+Z", "Ctrl+Y"], "Redo", "Marks", () => { ctx.history.redo(); });
   reg("\\", "Show or hide the filter bar", "Filters", () => { if (fsActive) exitFullscreen({restoreFocus: false}); toggleBar(); });
   reg("Mod+L", "Filters on or off", "Filters", () => toggleOff(), {allowInInput: true});
   reg("Mod+F", "Text search", "Filters", () => { if (fsActive) exitFullscreen({restoreFocus: false}); toggleBar(true); bar.focusText(); }, {allowInInput: true});
@@ -1200,6 +1296,52 @@ function createLibrary(root, ctx) {
     loadKeywords();
   });
 
+  ctx.onCleanup(ctx.history.registerHost("library", {
+    onMarksApplied(assets) {
+      if (disposed || !Array.isArray(assets) || !assets.length) return;
+      const ids = [];
+      for (const a of assets) {
+        ids.push(a.id);
+        const fields = pickFields(a);
+        const cur = source.get(a.id);
+        if (cur) source.put({...cur, ...fields});
+        else source.invalidate([a.id]);
+      }
+      repaintMarks(ids);
+      loadFacetsSoon();
+      if (selection.active != null && ids.includes(selection.active)) loadDetailSoon(true);
+      if (M.needsListRefresh(state, "marks")) refreshSoon();
+    },
+    onKeywordsChanged(ids) {
+      if (disposed) return;
+      loadKeywords();
+      if (selection.active != null && (!ids || ids.includes(selection.active))) loadDetailSoon(true);
+      if (!state.off && state.filter.keyword.length) refreshSoon();
+    },
+    onCollectionChanged(collectionId, ids) {
+      if (disposed) return;
+      loadCollections();
+      if (selection.active != null && (!ids || ids.includes(selection.active))) loadDetailSoon(true);
+      if (state.collection === collectionId) refreshSoon();
+    },
+    onQuickChanged(changedIds = null) {
+      if (disposed) return;
+      paintQuickUI();
+      repaintQuick(changedIds);
+      if (state.quick) reload({keep: true});
+    },
+    onDevelopEditChanged(ids) {
+      if (disposed || !Array.isArray(ids) || !ids.length) return;
+      source.invalidate(ids);
+      if (ids.some((id) => source.has(id))) {
+        if (state.view === "grid") grid.update();
+        else { film.update(); showView(); }
+      }
+      if (selection.active != null && ids.includes(selection.active)) loadDetailSoon(true);
+      if (M.needsListRefresh(state, "edit")) refreshSoon();
+    },
+  }));
+
   const offCatalog = ctx.store.select((s) => M.catalogKey(s.status, s.mode), () => {
     const s = ctx.store.get();
     syncCatalog(s.status, s.mode);
@@ -1245,7 +1387,8 @@ function createLibrary(root, ctx) {
     globalThis.okphotosLibrary = {
       get state() { return M.cloneState(state); }, selection, source, grid, film, metrics, quick,
       get fullscreen() { return fsActive; },
-      get undoDepth() { return undoStack.size; }, markQueue: () => markQueue,
+      get undoDepth() { return ctx.history.undoCount; },
+      markQueue: () => markQueue.then(() => ctx.history.settled()),
     };
   }
 

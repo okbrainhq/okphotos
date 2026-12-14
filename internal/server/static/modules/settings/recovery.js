@@ -219,6 +219,7 @@ export function createRecoveryCard(ctx, {roots, onRestored = null} = {}) {
         activeJob = j;
         panel.update(j);
         if (!M.isTerminalJob(j)) return;
+        if (j.state === "done") ctx.history?.clear("restore");
         try { await getPatient(ctx, "/api/status", {patience: 30000}); } catch { /* ignore */ }
         try { await getPatient(ctx, "/api/storage/roots", {patience: 30000}); } catch { /* ignore */ }
         await roots.refresh();

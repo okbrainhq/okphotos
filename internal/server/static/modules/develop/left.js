@@ -15,6 +15,7 @@ export function buildLeft(h) {
 
   const undoBtn = iconButton("undo", "Undo", () => h.onUndo(), {keys: "Mod+Z", cls: "small"});
   const redoBtn = iconButton("redo", "Redo", () => h.onRedo(), {keys: "Mod+Shift+Z", cls: "small"});
+  let globalHistoryBound = false;
   const addPreset = iconButton("plus", "Save the current settings as a preset", () => h.onSavePreset(), {keys: "Mod+Shift+N"});
 
   const copyBtn = button("Copy…", () => h.onCopy(), {glyph: "copy", cls: "small", keys: "Mod+Shift+C", title: "Copy settings"});
@@ -76,11 +77,31 @@ export function buildLeft(h) {
         b.addEventListener("click", () => h.onSavedHistory(s));
         savedList.append(el("li", b));
       }
-      undoBtn.disabled = index <= 0;
-      redoBtn.disabled = index >= entries.length - 1;
+      if (!globalHistoryBound) {
+        undoBtn.disabled = index <= 0;
+        redoBtn.disabled = index >= entries.length - 1;
+      }
+    },
+    setGlobalUndoRedo(hs, {undoKey = "Mod+Z", redoKeys = "Mod+Shift+Z"} = {}) {
+      globalHistoryBound = true;
+      const undoTip = hs.undoLabel ? `Undo: ${hs.undoLabel}` : "Nothing to undo";
+      const redoTip = hs.redoLabel ? `Redo: ${hs.redoLabel}` : "Nothing to redo";
+      undoBtn.disabled = !hs.canUndo || !!hs.busy;
+      redoBtn.disabled = !hs.canRedo || !!hs.busy;
+      undoBtn.setAttribute("aria-label", undoTip);
+      redoBtn.setAttribute("aria-label", redoTip);
+      setTip(undoBtn, undoTip, undoKey);
+      setTip(redoBtn, redoTip, redoKeys);
     },
     setClipboard(text) { setText(clip, text || "Clipboard empty"); },
     setSync(n) { syncCount = n; paintSyncBtn(); },
-    setDisabled(on) { disabled = !!on; for (const b of node.querySelectorAll("button")) b.disabled = disabled; if (!disabled) paintSyncBtn(); },
+    setDisabled(on) {
+      disabled = !!on;
+      for (const b of node.querySelectorAll("button")) {
+        if (globalHistoryBound && (b === undoBtn || b === redoBtn)) continue;
+        b.disabled = disabled;
+      }
+      if (!disabled) paintSyncBtn();
+    },
   };
 }

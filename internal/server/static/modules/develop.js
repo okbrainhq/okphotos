@@ -34,6 +34,9 @@ import {buildLeft} from "./develop/left.js";
 import {buildFilmstrip, createStripLoader, createStripSelection} from "./develop/filmstrip.js";
 import {chooseGroups, presetDialog, DEFAULT_COPY_GROUPS} from "./develop/dialogs.js";
 import {chartCard} from "./develop/chart.js";
+import {
+  createDevelopEditEntry, executeDevelopPaste, sameEditDoc,
+} from "../lib/history.js";
 
 const FILTER_KEYS = ["folder", "recursive", "stacks", "trashed", "rating", "flag", "label", "tier", "pending", "camera", "lens", "kind", "edited", "damaged", "from", "to", "iso", "focal", "aperture", "keyword", "collection", "q", "sort"];
 const CLIPBOARD_KEY = "okphotos.develop.clipboard";
@@ -45,7 +48,15 @@ let lastPhoto = null;   // {id, search}: what #develop without an id goes back t
 let aspectId = "free";
 let portrait = false;
 let current = null;     // the mounted instance
+let localSessionSeq = 0;
 const orphans = new Set(); // savers of photos left with an unsaved edit; they retry until saved
+const flushRegistered = new WeakSet();
+
+async function flushOrphanAsset(assetId) {
+  for (const s of [...orphans]) {
+    if (s.assetId === assetId) await Promise.race([s.flush(), new Promise((r) => setTimeout(r, 5000))]);
+  }
+}
 
 function loadClipboard() {
   try { return JSON.parse(localStorage.getItem(CLIPBOARD_KEY) || "null"); } catch { return null; }
@@ -84,7 +95,7 @@ function createDevelop(root, ctx) {
     route: ctx.route,
     id: null, asset: null, open: null, session: null, caps: null, sha: null,
     defaults: null, params: null, reset: false, W: 1, H: 1,
-    history: null, saver: null, saved: [],
+    history: null, localSessionId: null, saver: null, saved: [],
     tool: null, draft: null, angleBase: null,
     before: false, clipping: false,
     paintedSeq: -1, lastFinalKey: null, baseState: null,
@@ -386,13 +397,35 @@ function createDevelop(root, ctx) {
     commit(label || PARAM[key]?.label || "Edit", index === null ? key : `${key}[${index}]`);
   }
 
-  // A finished change: history step, save, full render, panels.
+  // A finished change: local history step, global history step, save, full render, panels.
   function commit(label, key = null) {
     const bad = check(S.params);
     if (bad) { debug.push("errors", {where: "check", ...bad}); console.warn("develop: invalid params kept local", bad); }
+    const prevEntry = S.history.current();
+    const prevIdx = S.history.index;
+    const prevDoc = prevEntry ? (prevEntry.reset ? null : canonical(prevEntry.params)) : null;
+    const nextDoc = desired();
     S.history.push(label, clone(S.params), {key, reset: S.reset});
-    S.saver.set(desired(), label);
+    const nextIdx = S.history.index;
+    S.saver.set(nextDoc, label);
     afterChange();
+    const coalesceKey = key ? `develop:${S.id}:${S.localSessionId}:${key}` : null;
+    const isNoop = prevEntry && sameEditDoc(prevDoc, nextDoc);
+    if (!isNoop || (coalesceKey && ctx.history.canCoalesce(coalesceKey))) {
+      ctx.history.push(createDevelopEditEntry({
+        api,
+        history: ctx.history,
+        assetId: S.id,
+        assetName: S.asset?.name || `Photo ${S.id}`,
+        label,
+        before: prevDoc,
+        after: nextDoc,
+        coalesceKey,
+        localSessionId: S.localSessionId,
+        localBeforeIndex: prevIdx,
+        localAfterIndex: nextIdx,
+      }));
+    }
   }
 
   // Geometry first: the render request takes its size and the frame its placement from it.
@@ -414,9 +447,35 @@ function createDevelop(root, ctx) {
     afterChange();
   }
 
-  function undo() { if (!S.history) return; const e = S.history.undo(); if (e) applyState(e.params, e.reset, `Undo`); }
-  function redo() { if (!S.history) return; const e = S.history.redo(); if (e) applyState(e.params, e.reset, `Redo`); }
-  function goHistory(i) { const e = S.history?.go(i); if (e) applyState(e.params, e.reset, `History: ${e.label}`.slice(0, 60)); }
+  function undo() { return ctx.history.undo(); }
+  function redo() { return ctx.history.redo(); }
+  function goHistory(i) {
+    if (!S.history || S.mode !== "edit") return;
+    const prev = S.history.current();
+    const prevIdx = S.history.index;
+    if (i === prevIdx) return;
+    const e = S.history.go(i);
+    if (!e) return;
+    const prevDoc = prev ? (prev.reset ? null : canonical(prev.params)) : null;
+    const nextDoc = e.reset ? null : canonical(e.params);
+    const label = `History: ${e.label}`.slice(0, 60);
+    applyState(e.params, e.reset, label);
+    if (!sameEditDoc(prevDoc, nextDoc)) {
+      ctx.history.push(createDevelopEditEntry({
+        api,
+        history: ctx.history,
+        assetId: S.id,
+        assetName: S.asset?.name || `Photo ${S.id}`,
+        label,
+        before: prevDoc,
+        after: nextDoc,
+        coalesceKey: null,
+        localSessionId: S.localSessionId,
+        localBeforeIndex: prevIdx,
+        localAfterIndex: i,
+      }));
+    }
+  }
   function restoreSaved(item) {
     if (!S.params) return;
     if (S.tool === "crop") closeCrop();
@@ -735,26 +794,63 @@ function createDevelop(root, ctx) {
     await pasteTo(targets, {params: canonical(S.params), groups}, "Settings");
   }
   async function pasteTo(ids, {params, groups}, what) {
-    if (!ids.length) return;
-    try {
-      let updated = [];
-      let skipped = [];
-      for (let i = 0; i < ids.length; i += 10000) {
-        const res = await api.post("/api/edits/paste", {params, to: ids.slice(i, i + 10000), groups}, {quiet: true});
-        updated = updated.concat(res.updated);
-        skipped = skipped.concat(res.skipped);
+    const targets = [...new Set((ids || []).filter((id) => Number.isSafeInteger(id) && id > 0))];
+    if (!targets.length) return;
+    let painted = 0;
+    const {updated, skipped, records, failedCount, error, afterError} = await executeDevelopPaste({
+      api,
+      history: ctx.history,
+      ids: targets,
+      params,
+      groups,
+      what,
+      nameFor: (id) => strip.items.find((a) => a.id === id)?.name || `Photo ${id}`,
+      onChunkUpdated: (chunkUpdated) => {
+        for (const u of chunkUpdated) {
+          if (painted >= 200) break;
+          strip.update({id: u.id, edit_rev: u.edit_rev});
+          painted++;
+        }
+      },
+    });
+    const unsupported = skipped.filter((s) => s.reason === "unsupported_file").length;
+    const unchanged = skipped.filter((s) => s.reason === "unchanged").length;
+    const otherSkipped = skipped.length - unsupported - unchanged;
+    const details = [
+      unchanged ? `${unchanged} unchanged` : null,
+      unsupported ? `${unsupported} cannot be developed` : null,
+      otherSkipped ? `${otherSkipped} skipped` : null,
+    ].filter(Boolean).join(", ");
+    if (error) {
+      if (updated.length) {
+        const msg = [
+          details || null,
+          `${failedCount} not synced (${error?.message || String(error)})`,
+          records.length ? "Applied changes can be undone." : null,
+        ].filter(Boolean).join(". ");
+        ctx.ui.toast({
+          kind: "warn",
+          id: "dev-sync",
+          title: `${what} partially applied to ${updated.length} photo${updated.length === 1 ? "" : "s"}`,
+          message: msg,
+        });
+      } else {
+        ctx.ui.toast({kind: "error", id: "dev-sync", title: "Sync failed", message: error?.message || String(error)});
       }
-      for (const u of updated.slice(0, 200)) strip.update({id: u.id, edit_rev: u.edit_rev});
-      const unsupported = skipped.filter((s) => s.reason === "unsupported_file").length;
-      const unchanged = skipped.filter((s) => s.reason === "unchanged").length;
-      const otherSkipped = skipped.length - unsupported - unchanged;
-      const details = [unchanged ? `${unchanged} unchanged` : null, unsupported ? `${unsupported} cannot be developed` : null, otherSkipped ? `${otherSkipped} skipped` : null].filter(Boolean).join(", ");
-      ctx.ui.toast(updated.length
-        ? {kind: "success", id: "dev-sync", title: `${what} applied to ${updated.length} photo${updated.length === 1 ? "" : "s"}`, message: details}
-        : {kind: unsupported && !unchanged ? "warn" : "info", id: "dev-sync", title: unsupported && unsupported === skipped.length ? "No selected photos can be developed" : "No photos updated", message: details});
-    } catch (err) {
-      ctx.ui.toast({kind: "error", id: "dev-sync", title: "Sync failed", message: err?.message || String(err)});
+      return;
     }
+    if (afterError && updated.length && !records.length) {
+      ctx.ui.toast({
+        kind: "warn",
+        id: "dev-sync",
+        title: `${what} applied to ${updated.length} photo${updated.length === 1 ? "" : "s"}`,
+        message: [details || null, "Undo history could not be recorded for this sync."].filter(Boolean).join(". "),
+      });
+      return;
+    }
+    ctx.ui.toast(updated.length
+      ? {kind: "success", id: "dev-sync", title: `${what} applied to ${updated.length} photo${updated.length === 1 ? "" : "s"}`, message: details}
+      : {kind: unsupported && !unchanged ? "warn" : "info", id: "dev-sync", title: unsupported && unsupported === skipped.length ? "No selected photos can be developed" : "No photos updated", message: details});
   }
 
   // ---- saving ---------------------------------------------------------------------------------------
@@ -897,6 +993,7 @@ function createDevelop(root, ctx) {
       if (S.mode === "unsupported") showUnsupportedPreview(a);
     }, () => {});
     await closing;
+    await ctx.history.currentOp();
     if (!current()) return;
     let open;
     try {
@@ -953,6 +1050,7 @@ function createDevelop(root, ctx) {
     const up = G.uprightSize(open.full, S.params.rotate);
     S.W = up.w;
     S.H = up.h;
+    S.localSessionId = ++localSessionSeq;
     S.history = createHistory({label: "Open", params: clone(S.params), reset: S.reset});
     const saver = S.saver = createSaver({
       rev: open.edit_rev, stored: open.params,
@@ -1083,6 +1181,59 @@ function createDevelop(root, ctx) {
   // Keys of PLAN 9 and a few more. Keys that keymap.js reserves for Develop must not use `when`:
   // a binding whose `when` is false lets the keyboard manager fall back to the reservation (a
   // "reserved" toast). They return false instead, which passes the key on as unhandled.
+  const isMac = ctx.keys.format("Mod+A").startsWith("⌘");
+  const undoKeyLabel = ctx.keys.format("Mod+Z");
+  const redoKeysLabel = `${ctx.keys.format("Mod+Shift+Z")} / ${ctx.keys.format("Ctrl+Y")}`;
+  const paintGlobalUndo = (hs = ctx.history.state()) => left.setGlobalUndoRedo(hs, {undoKey: undoKeyLabel, redoKeys: redoKeysLabel});
+  ctx.onCleanup(ctx.history.subscribe(paintGlobalUndo));
+  paintGlobalUndo();
+  if (!flushRegistered.has(ctx.history)) {
+    flushRegistered.add(ctx.history);
+    ctx.history.registerFlushHook(flushOrphanAsset);
+  }
+  ctx.onCleanup(ctx.history.registerHost("develop", {
+    applyLiveEdit({assetId, fromDoc, toDoc, label, direction, localSessionId, localTargetIndex}) {
+      if (S.stopped || S.mode !== "edit" || S.id !== assetId || !S.params) return null;
+      if (!sameEditDoc(desired(), fromDoc)) {
+        return {
+          status: "skipped",
+          reason: "conflict",
+          message: `${S.asset?.name || "This photo"} has newer edits; skipped to avoid overwriting them.`,
+        };
+      }
+      if (S.tool === "crop") closeCrop();
+      const nextReset = toDoc === null;
+      const nextParams = nextReset ? clone(S.defaults) : fullParams(toDoc);
+      const entries = S.history ? S.history.list() : [];
+      const canJump = localSessionId != null
+        && localSessionId === S.localSessionId
+        && Number.isInteger(localTargetIndex)
+        && localTargetIndex >= 0
+        && localTargetIndex < entries.length
+        && sameEditDoc(entries[localTargetIndex].reset ? null : canonical(entries[localTargetIndex].params), toDoc);
+      if (canJump) {
+        S.history.go(localTargetIndex);
+      } else if (S.history) {
+        const prefix = direction === "undo" ? "Undo" : "Redo";
+        S.history.push(`${prefix}: ${label}`.slice(0, 60), clone(nextParams), {reset: nextReset});
+      }
+      S.params = nextParams;
+      S.reset = nextReset;
+      const verb = direction === "undo" ? "Undo" : "Redo";
+      S.saver.set(desired(), `${verb}: ${label}`.slice(0, 60));
+      afterChange();
+      return {status: "applied", silent: true};
+    },
+    onExternalEditApplied(assetId, editRev) {
+      if (!S.stopped && editRev != null) strip.update({id: assetId, edit_rev: editRev});
+    },
+    async flushAsset(assetId) {
+      if (S.saver && S.saver.assetId === assetId) {
+        await Promise.race([S.saver.flush(), new Promise((r) => setTimeout(r, 5000))]);
+      }
+    },
+  }));
+
   const editing = () => S.mode === "edit";
   const only = (cond, fn) => () => (cond() ? (fn(), true) : false);
   const keys = [
@@ -1097,8 +1248,8 @@ function createDevelop(root, ctx) {
     {keys: "Mod+Shift+V", label: "Paste settings", group: "Settings", run: only(editing, () => pasteSettings())},
     {keys: "Mod+Shift+S", label: "Sync settings to the selection", group: "Settings", run: only(editing, () => syncSettings())},
     {keys: "Mod+Shift+N", label: "New preset", group: "Settings", run: only(editing, () => savePreset())},
-    {keys: "Mod+Z", label: "Undo the last edit", group: "Settings", run: only(editing, () => undo())},
-    {keys: ["Mod+Shift+Z", "Mod+Y"], label: "Redo", group: "Settings", run: only(editing, () => redo())},
+    {keys: "Mod+Z", label: "Undo the last edit", group: "Settings", run: () => { undo(); }},
+    {keys: isMac ? ["Mod+Shift+Z", "Ctrl+Y", "Mod+Y"] : ["Mod+Shift+Z", "Ctrl+Y"], label: "Redo", group: "Settings", run: () => { redo(); }},
     {keys: "Left", label: "Previous photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop", () => step(-1))},
     {keys: "Right", label: "Next photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop", () => step(1))},
   ];

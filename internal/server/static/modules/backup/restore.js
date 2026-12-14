@@ -179,6 +179,7 @@ export function createRestore(ctx, {roots, keys = {}}) {
       job = j;
       panel.update(j);
       if (!M.isTerminalJob(j)) return;
+      if (j.state === "done") ctx.history?.clear("restore");
       // Wait until the catalog answers again, then show the result.
       try { status = await getPatient(ctx, "/api/status"); } catch { /* shown below */ }
       try { await getPatient(ctx, "/api/storage/roots", {patience: 30000}); } catch { /* ignore */ }
