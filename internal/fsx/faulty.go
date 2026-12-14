@@ -230,6 +230,13 @@ type Faulty struct {
 
 var _ Volume = (*Faulty)(nil)
 
+func (f *Faulty) fsxDir() *Dir {
+	if f == nil {
+		return nil
+	}
+	return f.Dir
+}
+
 // NewFaulty opens cfg as a Dir with the faults of plan.
 func NewFaulty(cfg Config, plan FaultPlan) (*Faulty, error) {
 	if err := plan.check(); err != nil {

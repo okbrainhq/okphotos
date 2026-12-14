@@ -365,13 +365,15 @@ func (d *Dir) run(method, rel string, o callOpts, fn func(c *call) error) error 
 	go func() {
 		var err error
 		// OKDisk checks the marker in the operation itself, including writes.
-		if !o.noMarker && (!remote || method == "online") {
+		if err = c.ctx.Err(); err == nil && !o.noMarker && (!remote || method == "online") {
 			err = c.checkMarker(o.mutate)
 		}
 		if err == nil {
 			err = fn(c)
 			if remote && !o.noMarker && method != "online" {
-				d.diskStatus(err)
+				if o.ctx.Err() == nil || err == nil {
+					d.diskStatus(err)
+				}
 			}
 			if !remote && err != nil && !o.noMarker && needsMarkerRecheck(err) {
 				// A mount may have gone away. InitRoot is the exception: the marker
@@ -535,7 +537,7 @@ func (c *call) stepErr(step string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, errAbandoned) {
+	if errors.Is(err, errAbandoned) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
 	var fe *Error
@@ -617,7 +619,7 @@ func (c *call) checkMarker(fresh bool) error {
 			return err
 		})
 	}
-	if errors.Is(err, errAbandoned) {
+	if errors.Is(err, errAbandoned) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
 	var m *Marker

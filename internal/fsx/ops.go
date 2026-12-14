@@ -232,6 +232,56 @@ func (d *Dir) Fetch(rel string, dst io.Writer) (sha [32]byte, n int64, err error
 	return d.fetchCtx(context.Background(), rel, dst)
 }
 
+// FetchContext is like Volume.Fetch, propagating ctx cancellation through transfer queue waits,
+// OKDisk HTTP requests/streams, and local block reads without marking the volume offline on
+// cancellation. It preserves the Volume interface and works with *Dir, *Faulty, wrappers
+// implementing FetchContext or Unwrap() Volume, and custom Volume implementations.
+func FetchContext(ctx context.Context, v Volume, rel string, dst io.Writer) (sha [32]byte, n int64, err error) {
+	if isNilVolume(v) {
+		return sha, 0, &Error{Op: "fetch", Rel: rel, Kind: ErrBadPath, Err: errors.New("nil volume")}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fc, ok := v.(interface {
+		FetchContext(ctx context.Context, rel string, dst io.Writer) ([32]byte, int64, error)
+	}); ok {
+		return fc.FetchContext(ctx, rel, dst)
+	}
+	if d, ok := unwrapDir(v); ok {
+		return d.fetchCtx(ctx, rel, dst)
+	}
+	if err := ValidRel(rel); err != nil {
+		return sha, 0, &Error{Op: "fetch", Role: v.Role(), Rel: rel, Kind: ErrBadPath, Err: err}
+	}
+	if dst == nil {
+		return sha, 0, &Error{Op: "fetch", Role: v.Role(), Rel: rel, Kind: ErrBadPath, Err: fmt.Errorf("%w: no destination", ErrBadPath)}
+	}
+	if err := ctx.Err(); err != nil {
+		return sha, 0, err
+	}
+	sum, n, err := v.Fetch(rel, ctxWriter{ctx: ctx, w: dst})
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
+			return sha, 0, cerr
+		}
+		return sha, 0, err
+	}
+	return sum, n, nil
+}
+
+type ctxWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (cw ctxWriter) Write(p []byte) (int, error) {
+	if err := cw.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return cw.w.Write(p)
+}
+
 func (d *Dir) fetchCtx(ctx context.Context, rel string, dst io.Writer) (sha [32]byte, n int64, err error) {
 	if err := ValidRel(rel); err != nil {
 		return sha, 0, d.wrap("fetch", rel, "", err)
@@ -311,6 +361,9 @@ func (d *Dir) fetchCtx(ctx context.Context, rel string, dst io.Writer) (sha [32]
 				return err
 			}
 			if m > 0 {
+				if err := c.ctx.Err(); err != nil {
+					return err
+				}
 				h.Write(buf[:m])
 				if _, werr := dst.Write(buf[:m]); werr != nil {
 					return userError{fmt.Errorf("fsx: writing the destination: %w", werr)}
