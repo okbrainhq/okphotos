@@ -123,7 +123,7 @@ try {
       const origOpen = d.open.bind(d);
       d.open = (body) => {
         const res = origOpen(body);
-        res.defaults = {...(res.defaults || {}), v: 1, profile: 'leica-original'};
+        res.defaults = {...(res.defaults || {}), v: 1, profile: 'leica-original', look: 'linear'};
         res.params = null;
         return res;
       };
@@ -162,21 +162,28 @@ try {
       };
       return {
         sources: [...document.querySelectorAll('.dev-sources button')].map(info),
+        hasLookControl: !!document.querySelector('[data-param="look"]'),
+        profileTitle: document.querySelector('#dev-panel-basic .dev-subsection .dev-subtitle')?.textContent.trim(),
         segmented: [...document.querySelectorAll('.dev-panels .segmented [role=radio][aria-checked="true"], .dev-toolbar .segmented [role=radio][aria-checked="true"]')].map(info),
         historyCurrent: [...document.querySelectorAll('.history-list .dev-item[aria-current]')].map(info),
       };
     })()`);
 
     const initial = await auditContrast();
+    assert(!initial.hasLookControl, "Look control should be hidden (internal setting)");
+    assert(initial.profileTitle === "Profile", `first Basic subsection should be Profile, got ${initial.profileTitle}`);
+    assert(await devPage.eval("okDevelop.state.params.look") === "linear", "Leica Original should default to linear look");
     const leica = initial.sources.find((b) => b.text === "Leica Original");
     assert(leica && leica.pressed === "true", `Leica Original should start pressed: ${JSON.stringify(initial.sources)}`);
     assert(leica.color !== leica.bg, `Leica Original text color equals background (${leica.color})`);
     assert(leica.contrast >= 7, `Leica Original contrast too low: ${JSON.stringify(leica)}`);
 
     // Switch to Camera B&W and verify active contrast, then RAW colour, then back to Leica Original.
-    for (const label of ["Camera B&W", "RAW colour", "Leica Original"]) {
+    for (const [label, wantLook] of [["Camera B&W", "standard"], ["RAW colour", "standard"], ["Leica Original", "linear"]]) {
       await devPage.eval(`[...document.querySelectorAll('.dev-sources button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)}).click()`);
       await devPage.waitFor(`[...document.querySelectorAll('.dev-sources button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)})?.getAttribute('aria-pressed') === 'true'`, {what: `${label} pressed`});
+      const gotLook = await devPage.eval("okDevelop.state.params.look");
+      assert(gotLook === wantLook, `${label} should set look=${wantLook}, got ${gotLook}`);
       const res = await auditContrast();
       const active = res.sources.find((b) => b.text === label);
       assert(active.contrast >= 7, `${label} active contrast too low: ${JSON.stringify(active)}`);

@@ -615,17 +615,22 @@ test("Camera B&W is an editable starting point, not a replacement for saved adju
 });
 
 test("Leica Original carries the JPEG source through edits, not into unrelated RAW presets", () => {
+  assert.equal(S.PARAM.look.control, null, "look is internal and switched automatically");
   const original = S.fullParams({profile: "leica-original", look: "linear", sharpen: {amount: 0}});
   const edited = {...original, exposure: -0.5};
   const raw = S.withTreatment(edited, S.GENERIC_DEFAULTS);
   assert.equal(raw.profile, "auto");
+  assert.equal(raw.look, "standard");
   assert.equal(raw.sharpen.amount, 40);
   assert.deepEqual(S.canonical(raw), {v: 1, exposure: -0.5});
   const bw = S.withTreatment(raw, S.CAMERA_BW);
+  assert.equal(bw.look, "standard");
   assert.equal(bw.saturation, -100);
   assert.deepEqual(S.withTreatment(bw, original), edited);
+  assert.equal(S.withTreatment(bw, original).look, "linear");
   assert.deepEqual(S.fullParams(S.canonical(edited)), edited);
   assert.equal(S.pasteGroups(raw, edited, ["all"]).profile, "auto");
+  assert.equal(S.pasteGroups(raw, edited, ["all"]).look, "standard");
 });
 
 // ---- filmstrip multi-selection ------------------------------------------------------------------

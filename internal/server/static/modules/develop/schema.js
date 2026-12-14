@@ -30,7 +30,7 @@ const plain = (digits) => (v) => Number(v).toFixed(digits);
 export const PARAMS = [
   {key: "v", type: "int", values: [1], def: 1, control: null},
   {key: "profile", type: "string", def: "auto", control: null, panel: "basic", label: "Profile"},
-  {key: "look", type: "enum", values: LOOKS, def: "standard", control: "segmented", panel: "basic", section: "Profile", label: "Look", group: "profile"},
+  {key: "look", type: "enum", values: LOOKS, def: "standard", control: null, panel: "basic", label: "Look", group: "profile"},
   {key: "wb.mode", type: "enum", values: WB_MODES, def: "as_shot", control: "wb-mode", panel: "basic", section: "White balance", label: "WB"},
   {key: "wb.temp", type: "number", min: 2000, max: 50000, def: 5500, control: "slider", panel: "basic", section: "White balance", label: "Temp", step: 10, nudge: 50, fmt: (v) => `${Math.round(v)} K`, scale: "mired", track: "temp"},
   {key: "wb.tint", type: "number", min: -150, max: 150, def: 0, control: "slider", panel: "basic", section: "White balance", label: "Tint", step: 1, nudge: 1, fmt: signed(0), track: "tint"},
@@ -80,7 +80,7 @@ export const GROUPS = {
   curve: ["curve"], color: ["vibrance", "saturation"], hsl: ["hsl"], crop: ["crop", "rotate", "flip_h"],
   lens: ["lens"], sharpen: ["sharpen"],
 };
-export const GROUP_LABELS = {profile: "Profile and look", wb: "White balance", tone: "Tone", curve: "Tone curve", color: "Presence", hsl: "HSL", crop: "Crop, rotate and flip", lens: "Lens corrections", sharpen: "Sharpening"};
+export const GROUP_LABELS = {profile: "Profile", wb: "White balance", tone: "Tone", curve: "Tone curve", color: "Presence", hsl: "HSL", crop: "Crop, rotate and flip", lens: "Lens corrections", sharpen: "Sharpening"};
 export const GROUP_NAMES = Object.keys(GROUPS);
 export const groupOfTop = (top) => GROUP_NAMES.find((g) => GROUPS[g].includes(top)) || null;
 export const groupOf = (key) => groupOfTop(String(key).split(".")[0]);
