@@ -19,8 +19,8 @@ All file and folder names in the examples are invented.
 
 | Term | Meaning |
 |---|---|
-| **Library** | One catalog plus its three storage roots. Identified by a `library_id`: 16 random bytes written as 32 lowercase hex characters, created once with the catalog. |
-| **Root** | An absolute directory path with a role: `working`, `picked` or `backup`. OKPhotos does not know or care how it is mounted. |
+| **Library** | One catalog plus its three required storage roots (`working`, `picked`, `backup`) and an optional `previews` root. Identified by a `library_id`: 16 random bytes written as 32 lowercase hex characters, created once with the catalog. |
+| **Root** | An absolute directory path or `okdisk://` URI with a role: `working`, `picked`, `backup`, or optional `previews`. OKPhotos does not know or care how local paths are mounted. |
 | **Tier** | `working` or `picked`. A photo's original is in exactly one tier once it is stored. |
 | **Asset** | One original file. Its identity is the **SHA-256 of its bytes**, computed once at import. Ratings, edits and cache entries are keyed by it, so moving a file between tiers or folders breaks nothing. |
 | **Folder** | A logical path such as `2026/2026-12 Kyoto/day1`. Forward slashes, no leading or trailing slash, no `.` or `..` segment, no segment starting with `.okphotos`. The same relative path is used under both tier roots. The UI shows one folder tree; the tier is a badge on the photo. |
@@ -73,6 +73,8 @@ only that the folders are **slow, whole-file and sometimes absent**. Each row is
   <folder>/.<name>.part-<op>          a write in progress  (never a finished file)
   catalog/okphotos-<stamp>.db.gz      catalog snapshots    (backup root only)
   catalog/latest.json                 backup manifest      (backup root only)
+  thumbnails/<ab>/<sha64>.jpg         shared 384 px thumbs (previews root only)
+  previews/<ab>/<sha64>.jpg           shared 2048 px prevs (previews root only)
 ```
 
 ### 3.1 Marker: `.okphotos/root.json`
@@ -88,7 +90,7 @@ only that the folders are **slow, whole-file and sometimes absent**. Each row is
 ```
 
 - `format` is always `okphotos-root`. `version` is `1`; a reader refuses a higher version.
-- `role` is `working`, `picked` or `backup`.
+- `role` is `working`, `picked`, `backup` or `previews`.
 - `created_at` is RFC 3339 UTC, to the second. It is informational.
 - A root is **online** exactly when the marker can be read, parses, has `format` and `version` as
   above, and its `library_id` and `role` equal the ones configured for that root. Anything else
@@ -101,9 +103,11 @@ only that the folders are **slow, whole-file and sometimes absent**. Each row is
 
 ### 3.2 Root paths
 
-The three paths must be absolute, different, and none may contain another. STATE and CACHE must not
-be inside a root and no root may be inside STATE or CACHE. The comparison is made on cleaned paths
-after resolving symbolic links. `PUT /api/storage/roots` refuses a configuration that breaks this.
+The configured root paths (`working`, `picked`, `backup`, and optional `previews`) must be absolute
+(or valid `okdisk://` URIs), different, and none may contain another. STATE, CACHE and the configured
+temp directory must not be inside a root and no root may be inside STATE or CACHE. The comparison is
+made on cleaned paths after resolving symbolic links (or normalized host, port and decoded path
+segments for `okdisk://`). `PUT /api/storage/roots` refuses a configuration that breaks this.
 
 ---
 
@@ -194,6 +198,53 @@ OKPHOTOS_OKDISK_TEST_ROOT='okdisk://nas:8773/Scratch/okphotos-test-123' \
 The test refuses an existing marker and writes a new one. Remove the disposable directory
 on the server afterwards, including the marker; the protocol cannot delete it. Never use a
 library or production share. Without the variable, tests use a loopback mock only.
+
+### Shared previews (`previews` root)
+
+An optional fourth root (`role: "previews"`) stores disposable derived thumbnails (≤ 384 px) and
+rendered previews (≤ 2048 px) so clients can warm and reuse renditions without repeatedly reading
+originals. Existing 3-root libraries and catalog backups remain compatible; leaving `previews`
+unset disables the feature.
+
+- **Setup prerequisites:** Before enabling an `okdisk://` previews root, update and restart the
+  OKDisk server so it supports role `previews`, `POST /_okdisk/v1/batch`, and
+  `POST /_okdisk/v1/replace`.
+- **Dedicated location and marker:** In **Settings → Storage folders**, configure an existing
+  dedicated `okdisk://` address (or local folder) that does not overlap `working`, `picked`,
+  `backup`, STATE, CACHE, or the temp directory, and confirm marker creation
+  (`.okphotos/root.json` with `"role": "previews"`). The optional `previews` path lives in
+  `STATE/config.json` only (deliberately not persisted in catalog `settings` or restored from
+  catalog backups), and the `previews` root is excluded from tier moves, verify, catalog backups,
+  and import sources.
+- **Stable paths, in-JPEG freshness, and share-level retention:** Shared objects live at exact
+  stable paths `thumbnails/<ab>/<sha64>.jpg` and `previews/<ab>/<sha64>.jpg` (`<ab>` is the first
+  two lowercase hex digits of `<sha64>`, with no `-<rev>` in the filename). Each shared JPEG embeds
+  a compact `APP15` (`OKPREV`, format version `1`) marker carrying the asset SHA-256, rendition
+  kind, `edit_rev`, format version, and a payload integrity hash. On read, OKPhotos verifies the
+  marker and payload hash, strips the `APP15` segment, and writes clean bytes into the local
+  disposable SSD cache (`CACHE/thumbs/`, `CACHE/previews/`), keeping local cache paths, bytes, and
+  HTTP image URLs unchanged. Because edits atomically replace the same stable path in place,
+  capacity and retention are managed at the share level.
+- **OKDisk `batch` and `replace` scope:** `POST /_okdisk/v1/replace` is restricted to `previews`
+  roots and exact `thumbnails/<ab>/<sha64>.jpg` or `previews/<ab>/<sha64>.jpg` paths.
+  `POST /_okdisk/v1/batch` streams verified `multipart/mixed` reads in chunks of up to 128 items,
+  sending exact relative `paths` (or compact `directory` + `names` when multiple items share one
+  directory) and falling back to bounded individual reads if an older server rejects `batch`.
+  OKDisk also supports generic filename-range queries (`directory` + `from`/`to`/`limit`), which
+  OKPhotos does not use because sort order can differ.
+- **Lookup order and fallback rules:** Each open library session creates an optional shared preview
+  engine. Image requests check the local SSD cache first, then the `previews` root (coalescing
+  misses into bounded batch reads). Fallback to rendering from the original runs **only** when
+  `previews` is unset or on a genuine shared miss (missing object, stale/mismatched `APP15`
+  metadata or format version, or corrupt/checksum mismatch). It does **not** fall back to originals
+  when the `previews` root is offline, stalled, interrupted, cancelled, or fails with a
+  transport/I/O error.
+- **Async updates, backfill, and warm:** After import and saved edits, shared thumbnail and preview
+  updates are scheduled asynchronously (serialized per asset, rechecking current catalog identity
+  and `edit_rev` before write). **Build Missing Previews** (`POST /api/storage/previews/build`)
+  runs a cancellable, rerunnable backfill job that skips already-current objects and may read
+  originals when local/shared renditions are absent. Viewport warm
+  (`POST /api/storage/previews/warm`) fetches shared thumbnails only and never reads originals.
 
 ### Local filesystem contract
 
@@ -398,12 +449,13 @@ Indexes on the filter columns: `(folder_id, captured_at, id)`, `(folder_id, name
 on `rating > 0` and `flag != 'none'`, plus `tier`, `model`, `lens`, `label`.
 
 **`settings(key, value)`** in the catalog holds what a restore needs besides the assets. Keys:
-`library_id`; `root.working`, `root.picked`, `root.backup` (the root paths); `config` (the
-settings object of API.md section 10, as JSON). `STATE/config.json` (section 4) stays the
-authoritative copy while the daemon runs and exists before any library does; every change is
-written to `config.json` first and then copied into the catalog in one transaction, so each
-backup snapshot carries the current paths and settings. Restore (section 10) writes them back to
-`config.json`. WP-B1 may add keys in a migration.
+`library_id`; `root.working`, `root.picked`, `root.backup` (the three required root paths); `config`
+(the settings object of API.md section 10, as JSON). `STATE/config.json` (section 4) stays the
+authoritative copy while the daemon runs and exists before any library does; every change to those
+three roots or settings is written to `config.json` first and then copied into the catalog in one
+transaction, so each backup snapshot carries them. Restore (section 10) writes them back to
+`config.json`. The optional `previews` root path lives in `config.json` only—it is deliberately not
+persisted in catalog `settings` or restored via backup. WP-B1 may add keys in a migration.
 
 **`ops.kind`** is one of `store`, `promote`, `demote`, `move`, `sidecar_put`, `trash` (section 8)
 or a repair kind of a verify plan (section 11): `restore`, `adopt`, `forget`, `remove_part`,
@@ -907,8 +959,9 @@ One flow, two choices: **where from** and **where to**.
 
 1. **Source**: any readable directory, typed or browsed. Mounted cards and drives are listed as
    shortcuts. The scan is recursive and read-only. The source is opened read-only and nothing in it
-   is ever written, deleted, renamed or formatted. A source inside STATE, CACHE or the backup root
-   is refused; directories below the source that are a storage root, STATE or CACHE are skipped.
+   is ever written, deleted, renamed or formatted. A source inside STATE, CACHE, the backup root or
+   the previews root is refused; directories below the source that are a storage root, STATE or
+   CACHE are skipped.
    **Ignored names**: every file and directory whose name starts with `.` is skipped, above all
    the macOS AppleDouble companions `._*` (4 KB metadata files; the WP-S0 census found 478 on the
    sample drive, including `._*.jpg` and `._*.arw`, which would otherwise import as broken JPEGs
