@@ -126,7 +126,8 @@ export class Library {
     return f;
   }
   folderByPath(path) {
-    for (const f of this.folders.values()) if (f.path === path) return f;
+    const low = String(path || "").toLowerCase();
+    for (const f of this.folders.values()) if (f.path.toLowerCase() === low) return f;
     return null;
   }
   // Creates every missing folder of a "/"-separated library path; returns the last one.

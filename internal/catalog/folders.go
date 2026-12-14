@@ -123,6 +123,24 @@ func (c *Catalog) FolderByPath(ctx context.Context, path string) (Folder, error)
 	return f, err
 }
 
+// FolderByPathFold returns the folder whose path matches path under Unicode simple case folding,
+// matching EnsureFolderPath's segment lookup.
+func (c *Catalog) FolderByPathFold(ctx context.Context, path string) (Folder, error) {
+	var f Folder
+	err := c.View(ctx, func(conn *sqlite.Conn) error {
+		id, err := conn.QueryInt64("SELECT id FROM folders WHERE path_fold = ?", Fold(path))
+		if err == sqlite.ErrNoRows {
+			return &NotFoundError{What: "folder"}
+		}
+		if err != nil {
+			return err
+		}
+		f, err = folderWithCounts(conn, id)
+		return err
+	})
+	return f, err
+}
+
 // CreateFolder creates an empty folder under parentID (0: top level).
 func (c *Catalog) CreateFolder(ctx context.Context, parentID int64, name string) (Folder, error) {
 	var f Folder

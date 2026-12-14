@@ -278,7 +278,7 @@ func (in *Ingester) Result(ctx context.Context, importID string) (*Result, error
 	}
 	res := &Result{ImportID: importID, Damaged: []DamagedFile{}, Collisions: []Collision{}, Failed: []Failure{}}
 	if dest != "" {
-		if f, err := in.cat.FolderByPath(ctx, dest); err == nil {
+		if f, err := in.cat.FolderByPathFold(ctx, dest); err == nil {
 			id := f.ID
 			res.DestFolderID = &id
 		} else if !errors.Is(err, catalog.ErrNotFound) {

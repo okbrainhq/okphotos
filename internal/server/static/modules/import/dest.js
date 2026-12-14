@@ -13,19 +13,21 @@ export function createDest({onChange, onLeave = null}) {
   const input = el("input.imp-dest", {type: "text", spellcheck: "false", autocomplete: "off", role: "combobox",
     "aria-autocomplete": "list", "aria-expanded": "false", "aria-controls": listId, placeholder: "2026/2026-12 Kyoto", "aria-label": "Destination folder in the library"});
   input.id = uid("imp-dest");
+  const toggleBtn = el("button.icon-button.small.imp-dest-toggle", {type: "button", tabindex: "-1", "aria-label": "Show existing library folders", "aria-expanded": "false", "aria-controls": listId}, icon("chevron-down"));
   const list = el("div.imp-dest-list", {role: "listbox", id: listId, "aria-label": "Existing folders", hidden: true});
   const error = el("p.imp-field-error.error", {role: "alert", hidden: true});
   const info = el("div.imp-dest-info");
   const lands = el("p.imp-lands");
   const field = el("div.imp-field",
     el("label.field-label", {for: input.id}, "Destination folder"),
-    el("div.imp-combo", input, list),
+    el("div.imp-combo", el("div.imp-combo-row", input, toggleBtn), list),
     error, info, lands);
 
   let folders = [];
   let matches = [];
   let active = -1;
   let touched = false;   // the owner typed or picked: no more automatic suggestions
+  let showAll = false;   // true when browsing all existing folders rather than filtering by input
   let value = "";
   let problem = null;
   let source = null;
@@ -38,22 +40,37 @@ export function createDest({onChange, onLeave = null}) {
   }
 
   function fill() {
-    matches = matchFolders(folders, input.value, 40);
-    list.replaceChildren(...matches.map((f, i) => el("div.imp-dest-opt", {role: "option", id: `${listId}-${i}`, dataset: {index: String(i), path: f.path}, "aria-selected": "false"},
-      icon("folder"), el("span.imp-dest-path", f.path), el("span.imp-dest-count", count(f.count_recursive)))));
-    if (!matches.length) list.append(el("div.imp-dest-none.muted", input.value.trim() ? "No existing folder matches: a new one will be created." : "The library has no folders yet."));
+    const query = showAll ? "" : input.value;
+    const limit = Math.max(folders.length, 500);
+    matches = matchFolders(folders, query, limit);
+    const curLower = value.toLowerCase();
+    list.replaceChildren(...matches.map((f, i) => {
+      const empty = (f.count_recursive ?? 0) === 0;
+      const opt = el("div.imp-dest-opt", {
+        role: "option",
+        id: `${listId}-${i}`,
+        dataset: {index: String(i), path: f.path, folderId: String(f.id), empty: String(empty), current: curLower && f.path.toLowerCase() === curLower ? "true" : null},
+        "aria-selected": "false",
+        title: `${f.path} · ${empty ? "empty folder" : `${count(f.count_recursive)} photos`}`,
+      }, icon("folder"), el("span.imp-dest-path", f.path), el("span.imp-dest-count", empty ? "empty" : count(f.count_recursive)));
+      return opt;
+    }));
+    if (!matches.length) list.append(el("div.imp-dest-none.muted", !showAll && input.value.trim() ? "No existing folder matches: a new one will be created." : "The library has no folders yet."));
     setActive(-1);
   }
 
-  function openList() {
-    if (!list.hidden) return;
+  function openList({all = false} = {}) {
+    showAll = all;
     fill();
     list.hidden = false;
     input.setAttribute("aria-expanded", "true");
+    toggleBtn.setAttribute("aria-expanded", "true");
   }
   function closeList() {
+    showAll = false;
     list.hidden = true;
     input.setAttribute("aria-expanded", "false");
+    toggleBtn.setAttribute("aria-expanded", "false");
     input.removeAttribute("aria-activedescendant");
     active = -1;
   }
@@ -98,7 +115,10 @@ export function createDest({onChange, onLeave = null}) {
     const d = destInfo(folders, value);
     info.dataset.state = d.top ? "top" : d.exists ? "existing" : "new";
     if (d.top) info.replaceChildren(icon("library"), el("span", "Top level of the library: each source subfolder becomes a top-level folder."));
-    else if (d.exists) info.replaceChildren(icon("folder"), el("span", "Existing folder ", el("strong", d.folder.path), ` · ${count(d.folder.count_recursive)} photos`));
+    else if (d.exists) {
+      const empty = (d.folder.count_recursive ?? 0) === 0;
+      info.replaceChildren(icon("folder"), el("span", "Existing folder ", el("strong", d.folder.path), empty ? " · 0 photos (empty)" : ` · ${count(d.folder.count_recursive)} photos`));
+    }
     else info.replaceChildren(icon("plus"), el("span", "New folder ", el("strong", value), d.existingPrefix ? ` inside ${d.existingPrefix}` : "", ": created by the import"));
     lands.replaceChildren(el("span.muted", "Files land in "), el("code", example ? exampleText() : landsInHint(value, source)));
   }
@@ -108,12 +128,19 @@ export function createDest({onChange, onLeave = null}) {
     return [value, dir, example.destName].filter(Boolean).join("/");
   }
 
-  input.addEventListener("input", () => { touched = true; commit(); if (document.activeElement === input) { list.hidden ? openList() : fill(); } });
-  input.addEventListener("focus", () => openList());
+  input.addEventListener("input", () => { touched = true; showAll = false; commit(); if (document.activeElement === input) { list.hidden ? openList({all: false}) : fill(); } });
+  input.addEventListener("focus", () => openList({all: !touched}));
   input.addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== input) closeList(); }, 120));
+  toggleBtn.addEventListener("pointerdown", (e) => e.preventDefault());
+  toggleBtn.addEventListener("click", () => {
+    const wasAllOpen = !list.hidden && showAll;
+    if (document.activeElement !== input) input.focus();
+    if (wasAllOpen) closeList();
+    else openList({all: true});
+  });
   input.addEventListener("keydown", (e) => {
     if (e.isComposing) return;
-    if (e.key === "ArrowDown") { e.preventDefault(); if (list.hidden) openList(); else setActive(active + 1); }
+    if (e.key === "ArrowDown") { e.preventDefault(); if (list.hidden) openList({all: !touched}); else setActive(active + 1); }
     else if (e.key === "ArrowUp") { e.preventDefault(); if (!list.hidden) setActive(active - 1); }
     else if (e.key === "Enter" && !(e.ctrlKey || e.metaKey)) {
       if (!list.hidden && active >= 0) { e.preventDefault(); take(active); }

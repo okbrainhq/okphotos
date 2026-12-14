@@ -19,10 +19,12 @@ import {AssetSource} from "./library/data.js";
 import {createGrid} from "./library/grid.js";
 import {createFilmstrip, createViewer, previewWarmer} from "./library/views.js";
 import {createLeftPanel, createRightPanel} from "./library/panels.js";
+import {createFolderController} from "./library/folders.js";
 import {createFilterBar} from "./library/filterbar.js";
 import {starClick, flagClick} from "./library/cells.js";
 
 const CSS = "./static/modules/library.css";
+const FOLDERS_CSS = "./static/modules/library/folders.css";
 const PREFS_KEY = "okphotos.library.prefs";
 const MARK_CHUNK = 50000; // API.md 4.5: 1 to 50,000 ids or items per request
 const SORTS = [
@@ -153,13 +155,34 @@ function createLibrary(root, ctx) {
     onSave: () => saveCurrentFilter(),
   });
 
-  const left = createLeftPanel({
+  let left;
+  const folderCtl = createFolderController({
+    api,
+    ui: ctx.ui,
+    getFolders: () => folders.folders,
+    getLeft: () => left,
+    onMutated: async ({affected}) => {
+      await loadFolders();
+      paintStatus();
+      loadDetailSoon(true);
+      if (affected > 0) {
+        source.invalidateAll();
+        reload({keep: true});
+        loadFacetsSoon();
+      }
+    },
+  });
+  left = createLeftPanel({
     onSource: (src) => setSource(src),
     onRecursive: (on) => apply({...M.cloneState(state), recursive: on}),
     onSaved: (f) => applySaved(f),
     onSaveCurrent: () => saveCurrentFilter(),
     onSavedMenu: (f, at) => savedMenu(f, at),
     onCollectionMenu: (c, e) => collectionMenu(c, e),
+    onCreateFolder: (parentId) => folderCtl.create(parentId),
+    onRenameFolder: (f, name) => folderCtl.rename(f, name),
+    onMoveFolder: (id, parentId) => folderCtl.move(id, parentId),
+    onFolderMenu: (f, at) => folderCtl.menu(f, at),
   });
   const right = createRightPanel({
     onAddKeyword: (name) => keywordsChange({add: [name]}),
@@ -352,6 +375,7 @@ function createLibrary(root, ctx) {
       folders = await api.get("/api/folders", {quiet: true, signal: ctx.signal});
       left.setFolders(folders);
       if (state.folder != null) left.reveal(state.folder);
+      paintStatus();
     } catch (err) { if (err?.name !== "AbortError") left.setFolders({folders: [], total: null}); }
   }
   async function loadSaved() {
@@ -895,7 +919,8 @@ function createLibrary(root, ctx) {
 
   async function start() {
     ctx.css(CSS);
-    await cssReady(CSS);
+    ctx.css(FOLDERS_CSS);
+    await Promise.all([cssReady(CSS), cssReady(FOLDERS_CSS)]);
     if (disposed) return;
     root.append(node);
     ctx.setTitle("Library");

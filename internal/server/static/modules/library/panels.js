@@ -7,21 +7,21 @@ import {icon} from "../../lib/icons.js";
 import {panelSection, iconButton, setTip, textInput} from "../../lib/components.js";
 import {count, bytes, stamp} from "../../lib/format.js";
 import {shutterText} from "./views.js";
+import {createFoldersSection} from "./folders.js";
 
-const EXPANDED_KEY = "okphotos.library.expanded";
-
-export function createLeftPanel({onSource, onRecursive, onSaved, onSaveCurrent, onSavedMenu, onCollectionMenu}) {
-  let expanded = new Set();
-  try { expanded = new Set(JSON.parse(localStorage.getItem(EXPANDED_KEY) || "[]")); } catch { /* none */ }
-  const saveExpanded = () => { try { localStorage.setItem(EXPANDED_KEY, JSON.stringify([...expanded])); } catch { /* private */ } };
-
-  const allRow = el("button.lib-tree-row.lib-all", {type: "button", dataset: {source: "all"}}, icon("library"), el("span.lib-tree-name", "All photographs"), el("span.lib-tree-count"));
-  allRow.addEventListener("click", () => onSource({folder: null, collection: null}));
-  const tree = el("div.lib-tree", {role: "list", "aria-label": "Folders"});
-  const recursive = el("input", {type: "checkbox"});
-  recursive.addEventListener("change", () => onRecursive(recursive.checked));
-  const recursiveLabel = el("label.check.lib-recursive", recursive, el("span", "Include subfolders"));
-  const folders = panelSection("Folders", el("div", allRow, tree, recursiveLabel), {id: "lib-folders"});
+export function createLeftPanel({
+  onSource, onRecursive, onSaved, onSaveCurrent, onSavedMenu, onCollectionMenu,
+  onCreateFolder = null, onRenameFolder = null, onMoveFolder = null, onFolderMenu = null,
+}) {
+  const foldersSec = createFoldersSection({
+    onSource,
+    onRecursive,
+    onCreate: onCreateFolder,
+    onRename: onRenameFolder,
+    onMove: onMoveFolder,
+    onMenu: onFolderMenu,
+  });
+  const folders = foldersSec.node;
 
   const colList = el("div.lib-tree", {role: "list", "aria-label": "Collections"});
   const collections = panelSection("Collections", colList, {id: "lib-collections"});
@@ -31,60 +31,9 @@ export function createLeftPanel({onSource, onRecursive, onSaved, onSaveCurrent, 
   const saved = panelSection("Saved filters", savedList, {id: "lib-saved", actions: [saveBtn]});
 
   const node = el("div.lib-left", folders, collections, saved);
-  let data = {folders: [], total: 0};
   let current = {folder: null, collection: null, recursive: true, savedId: null};
 
-  function paintTree() {
-    const byParent = new Map();
-    for (const f of data.folders) {
-      const k = f.parent_id ?? 0;
-      if (!byParent.has(k)) byParent.set(k, []);
-      byParent.get(k).push(f);
-    }
-    const frag = document.createDocumentFragment();
-    const walk = (parent, depth) => {
-      for (const f of byParent.get(parent) || []) {
-        const kids = byParent.has(f.id);
-        const open = expanded.has(f.id);
-        const caret = el("span.lib-caret", {dataset: {toggle: String(f.id)}, "aria-hidden": "true"}, kids ? (open ? "▾" : "▸") : "");
-        const row = el("button.lib-tree-row", {type: "button", dataset: {folder: String(f.id)}, role: "listitem", "aria-expanded": kids ? String(open) : null},
-          caret, icon(open ? "folder-open" : "folder"), el("span.lib-tree-name", f.name), el("span.lib-tree-count", count(f.count_recursive)));
-        row.style.paddingLeft = `${6 + depth * 14}px`;
-        setTip(row, `${f.path} · ${count(f.count)} here, ${count(f.count_recursive)} with subfolders`);
-        if (current.folder === f.id) row.setAttribute("aria-current", "true");
-        frag.append(row);
-        if (kids && open) walk(f.id, depth + 1);
-      }
-    };
-    walk(0, 0);
-    tree.replaceChildren(frag);
-    setText(allRow.querySelector(".lib-tree-count"), count(data.total));
-    if (current.folder == null && current.collection == null && current.savedId == null) allRow.setAttribute("aria-current", "true"); else allRow.removeAttribute("aria-current");
-  }
-
-  tree.addEventListener("click", (e) => {
-    const t = e.target.closest("[data-toggle]");
-    const row = e.target.closest("[data-folder]");
-    if (!row) return;
-    const id = Number(row.dataset.folder);
-    if (t && t.textContent) {
-      if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
-      saveExpanded();
-      paintTree();
-      return;
-    }
-    onSource({folder: id, collection: null});
-  });
-  tree.addEventListener("dblclick", (e) => {
-    const row = e.target.closest("[data-folder]");
-    if (!row) return;
-    const id = Number(row.dataset.folder);
-    if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
-    saveExpanded();
-    paintTree();
-  });
-
-  function setFolders(d) { data = d; paintTree(); }
+  function setFolders(d) { foldersSec.setFolders(d); }
 
   let cols = [];
   function paintCollections() {
@@ -135,22 +84,17 @@ export function createLeftPanel({onSource, onRecursive, onSaved, onSaveCurrent, 
 
   function setCurrent(c) {
     current = c;
-    recursive.checked = c.recursive;
-    recursiveLabel.hidden = c.folder == null;
-    paintTree();
+    foldersSec.setCurrent(c);
     paintCollections();
     paintSaved();
   }
 
   // Reveal the current folder: expand its ancestors.
-  function reveal(folderId) {
-    let f = data.folders.find((x) => x.id === folderId);
-    let changed = false;
-    while (f?.parent_id) { if (!expanded.has(f.parent_id)) { expanded.add(f.parent_id); changed = true; } f = data.folders.find((x) => x.id === f.parent_id); }
-    if (changed) { saveExpanded(); paintTree(); }
-  }
+  function reveal(folderId) { foldersSec.reveal(folderId); }
+  function expandFolder(folderId) { foldersSec.expand(folderId); }
+  function startFolderRename(folderId) { return foldersSec.startRename(folderId); }
 
-  return {node, setFolders, setCollections, setSaved, setCurrent, reveal};
+  return {node, setFolders, setCollections, setSaved, setCurrent, reveal, expandFolder, startFolderRename};
 }
 
 // ---- right panel -----------------------------------------------------------------------------------
