@@ -510,7 +510,7 @@ export class Develop {
     if (!askDest) {
       const cleaned = typeof body.dest === "string" && !/[\x00-\x1f\x7f]/.test(body.dest) ? cleanAbs(body.dest.trim()) : null;
       if (cleaned === null) throw badRequest("dest", "dest must be an absolute path");
-      const roots = ["working", "picked", "backup"].map((r) => this.m.storage.roots[r].path).filter(Boolean);
+      const roots = ["working", "picked", "backup", "previews"].map((r) => this.m.storage.roots[r].path).filter((p) => p && !p.startsWith("okdisk://"));
       if ([...roots, this.m.stateDir, this.m.cacheDir].some((r) => isInside(cleaned, r))) {
         throw badRequest("dest", "dest must not be inside a storage root, the state or the cache directory");
       }
@@ -584,7 +584,7 @@ export class Develop {
     if (dest === null) throw badRequest("dest", "dest must be an absolute path");
     body = {...body, dest};
     if (useIds && Array.isArray(body.ids)) body.ids = [...new Set(body.ids)];
-    const roots = ["working", "picked", "backup"].map((r) => this.m.storage.roots[r].path).filter(Boolean);
+    const roots = ["working", "picked", "backup", "previews"].map((r) => this.m.storage.roots[r].path).filter((p) => p && !p.startsWith("okdisk://"));
     if ([...roots, this.m.stateDir, this.m.cacheDir].some((r) => isInside(body.dest, r))) {
       throw badRequest("dest", "dest must not be inside a storage root, the state or the cache directory");
     }

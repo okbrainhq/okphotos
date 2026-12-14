@@ -93,6 +93,31 @@ try {
     await page.eval("okphotosMock.control.setRootState('working', 'online'); true");
   });
 
+  await h.check("optional previews root: hidden Build button when unset, confirmed save shows Build Missing Previews and runs job, clearing unsets it", async () => {
+    assert(await q("document.querySelector('.st-build-previews-btn').hidden"), "Build Missing Previews hidden when unset");
+    await page.eval(setInput(".st-rootrow[data-role=previews] input", "okdisk://nas:8773/Photos/previews"));
+    const t0 = await page.now();
+    await page.eval("document.querySelector('.st-save-roots').click()");
+    await page.waitFor("!!document.querySelector('dialog[open] .st-confirm-btn')", {what: "previews marker dialog"});
+    assert(/Previews/.test(await q("document.querySelector('dialog[open]').textContent")), "dialog names Previews");
+    await page.eval("document.querySelector('dialog[open] .st-confirm-btn').click()");
+    await page.waitFor("document.querySelector('.st-rootrow[data-role=previews]').dataset.state === 'online' && !document.querySelector('.st-build-previews-btn').hidden && !document.querySelector('.st-build-previews-btn').disabled", {timeout: 15000, what: "previews online and Build Missing Previews enabled"});
+    await page.waitFor("document.querySelector('.status-roots .root-pip[data-role=previews].tone-good') !== null", {what: "PR pip shown in status bar"});
+    const tBuild = await page.now();
+    await page.eval("document.querySelector('.st-build-previews-btn').click()");
+    await page.waitFor("document.querySelector('.st-rootrow[data-role=previews] .st-job')?.dataset.state === 'done'", {timeout: 15000, what: "Build Missing Previews job completes"});
+    const buildReq = (await page.requests(tBuild)).find((r) => r.method === "POST" && r.path === "/api/storage/previews/build");
+    assert(buildReq && JSON.stringify(buildReq.body) === "{}", `unexpected build request: ${JSON.stringify(buildReq)}`);
+    // Clear previews input and save -> sends previews: null, hides button and removes PR pip.
+    await page.eval(setInput(".st-rootrow[data-role=previews] input", ""));
+    const tClear = await page.now();
+    await page.eval("document.querySelector('.st-save-roots').click()");
+    await page.waitFor("document.querySelector('.st-rootrow[data-role=previews]').dataset.state === 'unset' && document.querySelector('.st-build-previews-btn').hidden", {timeout: 10000, what: "previews unset"});
+    const clearReq = (await page.requests(tClear)).find((r) => r.method === "PUT" && r.path === "/api/storage/roots");
+    assert(clearReq && clearReq.body.previews === null, `expected previews: null, got ${JSON.stringify(clearReq?.body)}`);
+    await page.waitFor("document.querySelector('.status-roots .root-pip[data-role=previews]') === null", {what: "PR pip hidden when unset"});
+  });
+
   await h.check("settings: client checks and the server's 400 on the dotted field; Save sends only what changed", async () => {
     await page.eval(setInput("[data-param=watchdog_seconds] input", "3"));
     await page.eval("document.querySelector('.st-save-settings').click()");
@@ -188,7 +213,7 @@ try {
     const lpage = await h.open("?mock=0#settings");
     await lpage.waitFor("document.querySelector('.st-roots-form')?.dataset.library === '1'", {what: "library in the roots form"});
     const shown = await lpage.q("[...document.querySelectorAll('.st-roots-form input')].map((i) => i.value).join('|')");
-    for (const r of body.roots) assert(shown.includes(r.path), `${r.role} path ${r.path} not shown: ${shown}`);
+    for (const r of body.roots) if (r.path) assert(shown.includes(r.path), `${r.role} path ${r.path} not shown: ${shown}`);
     const p = await lpage.problemList();
     assert(!p.length, p.join("\n"));
   });

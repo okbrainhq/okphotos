@@ -127,7 +127,7 @@ function createStorage(root, ctx) {
 
   // Live updates.
   ctx.events.on("plan", (ev) => { if (hasLibrary && ev.plan_id !== plan.planId) plan.refreshSoon(300); });
-  ctx.events.on("root", () => { if (hasLibrary) plan.refreshSoon(200); });
+  ctx.events.on("root", (ev) => { if (hasLibrary && ev?.role !== "backup" && ev?.role !== "previews") plan.refreshSoon(200); });
   ctx.events.on("settings", () => { if (hasLibrary) plan.refreshSoon(200); });
   ctx.events.on("reconnect", () => refreshAll());
   ctx.events.on("job", ({job}) => {

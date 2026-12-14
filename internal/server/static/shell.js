@@ -52,7 +52,7 @@ export function formatHash({module, path = "", params = null}) {
   return `#${module}${path ? `/${path}` : ""}${qs ? `?${qs}` : ""}`;
 }
 
-const ROOT_LABEL = {working: "W", picked: "P", backup: "B"};
+const ROOT_LABEL = {working: "W", picked: "P", backup: "B", previews: "PR"};
 const ROOT_TONE = {online: "good", offline: "error", stalled: "attention", foreign: "error", unset: "dim"};
 
 export function startShell({mode = "real"} = {}) {
@@ -123,6 +123,7 @@ export function startShell({mode = "real"} = {}) {
     const roots = lib?.roots || [{role: "working", state: "unset"}, {role: "picked", state: "unset"}, {role: "backup", state: "unset"}];
     const tip = [];
     for (const r of roots) {
+      if (r.role === "previews" && r.state === "unset") continue;
       rootsNode.append(el("span.root-pip", {class: `tone-${ROOT_TONE[r.state] || "dim"}`, dataset: {role: r.role, state: r.state}}, ROOT_LABEL[r.role] || "?"));
       tip.push(`${r.role}: ${r.state}${r.path ? ` (${r.path})` : ""}`);
     }

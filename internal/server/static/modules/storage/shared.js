@@ -10,7 +10,7 @@ import {ROLES, isTerminalJob} from "./model.js";
 
 export const CSS = "./static/modules/storage.css";
 export const ROOT_TONE = {online: "good", offline: "error", stalled: "attention", foreign: "error", unset: "dim"};
-export const ROLE_TITLE = {working: "Working", picked: "Picked", backup: "Backup"};
+export const ROLE_TITLE = {working: "Working", picked: "Picked", backup: "Backup", previews: "Previews"};
 
 export function rootBadge(state, {title = null} = {}) {
   const b = badge(state || "unknown", ROOT_TONE[state] || "", {title});
@@ -211,19 +211,21 @@ export function createRootsModel(ctx) {
 
 // One root as a tile: role, path, state, since, why it is not online, what it holds.
 export function rootTile(root) {
+  const isTier = root.role === "working" || root.role === "picked";
   const tile = el("div.st-root", {dataset: {role: root.role, state: root.state}},
     el("div.st-root-head", el("span.st-root-role", ROLE_TITLE[root.role] || root.role), rootBadge(root.state)),
-    el("div.st-root-path", root.path || "not set"),
+    el("div.st-root-path", root.path || (root.role === "previews" ? "not set (optional)" : "not set")),
     el("div.st-root-meta.muted",
       root.state !== "online" && root.error ? el("span.st-root-error", root.error) : null,
-      root.since ? el("span", {title: stamp(root.since)}, `${root.state} since ${ago(root.since)}`) : null,
-      root.role !== "backup" && root.assets != null ? el("span", `${root.assets.toLocaleString("en-US")} photos · ${bytes(root.bytes)}`) : null,
+      root.since && root.state !== "unset" ? el("span", {title: stamp(root.since)}, `${root.state} since ${ago(root.since)}`) : null,
+      isTier && root.assets != null ? el("span", `${root.assets.toLocaleString("en-US")} photos · ${bytes(root.bytes)}`) : null,
       root.transfers ? el("span", `${root.transfers} transfer${root.transfers === 1 ? "" : "s"}`) : null));
   if (root.state !== "online" && root.state !== "unset") {
     tile.append(el("div.st-root-note", root.state === "stalled"
       ? "A call on this root exceeded the watchdog. No new calls start until it completes."
       : root.state === "foreign" ? "This folder carries another library's or role's marker. It is refused."
-        : "Nothing is attempted on this root; its operations wait and nothing is reported missing."));
+        : root.role === "previews" ? "This preview folder is not online; derived previews fall back to the local cache until it returns."
+          : "Nothing is attempted on this root; its operations wait and nothing is reported missing."));
   }
   return tile;
 }

@@ -314,7 +314,7 @@ describe("endpoint index (API.md section 12)", () => {
       if (entry === "GET /api/jobs") for (const j of r.data.jobs) assert.deepEqual(sorted(Object.keys(j)), sorted(JOB_KEYS));
       if (entry === "GET /api/storage/plan") assert.deepEqual(r.data.groups.map((g) => g.kind), K("promote,demote,move,sidecar_put,trash"));
       if (entry === "GET /api/storage/cache") assert.deepEqual(r.data.kinds.map((k) => k.kind), K("thumbs,previews,embedded,originals,proxies"));
-      if (entry === "GET /api/storage/roots") assert.deepEqual(r.data.roots.map((x) => x.role), K("working,picked,backup"));
+      if (entry === "GET /api/storage/roots") assert.deepEqual(r.data.roots.map((x) => x.role), K("working,picked,backup,previews"));
       if (entry === "POST /api/develop/histogram") for (const c of ["r", "g", "b", "luma"]) assert.equal(r.data[c].length, 256);
     }
   });

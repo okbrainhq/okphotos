@@ -322,6 +322,16 @@ func (s *Service) backupVolume() fsx.Volume {
 	return s.sess.vols[fsx.RoleBackup]
 }
 
+// PreviewVolume returns the configured previews root volume of the current session, or nil.
+func (s *Service) PreviewVolume() fsx.Volume {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sess == nil {
+		return nil
+	}
+	return s.sess.vols[fsx.RolePreviews]
+}
+
 // current returns the session, or nil.
 func (s *Service) current() *session {
 	s.mu.Lock()

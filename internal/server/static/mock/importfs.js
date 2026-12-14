@@ -72,17 +72,17 @@ export class MockFS {
 
     // Storage folders. The roots' contents come from the catalog; "Dropped by hand" holds files
     // put into the working root outside the app (for add in place).
-    for (const p of ["/mnt/mock/photos", "/mnt/mock/photos-picked", "/mnt/mock/okphotos-backup", "/mnt/nas/photos", "/mnt/nas/photos-picked", "/mnt/nas/backup"]) this.mkdir(p);
+    for (const p of ["/mnt/mock/photos", "/mnt/mock/photos-picked", "/mnt/mock/okphotos-backup", "/mnt/mock/okphotos-previews", "/mnt/nas/photos", "/mnt/nas/photos-picked", "/mnt/nas/backup", "/mnt/nas/previews"]) this.mkdir(p);
     for (let k = 0; k < 40; k++) this.file(`/mnt/mock/photos/Dropped by hand/A74_6${String(k + 1).padStart(4, "0")}.ARW`, r.int(35, 75) * 1048576, "dropped", Date.UTC(2026, 10, 28, 12) + k * 20000);
   }
 
   readOnly(path) { return isInside(path, "/media/mock/ARCHIVE"); }
 
-  // The tier root (working or picked) that contains path, with the folder relative to it.
+  // The root that contains path, with the folder relative to it.
   inRoot(path) {
-    for (const role of ["working", "picked", "backup"]) {
+    for (const role of ["working", "picked", "backup", "previews"]) {
       const rp = this.m.storage.roots[role].path;
-      if (rp && isInside(path, rp)) return {role, folder: path === rp ? "" : path.slice(rp.length + 1), rootPath: rp};
+      if (rp && !rp.startsWith("okdisk://") && isInside(path, rp)) return {role, folder: path === rp ? "" : path.slice(rp.length + 1), rootPath: rp};
     }
     return null;
   }
@@ -92,7 +92,7 @@ export class MockFS {
     const n = this.nodes.get(path);
     if (n) return {dir: n.dir, size: n.size, mtime: n.mtime, readable: n.readable, writable: n.writable && !this.readOnly(path), tag: n.tag};
     const ir = this.inRoot(path);
-    if (ir && ir.role !== "backup" && this.m.lib && this.m.storage.online(ir.role)) {
+    if (ir && (ir.role === "working" || ir.role === "picked") && this.m.lib && this.m.storage.online(ir.role)) {
       if (this.m.lib.folderByPath(ir.folder)) return {dir: true, size: null, mtime: Date.UTC(2026, 11, 1), readable: true, writable: true};
       const f = this.catalogFiles(ir).find((x) => x.path === path);
       if (f) return {dir: false, size: f.size, mtime: f.mtime, readable: true, writable: true, assetId: f.assetId};
@@ -127,7 +127,7 @@ export class MockFS {
       }
     }
     const ir = this.inRoot(path);
-    if (ir && ir.role !== "backup" && this.m.lib && this.m.libraryId && this.m.storage.online(ir.role)) {
+    if (ir && (ir.role === "working" || ir.role === "picked") && this.m.lib && this.m.libraryId && this.m.storage.online(ir.role)) {
       for (const f of this.m.lib.folders.values()) {
         const parent = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
         if (parent === ir.folder) out.set(f.name, {name: f.name, path: `${ir.rootPath}/${f.path}`, dir: true, size: null, mtime: ts(Date.UTC(2026, 11, 1)), readable: true});
@@ -181,7 +181,7 @@ export class MockFS {
       }
     };
     visit(source, "", false);
-    if (ir && ir.role !== "backup") {
+    if (ir && (ir.role === "working" || ir.role === "picked")) {
       for (const f of this.catalogFiles(ir, {recursive: true})) {
         const rel = ir.folder ? f.rel.slice(ir.folder.length + 1) : f.rel;
         out.push({abs: f.path, rel, name: baseOf(f.path), size: f.size, mtime: f.mtime, tag: null, hidden: false, assetId: f.assetId});
@@ -192,7 +192,7 @@ export class MockFS {
 
   isProtected(path) {
     return path === this.m.stateDir || path === this.m.cacheDir ||
-      ["working", "picked", "backup"].some((r) => this.m.storage.roots[r].path === path);
+      ["working", "picked", "backup", "previews"].some((r) => this.m.storage.roots[r].path === path);
   }
 }
 
@@ -241,8 +241,8 @@ export class Importer {
     if (!st.dir) throw fail(400, "fs_not_dir", `${source} is not a directory`);
     if (!st.readable) throw fail(403, "fs_denied", `${source} is not readable`);
     const ir = fsx.inRoot(source);
-    if ([this.m.stateDir, this.m.cacheDir].some((d) => isInside(source, d)) || ir?.role === "backup") {
-      throw fail(409, "source_in_state", "the source is inside the state, cache or backup folder");
+    if ([this.m.stateDir, this.m.cacheDir].some((d) => isInside(source, d)) || ir?.role === "backup" || ir?.role === "previews") {
+      throw fail(409, "source_in_state", "the source is inside the state, cache, backup or previews folder");
     }
     const scanId = `sc_${String(++this.scanSeq).padStart(4, "0")}`;
     const scan = {

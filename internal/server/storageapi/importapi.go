@@ -116,7 +116,7 @@ func sourceError(err error) *server.HTTPError {
 	case errors.Is(err, ingest.ErrNotDir):
 		return server.NewError(http.StatusBadRequest, "fs_not_dir", "source is not a directory")
 	case errors.Is(err, ingest.ErrSourceInLocal):
-		return server.NewError(http.StatusConflict, "source_in_state", "source is inside STATE, CACHE or the backup root")
+		return server.NewError(http.StatusConflict, "source_in_state", "source is inside STATE, CACHE, the backup root or the previews root")
 	case errors.As(err, &se) && errors.Is(err, fs.ErrNotExist):
 		return server.NewError(http.StatusNotFound, "fs_not_found", "source does not exist")
 	case errors.As(err, &se):

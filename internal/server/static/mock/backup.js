@@ -309,7 +309,7 @@ export class Backup {
       m.bus.emit("assets", {reason: "restore", ids: null, folder_ids: []});
       m.bus.emit("folders", {reason: "restore"});
       m.bus.emit("settings", {});
-      for (const role of ["working", "picked", "backup"]) {
+      for (const role of ["working", "picked", "backup", "previews"]) {
         const r = m.storage.roots[role];
         m.bus.emit("root", {role, path: r.path, state: r.state, since: r.since, error: r.error});
       }

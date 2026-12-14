@@ -811,7 +811,7 @@ func applyConfig(store *config.Store, kv map[string]string, keepSettings bool) (
 	var warnings []string
 	cur := store.Get()
 	roots := cur.Roots
-	for _, role := range config.Roles {
+	for _, role := range []string{"working", "picked", "backup"} {
 		if roots.Get(role) != "" {
 			continue
 		}

@@ -64,9 +64,11 @@ export const JOB_TITLES = {
   storage_apply: "Apply storage plan",
   storage_verify: "Verify storage",
   storage_probe: "Probe storage folder",
+  previews_build: "Build missing previews",
   trash_empty: "Empty trash",
   backup: "Back up catalog",
   restore: "Restore catalog",
+  catalog_rebuild: "Rebuild catalog",
   export: "Export",
 };
 export const jobTitle = (job) => JOB_TITLES[job?.kind] || titleCase(job?.kind || "job");

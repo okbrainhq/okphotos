@@ -148,6 +148,12 @@ func TestLostVarRecoveryWorkflow(t *testing.T) {
 	}
 	for _, r := range saved["roots"].([]any) {
 		rm := r.(map[string]any)
+		if rm["role"] == "previews" {
+			if rm["state"] != "unset" || rm["path"] != nil {
+				t.Fatalf("expected unset previews in 3-root config_only: %v", rm)
+			}
+			continue
+		}
 		if rm["state"] != "online" || rm["marker"].(map[string]any)["library_id"] != origLibID {
 			t.Fatalf("expected inspected online marker for %v", rm)
 		}
@@ -300,6 +306,26 @@ func TestPutRootsMatchingExistingMarkersAndConflicts(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(e2.roots[role], ".okphotos")); !os.IsNotExist(err) {
 			t.Fatalf("config_only unexpectedly wrote marker in %s", role)
 		}
+	}
+
+	// Attaching 3 marked core folders alongside an optional unmarked previews folder saves config
+	// without creating an empty catalog and without auto-writing a previews marker.
+	e3 := newEnv(t, envOpt{})
+	initDir(e3.roots["working"], libA, fsx.RoleWorking)
+	initDir(e3.roots["picked"], libA, fsx.RolePicked)
+	initDir(e3.roots["backup"], libA, fsx.RoleBackup)
+	prev3 := filepath.Join(e3.dir, "roots", "previews")
+	if err := os.MkdirAll(prev3, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	res3 := e3.ok(200, "PUT", "/api/storage/roots", map[string]any{
+		"working": e3.roots["working"], "picked": e3.roots["picked"], "backup": e3.roots["backup"], "previews": prev3,
+	})
+	if res3["library_id"] != nil {
+		t.Fatalf("created empty catalog over 3 marked folders + unmarked previews: %v", res3)
+	}
+	if _, err := os.Stat(filepath.Join(prev3, ".okphotos")); !os.IsNotExist(err) {
+		t.Fatal("auto-wrote previews marker during attach")
 	}
 }
 

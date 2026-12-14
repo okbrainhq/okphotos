@@ -246,7 +246,7 @@ func (sn ScanSnapshot) Summary() Summary {
 var (
 	ErrNotAbsolute   = errors.New("ingest: source must be an absolute, clean path")
 	ErrNotDir        = errors.New("ingest: source is not a directory")
-	ErrSourceInLocal = errors.New("ingest: source is inside STATE, CACHE or the backup root")
+	ErrSourceInLocal = errors.New("ingest: source is inside STATE, CACHE, the backup root or the previews root")
 )
 
 // SourceError wraps a failure to open the source; Is(fs.ErrNotExist) / Is(fs.ErrPermission)
@@ -280,8 +280,10 @@ func (in *Ingester) CheckSource(source string) (*InRoot, error) {
 			return nil, ErrSourceInLocal
 		}
 	}
-	if r, ok := in.cfg.Roots[fsx.RoleBackup]; ok && !r.IsZero() && r.Contains(source) {
-		return nil, ErrSourceInLocal
+	for _, role := range []fsx.Role{fsx.RoleBackup, fsx.RolePreviews} {
+		if r, ok := in.cfg.Roots[role]; ok && !r.IsZero() && r.Contains(source) {
+			return nil, ErrSourceInLocal
+		}
 	}
 	for _, role := range []fsx.Role{fsx.RoleWorking, fsx.RolePicked} {
 		r, ok := in.cfg.Roots[role]
