@@ -94,6 +94,7 @@ const SHAPES = {
   "GET /api/assets/{id}/edit": K("id,edit_rev,meta_rev,params,updated_at"),
   "PUT /api/assets/{id}/edit": K("id,edit_rev,meta_rev,params,updated_at"),
   "GET /api/assets/{id}/edit/history": K("items"),
+  "POST /api/develop/prefetch": "no_content",
   "POST /api/develop/open": K("session,id,sha,edit_rev,params,defaults,size,full,base,capabilities"),
   "POST /api/develop/close": K("closed"),
   "POST /api/develop/render": "frame",
@@ -212,6 +213,7 @@ describe("endpoint index (API.md section 12)", () => {
       case "GET /api/assets/{id}/edit": return ["GET", `/api/assets/${a.id}/edit`];
       case "PUT /api/assets/{id}/edit": return ["PUT", `/api/assets/${a.id}/edit`, {params: {v: 1, exposure: 0.5}, label: "Exposure"}];
       case "GET /api/assets/{id}/edit/history": return ["GET", `/api/assets/${a.id}/edit/history`];
+      case "POST /api/develop/prefetch": return ["POST", "/api/develop/prefetch", {asset_ids: [a.id, a.id + 1]}];
       case "POST /api/develop/open": return ["POST", "/api/develop/open", {id: a.id}];
       case "POST /api/develop/close": return ["POST", "/api/develop/close", {session: "s_unknown"}];
       case "POST /api/develop/render": return ["POST", "/api/develop/render", {session: ctx.session, seq: 1, params: null,
@@ -295,6 +297,11 @@ describe("endpoint index (API.md section 12)", () => {
         const hello = JSON.parse(text.split("\ndata: ")[1]);
         assert.deepEqual(sorted(Object.keys(hello)), sorted(K("api,server_time,status,jobs")));
         await reader.cancel();
+        continue;
+      }
+      if (shape === "no_content") {
+        assert.equal(r.status, 204, `${entry}: ${r.status} ${JSON.stringify(r.data)}`);
+        assert.equal((await r.res.arrayBuffer()).byteLength, 0, entry);
         continue;
       }
       const want = Array.isArray(shape) ? {status: 200, keys: shape} : shape;

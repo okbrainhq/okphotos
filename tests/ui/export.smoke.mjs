@@ -24,7 +24,7 @@
 // the filter scope, a reload during a running export and re-attach, cancel, and TIFF following
 // the core's capability report.
 import {spawn, execFileSync} from "node:child_process";
-import {mkdtempSync, rmSync, mkdirSync, readdirSync, readFileSync, existsSync} from "node:fs";
+import {mkdtempSync, rmSync, mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync} from "node:fs";
 import {createServer} from "node:net";
 import {homedir, tmpdir} from "node:os";
 import {join, resolve, dirname} from "node:path";
@@ -62,8 +62,9 @@ const note = (s) => console.log(`       ${s}`);
 
 // ---- the daemon, with a seeded library ---------------------------------------------------------------
 const freePort = () => new Promise((res) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const {port} = s.address(); s.close(() => res(port)); }); });
-// Scratch on disk (not tmpfs) under ~/data when it exists: real files are written there.
-const scratchBase = existsSync(join(homedir(), "data")) ? join(homedir(), "data") : tmpdir();
+// Scratch on disk (not tmpfs) under $UI_SCRATCH, else ~/data when it exists: real files are written there.
+const scratchBase = process.env.UI_SCRATCH || (existsSync(join(homedir(), "data")) ? join(homedir(), "data") : tmpdir());
+mkdirSync(scratchBase, {recursive: true});
 const scratch = mkdtempSync(join(scratchBase, "okphotos-ui-export-"));
 const state = join(scratch, "state");
 const outDir = join(scratch, "out");
@@ -79,8 +80,35 @@ const go = findGo();
 if (go) {
   try {
     const bin = join(scratch, "seedlib");
-    execFileSync(go, ["build", "-o", bin, "./tests/ui/seedlib"], {cwd: repo, env: {...process.env, CGO_ENABLED: "1"}, stdio: ["ignore", "pipe", "pipe"]});
+    const cgoEnv = {
+      ...process.env,
+      CGO_ENABLED: "1",
+      CGO_CFLAGS: process.env.CGO_CFLAGS || `-g -O2 -I${join(repo, "core", "include")}`,
+      CGO_LDFLAGS: process.env.CGO_LDFLAGS || `-L${join(repo, "build")}${process.platform === "darwin" ? " -framework Metal -framework Foundation" : ""}`,
+    };
+    execFileSync(go, ["build", "-o", bin, "./tests/ui/seedlib"], {cwd: repo, env: cgoEnv, stdio: ["ignore", "pipe", "pipe"]});
     seedNote = execFileSync(bin, ["-state", state, "-cache", join(scratch, "cache"), "-assets", "40", "-seed", "1"], {stdio: ["ignore", "pipe", "pipe"]}).toString().trim();
+    // Default originals cap is 0 (on-demand); allow the isolated test daemon to keep seedlib's cached DNGs.
+    writeFileSync(join(state, "config.json"), JSON.stringify({
+      version: 1,
+      roots: {working: null, picked: null, backup: null},
+      settings: {
+        apply: {policy: "manual", at: "02:00", idle_minutes: 15},
+        auto_demote: false,
+        verify: "hash",
+        transfers_per_root: 2,
+        watchdog_seconds: 30,
+        cache: {
+          originals_cap_bytes: 500000000,
+          previews_cap_bytes: 1000000000,
+          embedded_cap_bytes: 0,
+          proxies_cap_bytes: 1000000000,
+          inbox_min_free_bytes: 1073741824,
+        },
+        backup: {schedule: {mode: "daily", at: "03:00"}, retention: {daily: 7, weekly: 4, monthly: 12}},
+        deep_verify: {mode: "off", at: "01:00", slice_minutes: 60},
+      },
+    }));
     seeded = true;
   } catch (err) {
     seedNote = `seeding failed: ${err.stderr?.toString() || err.message}`;

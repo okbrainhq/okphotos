@@ -13,7 +13,7 @@
 // daemon's inbox high-water mark wants real free space, and /tmp is a small tmpfs here), else
 // the system temp directory. Everything is removed by finish(), also after a failure.
 import {spawn, execFileSync} from "node:child_process";
-import {mkdtempSync, rmSync, mkdirSync, existsSync} from "node:fs";
+import {mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync} from "node:fs";
 import {createServer, connect} from "node:net";
 import {tmpdir, homedir} from "node:os";
 import {join, resolve, dirname} from "node:path";
@@ -333,7 +333,13 @@ export async function harness(name, {needChrome = true} = {}) {
       seedlibPath = null;
       if (!go) return null;
       const bin = join(scratch, "seedlib");
-      execFileSync(go, ["build", "-o", bin, "./tests/ui/seedlib"], {cwd: REPO, env: {...process.env, CGO_ENABLED: "1"}, stdio: ["ignore", "pipe", "pipe"]});
+      const cgoEnv = {
+        ...process.env,
+        CGO_ENABLED: "1",
+        CGO_CFLAGS: process.env.CGO_CFLAGS || `-g -O2 -I${join(REPO, "core", "include")}`,
+        CGO_LDFLAGS: process.env.CGO_LDFLAGS || `-L${join(REPO, "build")}${process.platform === "darwin" ? " -framework Metal -framework Foundation" : ""}`,
+      };
+      execFileSync(go, ["build", "-o", bin, "./tests/ui/seedlib"], {cwd: REPO, env: cgoEnv, stdio: ["ignore", "pipe", "pipe"]});
       seedlibPath = bin;
       return bin;
     },
@@ -358,6 +364,29 @@ export async function harness(name, {needChrome = true} = {}) {
         const a = ["-state", state, "-assets", String(seed.assets || 40), "-seed", String(seed.seed || 1)];
         if (seed.originals) a.push("-cache", cache);
         execFileSync(bin, a, {stdio: ["ignore", "pipe", "pipe"], timeout: 600000});
+        if (seed.originals) {
+          // Default originals cap is 0 (on-demand); allow the isolated test daemon to keep seedlib's cached DNGs.
+          writeFileSync(join(state, "config.json"), JSON.stringify({
+            version: 1,
+            roots: {working: null, picked: null, backup: null},
+            settings: {
+              apply: {policy: "manual", at: "02:00", idle_minutes: 15},
+              auto_demote: false,
+              verify: "hash",
+              transfers_per_root: 2,
+              watchdog_seconds: 30,
+              cache: {
+                originals_cap_bytes: 500000000,
+                previews_cap_bytes: 1000000000,
+                embedded_cap_bytes: 0,
+                proxies_cap_bytes: 1000000000,
+                inbox_min_free_bytes: 1073741824,
+              },
+              backup: {schedule: {mode: "daily", at: "03:00"}, retention: {daily: 7, weekly: 4, monthly: 12}},
+              deep_verify: {mode: "off", at: "01:00", slice_minutes: 60},
+            },
+          }));
+        }
       }
       const d = new Daemon(daemonPath, {state, cache, port: await freePort(), env});
       daemons.push(d);
