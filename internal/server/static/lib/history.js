@@ -14,7 +14,7 @@
 //     never overwritten: missing/conflicting targets are skipped cleanly, while transient
 //     failures keep the step on the stack for retry.
 //   - Never touches filesystem/folder/storage/import/export endpoints.
-import {canonical, fullParams} from "../modules/develop/schema.js";
+import {canonical, fullParams, clampEditLabel} from "../modules/develop/schema.js";
 
 const MARK_CHUNK = 50000;
 const BATCH_CHUNK = 1000;
@@ -842,7 +842,7 @@ async function applySingleDevelopTransition({
     };
   }
   const verb = direction === "undo" ? "Undo" : "Redo";
-  const saveLabel = `${verb}: ${label}`.slice(0, 60);
+  const saveLabel = clampEditLabel(`${verb}: ${label}`);
   try {
     const putRes = await api.put(`/api/assets/${assetId}/edit`, {
       params: toDoc,

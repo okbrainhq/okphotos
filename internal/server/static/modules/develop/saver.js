@@ -14,6 +14,8 @@
 // States: "saved" (server has the current state), "pending" (waiting for the debounce),
 // "saving", "error". onState(state, info) fires on every change.
 
+import {clampEditLabel} from "./schema.js";
+
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const RETRY = [1000, 3000, 8000, 20000];
 
@@ -37,7 +39,7 @@ export function createSaver({put, rev = 0, stored = null, debounce = 400, onStat
 
   function set(doc, label = "Edit") {
     if (closed) return;
-    target = {doc, label: String(label || "Edit").slice(0, 60)};
+    target = {doc, label: clampEditLabel(label)};
     clearTimer(timer);
     timer = 0;
     if (!running && same(doc, savedDoc)) { target = null; attempts = 0; setState("saved"); return; }

@@ -218,6 +218,32 @@ test("wire contract validation: UTF-8 name bytes, limits, disallowed adjustment 
   ]}, "layers[1].strokes[0].points");
 });
 
+test("edit labels from long UTF-8/emoji layer names and undo stay <= 60 code points without lone surrogates", () => {
+  const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const maxAscii = "a".repeat(63);
+  const emojiBoundary = "a".repeat(45) + "🎨"; // "Rename layer: " (14) + 45 + 2 UTF-16 units = 61 UTF-16 units, 60 code points
+  const emojiOver = "a".repeat(46) + "🎨";     // 61 code points: must drop whole emoji cleanly
+  const cjk63 = "空".repeat(21);               // 63 UTF-8 bytes, 21 code points
+  const samples = [
+    "",
+    `Rename layer: ${maxAscii}`,
+    `Rename layer: ${emojiBoundary}`,
+    `Rename layer: ${emojiOver}`,
+    `Undo: Rename layer: ${emojiBoundary}`,
+    `Redo: ${maxAscii}: White balance picker`,
+    `Delete ${cjk63}`,
+    `${"a".repeat(59)}🎨: Exposure`,
+  ];
+  for (const s of samples) {
+    const got = S.clampEditLabel(s);
+    assert.ok(got.length > 0, `label must be non-empty for ${JSON.stringify(s)}`);
+    assert.ok(Array.from(got).length <= 60, `exceeded 60 code points: ${Array.from(got).length}`);
+    assert.equal(loneSurrogate.test(got), false, `lone surrogate in ${JSON.stringify(got)}`);
+  }
+  assert.equal(S.clampEditLabel(`Rename layer: ${emojiBoundary}`), `Rename layer: ${emojiBoundary}`, "60 code points incl. emoji kept intact");
+  assert.equal(S.clampEditLabel(`Rename layer: ${emojiOver}`), `Rename layer: ${"a".repeat(46)}`, "61st emoji dropped without splitting surrogate");
+});
+
 // ---- 2. Geometry alignment across crop + straighten + rotate + flip ----------------------------
 
 test("geometry: developedToUpright ↔ uprightToDeveloped roundtrip & match mock/render geometry across crop/straighten/rotate/flip", () => {
