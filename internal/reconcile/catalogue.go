@@ -34,6 +34,7 @@ type cataloguer struct {
 	now      func() time.Time
 	logf     func(string, ...any)
 	pub      events.Publisher
+	onAdded  func(assetID int64)
 }
 
 // fetched is one original read from a root into a local file.
@@ -366,6 +367,9 @@ func (c *cataloguer) insertDescribed(ctx context.Context, f *fetched, n catalog.
 		c.pub.Publish(events.Assets(events.ReasonImport, []int64{out.assetID}, []int64{out.folderID}))
 		if out.newFold {
 			c.pub.Publish(events.Folders(events.FoldersImport))
+		}
+		if c.onAdded != nil {
+			c.onAdded(out.assetID)
 		}
 	}
 	return out, nil

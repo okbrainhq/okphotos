@@ -67,6 +67,7 @@ import (
 	"okphotos/internal/server/config"
 	"okphotos/internal/server/events"
 	"okphotos/internal/server/libraryapi"
+	"okphotos/internal/sharedpreview"
 	"okphotos/internal/storage"
 )
 
@@ -106,6 +107,12 @@ type Options struct {
 	EngineConfig func(*storage.Config)
 	// BackupOptions, when set, may adjust the backup service options before backup.New (tests).
 	BackupOptions func(*backup.Options)
+	// PreviewFallback is an optional fallback renderer for shared previews (also settable via
+	// SetRenditionFallback after Register).
+	PreviewFallback libraryapi.Renditions
+	// PreviewEngineConfig, when set, may adjust sharedpreview.Config before sharedpreview.New
+	// (tests).
+	PreviewEngineConfig func(*sharedpreview.Config)
 }
 
 // Service is the registered storage API and the daemon's storage side.
@@ -142,6 +149,15 @@ type Service struct {
 
 	// importMu makes "no import job runs" and "start one" atomic for POST /api/import.
 	importMu sync.Mutex
+
+	// Shared preview fallback renderer (set via Options.PreviewFallback or SetRenditionFallback).
+	fbMu     sync.Mutex
+	fallback libraryapi.Renditions
+
+	// Interactive browsing activity (Render / Warm) so background preview workers yield.
+	fgMu     sync.Mutex
+	fgActive int
+	fgIdle   chan struct{}
 }
 
 // Register opens the storage side for the library that exists (if any), installs every C4
@@ -171,10 +187,11 @@ func Register(srv *server.Server, opt Options) (*Service, error) {
 		srv: srv, opt: opt, lib: opt.Library, api: opt.API, cfg: srv.Settings(), pub: srv.Events(),
 		jm: srv.Jobs(), log: srv.Logger(), cache: opt.Cache, state: srv.StateDir(), started: time.Now().UTC(),
 		ctx: ctx, cancel: cancel,
-		ready:  make(chan struct{}),
-		probes: map[fsx.Role]*fsx.ProbeResult{},
-		scans:  map[string]*scanEntry{},
-		paused: map[string]bool{},
+		ready:    make(chan struct{}),
+		probes:   map[fsx.Role]*fsx.ProbeResult{},
+		scans:    map[string]*scanEntry{},
+		paused:   map[string]bool{},
+		fallback: opt.PreviewFallback,
 	}
 	bo := backup.Options{
 		StateDir: s.state,
@@ -211,6 +228,7 @@ func Register(srv *server.Server, opt Options) (*Service, error) {
 	s.reconcileAtStart()
 
 	s.api.SetPlanSource(s.planEvent)
+	s.api.SetRenditions(s.Renditions())
 	s.lib.SetStatusHook(s.statusHook)
 	s.cache.SetOnEvict(s.onCacheEvict)
 	srv.OnInput(s.touch)
@@ -266,6 +284,8 @@ func (s *Service) routes() []routeDef {
 		{"POST", "/api/storage/ops/retry", s.postOpsRetry},
 		{"GET", "/api/storage/cache", s.getCache},
 		{"POST", "/api/storage/cache/evict", s.postCacheEvict},
+		{"POST", "/api/storage/previews/warm", s.postPreviewsWarm},
+		{"POST", "/api/storage/previews/build", s.postPreviewsBuild},
 		{"GET", "/api/storage/temp", s.getTemp},
 		{"PUT", "/api/storage/temp", s.putTemp},
 		{"POST", "/api/storage/verify", s.postVerify},

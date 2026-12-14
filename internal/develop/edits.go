@@ -121,6 +121,9 @@ func (m *Module) handlePutEdit(w http.ResponseWriter, r *http.Request, p server.
 			return errUnsupported
 		}
 		e, changed, err = cat.PutEdit(ctx, id, catalog.EditWrite{Params: canonical, BaseRev: req.BaseRev, Label: label})
+		if err == nil && changed {
+			m.editsSaved([]int64{id})
+		}
 		return err
 	})
 	if err == errUnsupported {
@@ -404,8 +407,15 @@ func (m *Module) paste(ctx context.Context, cat *catalog.Catalog, to []int64, so
 		}
 		m.pub.Publish(events.Assets(events.ReasonEdit, updatedIDs, f))
 		m.editsChanged()
+		m.editsSaved(updatedIDs)
 	}
 	return res, nil
+}
+
+func (m *Module) editsSaved(ids []int64) {
+	if m.opts.OnEditsSaved != nil && len(ids) > 0 {
+		m.opts.OnEditsSaved(ids)
+	}
 }
 
 // isUnique reports a UNIQUE constraint failure.
