@@ -145,10 +145,10 @@ export function buildPanels(h) {
         cls: "small grow", title: "Edit the full-resolution JPEG inside the DNG. Reset to remove all edits.",
       });
       const camera = button("Camera B&W", () => h.onTreatment(CAMERA_BW, "Camera B&W"), {
-        cls: "small grow", title: "Match the monochrome preview using Look, Saturation and the RGB curve",
+        cls: "small grow", title: "Match the monochrome preview using Saturation and the RGB curve",
       });
       const colour = button("RAW colour", () => h.onTreatment(GENERIC_DEFAULTS, "RAW colour"), {
-        cls: "small grow", title: "Return Look, Saturation and the RGB curve to standard colour",
+        cls: "small grow", title: "Return Saturation and the RGB curve to standard colour",
       });
       const treatments = el("div.dev-sources", {hidden: true}, original, el("div.dev-row", camera, colour));
       updaters.push((p) => {
@@ -162,7 +162,7 @@ export function buildPanels(h) {
         camera.setAttribute("aria-pressed", String(sameTreatment(p, CAMERA_BW)));
         colour.setAttribute("aria-pressed", String(sameTreatment(p, GENERIC_DEFAULTS)));
       });
-      content.querySelector(".dev-subsection")?.append(treatments, prof);
+      content.prepend(el("div.dev-subsection", el("p.dev-subtitle", "Profile"), treatments, prof));
     }
     const resetBtn = iconButton("refresh", `Reset ${panel.title}`, () => h.onPanelReset(panel.id, rows.map((r) => r.key), panel.title));
     resetBtn.dataset.panelReset = panel.id;
