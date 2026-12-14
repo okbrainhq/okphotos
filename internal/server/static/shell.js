@@ -30,6 +30,12 @@ import {installTooltips, contextMenu, progressBar, iconButton, setTip, kbd} from
 import {count, jobTitle, jobProgressText} from "./lib/format.js";
 import {MODULES, DEFAULT_MODULE, moduleById} from "./modules/index.js";
 import {RESERVED, NOTES} from "./keymap.js";
+import {createGlobalHistory, catalogKey} from "./lib/history.js";
+import {QuickCollection} from "./modules/library/model.js";
+
+function safeSessionStorage() {
+  try { return globalThis.sessionStorage || null; } catch { return null; }
+}
 
 export function parseHash(hash) {
   const h = String(hash || "").replace(/^#\/?/, "");
@@ -54,6 +60,8 @@ export function startShell({mode = "real"} = {}) {
   const keyboard = createKeyboard({onReserved: (b, combo) => toaster.show({kind: "info", id: "reserved-key", title: `${keyboard.format(combo)} · ${b.label}`, message: `Reserved for this module; work package ${b.owner} implements it.`, timeout: 2500})});
   useKeyboard(keyboard);
   const toaster = createToaster(document.body, {store, cancelJob: (id) => API.cancelJob(id).catch(() => {})});
+  const undoHistory = createGlobalHistory({limit: 100, onNotify: (n) => toaster.show(n)});
+  const quick = new QuickCollection(safeSessionStorage());
   installTooltips(document.body);
   API.onApiError((err) => toaster.show({kind: err.status >= 500 || err.status === 0 ? "error" : "warn", id: `api:${err.code}`, title: err.code === "network" ? "Daemon unreachable" : `Error: ${err.code}`, message: err.message}));
 
@@ -73,6 +81,29 @@ export function startShell({mode = "real"} = {}) {
   });
   hydrateIcons(document);
   const statusArea = $("#status-area");
+  const undoKeyTip = keyboard.format("Mod+Z");
+  const redoKeyTip = `${keyboard.format("Mod+Shift+Z")} / ${keyboard.format("Ctrl+Y")}`;
+  const undoBtn = el("button.status-chip.history-btn.history-undo", {type: "button", dataset: {historyAction: "undo"}}, icon("undo"), el("span.history-btn-label", "Undo"));
+  const redoBtn = el("button.status-chip.history-btn.history-redo", {type: "button", dataset: {historyAction: "redo"}}, icon("redo"), el("span.history-btn-label", "Redo"));
+  const historyGroup = el("div.history-controls", {role: "group", "aria-label": "Undo and Redo"}, undoBtn, redoBtn);
+  undoBtn.addEventListener("click", () => undoHistory.undo());
+  redoBtn.addEventListener("click", () => undoHistory.redo());
+  function paintHistory(hs = undoHistory.state()) {
+    const undoTip = hs.undoLabel ? `Undo: ${hs.undoLabel}` : "Nothing to undo";
+    const redoTip = hs.redoLabel ? `Redo: ${hs.redoLabel}` : "Nothing to redo";
+    undoBtn.disabled = !hs.canUndo || !!hs.busy;
+    redoBtn.disabled = !hs.canRedo || !!hs.busy;
+    undoBtn.setAttribute("aria-label", undoTip);
+    redoBtn.setAttribute("aria-label", redoTip);
+    undoBtn.dataset.stepLabel = hs.undoLabel || "";
+    redoBtn.dataset.stepLabel = hs.redoLabel || "";
+    undoBtn.dataset.count = String(hs.undoCount);
+    redoBtn.dataset.count = String(hs.redoCount);
+    setTip(undoBtn, undoTip, undoKeyTip);
+    setTip(redoBtn, redoTip, redoKeyTip);
+  }
+  undoHistory.subscribe(paintHistory);
+  paintHistory();
   const rootsNode = el("a.status-roots", {href: "#storage", "aria-label": "Storage folders"});
   const pendingNode = el("a.status-chip", {href: "#storage"});
   const jobsBtn = el("button.status-chip.status-jobs", {type: "button", "aria-haspopup": "menu"});
@@ -81,7 +112,7 @@ export function startShell({mode = "real"} = {}) {
   setTip(modeNode, "In-browser mock API (?mock=1 or the daemon answered 501). Add ?mock=0 to force the daemon.");
   modeNode.hidden = mode !== "mock";
   const helpBtn = iconButton("keyboard", "Keyboard shortcuts", () => openCheatSheet(), {keys: "?"});
-  render(statusArea, rootsNode, pendingNode, jobsBtn, connNode, modeNode, helpBtn);
+  render(statusArea, historyGroup, rootsNode, pendingNode, jobsBtn, connNode, modeNode, helpBtn);
   jobsBtn.addEventListener("click", () => openJobsMenu());
 
   function paintStatus() {
@@ -167,7 +198,14 @@ export function startShell({mode = "real"} = {}) {
     // Bound the map: drop the oldest finished jobs beyond 200.
     if (jobs.size > 200) for (const [id, j] of jobs) { if (jobs.size <= 200) break; if (j.state !== "running" && j.state !== "queued") jobs.delete(id); }
     store.set({jobs});
+    if ((job?.kind === "restore" || job?.kind === "catalog_rebuild") && job?.state === "done") undoHistory.clear("restore");
     if (!prev || prev.state !== job.state) refreshSoon();
+  });
+  events.on("assets", (d) => { if (d?.reason === "restore") undoHistory.clear("restore"); });
+  events.on("folders", (d) => { if (d?.reason === "restore") undoHistory.clear("restore"); });
+  store.select((s) => catalogKey(s.status, s.mode), (key) => {
+    undoHistory.setCatalog(key);
+    if (quick.setCatalog(key)) undoHistory.host("library")?.onQuickChanged?.();
   });
   for (const name of ["root", "plan", "backup", "assets", "folders", "settings"]) events.on(name, refreshSoon);
   refreshStatus().then(poll);
@@ -179,6 +217,9 @@ export function startShell({mode = "real"} = {}) {
   keyboard.register({keys: "E", label: "Library loupe", group: "Modules", run: () => navigate("#library/loupe")});
   keyboard.register({keys: "D", label: "Develop", group: "Modules", run: () => navigate("#develop")});
   keyboard.register({keys: "Mod+Shift+I", label: "Import", group: "Modules", run: () => navigate("#import")});
+  const redoKeys = keyboard.isMac ? ["Mod+Shift+Z", "Ctrl+Y", "Mod+Y"] : ["Mod+Shift+Z", "Ctrl+Y"];
+  keyboard.register({keys: "Mod+Z", label: "Undo", group: "Edit", run: () => { undoHistory.undo(); }});
+  keyboard.register({keys: redoKeys, label: "Redo", group: "Edit", run: () => { undoHistory.redo(); }});
   keyboard.register({keys: ["?", "Mod+/"], label: "Keyboard shortcuts", group: "Help", run: () => openCheatSheet()});
   keyboard.register({keys: "Mod+Alt+J", label: "Activity (jobs and logs)", group: "Help", run: () => navigate("#settings/activity")});
   for (const [moduleId, spec] of Object.entries(RESERVED)) {
@@ -228,7 +269,7 @@ export function startShell({mode = "real"} = {}) {
     let hash = typeof to === "string" ? (to.startsWith("#") ? to : `#${to}`) : formatHash(to);
     if (hash === "#develop" && current?.id === "library") hash = current.def?.developHash?.() || hash;
     if (hash === location.hash) return route();
-    if (replace) { history.replaceState(null, "", hash); route(); } else location.hash = hash;
+    if (replace) { globalThis.history.replaceState(null, "", hash); route(); } else location.hash = hash;
   }
 
   const cssLoaded = new Set();
@@ -247,6 +288,8 @@ export function startShell({mode = "real"} = {}) {
       navigate,
       api: API,
       store,
+      history: undoHistory,
+      quick,
       events: {on: (name, fn) => { const off = events.on(name, fn); cleanups.push(off); return off; }},
       keys: {
         register: (spec) => { const off = keyboard.register({...spec, scope: `module:${id}`}); cleanups.push(off); return off; },
@@ -319,5 +362,5 @@ export function startShell({mode = "real"} = {}) {
   addEventListener("hashchange", route);
   route();
 
-  return {store, keyboard, toaster, events, navigate, refreshStatus, openCheatSheet};
+  return {store, keyboard, toaster, events, history: undoHistory, quick, navigate, refreshStatus, openCheatSheet};
 }

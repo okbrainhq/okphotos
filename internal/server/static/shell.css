@@ -3,7 +3,7 @@
 html, body { height: 100%; }
 body { display: flex; flex-direction: column; overflow: hidden; }
 
-.app-topbar { min-height: var(--topbar-h); height: var(--topbar-h); padding: 0 12px 0 14px; gap: 18px; flex: none; }
+.app-topbar { min-height: var(--topbar-h); height: var(--topbar-h); padding: 0 12px 0 14px; gap: 14px; flex: none; }
 .app-topbar .brand { font-size: 1rem; }
 .app-topbar .logo { width: 26px; height: 26px; }
 .app-topbar .logo svg { width: 16px; height: 16px; }
@@ -21,12 +21,18 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 .module-tab:focus-visible { outline-offset: -2px; }
 
 .status-area { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
+.history-controls { display: inline-flex; align-items: center; gap: 0; }
+.history-btn { padding: 3px 8px; gap: 5px; }
+.history-btn + .history-btn { margin-left: -1px; }
+.history-btn:not(:disabled) { color: var(--text); }
+.history-btn:disabled { opacity: .45; cursor: default; }
+.history-btn:hover:not(:disabled), .history-btn:focus-visible { position: relative; z-index: 1; }
 .status-chip {
   display: inline-flex; align-items: center; gap: 7px; min-height: 30px; padding: 3px 9px;
   border: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap;
 }
 .status-chip svg { width: 14px; height: 14px; }
-a.status-chip:hover, button.status-chip:hover { color: var(--bright); border-color: var(--border-hi); background: var(--hover); text-decoration: none; }
+a.status-chip:hover, button.status-chip:hover:not(:disabled) { color: var(--bright); border-color: var(--border-hi); background: var(--hover); text-decoration: none; }
 button.status-chip { font-weight: 500; }
 .status-chip.tone-attention { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 45%, var(--border)); }
 .status-roots { display: inline-flex; gap: 0; border: 1px solid var(--border); }
@@ -89,8 +95,11 @@ button.status-chip { font-weight: 500; }
 .activity-job-head .actions { margin-left: auto; }
 
 @media (max-width: 1100px) {
+  .app-topbar { gap: 10px; }
   .module-tab span { display: none; }
   .module-tab { padding: 0 12px; }
+  .history-btn .history-btn-label { display: none; }
+  .history-btn { padding: 3px 7px; }
 }
 @media (max-width: 760px) {
   .app-topbar .brand strong { display: none; }

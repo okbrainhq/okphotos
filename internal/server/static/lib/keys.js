@@ -114,14 +114,21 @@ export function formatCombo(combo, isMac) {
 }
 
 const TEXT_INPUTS = new Set(["text", "search", "email", "url", "tel", "password", "number", "date", "datetime-local", "month", "time", "week", ""]);
+const TEXT_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
 
 // Is the focus somewhere text is typed?
 export function isTyping(target) {
   if (!target || typeof target !== "object") return false;
-  if (target.isContentEditable) return true;
+  if (typeof target.isContentEditable === "boolean") {
+    if (target.isContentEditable) return true;
+  } else if (target.parentElement?.isContentEditable) {
+    return true;
+  }
   const tag = (target.tagName || "").toUpperCase();
   if (tag === "TEXTAREA" || tag === "SELECT") return true;
   if (tag === "INPUT") return TEXT_INPUTS.has(String(target.type || "").toLowerCase());
+  const role = String(target.getAttribute?.("role") || "").toLowerCase();
+  if (TEXT_ROLES.has(role)) return true;
   return false;
 }
 
@@ -222,7 +229,11 @@ export function createKeyboard({isMac = detectMac(), onReserved = null} = {}) {
     if (typeof e.getModifierState === "function") state.capsLock = e.getModifierState("CapsLock");
     const combo = comboFromEvent(e, isMac);
     if (!combo) return false;
-    const typing = isTyping(e.target);
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const typing = isTyping(e.target) || isTyping(active);
+    const nativeDialog = !dialogScopes.length && typeof document !== "undefined"
+      && !!document.querySelector?.("dialog[open], [role='dialog']:not([hidden]), [aria-modal='true']:not([hidden])");
+    if (nativeDialog) return false;
     const scopes = dialogScopes.length ? [dialogScopes[dialogScopes.length - 1]] : [moduleId && `module:${moduleId}`, "global"].filter(Boolean);
     for (const scope of scopes) {
       if (scope === "global" && moduleHandler && !dialogScopes.length && !typing) {
