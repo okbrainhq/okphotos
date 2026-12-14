@@ -18,6 +18,7 @@ import * as M from "./library/model.js";
 import {AssetSource} from "./library/data.js";
 import {createGrid} from "./library/grid.js";
 import {createFilmstrip, createViewer, createFullscreenViewer, previewWarmer} from "./library/views.js";
+import {isPreviewRootConfigured} from "../lib/img-scheduler.js";
 import {createLeftPanel, createRightPanel} from "./library/panels.js";
 import {createFolderController} from "./library/folders.js";
 import {createFilterBar} from "./library/filterbar.js";
@@ -98,6 +99,8 @@ function createLibrary(root, ctx) {
   let collections = [];
   let keywords = [];
   let loadError = null;
+  let latestStatus = ctx.store.get().status || null;
+  const canWarmPreviews = () => isPreviewRootConfigured(latestStatus);
   const metrics = {filter: [], marks: [], lastRepaint: null};
 
   function initialState(route) {
@@ -126,7 +129,7 @@ function createLibrary(root, ctx) {
   const thumbURL = (a) => api.thumbURL(a);
   const previewURL = (a) => api.previewURL(a);
 
-  const nearby = previewWarmer();
+  const nearby = previewWarmer({delayMs: 220});
   function warmNearby() {
     const i = selection.active == null ? -1 : source.indexOf(selection.active);
     // Grid → loupe is common. In loupe or fullscreen prefer the next and previous photos.
@@ -139,21 +142,21 @@ function createLibrary(root, ctx) {
 
   // ---- DOM ---------------------------------------------------------------------------------------
   const grid = createGrid({
-    source, selection, thumbURL, inQuick,
+    source, selection, thumbURL, inQuick, api, canWarm: canWarmPreviews,
     onClick: (id, index, e) => clickPhoto(id, e),
     onOpen: (id) => { selection.single(id); setView("loupe"); },
     onAct: (id, act, n) => cellAct(id, act, n),
     onContext: (id, e) => cellMenu(id, e),
   });
   const film = createFilmstrip({
-    source, selection, thumbURL, inQuick,
+    source, selection, thumbURL, inQuick, api, canWarm: canWarmPreviews,
     onClick: (id, index, e) => clickPhoto(id, e),
     onOpen: (id) => { selection.single(id); setView("loupe"); },
     onAct: (id, act, n) => cellAct(id, act, n),
     onContext: (id, e) => cellMenu(id, e, {fromFilmstrip: true}),
   });
   const viewer = createViewer({
-    source, selection, thumbURL, previewURL, inQuick,
+    source, selection, thumbURL, previewURL, inQuick, api, canWarm: canWarmPreviews,
     onAct: (id, act, n) => cellAct(id, act, n),
     onPick: (id, role) => {
       if (state.view === "compare") compare.focus = role;
@@ -565,11 +568,13 @@ function createLibrary(root, ctx) {
   function showView() {
     const v = state.view;
     node.dataset.view = v;
-    grid.node.hidden = v !== "grid" || !!loadError;
+    const hideGrid = v !== "grid" || !!loadError;
+    grid.node.hidden = hideGrid;
     viewer.node.hidden = v === "grid";
     const enteringFilm = film.node.hidden && v !== "grid";
     film.node.hidden = v === "grid";
-    if (v === "grid") { grid.update(); return; }
+    if (hideGrid) grid.suspend();
+    if (v === "grid") { film.suspend(); viewer.reset(); grid.update({immediateWarm: true}); return; }
     if (selection.active == null && source.count) {
       // The view shows the first photo: make it the active one everywhere (metadata, filmstrip).
       selection.single(source.ids[0]);
@@ -1280,7 +1285,21 @@ function createLibrary(root, ctx) {
     }, 250);
   }
   ctx.events.on("assets", (d) => {
-    if (Array.isArray(d.ids)) source.invalidate(d.ids); else source.invalidateAll();
+    if (Array.isArray(d.ids)) {
+      source.invalidate(d.ids);
+      if (d.reason === "edit" || d.reason === "thumbs") {
+        grid.invalidateWarm(d.ids);
+        film.invalidateWarm(d.ids);
+        viewer.invalidateWarm(d.ids);
+      }
+    } else {
+      source.invalidateAll();
+      if (d.reason === "edit" || d.reason === "thumbs" || d.reason === "restore") {
+        grid.invalidateWarm(null);
+        film.invalidateWarm(null);
+        viewer.invalidateWarm(null);
+      }
+    }
     if (!M.needsListRefresh(state, d.reason)) {
       // SSE echoes local writes but may also carry remote changes. Revalidate only
       // requested summaries, never discard the index, scroll anchor or selection.
@@ -1346,6 +1365,9 @@ function createLibrary(root, ctx) {
     onDevelopEditChanged(ids) {
       if (disposed || !Array.isArray(ids) || !ids.length) return;
       source.invalidate(ids);
+      grid.invalidateWarm(ids);
+      film.invalidateWarm(ids);
+      viewer.invalidateWarm(ids);
       if (ids.some((id) => source.has(id))) {
         if (state.view === "grid") grid.update();
         else { film.update(); showView(); }
@@ -1355,11 +1377,22 @@ function createLibrary(root, ctx) {
     },
   }));
 
-  const offCatalog = ctx.store.select((s) => M.catalogKey(s.status, s.mode), () => {
-    const s = ctx.store.get();
-    syncCatalog(s.status, s.mode);
+  let lastWarmReady = canWarmPreviews();
+  function syncStatus(status, mode) {
+    latestStatus = status || null;
+    syncCatalog(status, mode);
+    const warmReady = canWarmPreviews();
+    if (warmReady !== lastWarmReady) {
+      lastWarmReady = warmReady;
+      grid.onWarmConfigChange();
+      film.onWarmConfigChange();
+      viewer.onWarmConfigChange();
+    }
+  }
+  const offStatus = ctx.store.select((s) => s.status, (st) => {
+    syncStatus(st, ctx.store.get().mode);
   });
-  ctx.onCleanup(offCatalog);
+  ctx.onCleanup(offStatus);
 
   // ---- lifecycle -------------------------------------------------------------------------------------
 
@@ -1376,9 +1409,9 @@ function createLibrary(root, ctx) {
     grid.setSize(prefs.size);
     const st0 = ctx.store.get();
     const loadCatalog = st0.status
-      ? (quick.setCatalog(M.catalogKey(st0.status, st0.mode)), Promise.resolve())
+      ? (syncStatus(st0.status, st0.mode), Promise.resolve())
       : api.get("/api/status", {quiet: true, signal: ctx.signal}).then((st) => {
-          if (!disposed && st) syncCatalog(st, ctx.store.get().mode);
+          if (!disposed && st) syncStatus(st, ctx.store.get().mode);
         }).catch(() => {});
     if (state.quick && !quick.catalogKey) {
       await loadCatalog;
@@ -1398,7 +1431,7 @@ function createLibrary(root, ctx) {
     (state.view === "grid" ? grid.node : viewer.node).focus({preventScroll: true});
     // Test and debug hook (tests/ui/library.smoke.mjs).
     globalThis.okphotosLibrary = {
-      get state() { return M.cloneState(state); }, selection, source, grid, film, metrics, quick,
+      get state() { return M.cloneState(state); }, selection, source, grid, film, viewer, metrics, quick,
       get fullscreen() { return fsActive; },
       get undoDepth() { return ctx.history.undoCount; },
       markQueue: () => markQueue.then(() => ctx.history.settled()),
@@ -1420,7 +1453,8 @@ function createLibrary(root, ctx) {
     clearTimeout(summaryTimer);
     nearby.clear();
     film.dispose();
-    viewer.reset();
+    viewer.dispose();
+    fsViewer.dispose();
     source.dispose();
     grid.dispose();
     if (globalThis.okphotosLibrary?.source === source) delete globalThis.okphotosLibrary;

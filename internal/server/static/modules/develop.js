@@ -37,6 +37,7 @@ import {buildPanels} from "./develop/panels.js";
 import {histogramView} from "./develop/histogram.js";
 import {buildLeft} from "./develop/left.js";
 import {buildFilmstrip, createStripLoader, createStripSelection} from "./develop/filmstrip.js";
+import {isPreviewRootConfigured} from "../lib/img-scheduler.js";
 import {chooseGroups, presetDialog, DEFAULT_COPY_GROUPS} from "./develop/dialogs.js";
 import {chartCard} from "./develop/chart.js";
 import {exportMenuItem} from "./export/presets.js";
@@ -183,7 +184,27 @@ function createDevelop(root, ctx) {
     onCopy: () => copySettings(), onPaste: () => pasteSettings(), onSync: () => syncSettings(), onReset: () => resetAll(),
   });
   const stripSel = createStripSelection();
-  const strip = buildFilmstrip({thumbURL: (a) => api.thumbURL(a), onSelect: (id, mods) => onStripSelect(id, mods), onStep: (d) => step(d), onContext: (id, e) => stripMenu(id, e)});
+  let latestStatus = ctx.store?.get?.().status || null;
+  const canWarmPreviews = () => isPreviewRootConfigured(latestStatus);
+  const strip = buildFilmstrip({
+    thumbURL: (a) => api.thumbURL(a),
+    onSelect: (id, mods) => onStripSelect(id, mods),
+    onStep: (d) => step(d),
+    onContext: (id, e) => stripMenu(id, e),
+    api,
+    canWarm: canWarmPreviews,
+  });
+  let lastWarmReady = canWarmPreviews();
+  if (ctx.store?.select) {
+    ctx.onCleanup(ctx.store.select((s) => s.status, (st) => {
+      latestStatus = st || null;
+      const warmReady = canWarmPreviews();
+      if (warmReady !== lastWarmReady) {
+        lastWarmReady = warmReady;
+        strip.onWarmConfigChange();
+      }
+    }));
+  }
 
   // toolbar
   const title = el("span.dev-title", "");
@@ -1786,6 +1807,7 @@ function createDevelop(root, ctx) {
     async stop() {
       S.stopped = true;
       stripLoader.cancel();
+      strip.dispose();
       detailCtl?.abort();
       clearOpening();
       S.loadToken++;
@@ -1811,5 +1833,6 @@ function createDevelop(root, ctx) {
     }),
     setParam: (key, value, opts) => onParam(key, value, {final: true, ...opts}),
     flush: () => S.saver?.flush(),
+    stripStats: () => strip.stats(),
   };
 }
