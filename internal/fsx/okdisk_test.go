@@ -2,6 +2,7 @@ package fsx
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -314,5 +317,220 @@ func TestOKDiskFailClosed(t *testing.T) {
 	d, _ = Open(cfg)
 	if _, _, err := d.Stat("stall"); !errors.Is(err, ErrStalled) {
 		t.Errorf("watchdog: %v", err)
+	}
+}
+
+func TestFetchContextOKDiskCancelAndWrappers(t *testing.T) {
+	lib := NewLibraryID()
+	markerBytes, err := json.Marshal(Marker{
+		Format:    MarkerFormat,
+		Version:   MarkerVersion,
+		LibraryID: lib,
+		Role:      RoleWorking,
+		CreatedAt: time.Now().UTC().Truncate(time.Second),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 4096)
+	payloadSHA := fmt.Sprintf("%x", sha256.Sum256(payload))
+
+	hdrBlocked := make(chan struct{})
+	hdrCanceled := make(chan struct{})
+	midBlocked := make(chan struct{})
+	midCanceled := make(chan struct{})
+	holdStarted := make(chan struct{})
+	holdRelease := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		p := q.Get("path")
+		if p != MarkerRel && (q.Get("library") != lib || q.Get("role") != string(RoleWorking)) {
+			w.Header().Set(diskHeader, "1")
+			w.WriteHeader(409)
+			fmt.Fprint(w, `{"error":"offline"}`)
+			return
+		}
+		switch p {
+		case MarkerRel:
+			w.Header().Set(diskHeader, "1")
+			w.Header().Set("Content-Length", strconv.Itoa(len(markerBytes)))
+			w.Header().Set("X-Content-SHA256", fmt.Sprintf("%x", sha256.Sum256(markerBytes)))
+			_, _ = w.Write(markerBytes)
+		case "block-headers.jpg":
+			close(hdrBlocked)
+			<-r.Context().Done()
+			close(hdrCanceled)
+		case "block-body.jpg":
+			w.Header().Set(diskHeader, "1")
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.Header().Set("X-Content-SHA256", payloadSHA)
+			w.WriteHeader(200)
+			_, _ = w.Write(payload[:1024])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			close(midBlocked)
+			<-r.Context().Done()
+			close(midCanceled)
+		case "hold-slot.jpg":
+			close(holdStarted)
+			select {
+			case <-holdRelease:
+				w.Header().Set(diskHeader, "1")
+				w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+				w.Header().Set("X-Content-SHA256", payloadSHA)
+				_, _ = w.Write(payload)
+			case <-r.Context().Done():
+			}
+		case "bad-sha.jpg":
+			w.Header().Set(diskHeader, "1")
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.Header().Set("X-Content-SHA256", strings.Repeat("0", 64))
+			_, _ = w.Write(payload)
+		case "good.jpg":
+			w.Header().Set(diskHeader, "1")
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.Header().Set("X-Content-SHA256", payloadSHA)
+			_, _ = w.Write(payload)
+		default:
+			w.Header().Set(diskHeader, "1")
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"error":"missing"}`)
+		}
+	}))
+	defer srv.Close()
+
+	rp, err := ParseRootPath("okdisk://" + srv.Listener.Addr().String() + "/Working")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := Open(Config{Path: rp, LibraryID: lib, Role: RoleWorking, Transfers: 1, StallTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Online(); err != nil {
+		t.Fatalf("online: %v", err)
+	}
+
+	// 1. Cancel while blocked before response headers (through Unwrap wrapper too).
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, _, err := FetchContext(ctx1, unwrapOnlyVolume{d}, "block-headers.jpg", io.Discard)
+		errCh1 <- err
+	}()
+	<-hdrBlocked
+	cancel1()
+	if err := <-errCh1; !errors.Is(err, context.Canceled) || Classify(err) == ClassOffline {
+		t.Fatalf("cancel headers: err=%v class=%s", err, Classify(err))
+	}
+	select {
+	case <-hdrCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not observe header cancel")
+	}
+	if st := d.State(); st.Status != StatusOnline {
+		t.Fatalf("volume marked non-online after header cancel: %+v", st)
+	}
+
+	// 2. Cancel mid-stream after headers and first chunk arrived.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	errCh2 := make(chan error, 1)
+	go func() {
+		_, _, err := FetchContext(ctx2, d, "block-body.jpg", io.Discard)
+		errCh2 <- err
+	}()
+	<-midBlocked
+	cancel2()
+	if err := <-errCh2; !errors.Is(err, context.Canceled) || errors.Is(err, ErrShortRead) || Classify(err) == ClassOffline {
+		t.Fatalf("cancel body: err=%v class=%s", err, Classify(err))
+	}
+	select {
+	case <-midCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not observe body cancel")
+	}
+	if st := d.State(); st.Status != StatusOnline {
+		t.Fatalf("volume marked non-online after body cancel: %+v", st)
+	}
+
+	// 3. Cancel while queued waiting for the single transfer slot.
+	holdDone := make(chan error, 1)
+	go func() {
+		_, _, err := FetchContext(context.Background(), d, "hold-slot.jpg", io.Discard)
+		holdDone <- err
+	}()
+	<-holdStarted
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel3()
+	if _, _, err := FetchContext(ctx3, d, "good.jpg", io.Discard); !errors.Is(err, context.DeadlineExceeded) {
+		close(holdRelease)
+		t.Fatalf("queued cancel: got %v, want DeadlineExceeded", err)
+	}
+	close(holdRelease)
+	if err := <-holdDone; err != nil {
+		t.Fatalf("hold fetch: %v", err)
+	}
+	if st := d.State(); st.Status != StatusOnline {
+		t.Fatalf("volume marked non-online after queued cancel: %+v", st)
+	}
+
+	// 4. Subsequent normal fetch succeeds and checks integrity; bad checksum fails with ErrMismatch.
+	var got bytes.Buffer
+	sum, n, err := FetchContext(context.Background(), d, "good.jpg", &got)
+	if err != nil || n != int64(len(payload)) || sum != sha256.Sum256(payload) || !bytes.Equal(got.Bytes(), payload) {
+		t.Fatalf("good fetch: n=%d err=%v", n, err)
+	}
+	if _, _, err := FetchContext(context.Background(), d, "bad-sha.jpg", io.Discard); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("bad sha: got %v, want ErrMismatch", err)
+	}
+
+	// 5. Wrong identity still fails closed as offline.
+	wrong, err := Open(Config{Path: rp, LibraryID: NewLibraryID(), Role: RoleWorking})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := FetchContext(context.Background(), wrong, "good.jpg", io.Discard); !errors.Is(err, ErrOffline) {
+		t.Fatalf("wrong identity: got %v, want ErrOffline", err)
+	}
+
+	// 6. Nil volumes, Faulty hooks, and custom Volume wrappers are preserved.
+	var nilDir *Dir
+	var nilFaulty *Faulty
+	for _, nv := range []Volume{nil, nilDir, nilFaulty} {
+		if _, _, err := FetchContext(context.Background(), nv, "good.jpg", io.Discard); !errors.Is(err, ErrBadPath) {
+			t.Fatalf("nil volume %T: got %v, want ErrBadPath", nv, err)
+		}
+	}
+	f := newFaulty(t, FaultPlan{Faults: []Fault{{Kind: FaultError, Step: "fetch.read", Errno: "EIO"}}})
+	put(t, f, "f.jpg", []byte("hello"))
+	if _, _, err := FetchContext(context.Background(), f, "f.jpg", io.Discard); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("faulty FetchContext: got %v, want EIO", err)
+	}
+	if _, n, err := FetchContext(context.Background(), f, "f.jpg", io.Discard); err != nil || n != 5 {
+		t.Fatalf("faulty FetchContext retry: n=%d err=%v", n, err)
+	}
+
+	var mockFetched atomic.Int32
+	mock := &mockOnlyVolume{
+		role:  RoleWorking,
+		lib:   testLib,
+		files: map[string][]byte{"m.jpg": []byte("mock-data")},
+		onFetch: func(string) {
+			mockFetched.Add(1)
+		},
+	}
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, _, err := FetchContext(canceledCtx, mock, "m.jpg", io.Discard); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mock canceled: got %v, want context.Canceled", err)
+	}
+	if mockFetched.Load() != 0 {
+		t.Fatal("mock fetched despite canceled context")
+	}
+	var mockBuf bytes.Buffer
+	if _, n, err := FetchContext(context.Background(), mock, "m.jpg", &mockBuf); err != nil || n != 9 || mockBuf.String() != "mock-data" {
+		t.Fatalf("mock fetch: n=%d got=%q err=%v", n, mockBuf.String(), err)
 	}
 }

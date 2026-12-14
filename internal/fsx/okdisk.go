@@ -110,6 +110,10 @@ func (c *call) request(op, rel, to string, body io.Reader, size int64) (*http.Re
 		}
 		return nil, fmt.Errorf("%w: OKDisk %s: %v", ErrOffline, op, err)
 	}
+	if cerr := c.ctx.Err(); cerr != nil {
+		resp.Body.Close()
+		return nil, cerr
+	}
 	c.tick()
 	if resp.Header.Get(diskHeader) != "1" || len(resp.Header.Values(diskHeader)) != 1 {
 		resp.Body.Close()
@@ -120,7 +124,11 @@ func (c *call) request(op, rel, to string, body io.Reader, size int64) (*http.Re
 		if resp.StatusCode/100 == 2 {
 			return nil, errProtocol
 		}
-		return nil, diskError(op, resp.Body)
+		err := diskError(op, resp.Body)
+		if cerr := c.ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return nil, err
 	}
 	return resp, nil
 }
@@ -261,9 +269,15 @@ func (c *call) fetchRemote(rel string, dst io.Writer) ([32]byte, int64, error) {
 	buf := make([]byte, min(resp.ContentLength, 128<<10)+1)
 	var total int64
 	for {
+		if cerr := c.ctx.Err(); cerr != nil {
+			return sum, 0, cerr
+		}
 		n, err := resp.Body.Read(buf)
 		if c.abandoned.Load() {
 			return sum, 0, errAbandoned
+		}
+		if cerr := c.ctx.Err(); cerr != nil {
+			return sum, 0, cerr
 		}
 		if n > 0 {
 			c.tick()
@@ -423,6 +437,9 @@ func initRemote(cfg Config) (*Marker, error) {
 // An offline response is not proof of a missing marker: only inspection can
 // authorize initialization. Drop stale positive cache entries for Online.
 func (d *Dir) diskStatus(err error) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.blocked > 0 {

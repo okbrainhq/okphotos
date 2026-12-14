@@ -1271,3 +1271,195 @@ func TestFetchBatchLocalFaultyCustomAndDedicatedConcurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFetchBatchOKDiskDirectoryNamesRequest(t *testing.T) {
+	lib := NewLibraryID()
+
+	// Helper decoder mirroring OKDisk server: accepts either {"paths":[...]} or {"directory":"...","names":[...]}.
+	decodeReq := func(t *testing.T, raw []byte) (paths []string, usedDir bool, dir string, names []string) {
+		t.Helper()
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("invalid json %s: %v", raw, err)
+		}
+		_, hasPaths := obj["paths"]
+		_, hasDir := obj["directory"]
+		_, hasNames := obj["names"]
+		if hasPaths && (hasDir || hasNames) {
+			t.Fatalf("ambiguous request body: %s", raw)
+		}
+		if hasDir || hasNames {
+			if !hasDir || !hasNames {
+				t.Fatalf("incomplete directory/names body: %s", raw)
+			}
+			var req struct {
+				Directory string   `json:"directory"`
+				Names     []string `json:"names"`
+			}
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Fatalf("decode dir/names: %v", err)
+			}
+			out := make([]string, len(req.Names))
+			for i, name := range req.Names {
+				out[i] = req.Directory + "/" + name
+			}
+			return out, true, req.Directory, req.Names
+		}
+		var req struct {
+			Paths []string `json:"paths"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Fatalf("decode paths: %v", err)
+		}
+		return req.Paths, false, "", nil
+	}
+
+	var mu sync.Mutex
+	var rawBodies [][]byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+			return
+		}
+		if r.ContentLength != int64(len(raw)) {
+			t.Errorf("content-length %d != %d", r.ContentLength, len(raw))
+		}
+		mu.Lock()
+		rawBodies = append(rawBodies, append([]byte(nil), raw...))
+		mu.Unlock()
+		paths, _, _, _ := decodeReq(t, raw)
+		mw := multipart.NewWriter(w)
+		w.Header().Set(diskHeader, "1")
+		w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
+		w.WriteHeader(200)
+		for i, rel := range paths {
+			_ = writeBatchPart(mw, i, rel, []byte("ok:"+rel), "")
+		}
+		_ = mw.Close()
+	}))
+	defer srv.Close()
+
+	rp, _ := ParseRootPath("okdisk://" + srv.Listener.Addr().String() + "/Previews")
+	d, _ := Open(Config{Path: rp, LibraryID: lib, Role: RolePreviews})
+
+	runCase := func(name string, paths []string, wantDir bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			mu.Lock()
+			rawBodies = nil
+			mu.Unlock()
+			got := make([]string, len(paths))
+			if err := FetchBatch(context.Background(), d, paths, func(index int, data []byte, err error) {
+				if err != nil {
+					t.Errorf("item %d err: %v", index, err)
+					return
+				}
+				got[index] = string(data)
+			}); err != nil {
+				t.Fatalf("FetchBatch: %v", err)
+			}
+			for i, rel := range paths {
+				if got[i] != "ok:"+rel {
+					t.Fatalf("item %d: got %q, want %q", i, got[i], "ok:"+rel)
+				}
+			}
+			mu.Lock()
+			bodies := append([][]byte(nil), rawBodies...)
+			mu.Unlock()
+			if len(bodies) != 1 {
+				t.Fatalf("got %d requests, want 1", len(bodies))
+			}
+			decoded, usedDir, dir, names := decodeReq(t, bodies[0])
+			if !slices.Equal(decoded, paths) {
+				t.Fatalf("decoded %v != want %v", decoded, paths)
+			}
+			if usedDir != wantDir {
+				t.Fatalf("usedDir=%v want %v; raw=%s", usedDir, wantDir, bodies[0])
+			}
+			pathsOnly, _ := json.Marshal(struct {
+				Paths []string `json:"paths"`
+			}{Paths: paths})
+			if wantDir {
+				if len(bodies[0]) >= len(pathsOnly) {
+					t.Fatalf("dir/names did not save bytes: %d >= %d (%s vs %s)", len(bodies[0]), len(pathsOnly), bodies[0], pathsOnly)
+				}
+				wantParent, _ := splitRel(paths[0])
+				if dir != wantParent || len(names) != len(paths) {
+					t.Fatalf("dir=%q names=%v", dir, names)
+				}
+			} else if !bytes.Equal(bodies[0], pathsOnly) {
+				t.Fatalf("raw=%s, want exact paths %s", bodies[0], pathsOnly)
+			}
+		})
+	}
+
+	// Shared nonempty parent that saves bytes (including duplicates and special chars).
+	runCase("shared nonempty parent saves bytes", []string{
+		"thumbnails/ab/0001.jpg",
+		"thumbnails/ab/0002.jpg",
+		"thumbnails/ab/0003.jpg",
+	}, true)
+	runCase("shared parent with spaces plus ampersand and duplicate", []string{
+		"2026/a + b & c/img 1.jpg",
+		"2026/a + b & c/img 2.jpg",
+		"2026/a + b & c/img 1.jpg",
+	}, true)
+
+	// Single item never saves bytes -> keeps exact paths.
+	runCase("single item keeps paths", []string{
+		"thumbnails/ab/0001.jpg",
+	}, false)
+
+	// Short shared parent or tie does not save bytes -> keeps exact paths.
+	runCase("short shared parent does not save bytes", []string{
+		"a/1.jpg",
+		"a/2.jpg",
+	}, false)
+	// Exact tie: len("thumbnails/ab") == 13, 2 items -> 13+1 == 14 == overhead -> keeps paths.
+	runCase("tie byte length keeps paths", []string{
+		"thumbnails/ab/1.jpg",
+		"thumbnails/ab/2.jpg",
+	}, false)
+
+	// Different parents -> keeps exact paths.
+	runCase("different parents keep paths", []string{
+		"thumbnails/ab/1.jpg",
+		"thumbnails/cd/2.jpg",
+		"thumbnails/ab/3.jpg",
+	}, false)
+
+	// Root-level files (empty parent) -> keeps exact paths.
+	runCase("empty parent keeps paths", []string{
+		"a.jpg",
+		"b.jpg",
+		"c.jpg",
+	}, false)
+
+	// Multi-chunk batch chooses independently per chunk.
+	t.Run("chunked batch chooses per chunk", func(t *testing.T) {
+		mu.Lock()
+		rawBodies = nil
+		mu.Unlock()
+		paths := make([]string, maxBatchItems+2)
+		for i := 0; i < maxBatchItems; i++ {
+			paths[i] = fmt.Sprintf("thumbnails/ab/item-%03d.jpg", i)
+		}
+		paths[maxBatchItems] = "thumbnails/cd/x.jpg"
+		paths[maxBatchItems+1] = "thumbnails/ef/y.jpg"
+		if err := FetchBatch(context.Background(), d, paths, func(int, []byte, error) {}); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		bodies := append([][]byte(nil), rawBodies...)
+		mu.Unlock()
+		if len(bodies) != 2 {
+			t.Fatalf("got %d chunks, want 2", len(bodies))
+		}
+		_, usedDir0, _, _ := decodeReq(t, bodies[0])
+		_, usedDir1, _, _ := decodeReq(t, bodies[1])
+		if !usedDir0 || usedDir1 {
+			t.Fatalf("chunk formats: chunk0=%v chunk1=%v", usedDir0, usedDir1)
+		}
+	})
+}

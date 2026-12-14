@@ -3,6 +3,7 @@ package storageapi
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,14 +28,27 @@ func (s *Service) FetchOriginal(ctx context.Context, a *catalog.Asset, w io.Writ
 		return &develop.RootOfflineError{Root: string(role)}
 	}
 	v := sess.vols[role]
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if err := v.Online(); err != nil {
 		return &develop.RootOfflineError{Root: string(role)}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
-	sum, n, err := v.Fetch(a.StoredPath, w)
+	sum, n, err := fsx.FetchContext(ctx, v, a.StoredPath, w)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		if fsx.Classify(err) == fsx.ClassOffline {
 			return &develop.RootOfflineError{Root: string(role)}
 		}

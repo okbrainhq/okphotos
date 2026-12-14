@@ -365,10 +365,44 @@ func (b *batchBodyReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (c *call) fetchBatchRemote(offset int, chunk []string, deliver func(index int, data []byte, err error)) error {
-	bodyBytes, err := json.Marshal(struct {
+func marshalBatchRequest(chunk []string) ([]byte, error) {
+	pathsBody, err := json.Marshal(struct {
 		Paths []string `json:"paths"`
 	}{Paths: chunk})
+	if err != nil {
+		return nil, err
+	}
+	if len(chunk) < 2 {
+		return pathsBody, nil
+	}
+	dir, first := splitRel(chunk[0])
+	if dir == "" {
+		return pathsBody, nil
+	}
+	names := make([]string, len(chunk))
+	names[0] = first
+	for i := 1; i < len(chunk); i++ {
+		d, name := splitRel(chunk[i])
+		if d != dir {
+			return pathsBody, nil
+		}
+		names[i] = name
+	}
+	dirBody, err := json.Marshal(struct {
+		Directory string   `json:"directory"`
+		Names     []string `json:"names"`
+	}{Directory: dir, Names: names})
+	if err != nil {
+		return nil, err
+	}
+	if len(dirBody) < len(pathsBody) {
+		return dirBody, nil
+	}
+	return pathsBody, nil
+}
+
+func (c *call) fetchBatchRemote(offset int, chunk []string, deliver func(index int, data []byte, err error)) error {
+	bodyBytes, err := marshalBatchRequest(chunk)
 	if err != nil {
 		return ErrBadPath
 	}
