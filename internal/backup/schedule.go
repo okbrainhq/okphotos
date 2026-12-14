@@ -217,6 +217,23 @@ func (s *Service) trigger() {
 	if cat == nil || vol == nil {
 		return
 	}
+	// Never run automatic backups from an empty (0-asset) catalog: prevents overwriting real
+	// backups after a lost var/state or fresh setup.
+	assets, err := catalogAssetCount(context.Background(), cat)
+	if err != nil {
+		s.opt.Logf("backup: scheduled backup skipped: cannot inspect catalog: %v", err)
+		return
+	}
+	if assets == 0 {
+		s.mu.Lock()
+		s.lastTry = s.now()
+		s.pending = false
+		s.retryAt = time.Time{}
+		s.mu.Unlock()
+		s.opt.Logf("backup: scheduled backup skipped: catalog is empty (0 assets)")
+		s.publish()
+		return
+	}
 	s.mu.Lock()
 	unchanged := s.lastErr == nil && s.okCat == cat && s.okGen == cat.DB().Generation() && !s.lastDone.IsZero()
 	s.mu.Unlock()

@@ -74,6 +74,7 @@ type File struct {
 	Version  int      `json:"version"`
 	Roots    Roots    `json:"roots"`
 	Settings Settings `json:"settings"`
+	TempDir  *string  `json:"temp_dir,omitempty"`
 }
 
 // Default returns the file a new state directory starts with: no roots, default settings.
@@ -92,6 +93,7 @@ func (f File) clone() File {
 		return &v
 	}
 	c.Roots = Roots{Working: cp(f.Roots.Working), Picked: cp(f.Roots.Picked), Backup: cp(f.Roots.Backup)}
+	c.TempDir = cp(f.TempDir)
 	if f.Settings.Backup.Schedule.IntervalMinutes != nil {
 		v := *f.Settings.Backup.Schedule.IntervalMinutes
 		c.Settings.Backup.Schedule.IntervalMinutes = &v
@@ -105,6 +107,9 @@ func (f File) Validate(stateDir, cacheDir string) error {
 		return &FieldError{Param: "version", Message: fmt.Sprintf("unsupported config.json version %d (this daemon reads %d)", f.Version, Version)}
 	}
 	if err := ValidateRoots(f.Roots, stateDir, cacheDir); err != nil {
+		return err
+	}
+	if err := ValidateTempDirPath(f.TempDir, stateDir, cacheDir, f.Roots); err != nil {
 		return err
 	}
 	return f.Settings.Validate()

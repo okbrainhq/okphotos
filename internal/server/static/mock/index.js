@@ -61,6 +61,7 @@ function buildState(opts, images) {
   const bus = new Bus();
   const m = {
     opts, speed, bus, images, timers: new Set(), stateDir: STATE_DIR, cacheDir: CACHE_DIR,
+    tempDir: null, tempOverride: null, tempOverrideSource: null,
     startedAt: Date.now(), libraryId: null, coreCaps: ["synthetic", "params"], restoring: false, inboxPaused: false,
     settings: defaultSettings(), streams: 0, sources: new Set(),
     now: () => Date.now(),
@@ -126,13 +127,25 @@ function buildState(opts, images) {
     bus.emit("folders", {reason: "counts"});
     return id;
   };
-  m.installRestored = (libraryId, snap) => {
+  m.installRestored = (libraryId, snap, keepSettings = true, fromRoot = "/mnt/nas/backup") => {
     if (!m.libraryId) {
+      const preserved = Object.fromEntries(["working", "picked", "backup"].map((role) => [role, m.storage.roots[role].path]));
       m.lib = new Library({assets: opts.restoreAssets ?? 5000, seed: opts.seed, now: Date.now()});
       m.lib.settings = () => m.settings;
       m.createLibrary(libraryId);
-      m.storage.configureDefault(libraryId);
-      m.backup.snapshots = (m.backup.onRoot.get("/mnt/nas/backup") || []).map((s) => ({...s, state: "ok"}));
+      const defaults = {working: "/mnt/mock/photos", picked: "/mnt/mock/photos-picked", backup: fromRoot || "/mnt/mock/okphotos-backup"};
+      for (const role of ["working", "picked", "backup"]) {
+        const p = (keepSettings && preserved[role]) ? preserved[role] : defaults[role];
+        const mk = m.storage.markers.get(p);
+        Object.assign(m.storage.roots[role], {
+          path: p,
+          state: !mk || (mk.library_id === libraryId && mk.role === role) ? "online" : "foreign",
+          error: !mk || (mk.library_id === libraryId && mk.role === role) ? null : "marker of another library",
+        });
+        if (!mk) m.storage.markers.set(p, {library_id: libraryId, role, created_at: "2026-01-02T10:00:00Z"});
+      }
+      for (const i of m.lib.live()) if (m.lib.tier[i] === 2) m.storage.addStoreOp(i + 1);
+      m.backup.snapshots = (m.backup.onRoot.get(fromRoot) || m.backup.onRoot.get("/mnt/nas/backup") || []).map((s) => ({...s, state: "ok"}));
     }
     for (const s of m.backup.snapshots) s.latest = s.name === snap.name || (s.latest && !m.backup.snapshots.some((x) => x.name === snap.name));
   };
@@ -262,6 +275,8 @@ const ROUTES = [
   ["POST", "/api/storage/ops/retry", (c, m) => m.storage.retry(c.body)],
   ["GET", "/api/storage/cache", (c, m) => m.storage.cacheBody(), {nolib: true, q: []}],
   ["POST", "/api/storage/cache/evict", (c, m) => m.storage.evict(c.body)],
+  ["GET", "/api/storage/temp", (c, m) => m.storage.tempBody(), {nolib: true, q: []}],
+  ["PUT", "/api/storage/temp", (c, m) => m.storage.putTemp(c.body), {nolib: true}],
   ["POST", "/api/storage/verify", (c, m) => accepted(m.storage.verify(c.body))],
   ["POST", "/api/storage/trash/empty", (c, m) => accepted(m.storage.emptyTrash(c.body))],
   ["POST", "/api/storage/rebuild", (c, m) => accepted(m.storage.rebuild(c.body)), {nolib: true}],

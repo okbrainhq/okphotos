@@ -100,12 +100,18 @@ export class Storage {
   }
 
   putRoots(body) {
-    const allowed = ["working", "picked", "backup", "create_markers"];
+    const allowed = ["working", "picked", "backup", "create_markers", "config_only"];
     for (const k of Object.keys(body)) if (!allowed.includes(k)) throw badRequest(k, `unknown field "${k}"`);
     if (body.create_markers !== undefined && typeof body.create_markers !== "boolean") throw badRequest("create_markers", "create_markers must be true or false");
+    if (body.config_only !== undefined && typeof body.config_only !== "boolean") throw badRequest("config_only", "config_only must be true or false");
+    const configOnly = body.config_only === true;
+    if (configOnly && body.create_markers === true) throw badRequest("create_markers", "config_only cannot be combined with create_markers");
+    if (configOnly && this.m.libraryId) throw fail(409, "library_exists", "a library already exists; save folders without config_only to update its roots");
     const fsx = this.m.fs;
     const invalid = (role, reason, message) => fail(400, "root_invalid", message, {param: role, reason});
     const paths = {};
+    const localDirs = [this.m.stateDir, this.m.cacheDir, this.effectiveTempPath()];
+    if (this.m.tempDir) localDirs.push(this.m.tempDir);
     for (const role of ROLES) {
       const p = body[role];
       if (p === undefined) throw badRequest(role, `${role} is required: all three paths are set together`);
@@ -113,9 +119,9 @@ export class Storage {
       const st = fsx.stat(p);
       if (!st) throw invalid(role, "not_found", `${p} does not exist`);
       if (!st.dir) throw invalid(role, "not_dir", `${p} is not a directory`);
-      if (!st.writable) throw invalid(role, "not_writable", `${p} is not writable`);
-      for (const inner of [this.m.stateDir, this.m.cacheDir]) {
-        if (isInside(p, inner) || isInside(inner, p)) throw invalid(role, "inside_state", `${p} overlaps the state or cache directory`);
+      if (!st.writable && !(configOnly && role === "backup" && st.readable)) throw invalid(role, "not_writable", `${p} is not writable`);
+      for (const inner of localDirs) {
+        if (inner && (isInside(p, inner) || isInside(inner, p))) throw invalid(role, "inside_state", `${p} overlaps the state, cache or temp directory`);
       }
       paths[role] = p;
     }
@@ -125,25 +131,57 @@ export class Storage {
     const missing = [];
     const foreign = [];
     const inUse = [];
-    for (const role of ROLES) {
-      const mk = this.markers.get(paths[role]);
-      if (mk) {
-        // With no library yet every existing marker belongs to another library.
-        if (mk.role !== role || mk.library_id !== (this.m.libraryId ?? null)) foreign.push(role);
-      } else {
-        missing.push(role);
-        if (this.m.libraryId && paths[role] !== this.roots[role].path) {
-          const code = TIERS.indexOf(role);
-          let stored = 0;
-          if (role !== "backup") for (const i of this.lib.live()) if (this.lib.tier[i] === code) { stored++; break; }
-          if (stored) inUse.push(role);
+    let saveOnly = configOnly;
+    if (!this.m.libraryId) {
+      const markedRoles = [];
+      const markedIds = new Set();
+      for (const role of ROLES) {
+        const mk = this.markers.get(paths[role]);
+        if (mk) {
+          if (mk.role !== role) foreign.push(role);
+          else { markedRoles.push(role); markedIds.add(mk.library_id); }
+        } else {
+          missing.push(role);
+        }
+      }
+      if (!foreign.length && markedIds.size > 1) foreign.push(...markedRoles);
+      if (!foreign.length && !configOnly) {
+        if (markedRoles.length === ROLES.length && !missing.length) saveOnly = true;
+        else if (markedRoles.length > 0) foreign.push(...markedRoles);
+      }
+    } else {
+      for (const role of ROLES) {
+        const mk = this.markers.get(paths[role]);
+        if (mk) {
+          if (mk.role !== role || mk.library_id !== this.m.libraryId) foreign.push(role);
+        } else {
+          missing.push(role);
+          if (paths[role] !== this.roots[role].path) {
+            const code = TIERS.indexOf(role);
+            let stored = 0;
+            if (role !== "backup") for (const i of this.lib.live()) if (this.lib.tier[i] === code) { stored++; break; }
+            if (stored) inUse.push(role);
+          }
         }
       }
     }
     if (foreign.length) throw fail(409, "root_foreign", "a path carries another library's or role's marker", {roles: foreign});
     if (inUse.length) throw fail(409, "root_in_use", "assets are stored on this tier; its path can only move to a folder with the matching marker", {roles: inUse});
-    if (missing.length && body.create_markers !== true) {
+    if (!saveOnly && missing.length && body.create_markers !== true) {
       throw fail(409, "marker_missing", "these folders have no OKPhotos marker; confirm they are really mounted, then send create_markers", {roles: missing});
+    }
+    if (saveOnly) {
+      for (const role of ROLES) {
+        const r = this.roots[role];
+        const mk = this.markers.get(paths[role]);
+        r.path = paths[role];
+        r.state = mk && mk.role === role ? "online" : "offline";
+        r.error = mk && mk.role === role ? null : "marker missing";
+        r.since = ts(this.m.now());
+        this.m.bus.emit("root", {role, path: r.path, state: r.state, since: r.since, error: r.error});
+      }
+      this.m.bus.emit("settings", {});
+      return {...this.rootsBody(), probe_jobs: []};
     }
     if (!this.m.libraryId) this.m.createLibrary();
     const changed = [];
@@ -163,6 +201,77 @@ export class Storage {
     }
     const probeJobs = changed.map((role) => ({role, job_id: this.probe({role}).job_id}));
     return {...this.rootsBody(), probe_jobs: probeJobs};
+  }
+
+  defaultTempPath() { return `${this.m.cacheDir}/tmp`; }
+
+  effectiveTempPath() {
+    if (this.m.tempOverride) return this.m.tempOverride;
+    if (this.m.tempDir) {
+      const st = this.m.fs.stat(this.m.tempDir);
+      if (st && st.dir && st.writable) return this.m.tempDir;
+    }
+    return this.defaultTempPath();
+  }
+
+  tempBody() {
+    const def = this.defaultTempPath();
+    const configured = this.m.tempDir ?? null;
+    let effective = def;
+    let source = "default";
+    let overridden = false;
+    let restartRequired = false;
+    let fallbackReason = null;
+    if (this.m.tempOverride) {
+      effective = this.m.tempOverride;
+      source = this.m.tempOverrideSource || "cli";
+      overridden = true;
+      restartRequired = (configured || def) !== effective;
+    } else if (configured) {
+      const st = this.m.fs.stat(configured);
+      if (st && st.dir && st.writable) {
+        effective = configured;
+        source = "config";
+      } else {
+        fallbackReason = `${configured} is unavailable or not writable`;
+      }
+    }
+    return {
+      effective_path: effective,
+      configured_path: configured,
+      default_path: def,
+      source,
+      override_env: "OKPHOTOS_TEMP",
+      override_flag: "--temp",
+      overridden,
+      restart_required: restartRequired,
+      writable: true,
+      fallback_reason: fallbackReason,
+      free_bytes: 103e9,
+      total_bytes: 500e9,
+      scope: "Effective runtime directory for temporary var files (backup/restore staging and validation, cache staging, RAW preview renders, scan thumbnails, and metadata staging). Durable state (catalog, config, jobs, inbox) stays in STATE and cached renditions stay in CACHE; changing this does not delete or move existing files.",
+    };
+  }
+
+  putTemp(body) {
+    for (const k of Object.keys(body)) if (k !== "path") throw badRequest(k, `unknown field "${k}"`);
+    if (!("path" in body)) throw badRequest("path", "path is required (string or null)");
+    const p = body.path;
+    if (p !== null) {
+      if (typeof p !== "string" || !isCleanAbs(p)) throw badRequest("path", "path must be a clean absolute local path or null");
+      if (isInside(this.m.stateDir, p) || isInside(this.m.cacheDir, p)) throw badRequest("path", "temp_dir must not equal or contain STATE or CACHE");
+      for (const role of ROLES) {
+        const rp = this.roots[role].path;
+        if (rp && (isInside(p, rp) || isInside(rp, p))) throw badRequest("path", `temp_dir must not overlap the ${role} storage root`);
+      }
+      const st = this.m.fs.stat(p);
+      if (!st) throw badRequest("path", `${p} does not exist`);
+      if (!st.dir) throw badRequest("path", `${p} is not a directory`);
+      if (!st.writable) throw badRequest("path", `${p} is not writable`);
+    }
+    this.m.tempDir = p;
+    this.m.bus.emit("settings", {});
+    return this.tempBody();
   }
 
   probe(body) {

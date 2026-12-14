@@ -212,18 +212,29 @@ export class Backup {
 
   // The snapshots as found on a backup root (GET /api/backup/snapshots), with the root's marker.
   listRoot(query) {
-    for (const [k] of query) if (k !== "root") throw badRequest(k, `unknown query parameter "${k}"`);
+    for (const [k] of query) if (k !== "root" && k !== "validate") throw badRequest(k, `unknown query parameter "${k}"`);
     const given = query.find(([k]) => k === "root")?.[1];
-    return this.inspect(given, "root");
+    const validateRaw = query.find(([k]) => k === "validate")?.[1];
+    if (validateRaw !== undefined && validateRaw !== "" && validateRaw !== "0" && validateRaw !== "1") {
+      throw badRequest("validate", "validate must be 1 or 0");
+    }
+    return this.inspect(given, "root", validateRaw === "1");
   }
 
-  inspect(given, param) {
+  inspect(given, param, validate = false) {
     const m = this.m;
     let root = given;
     if (root === undefined || root === null) {
-      if (!m.libraryId) throw badRequest(param, `${param} is required when there is no library`);
-      root = m.storage.roots.backup.path;
-      if (!m.storage.online("backup")) throw fail(503, "root_offline", "the backup root is not online", {root: "backup"});
+      if (!m.libraryId) {
+        if (m.storage.roots.backup.path) {
+          root = m.storage.roots.backup.path;
+        } else {
+          throw badRequest(param, `${param} is required when there is no library`);
+        }
+      } else {
+        root = m.storage.roots.backup.path;
+        if (!m.storage.online("backup")) throw fail(503, "root_offline", "the backup root is not online", {root: "backup"});
+      }
     } else if (typeof root !== "string" || !isCleanAbs(root)) {
       throw badRequest(param, `${param} must be an absolute, clean path`);
     }
@@ -235,6 +246,30 @@ export class Backup {
     }
     const ours = m.libraryId && root === m.storage.roots.backup.path;
     const list = ours ? this.snapshots.filter((s) => s.state !== "local") : (this.onRoot.get(root) || []);
+    if (validate) {
+      let latestMarked = false;
+      const snapshots = list.map((s) => {
+        const bad = s.state === "missing" || !!s.invalid;
+        if (bad) {
+          return {
+            ...s,
+            state: m.libraryId ? s.state : "unverified",
+            latest: false,
+            valid: false,
+            error: s.error || (s.state === "missing" ? "snapshot file is missing from the backup root" : "snapshot failed validation"),
+          };
+        }
+        const isLatest = !latestMarked;
+        if (isLatest) latestMarked = true;
+        return {
+          ...s,
+          state: m.libraryId ? "ok" : "unverified",
+          latest: isLatest,
+          valid: true,
+        };
+      });
+      return {root, library_id: marker.library_id, snapshots, marker};
+    }
     // API.md 9: with no library every snapshot found is `unverified`; sha256, schema and assets
     // are null unless latest.json (the manifest) describes it.
     const snapshots = list.map((s) => (m.libraryId
@@ -244,16 +279,19 @@ export class Backup {
   }
 
   restore(body) {
-    for (const k of Object.keys(body)) if (!["root", "snapshot", "replace"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
+    for (const k of Object.keys(body)) if (!["root", "snapshot", "replace", "keep_settings"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
     if (body.replace !== undefined && typeof body.replace !== "boolean") throw badRequest("replace", "replace must be true or false");
+    if (body.keep_settings !== undefined && typeof body.keep_settings !== "boolean") throw badRequest("keep_settings", "keep_settings must be true or false");
     if (body.snapshot !== undefined && body.snapshot !== null && typeof body.snapshot !== "string") throw badRequest("snapshot", "snapshot must be a name or null");
+    const keepSettings = body.keep_settings !== false;
     const m = this.m;
     if (m.libraryId && body.replace !== true) throw fail(409, "library_exists", "a library exists; send replace: true to replace its catalog");
     const info = this.inspect(body.root, "root");
-    const usable = info.snapshots.filter((s) => s.state !== "missing");
+    const usable = info.snapshots.filter((s) => s.state !== "missing" && !s.invalid);
     const snap = body.snapshot ? info.snapshots.find((s) => s.name === body.snapshot) : usable[0];
     if (!snap) throw fail(404, "snapshot_not_found", body.snapshot ? `no snapshot ${body.snapshot}` : "the backup root holds no usable snapshot");
     if (snap.state === "missing") throw fail(404, "snapshot_not_found", `${snap.name} is recorded but not on the root`);
+    if (snap.invalid) throw fail(422, "snapshot_invalid", snap.error || `${snap.name} is invalid`);
     const job = m.jobs.start("restore", {total: 3, unit: "steps", run: async (ctx) => {
       m.restoring = true;
       try {
@@ -263,7 +301,7 @@ export class Backup {
         await ctx.sleep(300);
         ctx.progress(2, 3, "install");
         await ctx.sleep(200);
-        m.installRestored(info.library_id, snap);
+        m.installRestored(info.library_id, snap, keepSettings, info.root);
         ctx.progress(3, 3, "");
       } finally {
         m.restoring = false;

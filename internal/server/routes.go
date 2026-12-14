@@ -93,6 +93,8 @@ var planned = []struct {
 	{"POST", "/api/storage/ops/retry", "C4", true},
 	{"GET", "/api/storage/cache", "C4", false},
 	{"POST", "/api/storage/cache/evict", "C4", true},
+	{"GET", "/api/storage/temp", "C4", false},
+	{"PUT", "/api/storage/temp", "C4", false},
 	{"POST", "/api/storage/verify", "C4", true},
 	{"POST", "/api/storage/trash/empty", "C4", true},
 	{"POST", "/api/storage/rebuild", "C4", false},

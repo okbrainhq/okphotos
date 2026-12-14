@@ -45,7 +45,7 @@ var (
 //     once the core builds real bases, the synthetic chart before.
 func registerModules(srv *server.Server) error {
 	caps := srv.Settings().Get().Settings.Cache
-	ssd, err := cache.Open(cache.Config{Dir: srv.CacheDir(), Caps: map[cache.Kind]int64{
+	ssd, err := cache.Open(cache.Config{Dir: srv.CacheDir(), TempDir: srv.TempDir, Caps: map[cache.Kind]int64{
 		cache.Originals: caps.OriginalsCapBytes, cache.Previews: caps.PreviewsCapBytes,
 		cache.Embedded: caps.EmbeddedCapBytes, cache.Proxies: caps.ProxiesCapBytes,
 	}})
@@ -72,7 +72,7 @@ func registerModules(srv *server.Server) error {
 		srv.Logger().Printf("okphotoctl not found (set OKPHOTOS_CTL): imported RAW and TIFF files get no metadata or preview")
 	}
 	opt := storageapi.Options{Library: lib, API: library, Cache: ssd, Ctl: ctl, OpenVolume: openVolume,
-		Render: renderer(ctl), Reconcile: newReconcileSeam(srv)}
+		Render: renderer(ctl, srv.TempDir), Reconcile: newReconcileSeam(srv)}
 	if storageOpts != nil {
 		storageOpts(&opt)
 	}
@@ -130,11 +130,11 @@ func developProxies(ssd *cache.Cache) *cache.Cache {
 // (ingest.Config.Render, PLAN row B5): okphotoctl render in a child process, once the core
 // decodes RAW files and builds bases (WP-A4). A RAW whose embedded JPEG is smaller than the
 // preview (the RX100 VII embeds 1616 x 1080) then gets a 2048 px preview made from the raw data.
-func renderer(ctl string) ingest.RenderFunc {
+func renderer(ctl string, tempDir func() string) ingest.RenderFunc {
 	if ctl == "" || !realBases() {
 		return nil
 	}
-	return ingest.CtlRender(ctl, 0, "")
+	return ingest.CtlRenderWithTempDir(ctl, 0, tempDir)
 }
 
 // realBases reports whether the core decodes RAW files and builds bases from them.

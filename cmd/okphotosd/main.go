@@ -50,8 +50,9 @@ func run(args []string, stdout, stderr io.Writer, sigs <-chan os.Signal) int {
 	}
 	fs := flag.NewFlagSet("okphotosd", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	state := fs.String("state", "", "state directory: catalog, inbox, config (default "+config.DefaultStateDir()+")")
-	cache := fs.String("cache", "", "cache directory: thumbnails, previews, originals (default "+config.DefaultCacheDir()+")")
+	state := fs.String("state", "", "state directory: catalog, inbox, config (env "+config.EnvStateDir+", default "+config.DefaultStateDir()+")")
+	cache := fs.String("cache", "", "cache directory: thumbnails, previews, originals (env "+config.EnvCacheDir+", default "+config.DefaultCacheDir()+")")
+	temp := fs.String("temp", "", "temporary runtime directory (env "+config.EnvTempDir+", overrides config.json; default <cache>/tmp)")
 	port := fs.Int("port", 8780, "port on 127.0.0.1 for the web UI and API (0 picks a free port)")
 	logRequests := fs.Bool("log-requests", false, "log every request (default: only changes, errors and slow requests)")
 	version := fs.Bool("version", false, "print versions and exit")
@@ -74,10 +75,24 @@ func run(args []string, stdout, stderr io.Writer, sigs <-chan os.Signal) int {
 		return fail(exitUsage, "--port must be 0-65535")
 	}
 	if *state == "" {
-		*state = config.DefaultStateDir()
+		if env := os.Getenv(config.EnvStateDir); env != "" {
+			*state = env
+		} else {
+			*state = config.DefaultStateDir()
+		}
 	}
 	if *cache == "" {
-		*cache = config.DefaultCacheDir()
+		if env := os.Getenv(config.EnvCacheDir); env != "" {
+			*cache = env
+		} else {
+			*cache = config.DefaultCacheDir()
+		}
+	}
+	tempOverride, tempSource := "", ""
+	if *temp != "" {
+		tempOverride, tempSource = *temp, "cli"
+	} else if env := os.Getenv(config.EnvTempDir); env != "" {
+		tempOverride, tempSource = env, "env"
 	}
 	startUmask()
 	stateDir, err := config.PrepareDir(*state)
@@ -90,6 +105,19 @@ func run(args []string, stdout, stderr io.Writer, sigs <-chan os.Signal) int {
 	}
 	if err := config.ValidateDirs(stateDir, cacheDir); err != nil {
 		return fail(exitFail, "%v", err)
+	}
+	if tempOverride != "" {
+		preparedTemp, err := config.PrepareDir(tempOverride)
+		if err != nil {
+			return fail(exitFail, "temp directory: %v", err)
+		}
+		if err := config.CheckTempDir(preparedTemp); err != nil {
+			return fail(exitFail, "temp directory: %v", err)
+		}
+		tempOverride = preparedTemp
+		if err := config.ValidateTempDirPath(&tempOverride, stateDir, cacheDir, config.Roots{}); err != nil {
+			return fail(exitFail, "temp directory: %v", err)
+		}
 	}
 	lock, err := config.Lock(stateDir)
 	if errors.Is(err, config.ErrLocked) {
@@ -104,9 +132,14 @@ func run(args []string, stdout, stderr io.Writer, sigs <-chan os.Signal) int {
 	if err != nil {
 		return fail(exitFail, "%v", err)
 	}
+	if tempOverride != "" {
+		if err := config.ValidateTempDirPath(&tempOverride, stateDir, cacheDir, settings.Get().Roots); err != nil {
+			return fail(exitFail, "temp directory: %v", err)
+		}
+	}
 	logger := log.New(stderr, "okphotosd: ", log.LstdFlags)
 	srv, err := server.New(server.Config{
-		StateDir: stateDir, CacheDir: cacheDir, Port: *port,
+		StateDir: stateDir, CacheDir: cacheDir, TempDir: tempOverride, TempSource: tempSource, Port: *port,
 		Settings: settings, Logger: logger, LogRequests: *logRequests,
 	})
 	if err != nil {

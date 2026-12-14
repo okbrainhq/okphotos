@@ -157,6 +157,143 @@ func ListRoot(ctx context.Context, vol fsx.Volume, cat *catalog.Catalog) (RootLi
 	return out, nil
 }
 
+// ValidateRoot lists the backup root (like ListRoot) and validates each snapshot file read-only
+// using temporary files inside tempDir (default os.TempDir): hash against manifest/catalog when
+// known, gzip stream CRC/length, SQLite integrity_check, supported schema version, and library ID
+// match. Valid snapshots get Valid=true and populated SHA256/Schema/Assets; invalid or missing
+// ones get Valid=false with Error explaining why. Latest marks the newest valid snapshot.
+// Nothing on the backup root or catalog is modified.
+func ValidateRoot(ctx context.Context, vol fsx.Volume, cat *catalog.Catalog, tempDir string) (RootListing, error) {
+	out, err := ListRoot(ctx, vol, cat)
+	if err != nil {
+		return out, err
+	}
+	m, _, merr := readManifest(vol)
+	if merr != nil && !errors.Is(merr, errBadManifest) {
+		return out, classify(merr)
+	}
+	rows := map[string]backupRow{}
+	if cat != nil && catalogLibrary(ctx, cat) == vol.LibraryID() {
+		if rs, rerr := catalogRows(ctx, cat); rerr == nil {
+			for _, r := range rs {
+				if r.SHA256 != "" && (r.State == StateOK || r.State == StateMissing) {
+					rows[r.Name] = r
+				}
+			}
+		}
+	}
+	if tempDir != "" {
+		if err := os.MkdirAll(tempDir, 0o700); err != nil {
+			return out, err
+		}
+	}
+	workDir, err := os.MkdirTemp(tempDir, "okphotos-validate-*")
+	if err != nil {
+		return out, err
+	}
+	defer os.RemoveAll(workDir)
+
+	know := catalog.SchemaVersion()
+	latestMarked := false
+	for i := range out.Snapshots {
+		sn := &out.Snapshots[i]
+		sn.Latest = false
+		if sn.State == StateMissing {
+			v := false
+			msg := "snapshot file is missing from the backup root"
+			sn.Valid, sn.Error = &v, &msg
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		var want *expected
+		if m != nil && m.Snapshot == sn.Name {
+			want = &expected{sha: m.SHA256, size: m.Size}
+		} else if r, ok := rows[sn.Name]; ok {
+			want = &expected{sha: r.SHA256, size: r.Size}
+		}
+		shaHex, meta, verr := validateSnapshotFile(ctx, vol, workDir, sn.Name, want, know)
+		if verr != nil {
+			var be *Error
+			if errors.As(verr, &be) && be.Code != CodeSnapshotInvalid {
+				return out, verr
+			}
+			v := false
+			msg := verr.Error()
+			if errors.As(verr, &be) {
+				msg = be.ErrorMessage()
+			}
+			sn.Valid, sn.Error = &v, &msg
+			continue
+		}
+		v := true
+		sn.Valid, sn.Error = &v, nil
+		sn.SHA256 = &shaHex
+		schema := meta.Schema
+		assets := meta.Assets
+		sn.Schema, sn.Assets = &schema, &assets
+		if !latestMarked {
+			sn.Latest = true
+			latestMarked = true
+		}
+	}
+	return out, nil
+}
+
+func validateSnapshotFile(ctx context.Context, vol fsx.Volume, workDir, name string, want *expected, know int) (string, snapMeta, error) {
+	gzPath := filepath.Join(workDir, name)
+	dbPath := filepath.Join(workDir, strings.TrimSuffix(name, ".gz"))
+	defer func() {
+		os.Remove(gzPath)
+		removeDB(dbPath)
+	}()
+	invalid := func(err error, format string, args ...any) (string, snapMeta, error) {
+		return "", snapMeta{}, newErr(CodeSnapshotInvalid, err, "%s: %s", name, fmt.Sprintf(format, args...))
+	}
+	f, err := os.OpenFile(gzPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", snapMeta{}, err
+	}
+	sum, n, err := vol.Fetch(snapshotRel(name), f)
+	if cerr := f.Close(); err == nil && cerr != nil {
+		return "", snapMeta{}, cerr
+	}
+	if err != nil {
+		return "", snapMeta{}, classify(err)
+	}
+	shaHex := hex.EncodeToString(sum[:])
+	if want != nil && (want.sha != shaHex || want.size != n) {
+		return invalid(fsx.ErrMismatch, "hash mismatch (%d bytes, expected %d)", n, want.size)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", snapMeta{}, err
+	}
+	if err := gunzipFile(gzPath, dbPath); err != nil {
+		return invalid(err, "the gzip stream is damaged: %v", err)
+	}
+	os.Remove(gzPath)
+	if err := sqlite.IntegrityCheckFile(dbPath); err != nil {
+		return invalid(err, "the database fails its integrity check: %v", err)
+	}
+	meta, err := readMeta(dbPath)
+	if err != nil {
+		return invalid(err, "not a valid catalog: %v", err)
+	}
+	if meta.Schema > know {
+		e := &catalog.ErrSchemaTooNew{Have: meta.Schema, Know: know}
+		return "", snapMeta{}, &Error{Code: CodeSnapshotInvalid, Err: errors.Join(ErrSchemaTooNew, e),
+			Message: fmt.Sprintf("%s was written by a newer OKPhotos (catalog schema %d; this program knows up to %d)", name, meta.Schema, know)}
+	}
+	if meta.Schema < 1 {
+		return invalid(nil, "not a catalog (no schema version)")
+	}
+	if meta.LibraryID != "" && meta.LibraryID != vol.LibraryID() {
+		return invalid(nil, "the snapshot belongs to library %s, the backup root to %s", meta.LibraryID, vol.LibraryID())
+	}
+	return shaHex, meta, nil
+}
+
 func catalogLibrary(ctx context.Context, cat *catalog.Catalog) string {
 	v, _, _ := cat.Setting(ctx, catalog.SettingLibraryID)
 	return v
@@ -191,6 +328,9 @@ type RestoreRequest struct {
 	Snapshot string
 	// Replace must be true when a catalog exists (otherwise library_exists).
 	Replace bool
+	// KeepSettings preserves the current config.json settings (and any already-configured root
+	// paths) instead of overwriting them with the settings stored in the snapshot.
+	KeepSettings bool
 }
 
 // RestoreResult is the job result of a restore (API.md 9 without verify_job_id, which C4 adds
@@ -222,11 +362,12 @@ const journalName = "restore.json"
 const restorePrefix = "restore-"
 
 type journal struct {
-	Staged    string    `json:"staged"`
-	Catalog   string    `json:"catalog"`
-	Replaced  string    `json:"replaced"` // "" when there was no catalog file
-	Snapshot  backupRow `json:"snapshot"`
-	LibraryID string    `json:"library_id"`
+	Staged       string    `json:"staged"`
+	Catalog      string    `json:"catalog"`
+	Replaced     string    `json:"replaced"` // "" when there was no catalog file
+	Snapshot     backupRow `json:"snapshot"`
+	LibraryID    string    `json:"library_id"`
+	KeepSettings bool      `json:"keep_settings,omitempty"`
 }
 
 // Restore restores a snapshot as the catalog (STORAGE.md 10): fetch into STATE/snapshots,
@@ -277,6 +418,18 @@ func (s *Service) Restore(ctx context.Context, req RestoreRequest, h Handover, t
 	}
 	cleanRestoreStaging(dir)
 	defer cleanRestoreStaging(dir)
+	stageDir := dir
+	if workBase := s.workTempDir(); workBase != dir {
+		if err := os.MkdirAll(workBase, 0o700); err != nil {
+			return nil, err
+		}
+		tmpWork, err := os.MkdirTemp(workBase, "okphotos-restore-*")
+		if err != nil {
+			return nil, err
+		}
+		stageDir = tmpWork
+		defer os.RemoveAll(tmpWork)
+	}
 	vol := req.Root
 	if err := vol.Online(); err != nil {
 		return nil, classify(err)
@@ -362,7 +515,7 @@ func (s *Service) Restore(ctx context.Context, req RestoreRequest, h Handover, t
 			e = &expected{sha: sha, size: size}
 		}
 		start := time.Now()
-		cand, err := s.stage(ctx, vol, dir, name, e, t)
+		cand, err := s.stage(ctx, vol, stageDir, name, e, t)
 		res.Fetch += cand.fetch
 		res.Check += time.Since(start) - cand.fetch
 		if err == nil {
@@ -394,9 +547,21 @@ func (s *Service) Restore(ctx context.Context, req RestoreRequest, h Handover, t
 	res.Snapshot = row.snapshot()
 	res.Snapshot.Latest = m != nil && m.Snapshot == st.name
 
+	// When staged in an external temp var directory, materialize the verified DB into
+	// STATE/snapshots before writing the journal and Detach so the swap into STATE/catalog is
+	// always a same-filesystem atomic rename.
+	stagedForSwap := st.db
+	if stageDir != dir {
+		stagedForSwap = filepath.Join(dir, filepath.Base(st.db))
+		if err := copyDB(st.db, stagedForSwap); err != nil {
+			return nil, fmt.Errorf("backup: preparing verified snapshot for install: %w", err)
+		}
+		removeDB(st.db)
+	}
+
 	// Swap, under the journal.
 	installStart := time.Now()
-	j := journal{Staged: st.db, Catalog: catPath, Snapshot: row, LibraryID: res.LibraryID}
+	j := journal{Staged: stagedForSwap, Catalog: catPath, Snapshot: row, LibraryID: res.LibraryID, KeepSettings: req.KeepSettings}
 	if exists(catPath) {
 		j.Replaced = catPath + ".replaced-" + s.now().UTC().Format(StampLayout)
 		for exists(j.Replaced) {
@@ -448,7 +613,7 @@ func (s *Service) Restore(ctx context.Context, req RestoreRequest, h Handover, t
 	if err := os.MkdirAll(filepath.Dir(catPath), 0o700); err != nil {
 		return rollback(err)
 	}
-	if err := moveDB(st.db, catPath); err != nil {
+	if err := moveDB(j.Staged, catPath); err != nil {
 		return rollback(fmt.Errorf("backup: installing the snapshot: %w", err))
 	}
 	hook("restore.install")
@@ -466,7 +631,7 @@ func (s *Service) Restore(ctx context.Context, req RestoreRequest, h Handover, t
 	res.Replaced = j.Replaced
 	res.Install = time.Since(installStart)
 	if s.opt.Config != nil {
-		w, err := applyConfig(s.opt.Config, st.meta.Settings)
+		w, err := applyConfig(s.opt.Config, st.meta.Settings, req.KeepSettings)
 		res.Warnings = append(res.Warnings, w...)
 		res.ConfigWritten = err == nil
 		if err != nil {
@@ -638,26 +803,34 @@ func finishInstall(ctx context.Context, cat *catalog.Catalog, j journal, now tim
 	return cat.SetSetting(ctx, SettingReconcile, string(info))
 }
 
-// applyConfig writes the root paths and the settings object recorded in a snapshot into
-// config.json. A part that does not validate on this machine is left as it is and reported.
-func applyConfig(store *config.Store, kv map[string]string) ([]string, error) {
+// applyConfig writes unset root paths and (unless keepSettings is true) the settings object
+// recorded in a snapshot into config.json. Already-configured root paths and machine-local
+// temp_dir are always preserved. A part that does not validate on this machine is left as it is
+// and reported.
+func applyConfig(store *config.Store, kv map[string]string, keepSettings bool) ([]string, error) {
 	var warnings []string
-	roots := store.Get().Roots
+	cur := store.Get()
+	roots := cur.Roots
 	for _, role := range config.Roles {
+		if roots.Get(role) != "" {
+			continue
+		}
 		if p, ok := kv["root."+role]; ok && p != "" {
 			roots.Set(role, p)
 		}
 	}
-	settings := store.Get().Settings
+	settings := cur.Settings
 	haveSettings := false
-	if raw, ok := kv[catalog.SettingConfig]; ok && raw != "" {
-		next := config.DefaultSettings()
-		if err := json.Unmarshal([]byte(raw), &next); err != nil {
-			warnings = append(warnings, "the settings recorded in the snapshot do not parse; kept the current ones: "+err.Error())
-		} else if err := next.Validate(); err != nil {
-			warnings = append(warnings, "the settings recorded in the snapshot are not valid here; kept the current ones: "+err.Error())
-		} else {
-			settings, haveSettings = next, true
+	if !keepSettings {
+		if raw, ok := kv[catalog.SettingConfig]; ok && raw != "" {
+			next := config.DefaultSettings()
+			if err := json.Unmarshal([]byte(raw), &next); err != nil {
+				warnings = append(warnings, "the settings recorded in the snapshot do not parse; kept the current ones: "+err.Error())
+			} else if err := next.Validate(); err != nil {
+				warnings = append(warnings, "the settings recorded in the snapshot are not valid here; kept the current ones: "+err.Error())
+			} else {
+				settings, haveSettings = next, true
+			}
 		}
 	}
 	_, err := store.Update(func(f *config.File) error {
@@ -665,14 +838,18 @@ func applyConfig(store *config.Store, kv map[string]string) ([]string, error) {
 		f.Settings = settings
 		return nil
 	})
-	if err != nil && haveSettings {
-		// The root paths may break a rule on this machine (inside STATE, overlapping): keep the
-		// settings, report the roots.
-		warnings = append(warnings, "the root paths recorded in the snapshot are not valid here; set them in Storage: "+err.Error())
-		_, err = store.Update(func(f *config.File) error {
-			f.Settings = settings
-			return nil
-		})
+	if err != nil {
+		// The root paths recorded in the snapshot may break a rule on this machine (inside STATE,
+		// overlapping): keep the settings (or current roots) and report the problem.
+		warnings = append(warnings, "the root paths recorded in the snapshot are not valid here; set them in Settings: "+err.Error())
+		if haveSettings {
+			_, err = store.Update(func(f *config.File) error {
+				f.Settings = settings
+				return nil
+			})
+		} else {
+			err = nil
+		}
 	}
 	return warnings, err
 }
@@ -685,6 +862,50 @@ func exists(p string) bool {
 }
 
 var dbSuffixes = []string{"", "-wal", "-shm", "-journal"}
+
+// copyDB copies a database file and any SQLite side files into to, fsyncing each file and the
+// destination directory. Used when staging runs in an external temp var directory on another
+// filesystem than STATE.
+func copyDB(from, to string) error {
+	for _, sfx := range dbSuffixes {
+		if !exists(from + sfx) {
+			continue
+		}
+		if err := copyFileSync(from+sfx, to+sfx); err != nil {
+			removeDB(to)
+			return err
+		}
+	}
+	return syncDir(filepath.Dir(to))
+}
+
+func copyFileSync(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		return fail(err)
+	}
+	if err := out.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	return nil
+}
 
 // moveDB renames a database file and its side files (WAL, shared memory, rollback journal).
 func moveDB(from, to string) error {
@@ -821,7 +1042,7 @@ func Recover(stateDir string, store *config.Store, openCatalog func(string) (*ca
 			return "", fmt.Errorf("backup: completing an interrupted restore: %w", err)
 		}
 		if store != nil {
-			if _, err := applyConfig(store, kv); err != nil {
+			if _, err := applyConfig(store, kv, j.KeepSettings); err != nil {
 				return "", fmt.Errorf("backup: completing an interrupted restore: config.json: %w", err)
 			}
 		}

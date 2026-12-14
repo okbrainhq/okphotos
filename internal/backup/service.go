@@ -55,9 +55,12 @@ type JobStarter interface {
 
 // Options configure a Service.
 type Options struct {
-	// StateDir is STATE. Staging files go to STATE/snapshots; restore installs
+	// StateDir is STATE. Restore journals live in STATE/snapshots; restore installs
 	// STATE/catalog/okphotos.db.
 	StateDir string
+	// TempDir, when set, returns the active runtime temporary directory used for backup and
+	// restore staging and snapshot validation. Empty falls back to STATE/snapshots.
+	TempDir func() string
 	// Catalog returns the open catalog, or nil when there is no library (or while a restore
 	// has it detached). Called at the start of every run and by Status; the Service never
 	// keeps it. Catalog and Root must not block and must not call back into the Service.
@@ -197,6 +200,15 @@ func validateSchedule(b config.BackupSettings) error {
 
 func (s *Service) now() time.Time { return s.opt.Now() }
 
+func (s *Service) workTempDir() string {
+	if s.opt.TempDir != nil {
+		if d := s.opt.TempDir(); d != "" {
+			return d
+		}
+	}
+	return filepath.Join(s.opt.StateDir, SnapshotsDir)
+}
+
 func (s *Service) task(t Task) Task {
 	if t == nil {
 		return nopTask{}
@@ -307,6 +319,8 @@ type Snapshot struct {
 	Assets *int64    `json:"assets"`
 	State  string    `json:"state"` // ok, local, missing, unverified
 	Latest bool      `json:"latest"`
+	Valid  *bool     `json:"valid,omitempty"`
+	Error  *string   `json:"error,omitempty"`
 }
 
 // Snapshot states (API.md 9).

@@ -71,7 +71,7 @@ func (in *Ingester) ScanThumbnail(ctx context.Context, s *Scan, index int) ([]by
 		if !preview {
 			return nil, ErrNoPreview
 		}
-		tmp, err := os.MkdirTemp("", "okphotos-scan-")
+		tmp, err := os.MkdirTemp(in.tempDir(""), "okphotos-scan-")
 		if err != nil {
 			return nil, err
 		}

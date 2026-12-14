@@ -126,6 +126,8 @@ const SHAPES = {
   "POST /api/storage/ops/retry": K("retried"),
   "GET /api/storage/cache": K("kinds,inbox,disks"),
   "POST /api/storage/cache/evict": K("freed_bytes,by_kind"),
+  "GET /api/storage/temp": K("effective_path,configured_path,default_path,source,override_env,override_flag,overridden,restart_required,writable,fallback_reason,free_bytes,total_bytes,scope"),
+  "PUT /api/storage/temp": K("effective_path,configured_path,default_path,source,override_env,override_flag,overridden,restart_required,writable,fallback_reason,free_bytes,total_bytes,scope"),
   "POST /api/storage/verify": {status: 202, keys: K("job_id")},
   "POST /api/storage/trash/empty": {status: 202, keys: K("job_id")},
   "POST /api/storage/rebuild": {status: 202, keys: K("job_id")},
@@ -235,6 +237,7 @@ describe("endpoint index (API.md section 12)", () => {
       case "POST /api/storage/apply": return ["POST", "/api/storage/apply", {plan_id: ctx.planId}];
       case "POST /api/storage/ops/retry": return ["POST", "/api/storage/ops/retry", {all_failed: true}];
       case "POST /api/storage/cache/evict": return ["POST", "/api/storage/cache/evict", {kinds: ["previews"], target_bytes: 1000000000}];
+      case "PUT /api/storage/temp": return ["PUT", "/api/storage/temp", {path: "/tmp"}];
       case "POST /api/storage/verify": return ["POST", "/api/storage/verify", {depth: "quick"}];
       case "POST /api/storage/trash/empty": return ["POST", "/api/storage/trash/empty", {confirm: true}];
       case "POST /api/storage/rebuild": return ["POST", "/api/storage/rebuild", {}];

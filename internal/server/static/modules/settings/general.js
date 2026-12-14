@@ -3,11 +3,12 @@
 // and the inbox high-water mark; plus where STATE and CACHE are. Save sends only what changed
 // (PUT merges); a 400 lands on the field its dotted `param` names.
 import {el, setText, render} from "../../lib/dom.js";
-import {button, segmented, checkbox, select} from "../../lib/components.js";
+import {button, badge, segmented, checkbox, select, textInput} from "../../lib/components.js";
 import {bytes} from "../../lib/format.js";
 import * as M from "../storage/model.js";
 import {errorText, notice, getPatient, unavailableState} from "../storage/shared.js";
 import {formField, numberInput, timeInput, showFieldError, clearFieldErrors} from "../storage/form.js";
+import {openFolderPicker} from "./picker.js";
 
 const CAPS = [
   ["originals_cap_bytes", "Originals cache", "Fetched originals (Develop, export); 0 = on-demand only (removed after upload/use)", 0],
@@ -50,6 +51,40 @@ export function createGeneralForm(ctx, {keys = {}} = {}) {
   const saveBtn = button("Save settings", () => save(), {kind: "primary", glyph: "check", keys: keys.save || null, cls: "st-save-settings"});
   const resetBtn = button("Revert", () => fill(), {kind: "quiet"});
   const locations = el("div.st-locations");
+  const tempInfoBox = el("div.st-temp-info");
+  const tempNotices = el("div.st-temp-notices");
+  const tempInput = textInput({placeholder: "/path/to/local/temp", label: "Temporary var storage folder"});
+  tempInput.classList.add("st-temp-input");
+  const tempBrowseBtn = button("Browse…", async () => {
+    const picked = await openFolderPicker(ctx, {
+      title: "Choose temporary var storage folder",
+      initialPath: tempInput.value.trim() || tempState?.effective_path || "",
+      note: "Choose an existing, writable folder on a local disk outside your Working, Picked, and Backup storage folders.",
+    });
+    if (picked) {
+      tempInput.value = picked;
+      tempField.setError("");
+      paintTempControls();
+      tempInput.focus();
+    }
+  }, {kind: "small", glyph: "folder", cls: "st-browse-temp"});
+  const tempField = formField("Temporary var storage folder", el("div.st-rootrow-input", tempInput, tempBrowseBtn), {
+    param: "path",
+    hint: "Must be an existing writable local folder outside Working, Picked, Backup, and managed STATE/CACHE directories.",
+  });
+  const tempSaveBtn = button("Save temp folder", () => saveTemp(false), {kind: "primary", glyph: "check", cls: "st-save-temp"});
+  const tempResetBtn = button("Use default", () => saveTemp(true), {kind: "quiet", cls: "st-reset-temp"});
+  const tempStatus = el("span.st-form-status.muted");
+  const tempScope = el("p.muted.st-temp-scope");
+  let tempState = null;
+  tempInput.addEventListener("input", () => { tempField.setError(""); paintTempControls(); });
+  const tempSection = el("div.st-temp-section",
+    el("h3", "Temporary var storage"),
+    tempInfoBox,
+    tempNotices,
+    tempField,
+    el("div.st-form-foot", tempSaveBtn, tempResetBtn, tempStatus),
+    tempScope);
   const body = el("div.st-form",
     el("fieldset.st-fieldset", el("legend", "Apply"), el("div.st-form-grid", f.policy, f.at, f.idle, f.autoDemote)),
     el("fieldset.st-fieldset", el("legend", "Transfers and verification"), el("div.st-form-grid", f.verify, f.transfers, f.watchdog), weakNote),
@@ -59,7 +94,7 @@ export function createGeneralForm(ctx, {keys = {}} = {}) {
     el("div.st-form-foot", saveBtn, resetBtn, status));
   const node = el("div.st-general",
     el("div.card.st-settings-form", el("div.card-head", el("h2", "Storage behaviour"), el("p", "How and when the plan is applied, how copies are verified, and the cache sizes.")), el("div.inset", body)),
-    el("div.card", el("div.card-head", el("h2", "Local folders"), el("p", "STATE holds the catalog and the inbox; CACHE holds thumbnails, previews and fetched originals. Both must be on a local disk; they are set when the daemon starts (--state, --cache).")), el("div.inset", locations)));
+    el("div.card.st-local-card", el("div.card-head", el("h2", "Local folders"), el("p", "STATE holds the catalog and the inbox; CACHE holds thumbnails, previews and fetched originals. Both must be on a local disk; they are set when the daemon starts (--state, --cache, OKPHOTOS_STATE, OKPHOTOS_CACHE).")), el("div.inset.st-form", locations, tempSection)));
 
   function paintPolicy() {
     f.at.hidden = policy.value !== "scheduled";
@@ -138,11 +173,96 @@ export function createGeneralForm(ctx, {keys = {}} = {}) {
     }
   }
 
+  const SOURCE_LABELS = {
+    cli: "CLI flag (--temp)",
+    env: "Environment (OKPHOTOS_TEMP)",
+    config: "Saved setting (config.json)",
+    default: "Default (CACHE/tmp)",
+  };
+
+  function paintTempControls() {
+    if (!tempState) return;
+    const val = tempInput.value.trim();
+    const cur = tempState.configured_path || "";
+    tempSaveBtn.disabled = !val || val === cur;
+    tempResetBtn.disabled = !tempState.configured_path;
+  }
+
+  function paintTemp(t) {
+    tempState = t;
+    tempSection.dataset.source = t.source || "";
+    tempSection.dataset.overridden = t.overridden ? "1" : "0";
+    if (!tempInput.matches(":focus")) {
+      tempInput.value = t.configured_path || t.effective_path || "";
+    }
+    const tone = t.source === "cli" || t.source === "env" ? "attention" : t.writable ? "good" : "error";
+    render(tempInfoBox,
+      el("div.st-disk.st-temp-disk",
+        el("div.st-temp-head",
+          el("strong", "Effective temp var path"),
+          badge(SOURCE_LABELS[t.source] || t.source, tone),
+          !t.writable ? badge("not writable", "error") : null),
+        el("code.st-temp-effective", t.effective_path),
+        t.free_bytes != null && t.total_bytes != null
+          ? el("span.muted", `${bytes(t.free_bytes)} free of ${bytes(t.total_bytes)} · default ${t.default_path}`)
+          : el("span.muted", `default ${t.default_path}`)));
+    const notices = [];
+    if (t.overridden) {
+      notices.push(notice("attention",
+        el("strong", `Overridden by ${t.source === "cli" ? t.override_flag : t.override_env}. `),
+        `Precedence is ${t.override_flag} > ${t.override_env} > Settings > default. `,
+        t.restart_required
+          ? `Your saved setting (${t.configured_path || t.default_path}) will take effect only after restarting okphotosd without that override.`
+          : "Saving a folder here stores it in config.json for future restarts without that override."));
+    }
+    if (t.fallback_reason) {
+      notices.push(notice("attention",
+        el("strong", "Fell back to default temp folder: "),
+        `${t.fallback_reason}. Pick an available local folder or reset to default.`));
+    }
+    render(tempNotices, ...notices);
+    setText(tempScope, `${t.scope} Precedence: ${t.override_flag} > ${t.override_env} > Settings (config.json) > default (${t.default_path}). Changes take effect immediately for new operations when not overridden by CLI/env; in-flight work finishes in the previous folder.`);
+    paintTempControls();
+  }
+
+  async function saveTemp(reset = false) {
+    tempField.setError("");
+    const p = reset ? null : tempInput.value.trim();
+    if (!reset) {
+      if (!p || !p.startsWith("/")) { tempField.setError("Use a clean absolute local path starting with /."); tempInput.focus(); return; }
+      if (p.length > 1 && p.endsWith("/")) { tempField.setError("Remove the trailing slash."); tempInput.focus(); return; }
+      if (/\/\/|\/\.\.?(\/|$)/.test(p)) { tempField.setError("Use a clean path (no //, . or ..)."); tempInput.focus(); return; }
+    }
+    tempSaveBtn.disabled = true;
+    tempResetBtn.disabled = true;
+    try {
+      const next = await ctx.api.put("/api/storage/temp", {path: p}, {expect: ["bad_request"]});
+      tempInput.value = next.configured_path || next.effective_path || "";
+      paintTemp(next);
+      setText(tempStatus, next.overridden
+        ? `Saved ${new Date().toLocaleTimeString()} (restart without ${next.source === "cli" ? next.override_flag : next.override_env} to take effect).`
+        : reset
+          ? `Reset to default ${new Date().toLocaleTimeString()} (active now for new temporary files).`
+          : `Saved ${new Date().toLocaleTimeString()} (active now for new temporary files).`);
+      tempStatus.dataset.saved = String(Date.now());
+    } catch (err) {
+      if (!showFieldError(tempSection, err)) tempField.setError(errorText(err));
+      tempStatus.dataset.error = err?.code || "error";
+    } finally {
+      paintTempControls();
+    }
+  }
+
   async function paintLocations() {
     try {
-      const [st, cache] = await Promise.all([getPatient(ctx, "/api/status"), getPatient(ctx, "/api/storage/cache").catch(() => null)]);
+      const [st, cache, temp] = await Promise.all([
+        getPatient(ctx, "/api/status"),
+        getPatient(ctx, "/api/storage/cache").catch(() => null),
+        getPatient(ctx, "/api/storage/temp").catch(() => null),
+      ]);
       const disk = (name, path, d) => el("div.st-disk", el("strong", name), el("span", path), d ? el("span.muted", `${bytes(d.free_bytes)} free of ${bytes(d.total_bytes)}`) : null);
       render(locations, el("div.st-disks", disk("STATE", st.state_dir, cache?.disks?.state), disk("CACHE", st.cache_dir, cache?.disks?.cache)));
+      if (temp) paintTemp(temp);
     } catch (err) {
       if (err?.name !== "AbortError") render(locations, notice("error", errorText(err)));
     }
@@ -167,7 +287,8 @@ export function createGeneralForm(ctx, {keys = {}} = {}) {
       saved = next;
       if (!dirty) fill();
     } catch { /* keep */ }
+    paintLocations();
   });
 
-  return {node, load, save, get saved() { return saved; }};
+  return {node, load, save, saveTemp, get saved() { return saved; }, get temp() { return tempState; }};
 }

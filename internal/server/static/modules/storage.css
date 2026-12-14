@@ -234,3 +234,33 @@
 }
 .st-page :is(.st-rootrow-head, .st-job-head, .st-held-head, .st-problems-head, .st-cache-head, .st-tier-head, .card-head.split) button { flex: none; white-space: nowrap; }
 .st-reconcile { display: grid; gap: 8px; }
+
+/* settings: recovery, folder picker, and temp var storage */
+.st-recovery, .st-recovery-content, .st-recovery-outcome { display: grid; gap: 12px; }
+.st-recovery-name { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.st-recovery-name strong { overflow-wrap: anywhere; }
+.st-recovery-list label { grid-template-columns: 20px minmax(180px, 1.4fr) minmax(130px, 1fr) minmax(130px, .9fr) 76px; }
+.st-recovery-invalid { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; font-size: 12px; }
+.st-temp-section { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--soft-line); }
+.st-temp-section h3 { margin: 0; font-size: 14px; }
+.st-temp-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.st-temp-effective { font-size: 12.5px; overflow-wrap: anywhere; }
+.st-temp-scope { font-size: 12px; margin: 0; }
+.st-picker { display: grid; gap: 10px; }
+.st-picker-note { margin: 0; font-size: 12.5px; }
+.st-picker-bar { display: flex; gap: 6px; align-items: center; }
+.st-picker-bar input { flex: 1; min-width: 0; }
+.st-picker-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 12px; }
+.st-picker-crumb { background: transparent; border: 1px solid transparent; padding: 2px 6px; min-height: 24px; color: var(--text); cursor: pointer; }
+.st-picker-crumb:hover { border-color: var(--border); background: var(--panel); }
+.st-picker-crumb[aria-current=location] { font-weight: 700; color: var(--bright); }
+.st-picker-list { display: grid; gap: 0; max-height: 280px; overflow: auto; border: 1px solid var(--border); background: var(--bg); }
+.st-picker-row { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 6px 10px; border: 0; border-top: 1px solid var(--soft-line); background: transparent; color: var(--text); cursor: pointer; font-size: 13px; }
+.st-picker-row:first-child { border-top: 0; }
+.st-picker-row:hover:not(:disabled) { background: var(--panel); }
+.st-picker-row:disabled { opacity: .55; cursor: not-allowed; }
+.st-picker-row svg { width: 15px; height: 15px; flex: none; color: var(--muted); }
+.st-picker-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-picker-empty { padding: 14px; margin: 0; font-size: 12.5px; }
+.st-picker-chosen { font-size: 12.5px; overflow-wrap: anywhere; }
+.st-picker-error { margin: 0; font-size: 12.5px; }
