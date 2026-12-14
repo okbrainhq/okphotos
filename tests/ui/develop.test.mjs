@@ -20,6 +20,7 @@ const G = await import(join(DEV, "geometry.js"));
 const {createHistory} = await import(join(DEV, "history.js"));
 const {createLatestWins} = await import(join(DEV, "scheduler.js"));
 const {createSaver} = await import(join(DEV, "saver.js"));
+const {createStripSelection} = await import(join(DEV, "filmstrip.js"));
 const MP = await import(join(STATIC, "mock", "params.js"));
 const MR = await import(join(STATIC, "mock", "render.js"));
 const paramsDoc = readFileSync(join(here, "..", "..", "docs", "PARAMS.md"), "utf8");
@@ -625,4 +626,167 @@ test("Leica Original carries the JPEG source through edits, not into unrelated R
   assert.deepEqual(S.withTreatment(bw, original), edited);
   assert.deepEqual(S.fullParams(S.canonical(edited)), edited);
   assert.equal(S.pasteGroups(raw, edited, ["all"]).profile, "auto");
+});
+
+// ---- filmstrip multi-selection ------------------------------------------------------------------
+
+test("filmstrip selection: Ctrl/Cmd toggle, Shift range (forward/backward) and plain click keep first-selected source", () => {
+  const order = [10, 20, 30, 40, 50];
+  const sel = createStripSelection();
+  sel.setOrder(order);
+  sel.syncRoute(10, {scope: '{"folder":"1"}', routeIds: []});
+  assert.deepEqual(sel.ids, [10]);
+  assert.equal(sel.active, 10);
+  assert.deepEqual(sel.others(), []);
+
+  // Ctrl/Cmd+click toggles individual photos while keeping first-selected active source.
+  let r = sel.click(30, {mod: true});
+  assert.equal(r.activeChanged, false);
+  assert.equal(sel.active, 10);
+  assert.deepEqual(sel.ids, [10, 30]);
+  assert.deepEqual(sel.others(), [30]);
+
+  r = sel.click(50, {mod: true});
+  assert.equal(r.activeChanged, false);
+  assert.equal(sel.active, 10);
+  assert.deepEqual(sel.ids, [10, 30, 50]);
+  assert.deepEqual(sel.others(), [30, 50]);
+
+  // Ctrl/Cmd+click toggles a non-active selected photo back off.
+  r = sel.click(30, {mod: true});
+  assert.equal(r.activeChanged, false);
+  assert.equal(sel.active, 10);
+  assert.deepEqual(sel.ids, [10, 50]);
+
+  // Plain click switches to single selection and changes active source.
+  r = sel.click(20, {});
+  assert.equal(r.activeChanged, true);
+  assert.equal(sel.active, 20);
+  assert.equal(sel.anchor, 20);
+  assert.deepEqual(sel.ids, [20]);
+  assert.deepEqual(sel.others(), []);
+
+  // Shift+click selects a range from anchor forward and keeps anchor/active source.
+  r = sel.click(40, {shift: true});
+  assert.equal(r.activeChanged, false);
+  assert.equal(sel.active, 20);
+  assert.equal(sel.anchor, 20);
+  assert.deepEqual(sel.ids, [20, 30, 40]);
+  assert.deepEqual(sel.others(), [30, 40]);
+
+  // Adjusting the Shift+click endpoint updates the range from the same anchor.
+  r = sel.click(50, {shift: true});
+  assert.equal(sel.active, 20);
+  assert.deepEqual(sel.ids, [20, 30, 40, 50]);
+  r = sel.click(30, {shift: true});
+  assert.equal(sel.active, 20);
+  assert.deepEqual(sel.ids, [20, 30]);
+
+  // Backward Shift+click keeps the first-selected photo as active source.
+  sel.click(40, {});
+  r = sel.click(20, {shift: true});
+  assert.equal(r.activeChanged, false);
+  assert.equal(sel.active, 40);
+  assert.deepEqual(sel.ids, [20, 30, 40]);
+  assert.deepEqual(sel.others(), [20, 30]);
+
+  // Mod+Shift+click unions a range with the existing selection while keeping active source.
+  sel.click(10, {});
+  sel.click(30, {mod: true});
+  r = sel.click(50, {shift: true, mod: true});
+  assert.equal(r.activeChanged, false);
+  assert.equal(sel.active, 10);
+  assert.deepEqual(sel.ids, [10, 30, 40, 50]);
+  assert.deepEqual(sel.others(), [30, 40, 50]);
+});
+
+test("filmstrip selection: deselecting active source promotes next selected; last photo stays selected", () => {
+  const order = [10, 20, 30, 40, 50];
+  const sel = createStripSelection();
+  sel.setOrder(order);
+  sel.syncRoute(10, {scope: '{"folder":"1"}', routeIds: []});
+  sel.click(40, {mod: true});
+  sel.click(20, {mod: true});
+  assert.deepEqual(sel.ids, [10, 40, 20]);
+  assert.equal(sel.active, 10);
+
+  // Deselecting active promotes the next earliest selected photo (40).
+  let r = sel.click(10, {mod: true});
+  assert.equal(r.activeChanged, true);
+  assert.equal(sel.active, 40);
+  assert.equal(sel.anchor, 40);
+  assert.deepEqual(sel.ids, [40, 20]);
+  assert.deepEqual(sel.others(), [20]);
+
+  // Deselecting again promotes 20.
+  r = sel.click(40, {mod: true});
+  assert.equal(r.activeChanged, true);
+  assert.equal(sel.active, 20);
+  assert.deepEqual(sel.ids, [20]);
+  assert.deepEqual(sel.others(), []);
+
+  // Deselecting the sole remaining selected photo is a no-op.
+  r = sel.click(20, {mod: true});
+  assert.equal(r.activeChanged, false);
+  assert.equal(r.changed, false);
+  assert.equal(sel.active, 20);
+  assert.deepEqual(sel.ids, [20]);
+
+  // Plain Shift+click from a non-active anchor that drops the old active promotes the anchor.
+  sel.click(10, {});
+  sel.click(30, {mod: true});
+  r = sel.click(50, {shift: true});
+  assert.equal(r.activeChanged, true);
+  assert.equal(sel.active, 30);
+  assert.deepEqual(sel.ids, [30, 40, 50]);
+});
+
+test("filmstrip selection: stays independent of available strip list and preserves Library sync workflow", () => {
+  const sel = createStripSelection();
+  const libIds = [175, 638, 1595, 1619, 2146];
+  sel.setOrder(libIds);
+  sel.syncRoute(175, {scope: JSON.stringify(libIds), routeIds: libIds});
+  assert.deepEqual(sel.ids, libIds);
+  assert.equal(sel.active, 175);
+  assert.deepEqual(sel.others(), [638, 1595, 1619, 2146]);
+
+  // Arrow-key stepping inside a Library selection keeps the selection and updates the active source.
+  sel.stepTo(638);
+  sel.syncRoute(638, {scope: JSON.stringify(libIds), routeIds: libIds});
+  assert.equal(sel.active, 638);
+  assert.deepEqual(sel.ids, libIds);
+  assert.deepEqual(sel.others(), [175, 1595, 1619, 2146]);
+
+  // Plain click inside the same Library strip collapses to single selection without changing available items.
+  sel.click(1595, {});
+  sel.syncRoute(1595, {scope: JSON.stringify(libIds), routeIds: libIds});
+  assert.equal(sel.active, 1595);
+  assert.deepEqual(sel.ids, [1595]);
+  assert.deepEqual(sel.order, libIds);
+
+  // Toggling a subset selects only those photos while strip order remains all 5.
+  sel.click(2146, {mod: true});
+  assert.deepEqual(sel.ids, [1595, 2146]);
+  assert.deepEqual(sel.others(), [2146]);
+  assert.deepEqual(sel.order, libIds);
+
+  // Updating available order (e.g. windowed strip reload) never alters the current selection.
+  sel.setOrder([175, 638, 1595, 1619, 2146, 3000]);
+  assert.deepEqual(sel.ids, [1595, 2146]);
+  assert.equal(sel.active, 1595);
+
+  // Stepping onto an unselected item collapses to single selection; ensureActive preserves in-selection ids.
+  sel.stepTo(1619);
+  assert.deepEqual(sel.ids, [1619]);
+  assert.equal(sel.active, 1619);
+  sel.click(2146, {mod: true});
+  sel.ensureActive(2146);
+  assert.deepEqual(sel.ids, [1619, 2146]);
+  sel.ensureActive(175);
+  assert.deepEqual(sel.ids, [175]);
+
+  // A new scope re-initializes selection cleanly.
+  sel.syncRoute(175, {scope: '{"folder":"9"}', routeIds: []});
+  assert.deepEqual(sel.ids, [175]);
+  assert.equal(sel.active, 175);
 });

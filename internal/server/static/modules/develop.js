@@ -31,7 +31,7 @@ import {createCropTool} from "./develop/crop-tool.js";
 import {buildPanels} from "./develop/panels.js";
 import {histogramView} from "./develop/histogram.js";
 import {buildLeft} from "./develop/left.js";
-import {buildFilmstrip, createStripLoader} from "./develop/filmstrip.js";
+import {buildFilmstrip, createStripLoader, createStripSelection} from "./develop/filmstrip.js";
 import {chooseGroups, presetDialog, DEFAULT_COPY_GROUPS} from "./develop/dialogs.js";
 import {chartCard} from "./develop/chart.js";
 
@@ -130,7 +130,8 @@ function createDevelop(root, ctx) {
     onPreset: (p) => applyPreset(p), onPresetMenu: (p, at) => presetMenu(p, at), onSavePreset: () => savePreset(),
     onCopy: () => copySettings(), onPaste: () => pasteSettings(), onSync: () => syncSettings(), onReset: () => resetAll(),
   });
-  const strip = buildFilmstrip({thumbURL: (a) => api.thumbURL(a), onSelect: (id) => goTo(id), onStep: (d) => step(d)});
+  const stripSel = createStripSelection();
+  const strip = buildFilmstrip({thumbURL: (a) => api.thumbURL(a), onSelect: (id, mods) => onStripSelect(id, mods), onStep: (d) => step(d)});
 
   // toolbar
   const title = el("span.dev-title", "");
@@ -148,7 +149,7 @@ function createDevelop(root, ctx) {
     el("div.dev-heading", title, sub),
     el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, clipBtn, el("span.sep"), saveBadge, exportBtn));
 
-  const stripLoader = createStripLoader(api, strip);
+  const stripLoader = createStripLoader(api, strip, {onOrder: (ids) => stripSel.setOrder(ids)});
   const opening = el("div.dev-opening");
   const stageMsg = el("div.dev-stage-msg", {hidden: true, role: "status"});
   const beforeBadge = el("span.dev-before-badge", {hidden: true}, "Before");
@@ -717,10 +718,20 @@ function createDevelop(root, ctx) {
   async function syncSettings() {
     if (S.mode !== "edit") return;
     const targets = others();
-    if (!targets.length) { ctx.ui.toast({kind: "info", id: "dev-sync", title: "Nothing to sync to", message: "Select several photos in the Library, then open Develop: the selection appears in the filmstrip."}); return; }
+    if (!targets.length) { ctx.ui.toast({kind: "info", id: "dev-sync", title: "Nothing to sync to", message: "Select multiple photos in the filmstrip (Ctrl/Cmd+click or Shift+click) or Library to sync."}); return; }
+    if (S.tool === "crop") commitCrop();
+    const token = S.loadToken;
     const changed = changedGroups(S.params, S.defaults);
-    const groups = await chooseGroups({title: `Sync settings to ${targets.length} photo${targets.length === 1 ? "" : "s"}`, message: "The chosen settings of this photo replace theirs; their other settings stay.", confirmLabel: "Synchronize", initial: changed.length ? changed.filter((g) => g !== "crop") : DEFAULT_COPY_GROUPS, changed, cls: "sync-dialog"});
-    if (!groups) return;
+    const groups = await chooseGroups({title: `Sync settings to ${targets.length} photo${targets.length === 1 ? "" : "s"}`, message: `The chosen settings of ${S.asset?.name || "this photo"} replace theirs; their other settings stay.`, confirmLabel: "Synchronize", initial: changed.length ? changed.filter((g) => g !== "crop") : DEFAULT_COPY_GROUPS, changed, cls: "sync-dialog"});
+    if (!groups || token !== S.loadToken || S.stopped || S.mode !== "edit") return;
+    if (S.saver && (S.saver.dirty || S.saver.state === "error")) {
+      const saveState = await S.saver.flush();
+      if (token !== S.loadToken || S.stopped || S.mode !== "edit") return;
+      if (saveState === "error") {
+        ctx.ui.toast({kind: "error", id: "dev-sync", title: "Could not save this photo first", message: S.saver.error?.message || "Save the active photo's edits before syncing."});
+        return;
+      }
+    }
     await pasteTo(targets, {params: canonical(S.params), groups}, "Settings");
   }
   async function pasteTo(ids, {params, groups}, what) {
@@ -735,8 +746,12 @@ function createDevelop(root, ctx) {
       }
       for (const u of updated.slice(0, 200)) strip.update({id: u.id, edit_rev: u.edit_rev});
       const unsupported = skipped.filter((s) => s.reason === "unsupported_file").length;
-      ctx.ui.toast({kind: "success", id: "dev-sync", title: `${what} applied to ${updated.length} photo${updated.length === 1 ? "" : "s"}`,
-        message: [skipped.length - unsupported ? `${skipped.length - unsupported} unchanged` : null, unsupported ? `${unsupported} cannot be developed` : null].filter(Boolean).join(", ")});
+      const unchanged = skipped.filter((s) => s.reason === "unchanged").length;
+      const otherSkipped = skipped.length - unsupported - unchanged;
+      const details = [unchanged ? `${unchanged} unchanged` : null, unsupported ? `${unsupported} cannot be developed` : null, otherSkipped ? `${otherSkipped} skipped` : null].filter(Boolean).join(", ");
+      ctx.ui.toast(updated.length
+        ? {kind: "success", id: "dev-sync", title: `${what} applied to ${updated.length} photo${updated.length === 1 ? "" : "s"}`, message: details}
+        : {kind: unsupported && !unchanged ? "warn" : "info", id: "dev-sync", title: unsupported && unsupported === skipped.length ? "No selected photos can be developed" : "No photos updated", message: details});
     } catch (err) {
       ctx.ui.toast({kind: "error", id: "dev-sync", title: "Sync failed", message: err?.message || String(err)});
     }
@@ -758,13 +773,26 @@ function createDevelop(root, ctx) {
     p.set("id", String(id));
     return p.toString();
   }
+  function paintSelection() {
+    S.selection = stripSel.ids;
+    strip.setSelection(S.selection, stripSel.active ?? S.id);
+    left.setSync(others().length);
+  }
+  function onStripSelect(id, mods) {
+    const res = stripSel.click(id, mods, stripLoader.order.length ? stripLoader.order : strip.items.map((a) => a.id));
+    paintSelection();
+    if (res.active != null && res.active !== S.id) goTo(res.active);
+  }
   function goTo(id) {
     if (id === S.id) return;
     ctx.navigate(`#develop?${routeSearch(S.route, id)}`);
   }
   function step(d) {
     const n = strip.neighbour(d);
-    if (n) goTo(n.id);
+    if (!n) return;
+    stripSel.stepTo(n.id);
+    paintSelection();
+    goTo(n.id);
   }
 
   // Leave the open photo: apply an open crop, stop its renders, save its edit. A saver that
@@ -842,8 +870,9 @@ function createDevelop(root, ctx) {
     clearOpening();
     setMode("loading");
     const closing = closePhoto();
-    strip.setCurrent(id);
     Object.assign(S, {id, asset: null, open: null, caps: null, params: null, defaults: null, history: null, saved: [], before: false, paintedSeq: -1, lastFinalKey: null});
+    stripSel.ensureActive(id);
+    paintSelection();
     setBefore(false);
     if (S.tool) setTool(null);
     view.clear();
@@ -991,12 +1020,13 @@ function createDevelop(root, ctx) {
     const ids = [...new Set((params.get("ids") || "").split(",").map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
     const filter = {};
     for (const k of FILTER_KEYS) if (params.has(k)) filter[k] = params.get(k);
-    S.selection = ids;
-    left.setSync(others().length);
     if (!ids.length && !Object.keys(filter).length) {
       if (!asset) return false;
-      if (asset.folder_id) filter.folder = asset.folder_id;
+      if (asset.folder_id) filter.folder = String(asset.folder_id);
     }
+    const scope = JSON.stringify(ids.length ? ids : filter);
+    stripSel.syncRoute(S.id, {scope, routeIds: ids});
+    paintSelection();
     stripLoader.load(S.id, ids, Object.keys(filter).length ? filter : null);
     return true;
   }
