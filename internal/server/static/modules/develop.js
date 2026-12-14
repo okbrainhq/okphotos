@@ -19,15 +19,20 @@ import {el, setText} from "../lib/dom.js";
 import {icon} from "../lib/icons.js";
 import {iconButton, segmented, sidebar, setTip, spinner, contextMenu} from "../lib/components.js";
 import {
-  PARAM, GROUPS, GROUP_NAMES, GROUP_LABELS, clone, fullParams, canonical, getPath, setPath, wbValues, pasteGroups, changedGroups,
+  PARAM, GROUPS, GROUP_NAMES, GROUP_LABELS, LAYER_LIMITS, LAYER_NEUTRAL_DEFAULTS,
+  clone, fullParams, canonical, stripLayers, getPath, setPath, wbValues, pasteGroups, changedGroups,
   beforeParams, check, sameParams, sameTreatment, withTreatment,
+  isLocalParamKey, layersOf, nextLayerName, createLayer, layerNeutralDefaults, utf8ByteLength,
 } from "./develop/schema.js";
 import * as G from "./develop/geometry.js";
+import {docStrokeStats} from "./develop/mask.js";
 import {createHistory} from "./develop/history.js";
 import {createLatestWins} from "./develop/scheduler.js";
 import {createSaver} from "./develop/saver.js";
 import {createView} from "./develop/view.js";
 import {createCropTool} from "./develop/crop-tool.js";
+import {createBrushTool} from "./develop/brush-tool.js";
+import {buildLayers} from "./develop/layers.js";
 import {buildPanels} from "./develop/panels.js";
 import {histogramView} from "./develop/histogram.js";
 import {buildLeft} from "./develop/left.js";
@@ -97,11 +102,21 @@ function createDevelop(root, ctx) {
     defaults: null, params: null, reset: false, W: 1, H: 1,
     history: null, localSessionId: null, saver: null, saved: [],
     tool: null, draft: null, angleBase: null,
+    selectedLayer: -1,
+    brush: {erase: false, size: 0.1, feather: 0.5, overlay: true},
+    inspectMask: false,
     before: false, clipping: false,
     paintedSeq: -1, lastFinalKey: null, baseState: null,
     loadToken: 0, mode: "empty", selection: [],
     stopped: false, presets: null,
   };
+
+  const activeLayer = () => {
+    const list = layersOf(S.params);
+    return S.selectedLayer >= 0 && S.selectedLayer < list.length ? list[S.selectedLayer] : null;
+  };
+  const isMaskOverlayVisible = () => !S.before && !!activeLayer()
+    && ((S.tool === "brush" && S.brush.overlay) || (S.tool !== "brush" && S.inspectMask));
 
   // ---- layout ---------------------------------------------------------------------------------
   const view = createView({onViewChange: (o) => onViewChange(o), onPick: (x, y) => pickWB(x, y)});
@@ -111,14 +126,39 @@ function createDevelop(root, ctx) {
     getRatio: () => cropRatio(),
     onChange: (crop, o) => onCropDraft(crop, o),
   });
+  const brushTool = createBrushTool(view, {
+    getParams: () => S.params,
+    getSize: () => ({W: S.W, H: S.H}),
+    getLayer: () => activeLayer(),
+    getBrush: () => S.brush,
+    getBudget: () => docStrokeStats(S.params),
+    onStrokeStart: () => { if (S.before) { setBefore(false); requestRender(); requestHistogram(); } },
+    onStroke: (stroke) => onBrushStroke(stroke),
+    onLimit: (reason) => onBrushLimit(reason),
+  });
   const hist = histogramView({onToggleClipping: () => toggleClipping()});
+  const layersUI = buildLayers({
+    onAdd: () => addBrushLayer(),
+    onSelect: (idx) => selectLayer(idx),
+    onToggleVisible: (idx) => toggleLayerVisible(idx),
+    onStartBrush: (idx) => startBrush(idx),
+    onFinishBrush: () => finishBrush(),
+    onRename: (idx) => renameLayer(idx),
+    onDelete: (idx) => deleteLayer(idx),
+    onResetAdjustments: (idx) => resetLayerAdjustments(idx),
+    onBrushChange: (patch) => updateBrush(patch),
+    onToggleInspectOverlay: () => toggleMaskOverlay(),
+  });
   const panels = buildPanels({
-    params: () => S.params,
-    defaults: () => S.defaults || fullParams(null),
+    params: () => activeLayer()?.adjustments || S.params,
+    baseParams: () => S.params,
+    defaults: () => (activeLayer() ? LAYER_NEUTRAL_DEFAULTS : (S.defaults || fullParams(null))),
+    baseDefaults: () => S.defaults || fullParams(null),
+    onSelectBase: () => selectLayer(-1),
     onParam: (key, value, o) => onParam(key, value, o),
     onPanelReset: (panel, keys, title) => resetPanel(panel, keys, title),
     onTreatment(source, label) {
-      if (S.mode !== "edit" || sameTreatment(S.params, source)) return;
+      if (S.mode !== "edit" || activeLayer() || sameTreatment(S.params, source)) return;
       if (S.before) setBefore(false);
       S.params = withTreatment(S.params, source);
       S.reset = sameParams(S.params, S.defaults);
@@ -152,13 +192,15 @@ function createDevelop(root, ctx) {
   const beforeBtn = iconButton("swap", "Before and after", () => toggleBefore(), {keys: "\\", pressed: false, cls: "small"});
   const cropBtn = iconButton("crop", "Crop tool", () => toggleCrop(), {keys: "R", pressed: false, cls: "small"});
   const pickBtn = iconButton("eyedropper", "White-balance picker", () => togglePicker(), {keys: "W", pressed: false, cls: "small"});
+  const brushBtn = iconButton("brush", "Add a brush layer and start painting", () => toggleBrush(), {keys: "K", pressed: false, cls: "small"});
+  brushBtn.dataset.toolBtn = "brush";
   const clipBtn = iconButton("clip", "Show clipping", () => toggleClipping(), {keys: "J", pressed: false, cls: "small"});
   const saveBadge = el("button.dev-save.badge", {type: "button", dataset: {state: "idle"}}, "–");
   saveBadge.addEventListener("click", () => S.saver?.flush());
   const exportBtn = iconButton("upload", "Export this photo", () => exportPhoto(), {keys: "Mod+Shift+E", cls: "small dev-export"});
   const toolbar = el("div.dev-toolbar",
     el("div.dev-heading", title, sub),
-    el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, clipBtn, el("span.sep"), saveBadge, exportBtn));
+    el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, brushBtn, clipBtn, el("span.sep"), saveBadge, exportBtn));
 
   const stripLoader = createStripLoader(api, strip, {onOrder: (ids) => stripSel.setOrder(ids)});
   const opening = el("div.dev-opening");
@@ -174,7 +216,7 @@ function createDevelop(root, ctx) {
   function paintFullRes() { offlineBadge.hidden = !(S.session && S.caps?.develop && S.caps.full_res === false); }
 
   const leftPanel = sidebar(left.node, {side: "left", width: 240, min: 200, max: 420, storageKey: "okphotos.develop.left", label: "Develop: presets and history"});
-  const rightScroll = el("div.dev-right", hist.node, panels.node);
+  const rightScroll = el("div.dev-right", hist.node, layersUI.node, panels.node);
   const rightPanel = sidebar(rightScroll, {side: "right", width: 310, min: 260, max: 520, storageKey: "okphotos.develop.right", label: "Develop panels"});
   const center = el("div.dev-center", toolbar, view.node, strip.node);
   const editor = el("div.develop", leftPanel, center, rightPanel);
@@ -363,9 +405,70 @@ function createDevelop(root, ctx) {
   // ---- params ---------------------------------------------------------------------------------
   const desired = () => (S.reset ? null : canonical(S.params));
 
+  function clampSelection() {
+    const n = layersOf(S.params).length;
+    if (S.selectedLayer >= n) S.selectedLayer = n - 1;
+    if (S.selectedLayer < 0) {
+      S.selectedLayer = -1;
+      S.inspectMask = false;
+      if (S.tool === "brush") setTool(null);
+    }
+  }
+
+  function syncUI({invalidateMask = false} = {}) {
+    clampSelection();
+    const layer = activeLayer();
+    const baseWB = S.params ? wbValues(S.params.wb, S.caps?.wb_as_shot) : null;
+    if (S.params) {
+      panels.sync(S.params, S.caps, {asShot: S.caps?.wb_as_shot, layer, baseWB});
+      layersUI.sync({params: S.params, selectedLayer: S.selectedLayer, painting: S.tool === "brush", brush: S.brush, inspectMask: S.inspectMask});
+    }
+    brushBtn.setAttribute("aria-pressed", String(S.tool === "brush"));
+    setTip(brushBtn, S.tool === "brush" ? "Finish painting mask" : layer ? `Edit mask of ${layer.name}` : "Add a brush layer and start painting", "K");
+    setTip(cropBtn, layer ? "Crop tool (Global · Base only — switch to Base)" : "Crop tool", "R");
+    brushTool.setState({painting: S.tool === "brush" && !!layer, showOverlay: isMaskOverlayVisible()});
+    if (invalidateMask) brushTool.invalidateMask();
+  }
+
   function onParam(key, value, {final = true, t0 = null, index = null, label = null} = {}) {
     const th = now();
     if (!S.params || S.mode !== "edit") return;
+    const layer = activeLayer();
+    if (layer) {
+      // Never accidentally edit global Base parameters while a local layer is selected.
+      if (!isLocalParamKey(key)) return;
+      const adj = layer.adjustments;
+      let resync = false;
+      const baseWB = wbValues(S.params.wb, S.caps?.wb_as_shot);
+      if (key === "wb.temp" || key === "wb.tint") {
+        if (adj.wb.mode !== "custom") {
+          const v = wbValues(adj.wb, baseWB);
+          adj.wb = {mode: "custom", temp: v.temp, tint: v.tint};
+          resync = true;
+        }
+        adj.wb[key === "wb.temp" ? "temp" : "tint"] = value;
+      } else if (key === "wb.mode") {
+        const prev = wbValues(adj.wb, baseWB);
+        adj.wb = value === "custom" ? {mode: "custom", temp: prev.temp, tint: prev.tint} : {mode: value, temp: 5500, tint: 0};
+        resync = true;
+      } else if (index !== null) {
+        getPath(adj, key)[index] = value;
+      } else {
+        setPath(adj, key, value);
+      }
+      S.reset = false;
+      if (S.before) setBefore(false);
+      if (!final) {
+        if (resync) syncUI();
+        requestRender({interactive: true, t0, th});
+        requestHistogram({interactive: true});
+        return;
+      }
+      const stepLabel = `${layer.name}: ${label || PARAM[key]?.label || "Edit"}`.slice(0, 60);
+      const coalKey = `layer:${S.selectedLayer}:${index === null ? key : `${key}[${index}]`}`;
+      commit(stepLabel, coalKey);
+      return;
+    }
     if (key === "crop.angle") return onAngle(value, {final, t0});
     const p = S.params;
     let resync = false;
@@ -389,7 +492,7 @@ function createDevelop(root, ctx) {
     S.reset = false;
     if (S.before) setBefore(false);
     if (!final) {
-      if (resync) panels.sync(S.params, S.caps, {asShot: S.caps?.wb_as_shot});
+      if (resync) syncUI();
       requestRender({interactive: true, t0, th});
       requestHistogram({interactive: true});
       return;
@@ -432,7 +535,7 @@ function createDevelop(root, ctx) {
   function afterChange() {
     if (openingKey) clearOpening();
     updateGeometry();
-    panels.sync(S.params, S.caps, {asShot: S.caps?.wb_as_shot});
+    syncUI({invalidateMask: true});
     paintHistory();
     paintCropInfo();
     requestRender();
@@ -491,6 +594,15 @@ function createDevelop(root, ctx) {
 
   function resetPanel(panel, keys, title) {
     if (!S.params || S.mode !== "edit") return;
+    const layer = activeLayer();
+    if (layer) {
+      if (panel === "crop" || panel === "lens" || panel === "detail") return;
+      const tops = new Set(keys.filter(isLocalParamKey).map((k) => k.split(".")[0]));
+      for (const t of tops) layer.adjustments[t] = clone(LAYER_NEUTRAL_DEFAULTS[t]);
+      S.reset = false;
+      commit(`${layer.name}: Reset ${title}`.slice(0, 60));
+      return;
+    }
     if (panel === "crop" && S.tool === "crop") { S.draft.crop = clone(S.defaults.crop); S.draft.rotate = S.defaults.rotate; S.draft.flip_h = S.defaults.flip_h; updateGeometry({reset: true}); cropTool.redraw(); requestRender(); return; }
     const tops = new Set(keys.map((k) => k.split(".")[0]));
     for (const t of tops) S.params[t] = clone(S.defaults[t]);
@@ -501,6 +613,9 @@ function createDevelop(root, ctx) {
   function resetAll() {
     if (!S.params || S.mode !== "edit") return;
     if (S.tool === "crop") closeCrop();
+    if (S.tool === "brush") setTool(null);
+    S.selectedLayer = -1;
+    S.inspectMask = false;
     S.params = clone(S.defaults);
     S.reset = true;
     commit("Reset");
@@ -512,6 +627,7 @@ function createDevelop(root, ctx) {
     beforeBtn.setAttribute("aria-pressed", String(on));
     beforeBadge.hidden = !on;
     view.node.classList.toggle("before", on);
+    brushTool.setState({painting: S.tool === "brush" && !!activeLayer(), showOverlay: isMaskOverlayVisible()});
   }
   function toggleBefore() {
     if (S.mode !== "edit") return;
@@ -526,7 +642,20 @@ function createDevelop(root, ctx) {
     view.setClipping(S.clipping);
   }
 
-  // ---- white-balance picker --------------------------------------------------------------------------
+  // ---- tools: white-balance picker & selective brush --------------------------------------------------
+  function paintBrushHint() {
+    const verb = S.brush.erase ? "Erase" : "Paint";
+    const altVerb = S.brush.erase ? "paint" : "erase";
+    toolHint.replaceChildren(
+      icon(S.brush.erase ? "eraser" : "brush"),
+      el("span", `${verb} · `),
+      el("kbd", "Alt"), el("span", ` ${altVerb} · `),
+      el("kbd", "["), el("kbd", "]"), el("span", " size · "),
+      el("kbd", "Space"), el("span", " pan · "),
+      el("kbd", "Enter"), el("span", " done"),
+    );
+  }
+
   function setTool(t) {
     if (t) clearOpening();
     S.tool = t;
@@ -534,15 +663,22 @@ function createDevelop(root, ctx) {
     view.setInset(t === "crop" ? 18 : 0);
     cropBtn.setAttribute("aria-pressed", String(t === "crop"));
     pickBtn.setAttribute("aria-pressed", String(t === "wb"));
+    brushBtn.setAttribute("aria-pressed", String(t === "brush"));
     panels.setPicking(t === "wb");
     toolHint.hidden = !t;
-    if (t === "wb") toolHint.replaceChildren(icon("eyedropper"), el("span", "Click a neutral grey or white point. "), el("kbd", "Esc"), el("span", " to stop."));
+    if (t === "wb") {
+      const layer = activeLayer();
+      toolHint.replaceChildren(icon("eyedropper"), el("span", layer ? `Click a neutral point for ${layer.name}. ` : "Click a neutral grey or white point. "), el("kbd", "Esc"), el("span", " to stop."));
+    }
     if (t === "crop") toolHint.replaceChildren(icon("crop"), el("span", "Drag the corners or edges, drag inside to move, outside to straighten. "), el("kbd", "Enter"), el("span", " apply, "), el("kbd", "Esc"), el("span", " cancel."));
+    if (t === "brush") paintBrushHint();
+    brushTool.setState({painting: t === "brush" && !!activeLayer(), showOverlay: isMaskOverlayVisible()});
   }
   function togglePicker() {
     if (S.mode !== "edit") return;
     if (S.tool === "crop") { ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop, then pick the white balance."}); return; }
     setTool(S.tool === "wb" ? null : "wb");
+    syncUI();
   }
   async function pickWB(x, y) {
     if (S.tool !== "wb" || !S.session) return;
@@ -554,15 +690,203 @@ function createDevelop(root, ctx) {
         ctx.ui.toast({kind: "warn", id: "dev-wb", title: "Pick another point", message: res.reason === "clipped" ? "That point is clipped: a channel is at the white level." : "That point is too dark to judge its colour."});
         return;
       }
-      S.params.wb = {mode: res.wb.mode, temp: res.wb.temp, tint: res.wb.tint};
+      const layer = activeLayer();
+      const target = layer ? layer.adjustments : S.params;
+      target.wb = {mode: res.wb.mode, temp: res.wb.temp, tint: res.wb.tint};
       S.reset = false;
       if (S.before) setBefore(false);
       setTool(null);
-      commit("White balance picker", "wb.pick");
+      commit(layer ? `${layer.name}: White balance picker`.slice(0, 60) : "White balance picker", layer ? `layer:${S.selectedLayer}:wb.pick` : "wb.pick");
     } catch (err) {
       if (err?.code === "session_gone") { reopenSession(); return; }
       ctx.ui.toast({kind: "error", id: "dev-wb", title: "White-balance picker failed", message: err?.message || String(err)});
     }
+  }
+
+  // ---- selective brush layers ------------------------------------------------------------------------
+  function toggleBrush() {
+    if (S.mode !== "edit") return;
+    if (S.tool === "crop") {
+      ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop, then paint masks."});
+      return;
+    }
+    if (S.tool === "brush") { finishBrush(); return; }
+    if (activeLayer()) startBrush(S.selectedLayer);
+    else addBrushLayer();
+  }
+
+  function addBrushLayer() {
+    if (S.mode !== "edit" || !S.params) return;
+    if (S.tool === "crop") {
+      ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop, then add a brush layer."});
+      return;
+    }
+    if (S.tool === "wb") setTool(null);
+    const list = layersOf(S.params);
+    if (list.length >= LAYER_LIMITS.maxLayers) {
+      ctx.ui.toast({kind: "warn", id: "dev-layer-limit", title: "Layer limit reached", message: `A photo can have at most ${LAYER_LIMITS.maxLayers} brush layers.`});
+      return;
+    }
+    if (S.before) setBefore(false);
+    const name = nextLayerName(S.params);
+    const layer = createLayer(name);
+    if (!Array.isArray(S.params.layers)) S.params.layers = [];
+    S.params.layers.push(layer);
+    S.selectedLayer = S.params.layers.length - 1;
+    S.inspectMask = false;
+    S.reset = false;
+    commit(`Add ${name}`.slice(0, 60));
+    startBrush(S.selectedLayer);
+  }
+
+  function selectLayer(idx) {
+    if (S.mode !== "edit" || !S.params) return;
+    if (S.tool === "crop") {
+      ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop first."});
+      return;
+    }
+    const list = layersOf(S.params);
+    const next = idx >= 0 && idx < list.length ? idx : -1;
+    if (next === S.selectedLayer) return;
+    S.selectedLayer = next;
+    if (next < 0) {
+      S.inspectMask = false;
+      if (S.tool === "brush") setTool(null);
+    } else if (S.tool === "brush") {
+      paintBrushHint();
+    }
+    syncUI({invalidateMask: true});
+  }
+
+  function startBrush(idx = S.selectedLayer) {
+    if (S.mode !== "edit" || !S.params) return;
+    if (S.tool === "crop") {
+      ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop first."});
+      return;
+    }
+    const list = layersOf(S.params);
+    if (idx < 0 || idx >= list.length) return addBrushLayer();
+    if (S.before) setBefore(false);
+    S.selectedLayer = idx;
+    S.brush.overlay = true;
+    setTool("brush");
+    syncUI({invalidateMask: true});
+    brushTool.previewCursor(500);
+  }
+
+  function finishBrush() {
+    if (S.tool !== "brush") return;
+    S.inspectMask = false;
+    setTool(null);
+    syncUI({invalidateMask: true});
+    S.lastFinalKey = null;
+    requestRender();
+    requestHistogram();
+  }
+
+  function onBrushStroke(stroke) {
+    const layer = activeLayer();
+    if (!layer || S.mode !== "edit") return;
+    const budget = docStrokeStats(S.params);
+    if (budget.remainingStrokes <= 0) { onBrushLimit("strokes"); return; }
+    if (stroke.points.length > budget.remainingPoints) { onBrushLimit("points"); return; }
+    if (S.before) setBefore(false);
+    layer.strokes.push(stroke);
+    S.reset = false;
+    // Never coalesce brush strokes so every stroke is individually undoable/redoable.
+    commit(`${layer.name}: ${stroke.erase ? "Erase" : "Brush"} stroke`.slice(0, 60));
+  }
+
+  function onBrushLimit(reason) {
+    ctx.ui.toast({
+      kind: "warn",
+      id: "dev-mask-limit",
+      title: reason === "strokes" ? "Mask stroke limit reached" : "Mask point limit reached",
+      message: reason === "strokes"
+        ? `At most ${LAYER_LIMITS.maxStrokes} strokes are allowed per photo. Undo or delete a layer to free space.`
+        : `At most ${LAYER_LIMITS.maxPoints} stroke points are allowed per photo. Undo or delete a layer to free space.`,
+    });
+  }
+
+  function toggleLayerVisible(idx) {
+    const layer = layersOf(S.params)[idx];
+    if (!layer || S.mode !== "edit") return;
+    if (S.before) setBefore(false);
+    layer.visible = !layer.visible;
+    S.reset = false;
+    commit(`${layer.visible ? "Show" : "Hide"} ${layer.name}`.slice(0, 60));
+  }
+
+  async function renameLayer(idx) {
+    const layer = layersOf(S.params)[idx];
+    if (!layer || S.mode !== "edit") return;
+    const token = S.loadToken;
+    const res = await ctx.ui.prompt({
+      title: "Rename layer",
+      label: "Layer name",
+      value: layer.name,
+      confirmLabel: "Rename",
+      validate: (v) => {
+        const trimmed = String(v).trim();
+        if (!trimmed) return "Give the layer a name.";
+        if (trimmed.includes("\0")) return "Layer name contains an invalid character.";
+        const bytes = utf8ByteLength(trimmed);
+        if (bytes > LAYER_LIMITS.maxNameBytes) return `Layer name must be at most ${LAYER_LIMITS.maxNameBytes} UTF-8 bytes (${bytes} bytes).`;
+        return null;
+      },
+    });
+    if (res === null || token !== S.loadToken || S.stopped || S.mode !== "edit") return;
+    const trimmed = res.trim();
+    const cur = layersOf(S.params)[idx];
+    if (!cur || cur.name === trimmed) return;
+    cur.name = trimmed;
+    S.reset = false;
+    commit(`Rename layer: ${trimmed}`.slice(0, 60));
+    if (S.tool === "brush") paintBrushHint();
+  }
+
+  function deleteLayer(idx) {
+    const list = layersOf(S.params);
+    if (idx < 0 || idx >= list.length || S.mode !== "edit") return;
+    if (S.before) setBefore(false);
+    const [removed] = list.splice(idx, 1);
+    if (!list.length) delete S.params.layers;
+    if (S.selectedLayer === idx) {
+      S.selectedLayer = list.length ? Math.min(idx, list.length - 1) : -1;
+      if (S.tool === "brush") setTool(null);
+    } else if (S.selectedLayer > idx) {
+      S.selectedLayer--;
+    }
+    S.reset = false;
+    commit(`Delete ${removed.name}`.slice(0, 60));
+  }
+
+  function resetLayerAdjustments(idx) {
+    const layer = layersOf(S.params)[idx];
+    if (!layer || S.mode !== "edit") return;
+    if (S.before) setBefore(false);
+    layer.adjustments = layerNeutralDefaults();
+    S.reset = false;
+    commit(`Reset ${layer.name}`.slice(0, 60));
+  }
+
+  function updateBrush(patch) {
+    const prevSize = S.brush.size;
+    const prevFeather = S.brush.feather;
+    Object.assign(S.brush, patch);
+    S.brush.size = Math.min(LAYER_LIMITS.maxSize, Math.max(LAYER_LIMITS.minSize, Number(S.brush.size) || 0.1));
+    S.brush.feather = Math.min(LAYER_LIMITS.maxFeather, Math.max(LAYER_LIMITS.minFeather, Number(S.brush.feather) || 0));
+    if (S.tool === "brush") paintBrushHint();
+    syncUI();
+    if (S.tool === "brush" && (S.brush.size !== prevSize || S.brush.feather !== prevFeather)) {
+      brushTool.previewCursor(650);
+    }
+  }
+
+  function toggleMaskOverlay() {
+    if (S.mode !== "edit" || !activeLayer()) return;
+    if (S.tool === "brush") updateBrush({overlay: !S.brush.overlay});
+    else { S.inspectMask = !S.inspectMask; syncUI({invalidateMask: true}); }
   }
 
   // ---- crop tool ------------------------------------------------------------------------------------
@@ -580,6 +904,16 @@ function createDevelop(root, ctx) {
   function toggleCrop() {
     if (S.mode !== "edit") return;
     if (S.tool === "crop") return commitCrop();
+    if (activeLayer()) {
+      ctx.ui.toast({
+        kind: "info",
+        id: "dev-global-crop",
+        title: "Crop is global (Base only)",
+        message: "Switch to Base to crop, straighten, rotate, or flip the photo.",
+        actions: [{label: "Switch to Base & Crop", run: () => { if (S.mode !== "edit") return; selectLayer(-1); toggleCrop(); }}],
+      });
+      return;
+    }
     if (S.tool === "wb") setTool(null);
     if (S.before) setBefore(false);
     S.draft = {crop: clone(S.params.crop), rotate: S.params.rotate, flip_h: S.params.flip_h};
@@ -597,7 +931,7 @@ function createDevelop(root, ctx) {
     setTool(null);
     panels.setCropActive(false);
     updateGeometry({reset: true});
-    panels.sync(S.params, S.caps, {asShot: S.caps?.wb_as_shot});
+    syncUI({invalidateMask: true});
     paintCropInfo();
   }
   function commitCrop() {
@@ -639,7 +973,7 @@ function createDevelop(root, ctx) {
     commit("Straighten", "crop.angle");
   }
   function rotateBy(dir) {
-    if (S.mode !== "edit") return;
+    if (S.mode !== "edit" || activeLayer()) return;
     const t = S.tool === "crop" ? S.draft : S.params;
     t.rotate = (t.rotate + (dir > 0 ? 90 : 270)) % 360;
     if (S.tool === "crop") { updateGeometry({reset: true}); cropTool.redraw(); paintCropInfo(); requestRender(); return; }
@@ -648,7 +982,7 @@ function createDevelop(root, ctx) {
     commit(dir > 0 ? "Rotate right" : "Rotate left");
   }
   function flip() {
-    if (S.mode !== "edit") return;
+    if (S.mode !== "edit" || activeLayer()) return;
     const t = S.tool === "crop" ? S.draft : S.params;
     t.flip_h = !t.flip_h;
     if (S.tool === "crop") { updateGeometry(); cropTool.redraw(); requestRender(); return; }
@@ -658,7 +992,7 @@ function createDevelop(root, ctx) {
   }
   function setAspectId(id) {
     aspectId = id;
-    if (S.mode !== "edit") return;
+    if (S.mode !== "edit" || activeLayer()) return;
     if (S.tool !== "crop") toggleCrop();
     const r = cropRatio();
     if (r) {
@@ -669,7 +1003,7 @@ function createDevelop(root, ctx) {
     paintCropInfo();
   }
   function resetCrop() {
-    if (S.mode !== "edit") return;
+    if (S.mode !== "edit" || activeLayer()) return;
     if (S.tool === "crop") {
       S.draft = {crop: clone(S.defaults.crop), rotate: S.defaults.rotate, flip_h: S.defaults.flip_h};
       updateGeometry({reset: true});
@@ -715,11 +1049,13 @@ function createDevelop(root, ctx) {
   async function savePreset() {
     if (S.mode !== "edit") return;
     const changed = changedGroups(S.params, S.defaults);
+    const hasLayers = layersOf(S.params).length > 0;
     const res = await presetDialog({
       initial: changed.length ? changed.filter((g) => g !== "crop") : DEFAULT_COPY_GROUPS, changed,
+      note: hasLayers ? "Brush layers are photo-local and are not saved in presets." : null,
       submit: async ({name, groups}) => {
         try {
-          await api.post("/api/presets", {name, groups, params: canonical(S.params)}, {quiet: true});
+          await api.post("/api/presets", {name, groups, params: stripLayers(S.params)}, {quiet: true});
         } catch (err) {
           throw new Error(err?.code === "conflict" ? `A preset named "${name}" exists already.` : err?.message || String(err));
         }
@@ -729,7 +1065,7 @@ function createDevelop(root, ctx) {
   }
   async function updatePreset(p) {
     try {
-      await api.post("/api/presets", {id: p.id, name: p.name, groups: p.groups, params: canonical(S.params)}, {quiet: true});
+      await api.post("/api/presets", {id: p.id, name: p.name, groups: p.groups, params: stripLayers(S.params)}, {quiet: true});
       ctx.ui.toast({kind: "success", title: `Preset "${p.name}" updated`});
       loadPresets();
     } catch (err) {
@@ -758,9 +1094,18 @@ function createDevelop(root, ctx) {
   async function copySettings() {
     if (S.mode !== "edit") return;
     const changed = changedGroups(S.params, S.defaults);
-    const groups = await chooseGroups({title: "Copy settings", message: "Choose the settings to copy from this photo.", confirmLabel: "Copy", initial: clipboard?.groups || DEFAULT_COPY_GROUPS, changed, cls: "copy-dialog"});
+    const hasLayers = layersOf(S.params).length > 0;
+    const groups = await chooseGroups({
+      title: "Copy settings",
+      message: "Choose the settings to copy from this photo.",
+      note: hasLayers ? "Brush layers are photo-local and are not copied." : null,
+      confirmLabel: "Copy",
+      initial: clipboard?.groups || DEFAULT_COPY_GROUPS,
+      changed,
+      cls: "copy-dialog",
+    });
     if (!groups) return;
-    clipboard = {params: canonical(S.params), groups, from: S.id, name: S.asset?.name || null};
+    clipboard = {params: stripLayers(S.params), groups, from: S.id, name: S.asset?.name || null};
     try { localStorage.setItem(CLIPBOARD_KEY, JSON.stringify(clipboard)); } catch { /* private mode */ }
     left.setClipboard(clipboardText(clipboard));
     ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings copied", message: groups.map((g) => GROUP_LABELS[g]).join(", ")});
@@ -781,7 +1126,16 @@ function createDevelop(root, ctx) {
     if (S.tool === "crop") commitCrop();
     const token = S.loadToken;
     const changed = changedGroups(S.params, S.defaults);
-    const groups = await chooseGroups({title: `Sync settings to ${targets.length} photo${targets.length === 1 ? "" : "s"}`, message: `The chosen settings of ${S.asset?.name || "this photo"} replace theirs; their other settings stay.`, confirmLabel: "Synchronize", initial: changed.length ? changed.filter((g) => g !== "crop") : DEFAULT_COPY_GROUPS, changed, cls: "sync-dialog"});
+    const hasLayers = layersOf(S.params).length > 0;
+    const groups = await chooseGroups({
+      title: `Sync settings to ${targets.length} photo${targets.length === 1 ? "" : "s"}`,
+      message: `The chosen settings of ${S.asset?.name || "this photo"} replace theirs; their other settings stay.`,
+      note: hasLayers ? "Brush layers are photo-local: source layers are not synced and target layers are preserved." : null,
+      confirmLabel: "Synchronize",
+      initial: changed.length ? changed.filter((g) => g !== "crop") : DEFAULT_COPY_GROUPS,
+      changed,
+      cls: "sync-dialog",
+    });
     if (!groups || token !== S.loadToken || S.stopped || S.mode !== "edit") return;
     if (S.saver && (S.saver.dirty || S.saver.state === "error")) {
       const saveState = await S.saver.flush();
@@ -791,7 +1145,7 @@ function createDevelop(root, ctx) {
         return;
       }
     }
-    await pasteTo(targets, {params: canonical(S.params), groups}, "Settings");
+    await pasteTo(targets, {params: stripLayers(S.params), groups}, "Settings");
   }
   async function pasteTo(ids, {params, groups}, what) {
     const targets = [...new Set((ids || []).filter((id) => Number.isSafeInteger(id) && id > 0))];
@@ -896,6 +1250,10 @@ function createDevelop(root, ctx) {
   // (`orphans`, module level) and says so, so no edit is lost by moving on.
   async function closePhoto() {
     if (S.tool === "crop") commitCrop();
+    if (S.tool === "brush") setTool(null);
+    S.selectedLayer = -1;
+    S.inspectMask = false;
+    brushTool.setState({painting: false, showOverlay: false});
     const saver = S.saver;
     const session = S.session;
     const name = S.asset?.name || (S.id ? `photo ${S.id}` : "");
@@ -924,9 +1282,11 @@ function createDevelop(root, ctx) {
     startPage.hidden = mode !== "empty";
     const editable = mode === "edit";
     panels.setDisabled(!editable);
+    layersUI.setDisabled(!editable);
     left.setDisabled(!editable);
-    for (const b of [beforeBtn, cropBtn, pickBtn]) b.disabled = !editable;
-    if (editable) panels.sync(S.params, S.caps, {asShot: S.caps?.wb_as_shot});
+    for (const b of [beforeBtn, cropBtn, pickBtn, brushBtn]) b.disabled = !editable;
+    if (editable) syncUI({invalidateMask: true});
+    else brushTool.setState({painting: false, showOverlay: false});
     root.dataset.state = mode;
   }
 
@@ -966,7 +1326,7 @@ function createDevelop(root, ctx) {
     clearOpening();
     setMode("loading");
     const closing = closePhoto();
-    Object.assign(S, {id, asset: null, open: null, caps: null, params: null, defaults: null, history: null, saved: [], before: false, paintedSeq: -1, lastFinalKey: null});
+    Object.assign(S, {id, asset: null, open: null, caps: null, params: null, defaults: null, history: null, saved: [], before: false, selectedLayer: -1, inspectMask: false, paintedSeq: -1, lastFinalKey: null});
     stripSel.ensureActive(id);
     paintSelection();
     setBefore(false);
@@ -1240,18 +1600,25 @@ function createDevelop(root, ctx) {
     {keys: "\\", label: "Before and after", group: "View", run: only(editing, () => toggleBefore())},
     {keys: "R", label: "Crop tool", group: "Tools", run: only(editing, () => toggleCrop())},
     {keys: "W", label: "White-balance picker", group: "Tools", run: only(editing, () => togglePicker())},
+    {keys: "K", label: "Brush layer (paint mask)", group: "Tools", run: only(editing, () => toggleBrush())},
+    {keys: "O", label: "Show or hide mask overlay", group: "Tools", run: only(() => editing() && !!activeLayer(), () => toggleMaskOverlay())},
+    {keys: "X", label: "Switch paint / erase", group: "Tools", run: () => updateBrush({erase: !S.brush.erase}), when: () => S.tool === "brush"},
+    {keys: "[", label: "Smaller brush", group: "Tools", run: () => updateBrush({size: S.brush.size * 0.8}), when: () => S.tool === "brush"},
+    {keys: "]", label: "Larger brush", group: "Tools", run: () => updateBrush({size: S.brush.size * 1.25}), when: () => S.tool === "brush"},
+    {keys: "{", label: "Less brush feather", group: "Tools", run: () => updateBrush({feather: Math.round((S.brush.feather - 0.1) * 100) / 100}), when: () => S.tool === "brush"},
+    {keys: "}", label: "More brush feather", group: "Tools", run: () => updateBrush({feather: Math.round((S.brush.feather + 0.1) * 100) / 100}), when: () => S.tool === "brush"},
     {keys: "J", label: "Show clipping", group: "View", run: () => toggleClipping()},
     {keys: "Z", label: "Zoom: fit or 1:1", group: "View", run: only(() => editing() && S.tool !== "crop", () => view.toggleZoom())},
-    {keys: "Enter", label: "Apply the crop", group: "Tools", run: () => commitCrop(), when: () => S.tool === "crop"},
-    {keys: "Esc", label: "Cancel the crop or the picker", group: "Tools", run: () => (S.tool === "crop" ? cancelCrop() : setTool(null)), when: () => !!S.tool},
+    {keys: "Enter", label: "Apply crop or finish painting", group: "Tools", run: () => (S.tool === "crop" ? commitCrop() : finishBrush()), when: () => S.tool === "crop" || S.tool === "brush"},
+    {keys: "Esc", label: "Cancel crop, finish painting, or stop picker", group: "Tools", run: () => (S.tool === "crop" ? cancelCrop() : S.tool === "brush" ? finishBrush() : setTool(null)), when: () => !!S.tool},
     {keys: "Mod+Shift+C", label: "Copy settings", group: "Settings", run: only(editing, () => copySettings())},
     {keys: "Mod+Shift+V", label: "Paste settings", group: "Settings", run: only(editing, () => pasteSettings())},
     {keys: "Mod+Shift+S", label: "Sync settings to the selection", group: "Settings", run: only(editing, () => syncSettings())},
     {keys: "Mod+Shift+N", label: "New preset", group: "Settings", run: only(editing, () => savePreset())},
     {keys: "Mod+Z", label: "Undo the last edit", group: "Settings", run: () => { undo(); }},
     {keys: isMac ? ["Mod+Shift+Z", "Ctrl+Y", "Mod+Y"] : ["Mod+Shift+Z", "Ctrl+Y"], label: "Redo", group: "Settings", run: () => { redo(); }},
-    {keys: "Left", label: "Previous photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop", () => step(-1))},
-    {keys: "Right", label: "Next photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop", () => step(1))},
+    {keys: "Left", label: "Previous photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop" && S.tool !== "brush", () => step(-1))},
+    {keys: "Right", label: "Next photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop" && S.tool !== "brush", () => step(1))},
   ];
   for (const k of keys) ctx.keys.register(k);
   // Export (WP-D6): the open photo, after its last edit is saved (the export reads the stored edit).
@@ -1344,6 +1711,7 @@ function createDevelop(root, ctx) {
       chart?.stop();
       clearTimeout(assetsTimer);
       await closePhoto();
+      brushTool.destroy();
       view.destroy();
       hist.destroy();
       panels.destroy();
@@ -1353,6 +1721,8 @@ function createDevelop(root, ctx) {
     state: () => ({
       id: S.id, mode: S.mode, session: S.session, params: S.params && clone(S.params), canonical: S.params && canonical(S.params), reset: S.reset,
       defaults: S.defaults && clone(S.defaults), tool: S.tool, draft: S.draft && clone(S.draft), before: S.before, clipping: S.clipping,
+      selectedLayer: S.selectedLayer, brush: {...S.brush}, inspectMask: S.inspectMask, maskOverlayVisible: isMaskOverlayVisible(),
+      strokeStats: S.params ? docStrokeStats(S.params) : null, cursor: brushTool.cursorState(),
       saveState: S.saver?.state ?? null, rev: S.saver?.rev ?? null, history: S.history ? {index: S.history.index, labels: S.history.list().map((e) => e.label)} : null,
       view: {...view.view, C: view.C, D: view.D}, paintedSeq: S.paintedSeq, selection: S.selection.slice(), W: S.W, H: S.H,
       render: renderLW.stats(), histogram: histLW.stats(), renderBusy: !renderLW.idle,

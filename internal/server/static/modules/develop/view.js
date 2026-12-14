@@ -83,7 +83,7 @@ export function createView({onViewChange, onPick = null}) {
   const point = (e, rect) => ({x: (e.clientX - rect.left) * dpr, y: (e.clientY - rect.top) * dpr});
 
   canvas.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || tool === "crop") return;
+    if (e.button !== 0 || tool === "crop" || tool === "brush") return;
     const rect = stage.getBoundingClientRect();
     const p = point(e, rect);
     if (tool === "wb") {
@@ -190,6 +190,17 @@ export function createView({onViewChange, onPick = null}) {
       applyMode();
       paint();
       onViewChange?.({interactive: false, reason: "zoom"});
+    },
+    panBy(dx, dy, {interactive = true, t0 = null} = {}) {
+      if (!C.w) return;
+      stage.classList.add("panning");
+      view = {...G.panBy(view, dx, dy, C, D), mode: view.mode === "fit" ? "fit" : null};
+      paint();
+      onViewChange?.({interactive, reason: "pan", t0});
+    },
+    finishPan() {
+      stage.classList.remove("panning");
+      onViewChange?.({interactive: false, reason: "pan"});
     },
     toggleZoom,
     request: (quality = 1) => G.visibleRect(view, C, D, quality),

@@ -4,6 +4,7 @@
 // exposure, tone sliders, curves, saturation/vibrance, crop (with angle), rotate, flip_h and the
 // view rectangle. It is a stand-in for the C core, not an imitation of its maths.
 import {clamp} from "./util.js";
+import {computeAffineGrid, rasterizeStrokes} from "../modules/develop/mask.js";
 
 const PATCHES = [[1, 0, 0], [1, 0.5, 0], [1, 1, 0], [0, 1, 0], [0, 1, 1], [0, 0, 1], [0.5, 0, 1], [1, 0, 1]]
   .map((c) => c.map((v) => 0.04 + v * 0.36));
@@ -176,6 +177,158 @@ function linearLut(p) {
   return lut;
 }
 
+function hasHsl(hsl) {
+  if (!hsl) return false;
+  for (const ch of ["h", "s", "l"]) {
+    const arr = hsl[ch];
+    if (Array.isArray(arr) && arr.some((v) => v !== 0)) return true;
+  }
+  return false;
+}
+
+const isIdCurve = (c) => !c || (c.length === 2 && c[0][0] === 0 && c[0][1] === 0 && c[1][0] === 1 && c[1][1] === 1);
+
+function layerHasEffect(layer) {
+  if (!layer || !layer.visible || !Array.isArray(layer.strokes) || !layer.strokes.length) return false;
+  const a = layer.adjustments;
+  if (!a) return false;
+  return (a.wb && a.wb.mode !== "as_shot") || a.exposure !== 0 || a.contrast !== 0 || a.highlights !== 0
+    || a.shadows !== 0 || a.whites !== 0 || a.blacks !== 0 || a.vibrance !== 0 || a.saturation !== 0
+    || !isIdCurve(a.curve?.rgb) || !!a.curve?.r || !!a.curve?.g || !!a.curve?.b || hasHsl(a.hsl);
+}
+
+// 8-band approximate HSL shift on sRGB 0..255 pixel for mock local rendering.
+const BAND_HUES = [0, 30, 60, 120, 180, 240, 275, 315];
+function applyHslPixel(r, g, b, hsl) {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const d = max - min;
+  const l = (max + min) * 0.5;
+  if (d < 1e-5) return [r, g, b];
+  const s = d / (1 - Math.abs(2 * l - 1));
+  let h;
+  if (max === rn) h = ((gn - bn) / d + (gn < bn ? 6 : 0)) * 60;
+  else if (max === gn) h = ((bn - rn) / d + 2) * 60;
+  else h = ((rn - gn) / d + 4) * 60;
+  let dh = 0;
+  let ds = 0;
+  let dl = 0;
+  let wSum = 0;
+  for (let i = 0; i < 8; i++) {
+    let dist = Math.abs(h - BAND_HUES[i]);
+    if (dist > 180) dist = 360 - dist;
+    const w = Math.max(0, 1 - dist / 60);
+    if (w > 0) {
+      dh += w * hsl.h[i];
+      ds += w * hsl.s[i];
+      dl += w * hsl.l[i];
+      wSum += w;
+    }
+  }
+  if (wSum > 0) { dh /= wSum; ds /= wSum; dl /= wSum; }
+  const h2 = (h + (dh / 100) * 30 + 360) % 360;
+  const s2 = clamp(s * (1 + ds / 100), 0, 1);
+  const l2 = clamp(l + (dl / 100) * 0.35 * s, 0, 1);
+  const c = (1 - Math.abs(2 * l2 - 1)) * s2;
+  const x = c * (1 - Math.abs(((h2 / 60) % 2) - 1));
+  const m = l2 - c * 0.5;
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (h2 < 60) [r1, g1, b1] = [c, x, 0];
+  else if (h2 < 120) [r1, g1, b1] = [x, c, 0];
+  else if (h2 < 180) [r1, g1, b1] = [0, c, x];
+  else if (h2 < 240) [r1, g1, b1] = [0, x, c];
+  else if (h2 < 300) [r1, g1, b1] = [x, 0, c];
+  else [r1, g1, b1] = [c, 0, x];
+  return [clamp((r1 + m) * 255, 0, 255), clamp((g1 + m) * 255, 0, 255), clamp((b1 + m) * 255, 0, 255)];
+}
+
+function applyLayers(px, p, {W, H, view, noCrop}) {
+  const active = (p.layers || []).filter(layerHasEffect);
+  if (!active.length) return;
+  const {x: vx, y: vy, w: vw, h: vh, out_w: ow, out_h: oh} = view;
+  const geo = geometry(p, W, H, {noCrop});
+  const uv = [0, 0];
+  const affine = computeAffineGrid(ow, oh, (gx, gy) => {
+    geo(vx + (gx / ow) * vw, vy + (gy / oh) * vh, uv);
+    return [uv[0] * W, uv[1] * H];
+  });
+  const [baseGr, baseGg, baseGb] = wbGains(p.wb);
+  const maskBuf = new Float32Array(ow * oh);
+  const scratchBuf = new Float32Array(ow * oh);
+
+  for (const layer of active) {
+    rasterizeStrokes(layer.strokes, affine, W, H, {outBuf: maskBuf, scratchBuf});
+    const a = layer.adjustments;
+    let gr = 1;
+    let gg = 1;
+    let gb = 1;
+    if (a.wb && a.wb.mode !== "as_shot") {
+      const [lr, lg, lb] = wbGains(a.wb);
+      gr = lr / baseGr;
+      gg = lg / baseGg;
+      gb = lb / baseGb;
+    }
+    const exp = Math.pow(2, a.exposure || 0);
+    gr *= exp;
+    gg *= exp;
+    gb *= exp;
+    const doGain = gr !== 1 || gg !== 1 || gb !== 1;
+    const doTone = a.contrast !== 0 || a.highlights !== 0 || a.shadows !== 0 || a.whites !== 0 || a.blacks !== 0 || !isIdCurve(a.curve?.rgb);
+    const tone = doTone ? toneLut(a) : null;
+    const sat = 1 + (a.saturation || 0) / 100;
+    const vib = (a.vibrance || 0) / 100;
+    const doSat = sat !== 1 || vib !== 0;
+    const doHsl = hasHsl(a.hsl);
+    const chR = a.curve?.r ? curveLut(a.curve.r) : null;
+    const chG = a.curve?.g ? curveLut(a.curve.g) : null;
+    const chB = a.curve?.b ? curveLut(a.curve.b) : null;
+
+    for (let k = 0, o = 0; k < maskBuf.length; k++, o += 4) {
+      const m = maskBuf[k];
+      if (m <= 0) continue;
+      let r = px[o];
+      let g = px[o + 1];
+      let bb = px[o + 2];
+      if (doGain || doTone) {
+        let lr = Math.pow(r / 255, 2.2) * gr;
+        let lg = Math.pow(g / 255, 2.2) * gg;
+        let lb = Math.pow(bb / 255, 2.2) * gb;
+        if (tone) {
+          r = tone[Math.min(4095, Math.max(0, (lr / 1.25) * 4095) | 0)];
+          g = tone[Math.min(4095, Math.max(0, (lg / 1.25) * 4095) | 0)];
+          bb = tone[Math.min(4095, Math.max(0, (lb / 1.25) * 4095) | 0)];
+        } else {
+          r = Math.pow(clamp(lr, 0, 1), 1 / 2.2) * 255;
+          g = Math.pow(clamp(lg, 0, 1), 1 / 2.2) * 255;
+          bb = Math.pow(clamp(lb, 0, 1), 1 / 2.2) * 255;
+        }
+      }
+      if (doSat) {
+        const l = 0.2126 * r + 0.7152 * g + 0.0722 * bb;
+        const mx = r > g ? (r > bb ? r : bb) : (g > bb ? g : bb);
+        const mn = r < g ? (r < bb ? r : bb) : (g < bb ? g : bb);
+        const s0 = mx > 0 ? (mx - mn) / mx : 0;
+        const f = sat * (1 + vib * (1 - s0));
+        r = l + (r - l) * f;
+        g = l + (g - l) * f;
+        bb = l + (bb - l) * f;
+      }
+      if (doHsl) [r, g, bb] = applyHslPixel(clamp(r, 0, 255), clamp(g, 0, 255), clamp(bb, 0, 255), a.hsl);
+      if (chR) r = chR[clamp(r | 0, 0, 255)] * 255;
+      if (chG) g = chG[clamp(g | 0, 0, 255)] * 255;
+      if (chB) bb = chB[clamp(bb | 0, 0, 255)] * 255;
+      px[o] = px[o] + (clamp(r, 0, 255) - px[o]) * m;
+      px[o + 1] = px[o + 1] + (clamp(g, 0, 255) - px[o + 1]) * m;
+      px[o + 2] = px[o + 2] + (clamp(bb, 0, 255) - px[o + 2]) * m;
+    }
+  }
+}
+
 // Renders out_w x out_h RGBA8 pixels of the view rectangle. p is a full params object; base is
 // buildBase(W, H, variant) (built on the fly when omitted).
 export function renderFrame(p, {W, H, variant = 0, view, base}) {
@@ -254,6 +407,7 @@ export function renderFrame(p, {W, H, variant = 0, view, base}) {
       o += 4;
     }
   }
+  if (Array.isArray(p.layers) && p.layers.length > 0) applyLayers(px, p, {W, H, view, noCrop});
   return px;
 }
 

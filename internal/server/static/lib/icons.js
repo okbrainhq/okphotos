@@ -100,6 +100,9 @@ export const PATHS = {
   rotate: "M4 12a8 8 0 1 0 2.3-5.7M4 4v5h5",
   flip: "M12 3v18M4 7l5 5-5 5zm16 0-5 5 5 5z",
   sparkle: "M12 3v6m0 6v6M3 12h6m6 0h6",
+  brush: "m19.5 3.5 1 1-9.5 9.5-2-2 9.5-9.5zM9 12c-2.5.5-3.5 2-4 5-1 .8-1.5 1.5-2 2 2.5 1 6 .5 7.5-1.5 1-1.3 1-2.8.5-3.5",
+  eraser: "m16 4 5 5-9.5 9.5H6L3 15.5 14.5 4zm-6.5 6.5 5 5M11.5 18.5H21",
+  layers: "M12 3 2 8l10 5 10-5-10-5zM2 13l10 5 10-5M2 18l10 5 10-5",
 };
 
 export function icon(name, {filled = false, label = null, cls = null} = {}) {

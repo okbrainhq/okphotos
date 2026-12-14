@@ -87,6 +87,37 @@ export const groupOf = (key) => groupOfTop(String(key).split(".")[0]);
 
 const TOP_KEYS = ["v", "profile", "look", "wb", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "curve", "vibrance", "saturation", "hsl", "crop", "rotate", "flip_h", "lens", "sharpen"];
 const NESTED = new Set(["wb", "curve", "hsl", "crop", "lens", "sharpen"]);
+const NESTED_SUBKEYS = {
+  wb: new Set(["mode", "temp", "tint"]),
+  curve: new Set(["rgb", "r", "g", "b"]),
+  hsl: new Set(["h", "s", "l"]),
+  crop: new Set(["x", "y", "w", "h", "angle"]),
+  lens: new Set(["distortion", "vignette", "ca"]),
+  sharpen: new Set(["amount", "radius"]),
+};
+
+// Selective Develop layers (shared wire contract): optional top-level `layers` array LAST
+// (omitted when empty, even in full form), bottom-first, max 8.
+export const LAYER_LIMITS = Object.freeze({
+  maxLayers: 8,
+  maxNameBytes: 63,
+  maxStrokes: 256,
+  maxPoints: 8192,
+  minSize: 0.001,
+  maxSize: 1,
+  minFeather: 0,
+  maxFeather: 1,
+});
+export const LAYER_KEYS = ["name", "visible", "adjustments", "strokes"];
+export const STROKE_KEYS = ["erase", "size", "feather", "points"];
+export const LAYER_ADJ_KEYS = ["wb", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "curve", "vibrance", "saturation", "hsl"];
+export const LAYER_ADJ_SET = new Set(LAYER_ADJ_KEYS);
+const LAYER_NESTED = new Set(["wb", "curve", "hsl"]);
+const LAYER_PARAMS = PARAMS.filter((p) => LAYER_ADJ_SET.has(p.key.split(".")[0]));
+export const isLocalParamKey = (key) => LAYER_ADJ_SET.has(String(key).split(".")[0]);
+
+const utf8Encoder = new TextEncoder();
+export const utf8ByteLength = (str) => utf8Encoder.encode(String(str)).length;
 
 // ---- defaults --------------------------------------------------------------------------------
 
@@ -105,9 +136,41 @@ function buildDefaults() {
   return ordered;
 }
 
-// The generic defaults: PARAMS.md section 1, key order included.
+function buildLayerDefaults() {
+  const out = {};
+  for (const p of LAYER_PARAMS) setPath(out, p.key, clone(p.def));
+  const ordered = {};
+  for (const k of LAYER_ADJ_KEYS) ordered[k] = out[k];
+  return ordered;
+}
+
+// The generic defaults: PARAMS.md section 1, key order included. `layers` is omitted when empty.
 export const GENERIC_DEFAULTS = deepFreeze(buildDefaults());
 export const genericDefaults = () => clone(GENERIC_DEFAULTS);
+
+// Neutral defaults for a selective layer's adjustments (no `v`, `wb.mode = "as_shot"` means inherit).
+export const LAYER_NEUTRAL_DEFAULTS = deepFreeze(buildLayerDefaults());
+export const layerNeutralDefaults = () => clone(LAYER_NEUTRAL_DEFAULTS);
+
+export const layersOf = (p) => (Array.isArray(p?.layers) ? p.layers : []);
+
+export function nextLayerName(p) {
+  const used = new Set(layersOf(p).map((l) => String(l?.name || "")));
+  for (let n = 1; n <= 99; n++) {
+    const candidate = `Layer ${n}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `Layer ${layersOf(p).length + 1}`;
+}
+
+export function createLayer(name = "Layer 1") {
+  return {
+    name,
+    visible: true,
+    adjustments: layerNeutralDefaults(),
+    strokes: [],
+  };
+}
 
 // ---- paths ----------------------------------------------------------------------------------
 
@@ -137,6 +200,7 @@ export function setPath(obj, key, value) {
 // numbers as float32, so the client rounds the same way to compare documents byte for byte.
 export function f32(x) {
   const f = Math.fround(x);
+  if (f === 0) return 0;
   for (let p = 1; p <= 9; p++) {
     const s = Number(f.toPrecision(p));
     if (Math.fround(s) === f) return s;
@@ -163,9 +227,55 @@ export function quantise(row, v) {
 const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
 const isIdentity = (c) => Array.isArray(c) && c.length === 2 && c[0][0] === 0 && c[0][1] === 0 && c[1][0] === 1 && c[1][1] === 1;
 
+export function normaliseLayerAdjustments(adj) {
+  if (adj.wb.mode !== "custom") { adj.wb.temp = 5500; adj.wb.tint = 0; }
+  if (adj.curve.rgb == null || isIdentity(adj.curve.rgb)) adj.curve.rgb = [[0, 0], [1, 1]];
+  for (const ch of ["r", "g", "b"]) if (adj.curve[ch] && isIdentity(adj.curve[ch])) adj.curve[ch] = null;
+  return adj;
+}
+
+export function fullLayerAdjustments(adj) {
+  const out = layerNeutralDefaults();
+  if (!isObj(adj)) return out;
+  for (const k of LAYER_ADJ_KEYS) {
+    if (!(k in adj) || adj[k] === undefined) continue;
+    if (LAYER_NESTED.has(k)) {
+      if (!isObj(adj[k])) continue;
+      for (const [sub, v] of Object.entries(adj[k])) if (sub in out[k] && v !== undefined) out[k][sub] = clone(v);
+    } else {
+      out[k] = clone(adj[k]);
+    }
+  }
+  return normaliseLayerAdjustments(out);
+}
+
+function fullStroke(st) {
+  const s = isObj(st) ? st : {};
+  const pts = Array.isArray(s.points)
+    ? s.points.filter((pt) => Array.isArray(pt) && pt.length === 2).map(([x, y]) => [x, y])
+    : [];
+  return {
+    erase: !!s.erase,
+    size: typeof s.size === "number" ? s.size : 0.1,
+    feather: typeof s.feather === "number" ? s.feather : 0.5,
+    points: pts,
+  };
+}
+
+export function fullLayer(raw, index = 0) {
+  const l = isObj(raw) ? raw : {};
+  return {
+    name: typeof l.name === "string" ? l.name : `Layer ${index + 1}`,
+    visible: typeof l.visible === "boolean" ? l.visible : true,
+    adjustments: fullLayerAdjustments(l.adjustments),
+    strokes: Array.isArray(l.strokes) ? l.strokes.map(fullStroke) : [],
+  };
+}
+
 // A params document (canonical, partial or full; from the server, a preset or the clipboard) →
-// the full form, every key present. Lenient on purpose: it fills what is missing with generic
-// defaults and applies the normalisations of PARAMS.md 5. Validation is the server's.
+// the full form, every v1 key present (`layers` omitted when empty, LAST when present).
+// Lenient on purpose: it fills what is missing with generic defaults and applies the
+// normalisations of PARAMS.md 5. Validation is the server's.
 export function fullParams(p) {
   const out = genericDefaults();
   if (!isObj(p)) return out;
@@ -178,6 +288,9 @@ export function fullParams(p) {
       out[k] = clone(p[k]);
     }
   }
+  if (Array.isArray(p.layers) && p.layers.length > 0) {
+    out.layers = p.layers.map((l, i) => fullLayer(l, i));
+  }
   return normaliseFull(out);
 }
 
@@ -186,6 +299,13 @@ export function normaliseFull(full) {
   if (full.curve.rgb == null || isIdentity(full.curve.rgb)) full.curve.rgb = [[0, 0], [1, 1]];
   for (const ch of ["r", "g", "b"]) if (full.curve[ch] && isIdentity(full.curve[ch])) full.curve[ch] = null;
   full.v = 1;
+  if (Array.isArray(full.layers) && full.layers.length > 0) {
+    const norm = full.layers.map((l, i) => fullLayer(l, i));
+    delete full.layers;
+    full.layers = norm;
+  } else {
+    delete full.layers;
+  }
   return full;
 }
 
@@ -197,6 +317,36 @@ function roundDeep(v) {
 }
 
 const sameJSON = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+export function canonicalLayerAdjustments(adj) {
+  const f = normaliseLayerAdjustments(roundDeep(fullLayerAdjustments(adj)));
+  const out = {};
+  for (const k of LAYER_ADJ_KEYS) {
+    if (LAYER_NESTED.has(k)) {
+      if (!sameJSON(f[k], LAYER_NEUTRAL_DEFAULTS[k])) out[k] = f[k];
+    } else if (f[k] !== LAYER_NEUTRAL_DEFAULTS[k]) {
+      out[k] = f[k];
+    }
+  }
+  return out;
+}
+
+export const hasLayerAdjustments = (adj) => Object.keys(canonicalLayerAdjustments(adj)).length > 0;
+
+function canonicalLayer(raw, index = 0) {
+  const l = fullLayer(raw, index);
+  return {
+    name: l.name,
+    visible: !!l.visible,
+    adjustments: canonicalLayerAdjustments(l.adjustments),
+    strokes: l.strokes.map((st) => ({
+      erase: !!st.erase,
+      size: f32(st.size),
+      feather: f32(st.feather),
+      points: st.points.map(([x, y]) => [f32(x), f32(y)]),
+    })),
+  };
+}
 
 // Camera B&W is the calibrated RAW approximation, not another pass over the JPEG.
 export const CAMERA_BW = fullParams({saturation: -100, curve: {rgb:
@@ -214,12 +364,20 @@ export function withTreatment(p, source) {
   if (isOriginal(p) !== isOriginal(source) && sharpen.amount === (isOriginal(p) ? 0 : 40)) {
     sharpen.amount = source.sharpen.amount;
   }
-  return {...p, profile: source.profile, look: source.look, saturation: source.saturation, sharpen,
+  const out = {...p, profile: source.profile, look: source.look, saturation: source.saturation, sharpen,
     curve: {...p.curve, rgb: clone(source.curve.rgb)}};
+  if (Array.isArray(p.layers) && p.layers.length > 0) {
+    delete out.layers;
+    out.layers = clone(p.layers);
+  } else {
+    delete out.layers;
+  }
+  return out;
 }
 
-// Canonical form (PARAMS.md 5): keys in section-1 order, top-level scalars at their generic
-// default omitted, nested objects omitted when entirely default and otherwise written whole.
+// Canonical form (PARAMS.md 5 + selective layers wire contract): keys in section-1 order,
+// top-level scalars at their generic default omitted, nested objects omitted when entirely
+// default and otherwise written whole, optional `layers` LAST and omitted when empty.
 export function canonical(full) {
   const f = normaliseFull(roundDeep(fullParams(full)));
   const out = {v: 1};
@@ -231,7 +389,17 @@ export function canonical(full) {
       out[k] = f[k];
     }
   }
+  if (Array.isArray(f.layers) && f.layers.length > 0) {
+    out.layers = f.layers.map((l, i) => canonicalLayer(l, i));
+  }
   return out;
+}
+
+// Canonical form without photo-local layers (for clipboard, Sync and Presets).
+export function stripLayers(full) {
+  const c = canonical(full);
+  delete c.layers;
+  return c;
 }
 
 export const canonicalJSON = (full) => JSON.stringify(canonical(full));
@@ -241,6 +409,7 @@ export const sameParams = (a, b) => canonicalJSON(a) === canonicalJSON(b);
 export function diffKeys(a, b) {
   const out = [];
   for (const p of PARAMS) if (!sameJSON(getPath(a, p.key), getPath(b, p.key))) out.push(p.key);
+  if (!sameJSON(layersOf(a), layersOf(b))) out.push("layers");
   return out;
 }
 
@@ -295,43 +464,114 @@ export function beforeParams(current, imageDefaults) {
 
 // ---- client-side check -----------------------------------------------------------------------
 
-// Returns null when `full` satisfies PARAMS.md 2 and 5, else {field, message}. The UI never
-// sends a document that fails this (tests assert it); the server's check stays authoritative.
-export function check(full) {
-  const bad = (field, message) => ({field, message});
-  if (!isObj(full)) return bad("", "not an object");
-  for (const k of Object.keys(full)) if (!TOP_KEYS.includes(k)) return bad(k, "unknown key");
-  for (const p of PARAMS) {
-    const v = getPath(full, p.key);
+function checkNestedSubkeys(obj, allowedNested, prefix, bad) {
+  for (const k of allowedNested) {
+    if (!(k in obj) || obj[k] === undefined) continue;
+    if (!isObj(obj[k])) return bad(`${prefix}${k}`, "must be an object");
+    const sub = NESTED_SUBKEYS[k];
+    for (const sk of Object.keys(obj[k])) {
+      if (!sub.has(sk)) return bad(`${prefix}${k}.${sk}`, "unknown key");
+    }
+  }
+  return null;
+}
+
+function checkParamRows(obj, rows, prefix, bad) {
+  for (const p of rows) {
+    const v = getPath(obj, p.key);
     if (v === undefined) continue;
+    const field = `${prefix}${p.key}`;
     if (p.type === "number") {
-      if (typeof v !== "number" || !Number.isFinite(v)) return bad(p.key, "not a number");
-      if (v < p.min || v > p.max) return bad(p.key, `outside ${p.min}..${p.max}`);
+      if (typeof v !== "number" || !Number.isFinite(v)) return bad(field, "not a number");
+      if (v < p.min || v > p.max) return bad(field, `outside ${p.min}..${p.max}`);
     } else if (p.type === "bool") {
-      if (typeof v !== "boolean") return bad(p.key, "not a boolean");
+      if (typeof v !== "boolean") return bad(field, "not a boolean");
     } else if (p.type === "enum" || p.type === "int") {
-      if (!p.values.includes(v)) return bad(p.key, "not an allowed value");
+      if (!p.values.includes(v)) return bad(field, "not an allowed value");
     } else if (p.type === "string") {
-      if (typeof v !== "string" || !/^[a-z0-9_.-]{1,31}$/.test(v)) return bad(p.key, "bad profile id");
+      if (typeof v !== "string" || !/^[a-z0-9_.-]{1,31}$/.test(v)) return bad(field, "bad profile id");
     } else if (p.type === "bands") {
-      if (!Array.isArray(v) || v.length !== p.length) return bad(p.key, "wrong length");
-      for (let i = 0; i < v.length; i++) if (typeof v[i] !== "number" || v[i] < p.min || v[i] > p.max) return bad(`${p.key}[${i}]`, "outside range");
+      if (!Array.isArray(v) || v.length !== p.length) return bad(field, "wrong length");
+      for (let i = 0; i < v.length; i++) if (typeof v[i] !== "number" || !Number.isFinite(v[i]) || v[i] < p.min || v[i] > p.max) return bad(`${field}[${i}]`, "outside range");
     } else if (p.type === "curve") {
-      if (v === null) { if (!p.nullable && p.key !== "curve.rgb") return bad(p.key, "null"); continue; }
-      if (!Array.isArray(v) || v.length < 2 || v.length > 16) return bad(p.key, "2 to 16 points");
+      if (v === null) { if (!p.nullable && p.key !== "curve.rgb") return bad(field, "null"); continue; }
+      if (!Array.isArray(v) || v.length < 2 || v.length > 16) return bad(field, "2 to 16 points");
       let last = -1;
       for (let i = 0; i < v.length; i++) {
         const pt = v[i];
-        if (!Array.isArray(pt) || pt.length !== 2 || pt.some((n) => typeof n !== "number" || n < 0 || n > 1)) return bad(`${p.key}[${i}]`, "bad point");
-        if (pt[0] <= last) return bad(`${p.key}[${i}]`, "x must increase");
-        last = pt[0];
+        if (!Array.isArray(pt) || pt.length !== 2 || pt.some((n) => typeof n !== "number" || !Number.isFinite(n) || n < 0 || n > 1)) return bad(`${field}[${i}]`, "bad point");
+        if (f32(pt[0]) <= last) return bad(`${field}[${i}]`, "x must increase");
+        last = f32(pt[0]);
       }
     }
   }
+  return null;
+}
+
+// Returns null when `full` satisfies PARAMS.md 2 and 5 and the selective layers wire contract,
+// else {field, message}. The UI never sends a document that fails this (tests assert it); the
+// server's check stays authoritative.
+export function check(full) {
+  const bad = (field, message) => ({field, message});
+  if (!isObj(full)) return bad("", "not an object");
+  for (const k of Object.keys(full)) if (!TOP_KEYS.includes(k) && k !== "layers") return bad(k, "unknown key");
+  const subErr = checkNestedSubkeys(full, NESTED, "", bad);
+  if (subErr) return subErr;
+  const rowErr = checkParamRows(full, PARAMS, "", bad);
+  if (rowErr) return rowErr;
   const c = full.crop;
   if (c) {
     if (c.x + c.w > 1 + 1e-6) return bad("crop.w", "x + w > 1");
     if (c.y + c.h > 1 + 1e-6) return bad("crop.h", "y + h > 1");
+  }
+  if (full.layers !== undefined) {
+    if (!Array.isArray(full.layers)) return bad("layers", "must be an array");
+    if (full.layers.length > LAYER_LIMITS.maxLayers) return bad("layers", `at most ${LAYER_LIMITS.maxLayers} layers`);
+    let totalStrokes = 0;
+    let totalPoints = 0;
+    for (let i = 0; i < full.layers.length; i++) {
+      const lp = `layers[${i}]`;
+      const layer = full.layers[i];
+      if (!isObj(layer)) return bad(lp, "must be an object");
+      for (const k of Object.keys(layer)) if (!LAYER_KEYS.includes(k)) return bad(`${lp}.${k}`, "unknown key");
+      if (typeof layer.name !== "string" || layer.name.includes("\0")) return bad(`${lp}.name`, "must be a string");
+      const nb = utf8ByteLength(layer.name);
+      if (nb < 1 || nb > LAYER_LIMITS.maxNameBytes) return bad(`${lp}.name`, `1 to ${LAYER_LIMITS.maxNameBytes} UTF-8 bytes`);
+      if (typeof layer.visible !== "boolean") return bad(`${lp}.visible`, "must be a boolean");
+      if (!isObj(layer.adjustments)) return bad(`${lp}.adjustments`, "must be an object");
+      for (const k of Object.keys(layer.adjustments)) {
+        if (!LAYER_ADJ_SET.has(k)) return bad(`${lp}.adjustments.${k}`, "unknown key");
+      }
+      const adjSubErr = checkNestedSubkeys(layer.adjustments, LAYER_NESTED, `${lp}.adjustments.`, bad);
+      if (adjSubErr) return adjSubErr;
+      const adjErr = checkParamRows(layer.adjustments, LAYER_PARAMS, `${lp}.adjustments.`, bad);
+      if (adjErr) return adjErr;
+      if (!Array.isArray(layer.strokes)) return bad(`${lp}.strokes`, "must be an array");
+      totalStrokes += layer.strokes.length;
+      if (totalStrokes > LAYER_LIMITS.maxStrokes) return bad(`${lp}.strokes`, `at most ${LAYER_LIMITS.maxStrokes} strokes total`);
+      for (let j = 0; j < layer.strokes.length; j++) {
+        const sp = `${lp}.strokes[${j}]`;
+        const st = layer.strokes[j];
+        if (!isObj(st)) return bad(sp, "must be an object");
+        for (const k of Object.keys(st)) if (!STROKE_KEYS.includes(k)) return bad(`${sp}.${k}`, "unknown key");
+        if (typeof st.erase !== "boolean") return bad(`${sp}.erase`, "must be a boolean");
+        if (typeof st.size !== "number" || !Number.isFinite(st.size) || st.size < LAYER_LIMITS.minSize || st.size > LAYER_LIMITS.maxSize) {
+          return bad(`${sp}.size`, `outside ${LAYER_LIMITS.minSize}..${LAYER_LIMITS.maxSize}`);
+        }
+        if (typeof st.feather !== "number" || !Number.isFinite(st.feather) || st.feather < LAYER_LIMITS.minFeather || st.feather > LAYER_LIMITS.maxFeather) {
+          return bad(`${sp}.feather`, `outside ${LAYER_LIMITS.minFeather}..${LAYER_LIMITS.maxFeather}`);
+        }
+        if (!Array.isArray(st.points) || st.points.length < 1) return bad(`${sp}.points`, "must have at least 1 point");
+        totalPoints += st.points.length;
+        if (totalPoints > LAYER_LIMITS.maxPoints) return bad(`${sp}.points`, `at most ${LAYER_LIMITS.maxPoints} points total`);
+        for (let k = 0; k < st.points.length; k++) {
+          const pt = st.points[k];
+          if (!Array.isArray(pt) || pt.length !== 2 || pt.some((n) => typeof n !== "number" || !Number.isFinite(n) || n < 0 || n > 1)) {
+            return bad(`${sp}.points[${k}]`, "bad point");
+          }
+        }
+      }
+    }
   }
   return null;
 }

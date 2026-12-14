@@ -22,6 +22,22 @@ export const GROUPS = {
 };
 const WB_MODES = ["as_shot", "auto", "custom", "daylight", "cloudy", "shade", "tungsten", "fluorescent", "flash"];
 const SLIDERS = ["contrast", "highlights", "shadows", "whites", "blacks", "vibrance", "saturation"];
+const LAYER_KEYS = ["name", "visible", "adjustments", "strokes"];
+const STROKE_KEYS = ["erase", "size", "feather", "points"];
+const LAYER_ADJ_KEYS = ["wb", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "curve", "vibrance", "saturation", "hsl"];
+const LAYER_NESTED = ["wb", "curve", "hsl"];
+const LAYER_DEFAULTS = Object.freeze({
+  wb: {mode: "as_shot", temp: 5500, tint: 0},
+  exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
+  curve: {rgb: [[0, 0], [1, 1]], r: null, g: null, b: null},
+  vibrance: 0, saturation: 0,
+  hsl: {h: [0, 0, 0, 0, 0, 0, 0, 0], s: [0, 0, 0, 0, 0, 0, 0, 0], l: [0, 0, 0, 0, 0, 0, 0, 0]},
+});
+const MAX_LAYERS = 8;
+const MAX_LAYER_NAME_BYTES = 63;
+const MAX_TOTAL_STROKES = 256;
+const MAX_TOTAL_POINTS = 8192;
+const utf8Encoder = new TextEncoder();
 
 export const clone = (v) => JSON.parse(JSON.stringify(v));
 const bad = (field, message) => fail(400, "bad_params", message, {field});
@@ -29,6 +45,7 @@ const bad = (field, message) => fail(400, "bad_params", message, {field});
 // Shortest decimal that reads back as the same 32-bit float (PARAMS.md 5).
 export function f32(x) {
   const f = Math.fround(x);
+  if (f === 0) return 0;
   for (let p = 1; p <= 9; p++) {
     const s = Number(f.toPrecision(p));
     if (Math.fround(s) === f) return s;
@@ -45,9 +62,9 @@ function bool(v, field) {
   if (typeof v !== "boolean") throw bad(field, `${field} must be true or false`);
   return v;
 }
-function obj(v, field) {
+function obj(v, field, allowed = Object.keys(DEFAULTS[field])) {
   if (!v || typeof v !== "object" || Array.isArray(v)) throw bad(field, `${field} must be an object`);
-  for (const k of Object.keys(v)) if (!(k in DEFAULTS[field])) throw bad(`${field}.${k}`, `unknown key ${field}.${k}`);
+  for (const k of Object.keys(v)) if (!allowed.includes(k)) throw bad(`${field}.${k}`, `unknown key ${field}.${k}`);
   return v;
 }
 function curve(v, field, allowNull = true) {
@@ -66,10 +83,80 @@ function curve(v, field, allowNull = true) {
   return identity ? null : out;
 }
 
+function parseLayerAdjustments(raw, prefix) {
+  const a = obj(raw, prefix, LAYER_ADJ_KEYS);
+  const out = clone(LAYER_DEFAULTS);
+  if (a.wb !== undefined) {
+    const w = obj(a.wb, `${prefix}.wb`, ["mode", "temp", "tint"]);
+    if (w.mode !== undefined) {
+      if (!WB_MODES.includes(w.mode)) throw bad(`${prefix}.wb.mode`, `wb.mode must be one of ${WB_MODES.join(", ")}`);
+      out.wb.mode = w.mode;
+    }
+    if (w.temp !== undefined) out.wb.temp = num(w.temp, `${prefix}.wb.temp`, 2000, 50000);
+    if (w.tint !== undefined) out.wb.tint = num(w.tint, `${prefix}.wb.tint`, -150, 150);
+    if (out.wb.mode !== "custom") { out.wb.temp = 5500; out.wb.tint = 0; }
+  }
+  if (a.exposure !== undefined) out.exposure = num(a.exposure, `${prefix}.exposure`, -5, 5);
+  for (const k of SLIDERS) if (a[k] !== undefined) out[k] = num(a[k], `${prefix}.${k}`, -100, 100);
+  if (a.curve !== undefined) {
+    const c = obj(a.curve, `${prefix}.curve`, ["rgb", "r", "g", "b"]);
+    if (c.rgb !== undefined) out.curve.rgb = curve(c.rgb, `${prefix}.curve.rgb`) ?? [[0, 0], [1, 1]];
+    for (const ch of ["r", "g", "b"]) if (c[ch] !== undefined) out.curve[ch] = curve(c[ch], `${prefix}.curve.${ch}`);
+  }
+  if (a.hsl !== undefined) {
+    const h = obj(a.hsl, `${prefix}.hsl`, ["h", "s", "l"]);
+    for (const k of ["h", "s", "l"]) {
+      if (h[k] === undefined) continue;
+      if (!Array.isArray(h[k]) || h[k].length !== 8) throw bad(`${prefix}.hsl.${k}`, `hsl.${k} must be 8 numbers`);
+      out.hsl[k] = h[k].map((v, i) => num(v, `${prefix}.hsl.${k}[${i}]`, -100, 100));
+    }
+  }
+  return out;
+}
+
+function parseLayers(raw) {
+  if (!Array.isArray(raw)) throw bad("layers", "layers must be an array");
+  if (raw.length > MAX_LAYERS) throw bad("layers", `layers must have at most ${MAX_LAYERS} items`);
+  let totalStrokes = 0;
+  let totalPoints = 0;
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    const lp = `layers[${i}]`;
+    const l = obj(raw[i], lp, LAYER_KEYS);
+    if (typeof l.name !== "string" || l.name.includes("\0")) throw bad(`${lp}.name`, "name must be a string");
+    const nb = utf8Encoder.encode(l.name).length;
+    if (nb < 1 || nb > MAX_LAYER_NAME_BYTES) throw bad(`${lp}.name`, `name must be 1 to ${MAX_LAYER_NAME_BYTES} UTF-8 bytes`);
+    const visible = l.visible === undefined ? true : bool(l.visible, `${lp}.visible`);
+    const adjustments = l.adjustments === undefined ? clone(LAYER_DEFAULTS) : parseLayerAdjustments(l.adjustments, `${lp}.adjustments`);
+    const rawStrokes = l.strokes === undefined ? [] : l.strokes;
+    if (!Array.isArray(rawStrokes)) throw bad(`${lp}.strokes`, "strokes must be an array");
+    totalStrokes += rawStrokes.length;
+    if (totalStrokes > MAX_TOTAL_STROKES) throw bad(`${lp}.strokes`, `at most ${MAX_TOTAL_STROKES} strokes per document`);
+    const strokes = [];
+    for (let j = 0; j < rawStrokes.length; j++) {
+      const sp = `${lp}.strokes[${j}]`;
+      const st = obj(rawStrokes[j], sp, STROKE_KEYS);
+      const erase = st.erase === undefined ? false : bool(st.erase, `${sp}.erase`);
+      const size = num(st.size, `${sp}.size`, 0.001, 1);
+      const feather = num(st.feather, `${sp}.feather`, 0, 1);
+      if (!Array.isArray(st.points) || st.points.length < 1) throw bad(`${sp}.points`, "points must have at least 1 pair");
+      totalPoints += st.points.length;
+      if (totalPoints > MAX_TOTAL_POINTS) throw bad(`${sp}.points`, `at most ${MAX_TOTAL_POINTS} points per document`);
+      const points = st.points.map((pt, k) => {
+        if (!Array.isArray(pt) || pt.length !== 2) throw bad(`${sp}.points[${k}]`, "a stroke point is [x, y]");
+        return [num(pt[0], `${sp}.points[${k}]`, 0, 1), num(pt[1], `${sp}.points[${k}]`, 0, 1)];
+      });
+      strokes.push({erase, size, feather, points});
+    }
+    out.push({name: l.name, visible, adjustments, strokes});
+  }
+  return out;
+}
+
 // Parses a params document (strict) into the full normalised form. Throws 400 bad_params.
 export function parseParams(p) {
   if (!p || typeof p !== "object" || Array.isArray(p)) throw bad("", "params must be an object");
-  for (const k of Object.keys(p)) if (!KEYS.includes(k)) throw bad(k, `unknown key ${k}`);
+  for (const k of Object.keys(p)) if (!KEYS.includes(k) && k !== "layers") throw bad(k, `unknown key ${k}`);
   const out = clone(DEFAULTS);
   if (p.v !== undefined && p.v !== 1) throw bad("v", "v must be 1");
   if (p.profile !== undefined) {
@@ -129,13 +216,31 @@ export function parseParams(p) {
     if (s.amount !== undefined) out.sharpen.amount = num(s.amount, "sharpen.amount", 0, 150);
     if (s.radius !== undefined) out.sharpen.radius = num(s.radius, "sharpen.radius", 0.5, 3);
   }
+  if (p.layers !== undefined) {
+    const layers = parseLayers(p.layers);
+    if (layers.length > 0) out.layers = layers;
+  }
   return out;
 }
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const NESTED = ["wb", "curve", "hsl", "crop", "lens", "sharpen"];
 
-// Canonical form of a full params object: defaults omitted, nested objects whole or not at all.
+function canonicalLayerAdjustments(adj) {
+  const out = {};
+  for (const k of LAYER_ADJ_KEYS) {
+    if (LAYER_NESTED.includes(k)) {
+      const d = k === "curve" ? {rgb: [[0, 0], [1, 1]], r: null, g: null, b: null} : LAYER_DEFAULTS[k];
+      if (!same(adj[k], d)) out[k] = clone(adj[k]);
+    } else if (adj[k] !== LAYER_DEFAULTS[k]) {
+      out[k] = adj[k];
+    }
+  }
+  return out;
+}
+
+// Canonical form of a full params object: defaults omitted, nested objects whole or not at all,
+// optional `layers` LAST and omitted when empty.
 export function canonicalParams(full) {
   const out = {v: 1};
   for (const k of KEYS) {
@@ -147,15 +252,32 @@ export function canonicalParams(full) {
       out[k] = full[k];
     }
   }
+  if (Array.isArray(full.layers) && full.layers.length > 0) {
+    out.layers = full.layers.map((l) => ({
+      name: l.name,
+      visible: !!l.visible,
+      adjustments: canonicalLayerAdjustments(l.adjustments),
+      strokes: l.strokes.map((st) => ({
+        erase: !!st.erase,
+        size: f32(st.size),
+        feather: f32(st.feather),
+        points: st.points.map(([x, y]) => [f32(x), f32(y)]),
+      })),
+    }));
+  }
   return out;
 }
 export const normalise = (p) => canonicalParams(parseParams(p));
 export const fullParams = (p) => parseParams(p ?? {});
 
 // Copies the fields of `groups` from source (full) over target (full); returns a new full object.
+// Layers are photo-local: never copied from source; target layers are preserved LAST.
 export function pasteGroups(target, source, groups) {
   const out = clone(target);
+  const targetLayers = Array.isArray(out.layers) && out.layers.length > 0 ? out.layers : null;
+  delete out.layers;
   for (const g of groups) for (const k of GROUPS[g]) out[k] = clone(source[k]);
+  if (targetLayers) out.layers = targetLayers;
   return out;
 }
 export function checkGroups(groups, {allowAll = true} = {}) {
