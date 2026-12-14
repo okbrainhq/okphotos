@@ -4,9 +4,20 @@
 // first-selected photo as the active sync source; Left/Right step through the strip.
 import {el, setText} from "../../lib/dom.js";
 import {setTip, iconButton, closeContextMenu} from "../../lib/components.js";
+import {
+  createImageScheduler,
+  createPreviewWarmup,
+  stripPriorityIndices,
+  STRIP_IMAGE_CONCURRENCY,
+} from "../../lib/img-scheduler.js";
 
 const validId = (n) => Number.isSafeInteger(n) && n > 0;
 const uniqueIds = (arr) => [...new Set((arr || []).filter(validId))];
+const DEV_CELL_PITCH = 92; // 88 px cell + 4 px flex gap (develop.css)
+const DEV_LIST_PAD = 8;
+const DEV_OVERSCAN = 3;
+const DEV_FAST = 2.5;
+const DEV_SETTLE_MS = 90;
 
 // Pure Lightroom-like multi-selection state for the Develop filmstrip (unit-tested under Node).
 // Selection lives independently of the rendered window / available strip list:
@@ -182,19 +193,31 @@ export function createStripSelection() {
   };
 }
 
-export function buildFilmstrip({thumbURL, onSelect, onStep, onContext}) {
+export function buildFilmstrip({
+  thumbURL, onSelect, onStep, onContext,
+  api = null,
+  canWarm = () => false,
+  maxConcurrent = STRIP_IMAGE_CONCURRENCY,
+}) {
   const list = el("div.filmstrip-list", {role: "listbox", "aria-label": "Photos", "aria-multiselectable": "true", tabindex: "-1"});
   const count = el("span.filmstrip-count.muted");
   const selCount = el("span.filmstrip-selected", {hidden: true});
   const prev = iconButton("chevron-left", "Previous photo", () => onStep(-1), {keys: "←", cls: "small filmstrip-prev"});
   const next = iconButton("chevron", "Next photo", () => onStep(1), {keys: "→", cls: "small filmstrip-next"});
   const node = el("div.filmstrip", el("div.filmstrip-bar", prev, count, next, selCount), list);
+  const images = createImageScheduler({maxConcurrent});
+  const warmer = createPreviewWarmup({api, enabled: canWarm});
   let items = [];
   let current = null;
   let selected = new Set();
   let offset = 0;  // index of items[0] in the whole list
   let total = 0;
   let ctrlHandled = null;
+  let raf = 0;
+  let lastLeft = 0;
+  let lastT = 0;
+  let fast = false;
+  let settleTimer = 0;
   const cells = new Map();
 
   node.addEventListener("contextmenu", (e) => {
@@ -212,6 +235,111 @@ export function buildFilmstrip({thumbURL, onSelect, onStep, onContext}) {
     }
     onContext?.(id, e);
   });
+
+  function scheduleVisible({immediateWarm = false, settled = false} = {}) {
+    raf = 0;
+    if (node.hidden || !items.length) {
+      images.cancelPending();
+      warmer.abort();
+      return;
+    }
+    const left = list.scrollLeft || 0;
+    const w = list.clientWidth || 800;
+    const n = items.length;
+    const now = performance.now();
+    const dt = now - lastT;
+    const dist = Math.abs(left - lastLeft);
+    const v = dt > 0 ? dist / dt : 0;
+    const bigJump = lastT > 0 && w > 0 && dist > Math.max(w * 0.75, 400);
+    if (!settled && lastT && ((v > DEV_FAST && dt < 200) || bigJump)) {
+      fast = true;
+      images.setPaused(true);
+      warmer.abort();
+      clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => {
+        settleTimer = 0;
+        fast = false;
+        scheduleVisible({settled: true});
+      }, DEV_SETTLE_MS);
+    }
+    lastLeft = left;
+    lastT = now;
+
+    const inViewFirst = Math.max(0, Math.floor((left - DEV_LIST_PAD) / DEV_CELL_PITCH));
+    const inViewLast = Math.min(n - 1, Math.floor((left + w - DEV_LIST_PAD) / DEV_CELL_PITCH));
+    const first = Math.max(0, inViewFirst - DEV_OVERSCAN);
+    const last = Math.min(n - 1, inViewLast + DEV_OVERSCAN);
+
+    const curIdx = items.findIndex((a) => a.id === current);
+    const orderedVis = stripPriorityIndices(inViewFirst, inViewLast, curIdx);
+    const visOrder = new Map();
+    const visibleIds = [];
+    for (let k = 0; k < orderedVis.length; k++) {
+      const idx = orderedVis[k];
+      visOrder.set(idx, k);
+      const a = items[idx];
+      if (!a) continue;
+      if (!thumbURL(a)) continue;
+      visibleIds.push(a.id);
+    }
+
+    images.batch(() => {
+      for (let i = 0; i < n; i++) {
+        const a = items[i];
+        const cell = cells.get(a.id);
+        if (!cell) continue;
+        const img = cell._img;
+        if (i < first || i > last) {
+          if (images.has(img) || cell._want) {
+            images.cancel(img);
+            cell._want = null;
+            img.hidden = false;
+            cell.classList.remove("noimg");
+          }
+          continue;
+        }
+        const url = thumbURL(a);
+        cell._want = url || null;
+        if (!url) {
+          images.cancel(img);
+          img.hidden = true;
+          cell.classList.add("noimg");
+          continue;
+        }
+        const vis = visOrder.get(i);
+        const priority = vis !== undefined ? 0 : 1;
+        const order = vis !== undefined
+          ? vis
+          : (i > inViewLast ? (i - inViewLast) * 2 : (inViewFirst - i) * 2 + 1);
+        images.schedule(img, {
+          url,
+          priority,
+          order,
+          onLoad: () => {
+            if (cell._want === url) {
+              img.hidden = false;
+              cell.classList.remove("noimg");
+            }
+          },
+          onError: () => {
+            if (cell._want === url) {
+              img.hidden = true;
+              cell.classList.add("noimg");
+            }
+          },
+        });
+      }
+      if (!fast) {
+        warmer.hint(visibleIds, {immediate: immediateWarm || settled});
+        images.setPaused(false);
+      }
+    });
+  }
+
+  const schedule = () => { if (!raf) raf = requestAnimationFrame(() => scheduleVisible()); };
+  list.addEventListener("scroll", schedule, {passive: true});
+  const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => { if (!node.hidden) schedule(); }) : null;
+  ro?.observe(list);
 
   function paintCurrent({scroll = true} = {}) {
     const eff = selected.size ? selected : current != null ? new Set([current]) : new Set();
@@ -241,6 +369,13 @@ export function buildFilmstrip({thumbURL, onSelect, onStep, onContext}) {
     node,
     // arr: the summaries shown; window: {offset, total} when they are a slice of a longer list.
     set(arr, currentId, window = null) {
+      clearTimeout(settleTimer);
+      settleTimer = 0;
+      fast = false;
+      lastT = 0;
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      images.clear();
+      warmer.abort();
       items = arr || [];
       offset = window?.offset ?? 0;
       total = window?.total ?? items.length;
@@ -249,14 +384,12 @@ export function buildFilmstrip({thumbURL, onSelect, onStep, onContext}) {
       node.hidden = items.length <= 1;
       const frag = document.createDocumentFragment();
       for (const a of items) {
-        const img = el("img", {alt: "", loading: "lazy", decoding: "async", draggable: "false"});
         // No thumbnail (404 no_preview, 503 while the root is offline): the file's kind instead
-        // of the browser's broken-image glyph.
-        img.addEventListener("error", () => { img.hidden = true; cell.classList.add("noimg"); });
-        img.addEventListener("load", () => { img.hidden = false; cell.classList.remove("noimg"); });
-        const url = thumbURL(a);
-        if (url) img.src = url;
+        // of the browser's broken-image glyph. The viewport scheduler assigns `src` boundedly.
+        const img = el("img", {alt: "", decoding: "async", draggable: "false"});
         const cell = el("button.filmstrip-cell", {type: "button", role: "option", dataset: {id: String(a.id), kind: String(a.kind || "").toUpperCase()}, class: a.develop && !a.develop.ok ? "no-develop" : null}, img);
+        cell._img = img;
+        cell._want = null;
         setTip(cell, `${a.name}${a.develop && !a.develop.ok ? ` · cannot be developed (${a.develop.reason})` : ""}`);
         cell.addEventListener("mousedown", (e) => {
           if (e.shiftKey) e.preventDefault();
@@ -271,27 +404,49 @@ export function buildFilmstrip({thumbURL, onSelect, onStep, onContext}) {
       }
       list.replaceChildren(frag);
       paintCurrent({scroll: true});
+      scheduleVisible({immediateWarm: true});
     },
     setCurrent(id) {
       const changed = id !== current;
       current = id;
       paintCurrent({scroll: changed});
+      if (changed && !node.hidden) {
+        clearTimeout(settleTimer);
+        settleTimer = 0;
+        fast = false;
+        lastT = 0;
+        scheduleVisible();
+      }
     },
     setSelection(ids, currentId = current) {
       const changed = currentId !== current;
       selected = new Set(uniqueIds(ids));
       current = currentId;
       paintCurrent({scroll: changed});
+      if (changed && !node.hidden) {
+        clearTimeout(settleTimer);
+        settleTimer = 0;
+        fast = false;
+        lastT = 0;
+        scheduleVisible();
+      }
     },
     // Replace one item (a new edit_rev gives a new thumbnail URL).
     update(asset) {
       const i = items.findIndex((a) => a.id === asset.id);
       if (i < 0) return;
       items[i] = {...items[i], ...asset};
-      const img = cells.get(asset.id)?.querySelector("img");
+      warmer.invalidate([asset.id]);
+      const cell = cells.get(asset.id);
       const url = thumbURL(items[i]);
-      if (img && url && img.src !== url) img.src = url;
+      if (cell && url !== cell._want) {
+        images.cancel(cell._img);
+        cell._want = null;
+        scheduleVisible();
+      }
     },
+    invalidateWarm: (ids) => warmer.invalidate(ids),
+    onWarmConfigChange: () => { if (!node.hidden) warmer.onEnabledChange(); else warmer.abort(); },
     neighbour(step) {
       const i = items.findIndex((a) => a.id === current);
       if (i < 0) return null;
@@ -303,6 +458,32 @@ export function buildFilmstrip({thumbURL, onSelect, onStep, onContext}) {
       const i = items.findIndex((a) => a.id === id);
       if (i < 0) return true;
       return (i < 20 && offset > 0) || (i >= items.length - 20 && offset + items.length < total);
+    },
+    stats: () => {
+      const is = images.stats();
+      const ws = warmer.stats();
+      return {
+        items: items.length,
+        loads: is.loads,
+        cancelled: is.cancelled,
+        completed: is.completed,
+        inFlight: is.inFlight,
+        queued: is.queued,
+        maxInFlight: is.maxInFlight,
+        maxConcurrent: is.maxConcurrent,
+        warmSent: ws.sent,
+        warmAborted: ws.aborted,
+        warmUnsupported: ws.unsupported,
+      };
+    },
+    dispose() {
+      ro?.disconnect();
+      clearTimeout(settleTimer);
+      if (raf) cancelAnimationFrame(raf);
+      images.clear();
+      warmer.dispose();
+      cells.clear();
+      items = [];
     },
   };
 }
