@@ -2,6 +2,7 @@ package fsx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net"
@@ -301,6 +302,27 @@ func CheckRoots(roots map[Role]RootPath, local ...string) error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// CheckRootDirReadable checks that the path is an existing, readable directory (reasons
+// not_found, not_dir). Used for read-only backup inspection/configuration where write access is
+// not required to list or restore snapshots.
+func CheckRootDirReadable(p RootPath) error {
+	if err := CheckRootDir(p); err != nil {
+		var pe *RootPathError
+		if errors.As(err, &pe) && pe.Reason == ReasonNotWritable {
+			if !p.IsOKDisk() {
+				if f, rerr := os.Open(p.p); rerr != nil {
+					return &RootPathError{Path: p.p, Reason: ReasonNotWritable}
+				} else {
+					f.Close()
+				}
+			}
+			return nil
+		}
+		return err
 	}
 	return nil
 }

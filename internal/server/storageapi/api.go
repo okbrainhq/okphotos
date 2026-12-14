@@ -178,6 +178,7 @@ func Register(srv *server.Server, opt Options) (*Service, error) {
 	}
 	bo := backup.Options{
 		StateDir: s.state,
+		TempDir:  s.srv.TempDir,
 		Catalog:  s.catalog,
 		Root:     s.backupVolume,
 		Config:   s.cfg,
@@ -265,6 +266,8 @@ func (s *Service) routes() []routeDef {
 		{"POST", "/api/storage/ops/retry", s.postOpsRetry},
 		{"GET", "/api/storage/cache", s.getCache},
 		{"POST", "/api/storage/cache/evict", s.postCacheEvict},
+		{"GET", "/api/storage/temp", s.getTemp},
+		{"PUT", "/api/storage/temp", s.putTemp},
 		{"POST", "/api/storage/verify", s.postVerify},
 		{"POST", "/api/storage/trash/empty", s.postTrashEmpty},
 		{"POST", "/api/storage/rebuild", s.postRebuild},

@@ -64,15 +64,20 @@ func (s *Service) backupRootFor(path *string, param string) (fsx.Volume, *server
 	}
 	if path == nil {
 		if libID == "" {
-			return nil, server.BadRequest(param, param+" is required when there is no library")
+			if configuredBackup := s.cfg.Get().Roots.Get("backup"); configuredBackup != "" {
+				path = &configuredBackup
+			} else {
+				return nil, server.BadRequest(param, param+" is required when there is no library")
+			}
+		} else {
+			if configured == nil {
+				return nil, rootOffline("backup")
+			}
+			if err := configured.Online(); err != nil {
+				return nil, rootOffline("backup")
+			}
+			return configured, nil
 		}
-		if configured == nil {
-			return nil, rootOffline("backup")
-		}
-		if err := configured.Online(); err != nil {
-			return nil, rootOffline("backup")
-		}
-		return configured, nil
 	}
 	p := *path
 	if !fsx.ValidRootLocation(p) {
@@ -110,26 +115,52 @@ func (s *Service) backupRootFor(path *string, param string) (fsx.Volume, *server
 	return v, nil
 }
 
-// GET /api/backup/snapshots?root= (docs/API.md 9): read from the backup root itself.
+// GET /api/backup/snapshots?root=&validate= (docs/API.md 9): read from the backup root itself.
+// With validate=1 each snapshot is checked read-only (hash, gzip, SQLite integrity, schema,
+// library_id) using temporary var storage, and `latest` marks the newest valid snapshot.
 func (s *Service) getSnapshots(w http.ResponseWriter, r *http.Request, _ server.Params) {
-	if herr := server.CheckQuery(r, "root"); herr != nil {
+	if herr := server.CheckQuery(r, "root", "validate"); herr != nil {
 		server.WriteError(w, herr)
 		return
 	}
+	q := r.URL.Query()
 	var root *string
-	if v, ok := r.URL.Query()["root"]; ok {
+	if v, ok := q["root"]; ok {
 		if len(v) != 1 {
 			server.WriteError(w, server.BadRequest("root", "root may be given once"))
 			return
 		}
 		root = &v[0]
 	}
+	validate := false
+	if v, ok := q["validate"]; ok {
+		if len(v) != 1 {
+			server.WriteError(w, server.BadRequest("validate", "validate may be given once"))
+			return
+		}
+		switch v[0] {
+		case "", "0":
+		case "1":
+			validate = true
+		default:
+			server.WriteError(w, server.BadRequest("validate", "validate must be 1 or 0"))
+			return
+		}
+	}
 	vol, herr := s.backupRootFor(root, "root")
 	if herr != nil {
 		server.WriteError(w, herr)
 		return
 	}
-	listing, err := backup.ListRoot(r.Context(), vol, s.catalog())
+	var (
+		listing backup.RootListing
+		err     error
+	)
+	if validate {
+		listing, err = backup.ValidateRoot(r.Context(), vol, s.catalog(), s.srv.TempDir())
+	} else {
+		listing, err = backup.ListRoot(r.Context(), vol, s.catalog())
+	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -142,12 +173,13 @@ func (s *Service) getSnapshots(w http.ResponseWriter, r *http.Request, _ server.
 var catalogJobs = []jobs.Kind{jobs.KindImport, jobs.KindImportInPlace, jobs.KindStorageApply, jobs.KindStorageVerify,
 	jobs.KindTrashEmpty, jobs.KindBackup, jobs.KindRestore, jobs.KindCatalogRebuild}
 
-// POST /api/backup/restore {root, snapshot, replace} → 202 {job_id} (job kind restore).
+// POST /api/backup/restore {root, snapshot, replace, keep_settings} → 202 {job_id} (job kind restore).
 func (s *Service) postRestore(w http.ResponseWriter, r *http.Request, _ server.Params) {
 	var req struct {
-		Root     *string `json:"root"`
-		Snapshot *string `json:"snapshot"`
-		Replace  *bool   `json:"replace"`
+		Root         *string `json:"root"`
+		Snapshot     *string `json:"snapshot"`
+		Replace      *bool   `json:"replace"`
+		KeepSettings *bool   `json:"keep_settings"`
 	}
 	if herr := server.CheckQuery(r); herr != nil {
 		server.WriteError(w, herr)
@@ -158,6 +190,10 @@ func (s *Service) postRestore(w http.ResponseWriter, r *http.Request, _ server.P
 		return
 	}
 	replace := req.Replace != nil && *req.Replace
+	keepSettings := true
+	if req.KeepSettings != nil {
+		keepSettings = *req.KeepSettings
+	}
 	if s.lib.ID() != "" && !replace {
 		server.WriteError(w, server.NewError(http.StatusConflict, "library_exists",
 			"a library exists; restore with \"replace\": true to replace its catalog"))
@@ -202,8 +238,11 @@ func (s *Service) postRestore(w http.ResponseWriter, r *http.Request, _ server.P
 	if req.Root != nil {
 		from = *req.Root
 	}
+	hadBackupRoot := s.cfg.Get().Roots.Get("backup") != ""
 	job, herr := s.startJob(jobs.KindRestore, nil, func(ctx context.Context, t *jobs.Task) (any, error) {
-		return s.runRestore(ctx, t, from, backup.RestoreRequest{Root: vol, Snapshot: snapshot, Replace: replace})
+		return s.runRestore(ctx, t, from, hadBackupRoot, backup.RestoreRequest{
+			Root: vol, Snapshot: snapshot, Replace: replace, KeepSettings: keepSettings,
+		})
 	})
 	if herr != nil {
 		server.WriteError(w, herr)
@@ -222,7 +261,7 @@ type restoreResult struct {
 
 // runRestore is the body of a restore job: B6's Restore with the hand-over below, then the new
 // session on the restored catalog, the backup root it came from, and the quick verify.
-func (s *Service) runRestore(ctx context.Context, t *jobs.Task, from string, req backup.RestoreRequest) (any, error) {
+func (s *Service) runRestore(ctx context.Context, t *jobs.Task, from string, hadBackupRoot bool, req backup.RestoreRequest) (any, error) {
 	h := &handover{s: s, swapped: make(chan struct{}), attach: make(chan *catalog.Catalog, 1), replaced: make(chan error, 1)}
 	res, err := s.bk.Restore(ctx, req, h, t)
 	if !h.detached {
@@ -231,9 +270,9 @@ func (s *Service) runRestore(ctx context.Context, t *jobs.Task, from string, req
 	// The session was closed by Detach: open the one of whatever catalog is installed now.
 	defer s.opMu.Unlock()
 	if err == nil {
-		// The snapshot brought the root paths it recorded into config.json; the backup root is
-		// the one the restore came from (it may have moved, or this is a new machine).
-		if from != "" {
+		// Fill the backup root when it was not already configured (new install), or when the
+		// caller explicitly chose to take settings from the snapshot.
+		if from != "" && (!hadBackupRoot || !req.KeepSettings) {
 			if _, cerr := s.cfg.Update(func(f *config.File) error {
 				f.Roots.Set("backup", from)
 				return nil
@@ -244,6 +283,8 @@ func (s *Service) runRestore(ctx context.Context, t *jobs.Task, from string, req
 		if serr := s.lib.Use(func(c *catalog.Catalog) error { return s.syncCatalogConfig(ctx, c) }); serr != nil {
 			t.Warnf("copying the root paths and settings into the restored catalog: %v", serr)
 		}
+		_ = s.applyCaps(s.cfg.Get().Settings)
+		_ = s.bk.Reload()
 	}
 	s.dropScans()
 	if oerr := s.openSession(true); oerr != nil {

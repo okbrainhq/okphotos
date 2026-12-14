@@ -90,8 +90,28 @@ func (s *Service) rootsBody(ctx context.Context) (map[string]any, error) {
 					rj.Probe = &c
 				}
 				s.mu.Unlock()
+			} else if rp, err := rootPath(p); err == nil {
+				ins, ierr := fsx.InspectRoot(rp, role)
+				if ins.Status != "" {
+					rj.State = string(ins.Status)
+				}
+				if ins.Marker != nil {
+					rj.Marker = &markerJSON{LibraryID: ins.Marker.LibraryID, Role: string(ins.Marker.Role), CreatedAt: ins.Marker.CreatedAt.UTC()}
+				}
+				if ins.FreeBytesHint != nil {
+					free := *ins.FreeBytesHint
+					rj.FreeBytesHint = &free
+				}
+				switch {
+				case ins.Reason != "":
+					r := ins.Reason
+					rj.Error = &r
+				case ierr != nil:
+					r := ierr.Error()
+					rj.Error = &r
+				}
 			} else {
-				r := "not opened (no library)"
+				r := err.Error()
 				rj.Error = &r
 			}
 			c := counts[string(role)]
@@ -170,14 +190,20 @@ func (s *Service) markerFailure(role fsx.Role, path fsx.RootPath, action string,
 	return msg + ". See the daemon log."
 }
 
-// PUT /api/storage/roots {working, picked, backup, create_markers} (docs/API.md 8.1). The first
-// successful call creates the library.
+// PUT /api/storage/roots {working, picked, backup, create_markers, config_only} (docs/API.md 8.1).
+// With config_only: true (only when no library exists yet), validates and saves just the three
+// storage paths into config.json without creating an empty catalog or writing markers, so
+// existing catalog backups can be listed and restored safely after losing var/. Otherwise the
+// first successful call creates the library (unless all three folders already carry matching
+// markers of the same existing library, in which case only config.json is saved so an empty
+// catalog is never created over an existing library).
 func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Params) {
 	var req struct {
 		Working       *string `json:"working"`
 		Picked        *string `json:"picked"`
 		Backup        *string `json:"backup"`
 		CreateMarkers *bool   `json:"create_markers"`
+		ConfigOnly    *bool   `json:"config_only"`
 	}
 	if herr := server.CheckQuery(r); herr != nil {
 		server.WriteError(w, herr)
@@ -195,6 +221,11 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 		}
 	}
 	create := req.CreateMarkers != nil && *req.CreateMarkers
+	configOnly := req.ConfigOnly != nil && *req.ConfigOnly
+	if configOnly && create {
+		server.WriteError(w, server.BadRequest("create_markers", "config_only cannot be combined with create_markers"))
+		return
+	}
 
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -202,8 +233,10 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 	cur := s.cfg.Get()
 	libID := s.lib.ID()
 	newLib := libID == ""
-	if newLib {
-		libID = fsx.NewLibraryID()
+	if configOnly && !newLib {
+		server.WriteError(w, server.NewError(http.StatusConflict, "library_exists",
+			"a library already exists; save folders without config_only to update its roots"))
+		return
 	}
 	paths := map[fsx.Role]fsx.RootPath{}
 	changed := map[fsx.Role]bool{}
@@ -226,7 +259,13 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 		if !changed[role] {
 			continue
 		}
-		if err := fsx.CheckRootDir(paths[role]); err != nil {
+		var err error
+		if configOnly && role == fsx.RoleBackup {
+			err = fsx.CheckRootDirReadable(paths[role])
+		} else {
+			err = fsx.CheckRootDir(paths[role])
+		}
+		if err != nil {
 			var pe *fsx.RootPathError
 			reason := fsx.ReasonNotFound
 			if errors.As(err, &pe) {
@@ -236,7 +275,11 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 			return
 		}
 	}
-	if err := fsx.CheckRoots(paths, s.state, s.srv.CacheDir()); err != nil {
+	localDirs := []string{s.state, s.srv.CacheDir(), s.srv.TempDir()}
+	if cur.TempDir != nil && *cur.TempDir != "" {
+		localDirs = append(localDirs, *cur.TempDir)
+	}
+	if err := fsx.CheckRoots(paths, localDirs...); err != nil {
 		var pe *fsx.RootPathError
 		if errors.As(err, &pe) {
 			server.WriteError(w, rootInvalid(pe.Role, pe.Reason, err.Error()))
@@ -247,8 +290,47 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 	}
 	// Markers of the changed paths.
 	var foreign, inUse, missing []string
-	stored := map[string]int64{}
-	if !newLib {
+	saveOnly := configOnly
+	if newLib {
+		markedRoles := []string{}
+		markedIDs := map[string][]string{}
+		for _, role := range fsx.Roles {
+			ins, err := fsx.InspectRoot(paths[role], role)
+			if err != nil {
+				msg := s.markerFailure(role, paths[role], "read", err)
+				server.WriteError(w, rootInvalid(role, "marker_unreadable", msg))
+				return
+			}
+			switch {
+			case ins.Status == fsx.StatusForeign:
+				foreign = append(foreign, string(role))
+			case ins.Marker != nil:
+				markedRoles = append(markedRoles, string(role))
+				markedIDs[ins.Marker.LibraryID] = append(markedIDs[ins.Marker.LibraryID], string(role))
+			case ins.Missing:
+				missing = append(missing, string(role))
+			}
+		}
+		if len(foreign) == 0 && len(markedIDs) > 1 {
+			foreign = append(foreign, markedRoles...)
+		}
+		if len(foreign) == 0 && !configOnly {
+			switch {
+			case len(markedRoles) == len(fsx.Roles) && len(missing) == 0:
+				// All three folders already carry matching markers of one existing library: save
+				// just the storage paths without creating an empty catalog over the existing library.
+				saveOnly = true
+			case len(markedRoles) > 0:
+				// Mixing an existing library's marked folder with unmarked folders during new
+				// library creation is refused as root_foreign.
+				foreign = append(foreign, markedRoles...)
+			}
+		}
+		if !saveOnly {
+			libID = fsx.NewLibraryID()
+		}
+	} else {
+		stored := map[string]int64{}
 		if err := s.lib.Use(func(c *catalog.Catalog) error {
 			return c.View(ctx, func(conn *sqlite.Conn) error {
 				rows := conn.Query("SELECT tier, count(*) FROM assets WHERE tier IN ('working', 'picked') GROUP BY tier")
@@ -261,25 +343,25 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 			s.fail(w, r, err)
 			return
 		}
-	}
-	for _, role := range fsx.Roles {
-		if !changed[role] {
-			continue
-		}
-		st, err := checkMarker(paths[role], libID, role)
-		if err != nil {
-			msg := s.markerFailure(role, paths[role], "read", err)
-			server.WriteError(w, rootInvalid(role, "marker_unreadable", msg))
-			return
-		}
-		switch st {
-		case markerForeign:
-			foreign = append(foreign, string(role))
-		case markerNone:
-			if !newLib && stored[string(role)] > 0 {
-				inUse = append(inUse, string(role))
-			} else {
-				missing = append(missing, string(role))
+		for _, role := range fsx.Roles {
+			if !changed[role] {
+				continue
+			}
+			st, err := checkMarker(paths[role], libID, role)
+			if err != nil {
+				msg := s.markerFailure(role, paths[role], "read", err)
+				server.WriteError(w, rootInvalid(role, "marker_unreadable", msg))
+				return
+			}
+			switch st {
+			case markerForeign:
+				foreign = append(foreign, string(role))
+			case markerNone:
+				if stored[string(role)] > 0 {
+					inUse = append(inUse, string(role))
+				} else {
+					missing = append(missing, string(role))
+				}
 			}
 		}
 	}
@@ -292,9 +374,31 @@ func (s *Service) putRoots(w http.ResponseWriter, r *http.Request, _ server.Para
 		server.WriteError(w, server.NewError(http.StatusConflict, "root_in_use",
 			"assets are stored on this tier; a new path must carry the tier's marker (the mount point moved)").With("roles", inUse))
 		return
-	case len(missing) > 0 && !create:
+	case !saveOnly && len(missing) > 0 && !create:
 		server.WriteError(w, server.NewError(http.StatusConflict, "marker_missing",
 			"a path has no OKPhotos marker; confirm the storage location and send create_markers").With("roles", missing))
+		return
+	}
+	if saveOnly {
+		_, err := s.cfg.Update(func(f *config.File) error {
+			for _, role := range fsx.Roles {
+				f.Roots.Set(string(role), *want[role])
+			}
+			return nil
+		})
+		if err != nil {
+			s.fail(w, r, s.configError(err))
+			return
+		}
+		s.publishRoots(nil)
+		s.pub.Publish(eventsSettings())
+		body, err := s.rootsBody(ctx)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		body["probe_jobs"] = []map[string]string{}
+		server.WriteJSON(w, http.StatusOK, body)
 		return
 	}
 	anyChange := false

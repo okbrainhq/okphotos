@@ -73,6 +73,7 @@ func (s *Service) newIngester(ss *session) (*ingest.Ingester, error) {
 		Events:       importEvents{s},
 		InboxMinFree: s.cfg.Get().Settings.Cache.InboxMinFreeBytes,
 		FreeBytes:    s.opt.FreeBytes,
+		TempDir:      s.srv.TempDir,
 	})
 }
 
@@ -238,12 +239,27 @@ func rootEvent(role, path string, st fsx.State) events.RootData {
 
 // publishRoots sends a `root` event for each role (after the session changed).
 func (s *Service) publishRoots(ss *session) {
+	f := s.cfg.Get()
 	for _, role := range fsx.Roles {
 		var st fsx.State
 		path := ""
 		if ss != nil && ss.vols[role] != nil {
 			_ = ss.vols[role].Online()
 			st, path = ss.vols[role].State(), ss.paths[role]
+		} else if p := f.Roots.Get(string(role)); p != "" {
+			path = p
+			st.Since = s.started
+			if rp, err := rootPath(p); err == nil {
+				ins, ierr := fsx.InspectRoot(rp, role)
+				st.Status = ins.Status
+				st.Reason = ins.Reason
+				if st.Reason == "" && ierr != nil {
+					st.Reason = ierr.Error()
+				}
+			} else {
+				st.Status = fsx.StatusOffline
+				st.Reason = err.Error()
+			}
 		} else {
 			st.Since = s.started
 		}

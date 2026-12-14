@@ -8,10 +8,11 @@
 //
 // With no library yet this is where the first run starts: the first save of the three folders
 // creates the library (API.md 8.1); the other modules' empty states point here.
-import {el} from "../lib/dom.js";
+import {el, render} from "../lib/dom.js";
 import {tabs} from "../lib/components.js";
 import {CSS, createRootsModel, notice, linkButton} from "./storage/shared.js";
 import {createRootsForm} from "./settings/roots.js";
+import {createRecoveryCard} from "./settings/recovery.js";
 import {createGeneralForm} from "./settings/general.js";
 import {createActivity} from "./settings/activity.js";
 import {buildSystem} from "./settings/system.js";
@@ -31,11 +32,13 @@ export default {
     ctx.css(CSS);
     const fmt = (k) => ctx.keys.format(k);
     const roots = createRootsModel(ctx);
-    const rootsForm = createRootsForm(ctx, {roots, keys: {save: fmt("Mod+Shift+S"), probe: fmt("Shift+P")}});
+    let recovery = null;
     const general = createGeneralForm(ctx, {keys: {save: fmt("Mod+S")}});
+    const rootsForm = createRootsForm(ctx, {roots, keys: {save: fmt("Mod+Shift+S"), probe: fmt("Shift+P")}, onConfigSaved: () => recovery?.load(true)});
+    recovery = createRecoveryCard(ctx, {roots, onRestored: () => general.load()});
     const activity = createActivity(ctx, {keys: {refresh: fmt("R")}});
     const firstRun = el("div.st-firstrun", {hidden: true});
-    const panels = {settings: el("div", firstRun, rootsForm.node, general.node), activity: el("div", activity.node), system: el("div"), kit: el("div")};
+    const panels = {settings: el("div", firstRun, rootsForm.node, recovery.node, general.node), activity: el("div", activity.node), system: el("div"), kit: el("div")};
     tabset = tabs(TABS.map((t) => ({...t, panel: panels[t.id]})), {label: "Settings sections", value: tabFor(ctx.route), cls: "st-tabs",
       onChange: (id) => ctx.navigate(id === "settings" ? "#settings" : `#settings/${id}`)});
     const page = el("div.page.st-page", {dataset: {module: "settings"}},
@@ -57,18 +60,21 @@ export default {
     const paintFirstRun = () => {
       const none = roots.loaded && !roots.libraryId;
       firstRun.hidden = !none;
-      if (none && !firstRun.firstChild) {
-        firstRun.append(el("div.card.st-firstrun-card", el("div.inset", notice("attention", el("strong", "No library yet. "),
-          "Set the three storage folders below and save: the first save creates the library and probes each folder. Or restore a catalog backup. ",
-          linkButton("Restore from a backup", "#backup/restore", {glyph: "backup"})))));
-      }
+      if (!none) return;
+      const configured = ["working", "picked", "backup"].every((role) => !!roots.get(role)?.path);
+      render(firstRun, el("div.card.st-firstrun-card", el("div.inset", notice("attention",
+        el("strong", configured ? "Storage folders configured (no catalog yet). " : "No library yet. "),
+        configured
+          ? "Select a valid catalog backup below to restore your catalog while keeping your storage folders and settings, or click Create the library above for a brand-new empty catalog."
+          : "If local var storage was lost or this is a new setup, set your Working, Picked, and Backup folders below and click Save storage folders only to list and restore existing backups—or click Create the library to start fresh. ",
+        !configured ? linkButton("Restore from another folder", "#backup/restore", {glyph: "backup"}) : null))));
     };
     roots.on(paintFirstRun);
     activity.load();
     await roots.refresh();
-    await general.load();
+    await Promise.all([general.load(), recovery.load()]);
     page.dataset.ready = String(Date.now());
-    globalThis.okphotosSettings = {roots, rootsForm, general, activity};
+    globalThis.okphotosSettings = {roots, rootsForm, recovery, general, activity};
   },
   onRoute(route) { tabset?.select(tabFor(route)); },
   unmount() { tabset = null; globalThis.okphotosSettings = null; },

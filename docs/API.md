@@ -1412,10 +1412,15 @@ Markers:
   UI asks the owner to confirm that the folder is really mounted before sending the flag, because
   an unmounted mount point looks like an empty directory.
 - A path with another library's or another role's marker: `409 root_foreign` with `roles`.
-- With no library yet, the first successful call creates it (`library_id`, catalog). With a
-  library, changing a role's path is allowed when the new path already carries the matching marker
-  (the mount point moved), or, for a path without a marker, only if no asset is stored on that
-  tier; otherwise `409 root_in_use`.
+- With no library yet, the first successful call creates it (`library_id`, catalog). Passing
+  `"config_only": true` (only valid when no library exists yet, and cannot be combined with
+  `create_markers`) validates and saves just the three storage paths into `config.json` without
+  creating a catalog, writing markers, or probing—so existing catalog backups can be listed and
+  restored after losing `var/`. Similarly, if all three folders already carry valid markers of one
+  existing library, only the configured paths are saved so an empty catalog is never created over
+  an existing library. With a library, changing a role's path is allowed when the new path already
+  carries the matching marker (the mount point moved), or, for a path without a marker, only if no
+  asset is stored on that tier; otherwise `409 root_in_use`.
 - A path that is the same as the configured one is not checked again (its root may be offline
   right now); only new or changed paths must exist, be writable and carry or get the marker.
 - Errors are reported in this order: `400` (`bad_request`, `root_invalid`), then
@@ -1633,6 +1638,19 @@ usage changes (at most once per 2 seconds), so a paused import's explanation sta
 Evicts least recently used, unpinned entries of each listed kind until the kind's usage is at most
 `target_bytes` (default 0: everything unpinned). `thumbs` in `kinds`: `400 bad_request`.
 
+**GET /api/storage/temp** → effective temporary var storage directory (`effective_path`,
+`configured_path`, `default_path`, `source`: `cli` | `env` | `config` | `default`, `override_env`,
+`override_flag`, `overridden`, `restart_required`, `writable`, `fallback_reason`, `free_bytes`,
+`total_bytes`, `scope`). Precedence is `--temp` CLI flag > `OKPHOTOS_TEMP` environment variable >
+`temp_dir` saved in `STATE/config.json` > default `<CACHE>/tmp`.
+
+**PUT /api/storage/temp** `{"path": "/abs/local/tmp"}` (or `{"path": null}` to reset to the
+default) → validates that `path` is a clean absolute existing writable local directory that does
+not overlap any storage root or managed `STATE`/`CACHE` data directory, saves it in
+`STATE/config.json`, applies it immediately to new runtime temporary files when not overridden by
+CLI/env (without deleting or moving existing files), and returns the same shape as `GET`.
+Errors: `400 bad_request` (`param: "path"`).
+
 ### 8.6 Verify
 
 **POST /api/storage/verify** `{"depth": "quick", "roles": ["working", "picked"]}` →
@@ -1819,10 +1837,13 @@ backup is retried (with the retry backoff of STORAGE.md 5.1, and at the next tri
 snapshot. Scheduled backups skipped this way start no job; `GET /api/backup` and the `backup`
 event report them as `failed` with `root_offline`. `409 job_running`.
 
-**GET /api/backup/snapshots** `?root=` → `{"root": PATH, "library_id": ID|null, "snapshots": [Snapshot…]}`
+**GET /api/backup/snapshots** `?root=&validate=` → `{"root": PATH, "library_id": ID|null, "snapshots": [Snapshot…]}`
 read from the backup root itself (its `latest.json` and directory listing). `root` is an absolute
-path or OKDisk URI and is required when there is no library (a new install choosing "Restore from backup");
-with a library it defaults to the configured backup root. `404 fs_not_found`,
+path or OKDisk URI and defaults to the configured backup root when present in `config.json`
+(required when neither a library nor a configured backup root exists). With `validate=1`, each
+snapshot file is validated read-only (hash, gzip CRC/length, SQLite integrity, schema version,
+and `library_id`) using temporary var storage, populating `valid`, `error` (when invalid),
+`sha256`, `schema`, and `assets`, with `latest` marking the newest valid snapshot. `404 fs_not_found`,
 `409 marker_missing` when the path has no marker, `409 root_foreign` when its marker is not a
 `backup` marker (or, with a library, belongs to another library), `503 root_offline` when the
 configured backup root is offline.
@@ -1830,14 +1851,15 @@ configured backup root is offline.
 **POST /api/backup/restore**
 
 ```json
-{"root": "/mnt/okdisk/okphotos-backup", "snapshot": "okphotos-20261210T030000Z.db.gz", "replace": false}
+{"root": "/mnt/okdisk/okphotos-backup", "snapshot": "okphotos-20261210T030000Z.db.gz", "replace": false, "keep_settings": true}
 ```
 
 | Field | Meaning |
 |---|---|
-| `root` | backup root path; optional when a library exists (defaults to the configured one) |
+| `root` | backup root path; optional when a library or configured backup root exists (defaults to the configured one) |
 | `snapshot` | snapshot name, or `null` for the newest one whose gzip stream and SQLite integrity check pass |
 | `replace` | must be `true` to replace an existing library's catalog; otherwise `409 library_exists` |
+| `keep_settings` | optional boolean, default `true`: preserve current `config.json` settings and already-configured storage root paths instead of overwriting them from the snapshot (unset root paths are still filled from the snapshot) |
 
 → `202 {"job_id": "…"}` (job kind `restore`). The job fetches and verifies the snapshot, installs
 it as the catalog (the previous catalog file is kept beside it as `okphotos.db.replaced-<time>`),
@@ -2030,7 +2052,7 @@ that are not in the PLAN section 8 list (section 13).
 | `GET /api/storage/plan`, `GET /api/storage/plan/items` + | 8.2 | C4 |
 | `POST /api/storage/apply` | 8.3 | C4 |
 | `GET /api/storage/ops`, `POST /api/storage/ops/retry` + | 8.4 | C4 |
-| `GET /api/storage/cache`, `POST /api/storage/cache/evict` | 8.5 | C4 |
+| `GET /api/storage/cache`, `POST /api/storage/cache/evict`, `GET /api/storage/temp` +, `PUT /api/storage/temp` + | 8.5 | C4 |
 | `POST /api/storage/verify` | 8.6 | C4 |
 | `POST /api/storage/trash/empty` + | 8.7 | C4 |
 | `POST /api/storage/rebuild` +, `POST /api/storage/rebuild/install` + | 8.8 | C4, B7 |

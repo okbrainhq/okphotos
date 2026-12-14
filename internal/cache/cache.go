@@ -55,12 +55,16 @@ type Config struct {
 	Index Index
 	// OnEvict, when set, is called (outside the cache lock) after an entry is evicted or removed.
 	OnEvict func(kind Kind, key Key)
+	// TempDir, when set, returns the directory used for temporary staging files instead of
+	// CACHE/tmp. External directories are never bulk-cleaned by Open.
+	TempDir func() string
 }
 
 // Cache is the SSD cache. It is safe for concurrent use.
 type Cache struct {
-	dir string
-	now func() time.Time
+	dir     string
+	now     func() time.Time
+	tempDir func() string
 
 	mu       sync.Mutex
 	idx      Index
@@ -91,6 +95,7 @@ func Open(cfg Config) (*Cache, error) {
 	c := &Cache{
 		dir:      dir,
 		now:      time.Now,
+		tempDir:  cfg.TempDir,
 		idx:      cfg.Index,
 		pins:     map[pinKey]int{},
 		inflight: map[pinKey]*flight{},
@@ -174,7 +179,20 @@ func notifyEvicted(fn func(kind Kind, key Key), entries []Entry) {
 // Dir returns the absolute cache directory.
 func (c *Cache) Dir() string { return c.dir }
 
-func (c *Cache) tmpDir() string { return filepath.Join(c.dir, "tmp") }
+// TempDir returns the active directory for temporary staging files (Config.TempDir when set and
+// non-empty, otherwise CACHE/tmp).
+func (c *Cache) TempDir() string {
+	if c.tempDir != nil {
+		if d := c.tempDir(); d != "" {
+			return d
+		}
+	}
+	return c.defaultTmpDir()
+}
+
+func (c *Cache) defaultTmpDir() string { return filepath.Join(c.dir, "tmp") }
+
+func (c *Cache) tmpDir() string { return c.TempDir() }
 
 func (c *Cache) path(k Kind, name string) string {
 	return filepath.Join(c.dir, filepath.FromSlash(relPath(k, name)))
@@ -191,7 +209,7 @@ func (c *Cache) Path(kind Kind, key Key) (string, error) {
 }
 
 func (c *Cache) cleanTmp() error {
-	tmp := c.tmpDir()
+	tmp := c.defaultTmpDir()
 	if err := os.MkdirAll(tmp, 0o700); err != nil {
 		return fmt.Errorf("cache: %w", err)
 	}

@@ -65,9 +65,11 @@ const APIVersion = 1
 
 // Config is what the daemon needs to start.
 type Config struct {
-	StateDir string // absolute; exists; locked by the caller (config.Lock)
-	CacheDir string // absolute; exists
-	Port     int    // 0 picks a free port (tests)
+	StateDir   string // absolute; exists; locked by the caller (config.Lock)
+	CacheDir   string // absolute; exists
+	TempDir    string // optional CLI/env override for temporary runtime var storage
+	TempSource string // "cli" or "env" when TempDir is set
+	Port       int    // 0 picks a free port (tests)
 
 	// Settings is STATE/config.json. Nil: New opens it with config.Open.
 	Settings *config.Store
@@ -103,6 +105,9 @@ type Server struct {
 	port      int
 	http      *http.Server
 	onStopped []func()
+
+	tempMu   sync.RWMutex
+	tempInfo TempInfo
 }
 
 // New prepares a server: the C core context, config.json, the event hub and the job manager
@@ -130,6 +135,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, log: logger, started: time.Now().UTC(), core: core, settings: settings, hub: hub, jobs: jm}
+	s.RefreshTempDir()
 	s.registerRoutes()
 	return s, nil
 }

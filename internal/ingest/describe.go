@@ -36,7 +36,7 @@ func (in *Ingester) Describe(ctx context.Context, localPath, name string, sha [3
 	if p == nil {
 		p = nopProgress{}
 	}
-	tmp, err := os.MkdirTemp(in.cfg.StateDir, ".describe-")
+	tmp, err := os.MkdirTemp(in.tempDir(in.cfg.StateDir), ".describe-")
 	if err != nil {
 		return Description{}, err
 	}

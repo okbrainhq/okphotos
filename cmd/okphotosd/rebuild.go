@@ -116,8 +116,17 @@ func runRebuildCatalog(args []string, stdout, stderr io.Writer, sigs <-chan os.S
 	if herr != nil {
 		return fail(exitFail, "%s: %s", herr.Code, herr.Message)
 	}
+	tempDir := config.DefaultTempDir(cacheDir)
+	if env := os.Getenv(config.EnvTempDir); env != "" {
+		if prepared, perr := config.PrepareDir(env); perr == nil && config.CheckTempDir(prepared) == nil {
+			tempDir = prepared
+		}
+	} else if f.TempDir != nil && config.CheckTempDir(*f.TempDir) == nil {
+		tempDir = *f.TempDir
+	}
+	getTemp := func() string { return tempDir }
 	caps := f.Settings.Cache
-	ssd, err := cache.Open(cache.Config{Dir: cacheDir, Caps: map[cache.Kind]int64{
+	ssd, err := cache.Open(cache.Config{Dir: cacheDir, TempDir: getTemp, Caps: map[cache.Kind]int64{
 		cache.Originals: caps.OriginalsCapBytes, cache.Previews: caps.PreviewsCapBytes,
 		cache.Embedded: caps.EmbeddedCapBytes, cache.Proxies: caps.ProxiesCapBytes,
 	}})
@@ -128,7 +137,7 @@ func runRebuildCatalog(args []string, stdout, stderr io.Writer, sigs <-chan os.S
 	if ctl == "" {
 		fmt.Fprintln(stderr, "okphotosd rebuild-catalog: okphotoctl not found (set OKPHOTOS_CTL): RAW and TIFF files get no metadata or preview")
 	}
-	desc, err := ingest.NewDescriber(ingest.Config{Cache: ssd, StateDir: stateDir, Ctl: ctl, Render: renderer(ctl)})
+	desc, err := ingest.NewDescriber(ingest.Config{Cache: ssd, StateDir: stateDir, Ctl: ctl, Render: renderer(ctl, getTemp), TempDir: getTemp})
 	if err != nil {
 		return fail(exitFail, "%v", err)
 	}

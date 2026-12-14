@@ -3,11 +3,13 @@ package cache
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // Writer streams one entry into CACHE/tmp/ while hashing it. Nothing is visible under the
@@ -135,8 +137,23 @@ func (w *Writer) commit(underLock func(Entry)) (Entry, error) {
 	}
 	c.mu.Lock()
 	if err := c.renameFn(tmp, final); err != nil {
-		c.mu.Unlock()
-		return fail(fmt.Errorf("cache: %w", err))
+		if errors.Is(err, syscall.EXDEV) {
+			c.mu.Unlock()
+			localTmp, cerr := copyToDir(tmp, dir, ".cache-exdev-*")
+			if cerr != nil {
+				return fail(fmt.Errorf("cache: %w", cerr))
+			}
+			c.mu.Lock()
+			if rerr := c.renameFn(localTmp, final); rerr != nil {
+				c.mu.Unlock()
+				_ = os.Remove(localTmp)
+				return fail(fmt.Errorf("cache: %w", rerr))
+			}
+			_ = os.Remove(tmp)
+		} else {
+			c.mu.Unlock()
+			return fail(fmt.Errorf("cache: %w", err))
+		}
 	}
 	e := Entry{Kind: w.kind, Key: w.key, Name: w.name, Bytes: w.n, LastUsed: c.now()}
 	c.idx.Add(e)
@@ -166,4 +183,35 @@ func (c *Cache) Put(kind Kind, key Key, r io.Reader) (Entry, error) {
 		return Entry{}, err
 	}
 	return w.Commit()
+}
+
+// copyToDir copies src into a new fsynced temp file inside dir (for EXDEV fallback when TempDir
+// lives on another filesystem than CACHE).
+func copyToDir(src, dir, pattern string) (string, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	out, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	name := out.Name()
+	fail := func(err error) (string, error) {
+		_ = out.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		return fail(err)
+	}
+	if err := out.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }

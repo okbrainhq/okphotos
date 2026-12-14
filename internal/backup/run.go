@@ -317,6 +317,55 @@ func (s *Service) repair(vol fsx.Volume, t Task) ([]rootFile, []string, error) {
 	return files, repaired, nil
 }
 
+// catalogAssetCount returns the number of asset rows in cat.
+func catalogAssetCount(ctx context.Context, cat *catalog.Catalog) (int64, error) {
+	var n int64
+	err := cat.View(ctx, func(conn *sqlite.Conn) error {
+		var qerr error
+		n, qerr = conn.QueryInt64("SELECT count(*) FROM assets")
+		return qerr
+	})
+	return n, err
+}
+
+// guardEmptyCatalogBackup refuses to back up a 0-asset catalog when the backup root already
+// contains non-empty backups or snapshots not created by this catalog.
+func (s *Service) guardEmptyCatalogBackup(ctx context.Context, vol fsx.Volume, cat *catalog.Catalog) error {
+	m, _, merr := readManifest(vol)
+	if merr != nil && !errors.Is(merr, errBadManifest) {
+		return classify(merr)
+	}
+	if m != nil && m.AssetCount > 0 {
+		return newErr(CodeConflict, nil, "refusing to back up an empty catalog over existing backups (%d assets in %s)", m.AssetCount, m.Snapshot)
+	}
+	files, err := listRoot(vol)
+	if err != nil {
+		return classify(err)
+	}
+	var existing []string
+	for _, f := range files {
+		if _, ok := ParseSnapshotName(f.Name); ok {
+			existing = append(existing, f.Name)
+		}
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	known := map[string]backupRow{}
+	if rows, err := catalogRows(ctx, cat); err == nil {
+		for _, r := range rows {
+			known[r.Name] = r
+			if r.Assets > 0 {
+				return newErr(CodeConflict, nil, "refusing to back up an empty catalog over existing backups (%d assets in %s)", r.Assets, r.Name)
+			}
+		}
+	}
+	if len(known) == 0 {
+		return newErr(CodeConflict, nil, "refusing to back up an empty catalog over existing backup snapshot %s", existing[0])
+	}
+	return nil
+}
+
 // backup is Run without the lock and the state.
 func (s *Service) backup(ctx context.Context, t Task) (res *Result, err error) {
 	hook("start")
@@ -345,6 +394,17 @@ func (s *Service) backup(ctx context.Context, t Task) (res *Result, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Safety check before touching the backup root: never overwrite real backups from an empty catalog.
+	assets, err := catalogAssetCount(ctx, cat)
+	if err != nil {
+		return nil, fmt.Errorf("backup: counting assets: %w", err)
+	}
+	if assets == 0 {
+		if err := s.guardEmptyCatalogBackup(ctx, vol, cat); err != nil {
+			t.Warnf("skipped: %v", err)
+			return nil, err
+		}
+	}
 	hook("repair")
 	files, repaired, err := s.repair(vol, t)
 	if err != nil {
@@ -371,15 +431,32 @@ func (s *Service) backup(ctx context.Context, t Task) (res *Result, err error) {
 	}
 	name := SnapshotName(stamp)
 	rel := snapshotRel(name)
-	dir := filepath.Join(s.opt.StateDir, SnapshotsDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+	defaultStage := filepath.Join(s.opt.StateDir, SnapshotsDir)
+	workBase := s.workTempDir()
+	dir := defaultStage
+	var ownStageDir string
+	if workBase != defaultStage {
+		if err := os.MkdirAll(workBase, 0o700); err != nil {
+			return nil, err
+		}
+		tmpDir, err := os.MkdirTemp(workBase, "okphotos-backup-*")
+		if err != nil {
+			return nil, err
+		}
+		dir, ownStageDir = tmpDir, tmpDir
+	} else {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
 	}
 	stagedDB := filepath.Join(dir, strings.TrimSuffix(name, ".gz"))
 	stagedGZ := filepath.Join(dir, name)
 	defer func() {
 		for _, p := range []string{stagedDB, stagedDB + "-journal", stagedDB + "-wal", stagedDB + "-shm", stagedGZ} {
 			os.Remove(p)
+		}
+		if ownStageDir != "" {
+			os.RemoveAll(ownStageDir)
 		}
 	}()
 

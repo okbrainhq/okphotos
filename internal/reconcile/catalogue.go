@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -73,7 +72,7 @@ func (c ctxWriter) Write(p []byte) (int, error) {
 // the originals cap has room. One sequential pass; the hash comes with it.
 func (c *cataloguer) fetch(ctx context.Context, role, rel string) (*fetched, error) {
 	vol := c.roots[role]
-	tmp, err := os.CreateTemp(filepath.Join(c.cache.Dir(), "tmp"), "reconcile-*")
+	tmp, err := os.CreateTemp(c.cache.TempDir(), "reconcile-*")
 	if err != nil {
 		return nil, err
 	}

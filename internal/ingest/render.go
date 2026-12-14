@@ -28,12 +28,22 @@ import (
 // embedded JPEG. The temporary file is created in tmpDir ("" for the system's temporary
 // directory) and always removed. timeout <= 0 means 60 s.
 func CtlRender(ctlPath string, timeout time.Duration, tmpDir string) RenderFunc {
+	return CtlRenderWithTempDir(ctlPath, timeout, func() string { return tmpDir })
+}
+
+// CtlRenderWithTempDir is CtlRender with a dynamic temporary directory getter so runtime temp
+// storage updates apply to new renders immediately.
+func CtlRenderWithTempDir(ctlPath string, timeout time.Duration, tmpDir func() string) RenderFunc {
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
 	c := &ctl{path: ctlPath, timeout: timeout}
 	return func(ctx context.Context, inboxPath string, meta *Meta, maxEdge int) (*image.RGBA, error) {
-		return c.render(ctx, inboxPath, meta, maxEdge, tmpDir)
+		dir := ""
+		if tmpDir != nil {
+			dir = tmpDir()
+		}
+		return c.render(ctx, inboxPath, meta, maxEdge, dir)
 	}
 }
 

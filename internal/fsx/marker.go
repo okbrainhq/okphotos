@@ -166,3 +166,69 @@ func newMarker(cfg Config) *Marker {
 		CreatedAt: time.Now().UTC().Truncate(time.Second),
 	}
 }
+
+// RootInspection is a read-only check of a root path and its marker without requiring a known
+// library ID. Nothing is written to the root.
+type RootInspection struct {
+	Status        Status
+	Reason        string
+	Marker        *Marker
+	Missing       bool
+	FreeBytesHint *int64
+}
+
+// InspectRoot reads the marker of path for expectedRole without writing to the root or requiring
+// a library ID. When a valid marker for expectedRole is present, Status is StatusOnline and Marker
+// carries its library ID; when a marker for another role is present, Status is StatusForeign; when
+// no marker file exists, Missing is true and Status is StatusOffline. Any read/parse/stall error
+// is returned alongside the observed status and reason.
+func InspectRoot(path RootPath, expectedRole Role) (RootInspection, error) {
+	if path.IsZero() {
+		return RootInspection{Status: StatusOffline, Reason: ReasonNotAbsolute}, &RootPathError{Role: expectedRole, Reason: ReasonNotAbsolute}
+	}
+	if !expectedRole.Valid() {
+		return RootInspection{Status: StatusOffline, Reason: "unknown role"}, fmt.Errorf("fsx: unknown role %q", expectedRole)
+	}
+	d, err := Open(Config{Path: path, LibraryID: NewLibraryID(), Role: expectedRole})
+	if err != nil {
+		return RootInspection{Status: StatusOffline, Reason: err.Error()}, err
+	}
+	err = d.Online()
+	st := d.State()
+	if st.Marker != nil {
+		m := *st.Marker
+		if m.Role != expectedRole {
+			return RootInspection{
+				Status: StatusForeign,
+				Reason: fmt.Sprintf("marker for role %q", m.Role),
+				Marker: &m,
+			}, nil
+		}
+		ins := RootInspection{
+			Status: StatusOnline,
+			Marker: &m,
+		}
+		if d2, err2 := Open(Config{Path: path, LibraryID: m.LibraryID, Role: expectedRole}); err2 == nil {
+			if free, ferr := d2.FreeSpace(); ferr == nil {
+				ins.FreeBytesHint = &free
+			}
+		}
+		return ins, nil
+	}
+	if errors.Is(err, ErrMarkerMissing) {
+		return RootInspection{
+			Status:  StatusOffline,
+			Reason:  "marker missing",
+			Missing: true,
+		}, nil
+	}
+	reason := st.Reason
+	if reason == "" && err != nil {
+		reason = err.Error()
+	}
+	status := st.Status
+	if status == "" {
+		status = StatusOffline
+	}
+	return RootInspection{Status: status, Reason: reason}, err
+}

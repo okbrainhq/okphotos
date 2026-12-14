@@ -14,6 +14,7 @@ import {bytes, plural, stamp, ago} from "../../lib/format.js";
 import * as M from "../storage/model.js";
 import {followJob, jobPanel, confirmExplicit, errorText, notice, rootBadge, ROLE_TITLE, debounce} from "../storage/shared.js";
 import {formField} from "../storage/form.js";
+import {openFolderPicker} from "./picker.js";
 
 const ROLE_HINT = {
   working: "Every photo is stored here first (the working tier).",
@@ -29,23 +30,38 @@ const REASON_TEXT = {
   inside_state: "A storage folder cannot be inside STATE or CACHE, or contain them.",
 };
 
-export function createRootsForm(ctx, {roots, keys = {}}) {
+export function createRootsForm(ctx, {roots, keys = {}, onConfigSaved = null}) {
   const rows = new Map(); // role -> {node, input, field, precheck, probe, probeBtn, panel}
   const status = el("span.st-form-status.muted");
   const messages = el("div.st-roots-messages");
-  const saveBtn = button("Save folders", () => save(), {kind: "primary", glyph: "check", keys: keys.save || null, cls: "st-save-roots"});
+  const saveOnlyBtn = button("Save storage folders only", () => save({configOnly: true}), {kind: "primary", glyph: "folder", cls: "st-save-roots-only"});
+  const saveBtn = button("Save folders", () => save({configOnly: false}), {kind: "primary", glyph: "check", keys: keys.save || null, cls: "st-save-roots"});
   const probeAll = button("Probe all", () => probe(null), {glyph: "refresh", keys: keys.probe || null, cls: "st-probe-all"});
   const list = el("div.st-rootform");
   const node = el("div.card.st-roots-form",
     el("div.card-head", el("h2", "Storage folders"), el("p", "The three folders of the library. They must be different, and none may contain another. Mix local folders with existing OKDisk shares, e.g. okdisk://nas:8773/Photos/picked (port optional). Use only on a trusted LAN: direct HTTP has no authentication or encryption.")),
-    el("div.inset.st-form", messages, list, el("div.st-form-foot", saveBtn, probeAll, status)));
+    el("div.inset.st-form", messages, list, el("div.st-form-foot", saveOnlyBtn, saveBtn, probeAll, status)));
   const probeJobs = new Map(); // role -> job id
 
   for (const role of M.ROLES) {
     const input = textInput({placeholder: `/path/to/${role === "working" ? "photos" : role === "picked" ? "photos-picked" : "okphotos-backup"}`, label: `${ROLE_TITLE[role]} folder`});
     input.dataset.role = role;
+    const browseBtn = button("Browse…", async () => {
+      const picked = await openFolderPicker(ctx, {
+        title: `Choose ${ROLE_TITLE[role]} folder`,
+        initialPath: input.value.trim(),
+        note: "Pick a local folder. To use an OKDisk share, type okdisk://host/Share directly in the field.",
+      });
+      if (picked) {
+        input.value = picked;
+        input.dispatchEvent(new Event("input"));
+        input.focus();
+      }
+    }, {kind: "small", glyph: "folder", cls: "st-browse-root"});
+    browseBtn.dataset.role = role;
+    const inputRow = el("div.st-rootrow-input", input, browseBtn);
     const precheck = el("span.st-precheck.muted");
-    const field = formField(`${ROLE_TITLE[role]} folder`, input, {param: role, hint: ROLE_HINT[role]});
+    const field = formField(`${ROLE_TITLE[role]} folder`, inputRow, {param: role, hint: ROLE_HINT[role]});
     field.insertBefore(precheck, field.querySelector(".st-field-error"));
     const probeBtn = button("Probe", () => probe(role), {kind: "small", glyph: "refresh", cls: "st-probe-btn"});
     probeBtn.dataset.role = role;
@@ -110,18 +126,22 @@ export function createRootsForm(ctx, {roots, keys = {}}) {
       r.node.dataset.state = root.state;
       render(r.node.querySelector(".st-rootrow-badge"), rootBadge(root.state, {title: root.error || null}));
       setText(r.node.querySelector(".st-rootrow-since"), root.since && root.state !== "unset" ? `${root.state} since ${ago(root.since)}${root.error ? ` · ${root.error}` : ""}` : "");
-      const online = M.isOnline(st, role);
+      const online = !!roots.libraryId && M.isOnline(st, role);
       const running = probeJobs.has(role);
       r.probeBtn.disabled = !online || running || r.dirty;
       const reason = r.node.querySelector(".st-probe-reason");
-      reason.hidden = online || root.state === "unset";
-      reason.textContent = online ? "" : `Probe is not possible: the ${role} folder is ${root.state}${root.error ? ` (${root.error})` : ""}. The probe writes files, so it runs only on an online folder with this library's marker.`;
+      reason.hidden = online || root.state === "unset" || (!roots.libraryId && root.state === "online");
+      reason.textContent = online ? "" : !roots.libraryId ? `Configured without an open catalog (${root.state}${root.error ? `: ${root.error}` : ""}). Restore a backup below or create a library before probing.` : `Probe is not possible: the ${role} folder is ${root.state}${root.error ? ` (${root.error})` : ""}. The probe writes files, so it runs only on an online folder with this library's marker.`;
       paintProbe(role, root.probe);
     }
-    saveBtn.disabled = !changed && !!roots.libraryId;
-    setText(saveBtn.querySelector("span"), roots.libraryId ? "Save folders" : "Create the library");
-    probeAll.disabled = !M.ROLES.some((r) => M.isOnline(st, r));
-    node.dataset.library = roots.libraryId ? "1" : "0";
+    const hasLib = !!roots.libraryId;
+    saveOnlyBtn.hidden = hasLib;
+    saveOnlyBtn.disabled = hasLib;
+    saveBtn.className = `button ${hasLib ? "primary" : ""} st-save-roots`.trim();
+    saveBtn.disabled = !changed && hasLib;
+    setText(saveBtn.querySelector("span"), hasLib ? "Save folders" : "Create the library");
+    probeAll.disabled = !hasLib || !M.ROLES.some((r) => M.isOnline(st, r));
+    node.dataset.library = hasLib ? "1" : "0";
   }
 
   function paintProbe(role, probe) {
@@ -185,7 +205,7 @@ export function createRootsForm(ctx, {roots, keys = {}}) {
     });
   }
 
-  async function save(createMarkers = false) {
+  async function save({createMarkers = false, configOnly = false} = {}) {
     render(messages);
     for (const r of rows.values()) r.field.setError("");
     const body = {};
@@ -200,16 +220,25 @@ export function createRootsForm(ctx, {roots, keys = {}}) {
     if (ov) { rows.get(ov.role).field.setError(`${ov.text} ${REASON_TEXT.overlap}`); bad = true; }
     if (bad) { node.querySelector(".st-field.invalid input")?.focus(); return; }
     if (createMarkers) body.create_markers = true;
+    if (configOnly) body.config_only = true;
     saveBtn.disabled = true;
+    saveOnlyBtn.disabled = true;
     try {
-      const r = await ctx.api.put("/api/storage/roots", body, {expect: ["root_invalid", "marker_missing", "root_foreign", "root_in_use", "bad_request"]});
+      const r = await ctx.api.put("/api/storage/roots", body, {expect: ["root_invalid", "marker_missing", "root_foreign", "root_in_use", "library_exists", "bad_request"]});
       for (const x of rows.values()) { x.dirty = false; setText(x.precheck, ""); }
       setText(status, `Saved ${new Date().toLocaleTimeString()}.`);
       status.dataset.saved = String(Date.now());
       await roots.refresh();
       fill();
-      for (const pj of r.probe_jobs || []) watchProbe(pj.role, pj.job_id);
-      if (r.probe_jobs?.length) render(messages, notice("", `Probing ${r.probe_jobs.map((p) => p.role).join(", ")}: the results appear below each folder.`));
+      if (!r.library_id) {
+        render(messages, notice("good", configOnly
+          ? "Saved the three storage folders without creating an empty catalog. Valid catalog backups on your Backup folder are listed below."
+          : "Existing library markers were found on all three folders. Saved the storage folders without creating an empty catalog—select a backup below to restore."));
+        onConfigSaved?.();
+      } else {
+        for (const pj of r.probe_jobs || []) watchProbe(pj.role, pj.job_id);
+        if (r.probe_jobs?.length) render(messages, notice("", `Probing ${r.probe_jobs.map((p) => p.role).join(", ")}: the results appear below each folder.`));
+      }
     } catch (err) {
       const roles = err.data?.roles || (err.data?.param && M.ROLES.includes(err.data.param) ? [err.data.param] : []);
       if (err.code === "marker_missing") {
@@ -224,13 +253,14 @@ export function createRootsForm(ctx, {roots, keys = {}}) {
         if (ok) {
           // Do not carry consent to fields edited while the request was in flight.
           const unchanged = [...rows].every(([role, row]) => row.input.value.trim() === body[role]);
-          return save(unchanged);
+          return save({createMarkers: unchanged, configOnly: false});
         }
         for (const x of roles) rows.get(x)?.field.setError("No marker: not saved. Check the storage location.");
       } else if (err.code === "root_invalid") {
         rows.get(err.data?.param)?.field.setError(`${REASON_TEXT[err.data?.reason] || err.message} (${err.data?.reason || err.code})`);
       } else if (err.code === "root_foreign") {
-        for (const x of roles) rows.get(x)?.field.setError("This folder carries another library's or another role's marker. It is refused (root_foreign).");
+        const hint = !roots.libraryId && !configOnly ? " To recover from an existing backup without creating a new library, click Save storage folders only." : "";
+        for (const x of roles) rows.get(x)?.field.setError(`This folder carries another library's or another role's marker. It is refused (root_foreign).${hint}`);
       } else if (err.code === "root_in_use") {
         for (const x of roles) rows.get(x)?.field.setError("Photos are stored on this tier: its path can only change to a folder with the matching marker (root_in_use).");
       } else if (err.data?.param && rows.has(err.data.param)) {
@@ -245,5 +275,5 @@ export function createRootsForm(ctx, {roots, keys = {}}) {
   }
 
   roots.on(() => fill());
-  return {node, fill, save: () => save(), probe: () => probe(null)};
+  return {node, fill, save: () => save({configOnly: false}), saveConfigOnly: () => save({configOnly: true}), probe: () => probe(null)};
 }

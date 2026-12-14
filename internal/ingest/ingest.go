@@ -101,6 +101,9 @@ type Config struct {
 	// itself run the decode out of process (okphotoctl render) until the decoder has been fuzzed
 	// for long enough. A failure falls back to the embedded JPEG.
 	Render RenderFunc
+	// TempDir, when set, returns the active runtime temporary directory for transient scratch
+	// files (scan thumbnail extraction, describe staging). Empty falls back to existing defaults.
+	TempDir func() string
 }
 
 // DefaultInboxMinFree is the default high-water mark: leave 20 GB free.
@@ -161,6 +164,16 @@ func New(cfg Config) (*Ingester, error) {
 
 // InboxDir is STATE/inbox.
 func (in *Ingester) InboxDir() string { return filepath.Join(in.cfg.StateDir, "inbox") }
+
+// tempDir returns the active runtime temp directory, or fallback when none is configured.
+func (in *Ingester) tempDir(fallback string) string {
+	if in.cfg.TempDir != nil {
+		if d := in.cfg.TempDir(); d != "" {
+			return d
+		}
+	}
+	return fallback
+}
 
 // InboxPath is the inbox file of an asset: STATE/inbox/<import_id>/<sha>.<ext> (STORAGE.md 4).
 // ext is the original's extension in any case, with or without the dot.
