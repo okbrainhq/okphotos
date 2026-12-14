@@ -17,16 +17,19 @@ import (
 type Role string
 
 const (
-	RoleWorking Role = "working"
-	RolePicked  Role = "picked"
-	RoleBackup  Role = "backup"
+	RoleWorking  Role = "working"
+	RolePicked   Role = "picked"
+	RoleBackup   Role = "backup"
+	RolePreviews Role = "previews"
 )
 
 // Roles lists the roles in API order.
-var Roles = []Role{RoleWorking, RolePicked, RoleBackup}
+var Roles = []Role{RoleWorking, RolePicked, RoleBackup, RolePreviews}
 
-// Valid reports whether r is one of the three roles.
-func (r Role) Valid() bool { return r == RoleWorking || r == RolePicked || r == RoleBackup }
+// Valid reports whether r is one of the known roles.
+func (r Role) Valid() bool {
+	return r == RoleWorking || r == RolePicked || r == RoleBackup || r == RolePreviews
+}
 
 // Marker is the content of `.okphotos/root.json` (STORAGE.md 3.1).
 type Marker struct {
