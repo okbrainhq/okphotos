@@ -138,7 +138,7 @@ Long work runs as a job (import scan, import, add in place, apply, verify, probe
 backup, restore, export, catalog rebuild; the kinds are listed in 2.3). The starting endpoint returns
 `202 {"job_id": "…", …}`. Progress arrives over SSE (`job` events) and can be polled with
 `GET /api/jobs/{id}`. At most one job of each of these kinds runs at a time:
-`storage_apply`, `storage_verify`, `backup`, `restore`, `import`, `import_in_place`,
+`storage_apply`, `storage_verify`, `previews_build`, `backup`, `restore`, `import`, `import_in_place`,
 `trash_empty`, `catalog_rebuild`; a second request returns `409 job_running` with `job_id` of the running one.
 Other kinds (`import_scan`, `storage_probe`, `export`) may run several at once. Jobs have no
 pause: a deep verify is paused by cancelling it (the next one continues where it stopped, 8.6),
@@ -185,7 +185,8 @@ After that:
   "roots": [
     {"role": "working", "path": "/mnt/okdisk/photos", "state": "online"},
     {"role": "picked",  "path": "/mnt/okdisk/photos-picked", "state": "online"},
-    {"role": "backup",  "path": "/mnt/okdisk/okphotos-backup", "state": "offline"}
+    {"role": "backup",  "path": "/mnt/okdisk/okphotos-backup", "state": "offline"},
+    {"role": "previews", "path": null, "state": "unset"}
   ],
   "pending_ops": 12,
   "held_demotions": 1,
@@ -257,7 +258,7 @@ Events are notifications, not a log: bursts are coalesced and throttled as state
 
 | Field | Meaning |
 |---|---|
-| `kind` | `import_scan`, `import`, `import_in_place`, `storage_apply`, `storage_verify`, `storage_probe`, `trash_empty`, `backup`, `restore`, `export`, `catalog_rebuild` |
+| `kind` | `import_scan`, `import`, `import_in_place`, `storage_apply`, `storage_verify`, `storage_probe`, `previews_build`, `trash_empty`, `backup`, `restore`, `export`, `catalog_rebuild` |
 | `state` | `queued` → `running` → `done` \| `failed` \| `cancelled` |
 | `progress` | `total` is `0` while unknown. `unit` is `files`, `bytes`, `assets` or `steps`. `message` is a short current item, may be empty |
 | `error` | `null`, or `{"error": CODE, "message": TEXT}` when `failed` |
@@ -775,7 +776,16 @@ Behaviour of `thumb` and `preview`:
   original, `working` or `picked`, or `null` for an asset in the inbox).
 
 Import can use the embedded JPEG for unedited RAW files. Missing edited renditions are rendered
-on demand from the original using the saved parameters; reset uses the image defaults. TIFF scans (kind `other`, `develop.reason`
+on demand from the original using the saved parameters; reset uses the image defaults. When an
+optional `previews` root is configured (8.1, 8.9), each open library session checks the local
+disposable SSD cache first, then the shared `previews` root (`thumbnails/<ab>/<sha64>.jpg` ≤ 384 px
+and `previews/<ab>/<sha64>.jpg` ≤ 2048 px, verifying and stripping the embedded `APP15` freshness
+marker into the local cache without changing cache keys, bytes, or image URLs). Original fallback
+rendering runs only when `previews` is unset or on a genuine shared miss (missing, stale, or
+corrupt)—never when the `previews` root is offline, stalled, interrupted, cancelled, or fails with
+a transport/I/O error (an older cached rendition is served stale if present, otherwise
+`503 unavailable`). After import and saved edits, shared thumbnail and preview updates run
+asynchronously. TIFF scans (kind `other`, `develop.reason`
 `tiff`) have thumbnails and previews rendered from the image by the core at import (upright,
 colour converted from the scan's ICC profile; `docs/PIPELINE.md` 19.6); they have no embedded
 JPEG (`/img/embedded` gives `404 no_preview`).
@@ -1207,8 +1217,8 @@ volume), `home`, `recent` (source of one of the last 5 imports). Storage roots a
 
 → `202 {"scan_id": "sc_0009", "job_id": "j_00041"}` (job kind `import_scan`; its result is the
 scan object below). Errors: `400 bad_request` (`param`), `404 fs_not_found`, `403 fs_denied`,
-`400 fs_not_dir`, `409 source_in_state` when `source` is inside STATE or CACHE or the backup
-root.
+`400 fs_not_dir`, `409 source_in_state` when `source` is inside STATE, CACHE, the backup root or
+the previews root.
 
 If `source` is inside a tier root the scan still runs, and the scan object's `in_root` tells the
 UI to offer "add in place" (`POST /api/import/in-place`) instead of copying.
@@ -1385,30 +1395,33 @@ Root object:
 | `stalled` | a call on this root exceeded the watchdog; no new calls start until one completes |
 
 `assets` and `bytes` come from the catalog (assets whose actual tier is this root; `0` for
-`backup`). `free_bytes_hint` is what the filesystem reports and may be meaningless on a network
+`backup` and `previews`). `free_bytes_hint` is what the filesystem reports and may be meaningless on a network
 mount; `null` when unknown. `probe` is the last probe result (below) or `null`. `since` is when
 `state` last changed; `error` is `null` or a short text saying why the root is not `online`
 (`"marker missing"`, `"stalled in Put for 30 s"`); the `root` event (2) carries the same members.
 
-**GET /api/storage/roots** → `{"library_id": ID|null, "roots": [Root, Root, Root]}`, always the
-three roles in the order `working`, `picked`, `backup`.
+**GET /api/storage/roots** → `{"library_id": ID|null, "roots": [Root, Root, Root, Root]}`, always the
+four roles in the order `working`, `picked`, `backup`, `previews` (`previews` is optional and has
+`path: null`, `state: "unset"` when not configured).
 
 **PUT /api/storage/roots**
 
 ```json
-{"working": "/mnt/okdisk/photos", "picked": "/mnt/okdisk/photos-picked", "backup": "/mnt/okdisk/okphotos-backup", "create_markers": true}
+{"working": "/mnt/okdisk/photos", "picked": "/mnt/okdisk/photos-picked", "backup": "/mnt/okdisk/okphotos-backup", "previews": "okdisk://nas:8773/Photos/previews", "create_markers": true}
 ```
 
-All three paths are required. Rules, each violation `400 root_invalid` with `param` (the role)
-and `reason`:
+`working`, `picked`, and `backup` are required; `previews` is optional (omit to preserve the
+configured value, pass `null` to unset it, or pass a valid local path or dedicated `okdisk://`
+URI—existing 3-root callers remain compatible). Rules, each violation `400 root_invalid` with
+`param` (the role) and `reason`:
 
 | `reason` | Rule |
 |---|---|
 | `not_absolute` | clean absolute path or valid OKDisk URI |
 | `not_found`, `not_dir`, `not_writable` | an existing, writable directory |
 | `marker_unreadable` | an existing marker must be readable and parse as a supported marker |
-| `overlap` | the three paths are different and none contains another |
-| `inside_state` | not inside STATE or CACHE, and neither of those inside a root |
+| `overlap` | configured root paths are different and none contains another |
+| `inside_state` | not inside STATE, CACHE or temp dir, and none of those inside a root |
 
 Markers:
 
@@ -1793,6 +1806,26 @@ report (with `--json` the result above without `rebuild_id`, plus `installed`), 
 candidate, or with `--dry-run` removes it. It refuses to replace an existing catalog without
 `--replace` (exit status 4, before anything is read) and exits 3 while a daemon holds STATE.
 
+### 8.9 Shared previews
+
+Optional shared rendition endpoints backed by the per-session shared preview engine when the
+`previews` root (8.1) is configured. See [STORAGE.md](STORAGE.md#shared-previews-previews-root)
+for OKDisk server prerequisites (`previews` role, `/_okdisk/v1/batch`, `/_okdisk/v1/replace`),
+dedicated `okdisk://` setup, in-JPEG freshness metadata, fallback rules, and share-level retention.
+
+**POST /api/storage/previews/build** `{}` → `202 {"job_id": "…"}` (job kind `previews_build`,
+exclusive and cancellable via `POST /api/jobs/{id}/cancel`). Backfills missing or stale shared
+thumbnails (≤ 384 px) and rendered previews (≤ 2048 px) on the `previews` root ("Build Missing
+Previews" in Settings). Safely rerunnable: already-current shared objects are skipped, while
+missing or stale ones may read originals from the tier roots to render and publish updates.
+Errors: `400 bad_request` (unknown fields), `409 no_library`, `409 job_running` (`job_id`),
+`503 root_offline` (`root: "previews"`).
+
+**POST /api/storage/previews/warm** `{"ids": [4211, 4212]}` → `200 {"ok": true}`. Cancellable
+best-effort viewport hint (aborting the HTTP request cancels in-flight warm work) for up to 64
+asset IDs. Warms shared **thumbnails only** into the local disposable SSD cache via coalesced
+shared reads and never reads or renders originals. Safe no-op when `previews` is unset or offline.
+
 ---
 
 ## 9. Backup (C4)
@@ -1996,7 +2029,7 @@ started after the change. The PUT is always followed by a `settings` event.
 | `fs_not_found` | 404 | | filesystem path does not exist |
 | `fs_denied` | 403 | | filesystem path is not readable |
 | `fs_not_dir` | 400 | | filesystem path is not a directory |
-| `source_in_state` | 409 | | import source inside STATE, CACHE or the backup root |
+| `source_in_state` | 409 | | import source inside STATE, CACHE, the backup root or the previews root |
 | `scan_not_found` | 404 | | unknown or expired scan |
 | `scan_not_ready` | 409 | | import of a scan that is not `done` |
 | `root_invalid` | 400 | `param`, `reason` | a root path breaks a rule of 8.1 |
@@ -2062,6 +2095,7 @@ that are not in the PLAN section 8 list (section 13).
 | `POST /api/storage/verify` | 8.6 | C4 |
 | `POST /api/storage/trash/empty` + | 8.7 | C4 |
 | `POST /api/storage/rebuild` +, `POST /api/storage/rebuild/install` + | 8.8 | C4, B7 |
+| `POST /api/storage/previews/build` +, `POST /api/storage/previews/warm` + | 8.9 | C4 |
 | `GET /api/backup`, `POST /api/backup/run`, `POST /api/backup/restore` | 9 | C4 |
 | `GET /api/backup/snapshots` + | 9 | C4 |
 | `GET /api/settings` +, `PUT /api/settings` + | 10 | C4 |
