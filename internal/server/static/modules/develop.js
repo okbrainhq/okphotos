@@ -22,7 +22,7 @@ import {
   PARAM, GROUPS, GROUP_NAMES, GROUP_LABELS, LAYER_LIMITS, LAYER_NEUTRAL_DEFAULTS,
   clone, fullParams, canonical, stripLayers, getPath, setPath, wbValues, pasteGroups, changedGroups,
   beforeParams, check, sameParams, sameTreatment, withTreatment,
-  isLocalParamKey, layersOf, nextLayerName, createLayer, layerNeutralDefaults, utf8ByteLength,
+  isLocalParamKey, layersOf, nextLayerName, createLayer, layerNeutralDefaults, utf8ByteLength, clampEditLabel,
 } from "./develop/schema.js";
 import * as G from "./develop/geometry.js";
 import {docStrokeStats} from "./develop/mask.js";
@@ -464,7 +464,7 @@ function createDevelop(root, ctx) {
         requestHistogram({interactive: true});
         return;
       }
-      const stepLabel = `${layer.name}: ${label || PARAM[key]?.label || "Edit"}`.slice(0, 60);
+      const stepLabel = clampEditLabel(`${layer.name}: ${label || PARAM[key]?.label || "Edit"}`);
       const coalKey = `layer:${S.selectedLayer}:${index === null ? key : `${key}[${index}]`}`;
       commit(stepLabel, coalKey);
       return;
@@ -561,7 +561,7 @@ function createDevelop(root, ctx) {
     if (!e) return;
     const prevDoc = prev ? (prev.reset ? null : canonical(prev.params)) : null;
     const nextDoc = e.reset ? null : canonical(e.params);
-    const label = `History: ${e.label}`.slice(0, 60);
+    const label = clampEditLabel(`History: ${e.label}`);
     applyState(e.params, e.reset, label);
     if (!sameEditDoc(prevDoc, nextDoc)) {
       ctx.history.push(createDevelopEditEntry({
@@ -584,7 +584,7 @@ function createDevelop(root, ctx) {
     if (S.tool === "crop") closeCrop();
     S.params = item.params ? fullParams(item.params) : clone(S.defaults);
     S.reset = item.params === null;
-    commit(`Restore: ${item.label}`.slice(0, 60));
+    commit(clampEditLabel(`Restore: ${item.label}`));
   }
 
   function paintHistory() {
@@ -600,7 +600,7 @@ function createDevelop(root, ctx) {
       const tops = new Set(keys.filter(isLocalParamKey).map((k) => k.split(".")[0]));
       for (const t of tops) layer.adjustments[t] = clone(LAYER_NEUTRAL_DEFAULTS[t]);
       S.reset = false;
-      commit(`${layer.name}: Reset ${title}`.slice(0, 60));
+      commit(clampEditLabel(`${layer.name}: Reset ${title}`));
       return;
     }
     if (panel === "crop" && S.tool === "crop") { S.draft.crop = clone(S.defaults.crop); S.draft.rotate = S.defaults.rotate; S.draft.flip_h = S.defaults.flip_h; updateGeometry({reset: true}); cropTool.redraw(); requestRender(); return; }
@@ -696,7 +696,7 @@ function createDevelop(root, ctx) {
       S.reset = false;
       if (S.before) setBefore(false);
       setTool(null);
-      commit(layer ? `${layer.name}: White balance picker`.slice(0, 60) : "White balance picker", layer ? `layer:${S.selectedLayer}:wb.pick` : "wb.pick");
+      commit(layer ? clampEditLabel(`${layer.name}: White balance picker`) : "White balance picker", layer ? `layer:${S.selectedLayer}:wb.pick` : "wb.pick");
     } catch (err) {
       if (err?.code === "session_gone") { reopenSession(); return; }
       ctx.ui.toast({kind: "error", id: "dev-wb", title: "White-balance picker failed", message: err?.message || String(err)});
@@ -735,7 +735,7 @@ function createDevelop(root, ctx) {
     S.selectedLayer = S.params.layers.length - 1;
     S.inspectMask = false;
     S.reset = false;
-    commit(`Add ${name}`.slice(0, 60));
+    commit(clampEditLabel(`Add ${name}`));
     startBrush(S.selectedLayer);
   }
 
@@ -794,7 +794,7 @@ function createDevelop(root, ctx) {
     layer.strokes.push(stroke);
     S.reset = false;
     // Never coalesce brush strokes so every stroke is individually undoable/redoable.
-    commit(`${layer.name}: ${stroke.erase ? "Erase" : "Brush"} stroke`.slice(0, 60));
+    commit(clampEditLabel(`${layer.name}: ${stroke.erase ? "Erase" : "Brush"} stroke`));
   }
 
   function onBrushLimit(reason) {
@@ -814,7 +814,7 @@ function createDevelop(root, ctx) {
     if (S.before) setBefore(false);
     layer.visible = !layer.visible;
     S.reset = false;
-    commit(`${layer.visible ? "Show" : "Hide"} ${layer.name}`.slice(0, 60));
+    commit(clampEditLabel(`${layer.visible ? "Show" : "Hide"} ${layer.name}`));
   }
 
   async function renameLayer(idx) {
@@ -841,7 +841,7 @@ function createDevelop(root, ctx) {
     if (!cur || cur.name === trimmed) return;
     cur.name = trimmed;
     S.reset = false;
-    commit(`Rename layer: ${trimmed}`.slice(0, 60));
+    commit(clampEditLabel(`Rename layer: ${trimmed}`));
     if (S.tool === "brush") paintBrushHint();
   }
 
@@ -858,7 +858,7 @@ function createDevelop(root, ctx) {
       S.selectedLayer--;
     }
     S.reset = false;
-    commit(`Delete ${removed.name}`.slice(0, 60));
+    commit(clampEditLabel(`Delete ${removed.name}`));
   }
 
   function resetLayerAdjustments(idx) {
@@ -867,7 +867,7 @@ function createDevelop(root, ctx) {
     if (S.before) setBefore(false);
     layer.adjustments = layerNeutralDefaults();
     S.reset = false;
-    commit(`Reset ${layer.name}`.slice(0, 60));
+    commit(clampEditLabel(`Reset ${layer.name}`));
   }
 
   function updateBrush(patch) {
@@ -1033,7 +1033,7 @@ function createDevelop(root, ctx) {
     if (S.tool === "crop") closeCrop();
     S.params = pasteGroups(S.params, p.params, p.groups);
     S.reset = false;
-    commit(`Preset: ${p.name}`.slice(0, 60));
+    commit(clampEditLabel(`Preset: ${p.name}`));
   }
   const others = () => S.selection.filter((id) => id !== S.id);
   function presetMenu(p, at) {
@@ -1575,12 +1575,12 @@ function createDevelop(root, ctx) {
         S.history.go(localTargetIndex);
       } else if (S.history) {
         const prefix = direction === "undo" ? "Undo" : "Redo";
-        S.history.push(`${prefix}: ${label}`.slice(0, 60), clone(nextParams), {reset: nextReset});
+        S.history.push(clampEditLabel(`${prefix}: ${label}`), clone(nextParams), {reset: nextReset});
       }
       S.params = nextParams;
       S.reset = nextReset;
       const verb = direction === "undo" ? "Undo" : "Redo";
-      S.saver.set(desired(), `${verb}: ${label}`.slice(0, 60));
+      S.saver.set(desired(), clampEditLabel(`${verb}: ${label}`));
       afterChange();
       return {status: "applied", silent: true};
     },

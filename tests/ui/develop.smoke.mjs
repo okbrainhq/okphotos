@@ -35,7 +35,7 @@ if (shots) mkdirSync(shots, {recursive: true});
 // contract itself and not against the module's own copy of it.
 function paramsTable() {
   const doc = readFileSync(join(here, "..", "..", "docs", "PARAMS.md"), "utf8");
-  const sec = /## 2\. Fields([\s\S]*?)\n## 3\./.exec(doc)[1];
+  const sec = /## 2\. Fields([\s\S]*?)\n(?:### 2\.1\b|## 3\.)/.exec(doc)[1];
   const out = {};
   for (const line of sec.split("\n")) {
     if (!line.startsWith("| `")) continue;

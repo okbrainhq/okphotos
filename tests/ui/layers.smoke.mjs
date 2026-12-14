@@ -1,20 +1,25 @@
 // tests/ui/layers.smoke.mjs - browser smoke pass for non-destructive selective Develop editing
 // in headless Chromium via CDP (tests/ui/lib/cdp.mjs). No npm dependencies.
 //
-//   node tests/ui/layers.smoke.mjs [--daemon build/okphotosd | --static] [--chrome PATH] [--shots DIR]
+//   node tests/ui/layers.smoke.mjs [--daemon build/okphotosd | --static] [--only mock|daemon] [--chrome PATH] [--shots DIR]
 //
-// Runs on the in-browser mock (?mock=1&mock_persist=1). When --static is passed or no daemon
-// binary is present, serves internal/server/static with the daemon's exact CSP header so UI
-// tests run cleanly in isolation before native/backend integration.
-import {spawn} from "node:child_process";
+// Runs two passes when a daemon binary is available:
+//   1. ?mock=1  Full UI interaction pass on the in-browser mock (?mock=1&mock_persist=1), plus
+//               visual/contrast/focus audit across three viewports.
+//   2. ?mock=0  Real-daemon end-to-end pass with NO mock on an isolated scratch library seeded
+//               with synthetic DNGs (tests/ui/seedlib): create brush layer via UI, paint, layer-only
+//               exposure, masked vs unmasked pixels, hide/show, long UTF-8/emoji layer names + undo
+//               autosave, reload persistence, and real JPEG export.
+// When --static is passed or no daemon binary is present, runs the mock pass against static files.
+import {spawn, execFileSync} from "node:child_process";
 import http from "node:http";
-import {mkdtempSync, rmSync, mkdirSync, existsSync, readFileSync} from "node:fs";
+import {mkdtempSync, rmSync, mkdirSync, existsSync, readFileSync, writeFileSync, readdirSync} from "node:fs";
 import {createServer} from "node:net";
 import {tmpdir} from "node:os";
 import {join, resolve, dirname, extname} from "node:path";
 import {fileURLToPath} from "node:url";
 import {launch, findChromium} from "./lib/cdp.mjs";
-import {AUDIT} from "./lib/e2.mjs";
+import {AUDIT, Daemon, findGo, REPO, scratchBase} from "./lib/e2.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const STATIC_DIR = resolve(here, "../../internal/server/static");
@@ -90,6 +95,8 @@ async function check(name, fn) {
 }
 
 const scratch = useStatic ? null : mkdtempSync(join(tmpdir(), "okphotos-ui-layers-"));
+let realScratch = null;
+let realDaemon = null;
 const port = await freePort();
 let daemon = null;
 let staticSrv = null;
@@ -97,14 +104,28 @@ let daemonLog = "";
 let browser = null;
 const base = `http://127.0.0.1:${port}`;
 
+// JPEG dimensions from the SOF marker.
+function jpegSize(buf) {
+  let i = 2;
+  while (i < buf.length) {
+    if (buf[i] !== 0xff) { i++; continue; }
+    const m = buf[i + 1];
+    if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return {h: buf.readUInt16BE(i + 5), w: buf.readUInt16BE(i + 7)};
+    i += 2 + buf.readUInt16BE(i + 2);
+  }
+  return null;
+}
+
 const watchdog = setTimeout(async () => {
-  console.log("  FAIL harness: the pass took longer than 180 s");
+  console.log("  FAIL harness: the pass took longer than 240 s");
   try { await browser?.close(); } catch { /* ignore */ }
   daemon?.kill("SIGKILL");
+  try { await realDaemon?.kill(); } catch { /* ignore */ }
   staticSrv?.close();
   if (scratch) rmSync(scratch, {recursive: true, force: true});
+  if (realScratch) rmSync(realScratch, {recursive: true, force: true});
   process.exit(1);
-}, 180000);
+}, 240000);
 
 try {
   if (useStatic) {
@@ -175,6 +196,10 @@ try {
     await mouse(page, "mouseReleased", last.x, last.y, {buttons: 0});
   }
 
+  const runMock = !args.only || args.only === "mock";
+  const runReal = !useStatic && (!args.only || args.only === "daemon");
+
+  if (runMock) {
   const SEL = [175, 638, 1595];
   const url = `${base}/?mock=1&mock_speed=10&mock_persist=1#develop?id=175&ids=${SEL.join(",")}`;
   console.log(`layers smoke: ${useStatic ? "static" : "daemon"} mock pass (${url})`);
@@ -590,6 +615,203 @@ try {
   });
 
   await page.close();
+  }
+
+  // ---- real-daemon pass (?mock=0, synthetic DNGs, NO mock) ------------------------------------
+  if (runReal) {
+    const go = findGo();
+    if (!go) {
+      console.log("layers smoke: SKIPPED real-daemon pass (no Go toolchain for tests/ui/seedlib)");
+    } else {
+      const sb = scratchBase();
+      mkdirSync(sb, {recursive: true});
+      realScratch = mkdtempSync(join(sb, "okphotos-ui-layers-real-"));
+      const seedBin = join(realScratch, "seedlib");
+      const cgoEnv = {
+        ...process.env,
+        CGO_ENABLED: "1",
+        CGO_CFLAGS: process.env.CGO_CFLAGS || `-g -O2 -I${join(REPO, "core", "include")}`,
+        CGO_LDFLAGS: process.env.CGO_LDFLAGS || `-L${join(REPO, "build")}${process.platform === "darwin" ? " -framework Metal -framework Foundation" : ""}`,
+      };
+      execFileSync(go, ["build", "-o", seedBin, "./tests/ui/seedlib"], {cwd: REPO, env: cgoEnv, stdio: ["ignore", "pipe", "pipe"]});
+      const rState = join(realScratch, "state");
+      const rCache = join(realScratch, "cache");
+      mkdirSync(rState, {recursive: true});
+      execFileSync(seedBin, ["-state", rState, "-cache", rCache, "-assets", "6", "-seed", "7"], {stdio: ["ignore", "pipe", "pipe"]});
+      writeFileSync(join(rState, "config.json"), JSON.stringify({
+        version: 1,
+        roots: {working: null, picked: null, backup: null},
+        settings: {
+          apply: {policy: "manual", at: "02:00", idle_minutes: 15},
+          auto_demote: false,
+          verify: "hash",
+          transfers_per_root: 2,
+          watchdog_seconds: 30,
+          cache: {
+            originals_cap_bytes: 500000000,
+            previews_cap_bytes: 1000000000,
+            embedded_cap_bytes: 0,
+            proxies_cap_bytes: 1000000000,
+            inbox_min_free_bytes: 1073741824,
+          },
+          backup: {schedule: {mode: "daily", at: "03:00"}, retention: {daily: 7, weekly: 4, monthly: 12}},
+          deep_verify: {mode: "off", at: "01:00", slice_minutes: 60},
+        },
+      }));
+      realDaemon = new Daemon(daemonPath, {state: rState, cache: rCache, port: await freePort()});
+      await realDaemon.start();
+
+      const statusRes = await realDaemon.api("GET", "/api/status");
+      const caps = statusRes.data?.core?.caps || [];
+      const listRes = await realDaemon.api("GET", "/api/assets?kind=raw&sort=name:asc&limit=20");
+      const raw = (listRes.data?.items || []).find((a) => a.develop?.ok !== false);
+      assert(raw, `no developable synthetic RAW found: ${JSON.stringify(listRes.data)}`);
+
+      const realUrl = `${realDaemon.base}/?mock=0#develop?id=${raw.id}`;
+      console.log(`layers smoke: real-daemon pass (${realUrl})`);
+      const rpage = await browser.newPage();
+      const failedReqs = [];
+      await rpage.send("Network.enable", {});
+      rpage.onEvent((msg) => {
+        if (msg.method === "Network.responseReceived") {
+          const r = msg.params.response;
+          if (r.status >= 400) failedReqs.push({url: r.url.replace(/^https?:\/\/[^/]+/, ""), status: r.status});
+        } else if (msg.method === "Network.loadingFailed" && !msg.params.canceled) {
+          failedReqs.push({url: msg.params.requestId, status: 0, error: msg.params.errorText});
+        }
+      });
+      await rpage.goto(realUrl);
+
+      let baseMasked = null;
+      let baseUnmasked = null;
+
+      await check("real daemon: create brush layer via UI, paint, change layer-only exposure, verify masked vs unmasked pixels", async () => {
+        await rpage.waitFor("document.documentElement.dataset.backend === 'real' && okDevelop.state?.mode === 'edit' && Number(document.querySelector('.dev-canvas')?.dataset.frames) >= 1", {timeout: 25000, what: "real daemon first frame"});
+        await waitIdle(rpage);
+        // Synthetic DNG bottom half (y >= 0.5) is a smooth grey ramp from dark (left) to bright (right).
+        baseMasked = await canvasRgbAt(rpage, 0.25, 0.75);
+        baseUnmasked = await canvasRgbAt(rpage, 0.75, 0.75);
+        assert(baseMasked[0] > 10 && baseMasked[0] < 180, `unexpected baseline masked grey ${baseMasked}`);
+
+        await rpage.click('[data-action="add-layer"]');
+        await rpage.waitFor("okDevelop.state.tool === 'brush' && okDevelop.state.selectedLayer === 0", {what: "real brush layer created"});
+        await dragStroke(rpage, [[0.20, 0.75], [0.25, 0.75], [0.30, 0.75]]);
+        await rpage.waitFor("okDevelop.state.canonical.layers?.[0]?.strokes?.length === 1", {what: "real brush stroke recorded"});
+        await rpage.click('[data-action="finish-brush"]');
+        await rpage.waitFor("okDevelop.state.tool === null && okDevelop.state.maskOverlayVisible === false", {what: "finished real brush"});
+
+        await rpage.eval("(() => { const i = document.querySelector('.dev-slider[data-param=exposure] input'); i.value = '2'; i.dispatchEvent(new Event('input', {bubbles: true})); })()");
+        await rpage.waitFor("okDevelop.state.canonical.layers?.[0]?.adjustments?.exposure === 2", {what: "layer exposure set"});
+        await waitIdle(rpage);
+
+        const s = await st(rpage);
+        assert(s.params.exposure === 0 && s.canonical.exposure === undefined, `Base exposure leaked: ${JSON.stringify(s.canonical)}`);
+        const litMasked = await canvasRgbAt(rpage, 0.25, 0.75);
+        const litUnmasked = await canvasRgbAt(rpage, 0.75, 0.75);
+        assert(litMasked[0] > baseMasked[0] + 25 && litMasked[1] > baseMasked[1] + 25 && litMasked[2] > baseMasked[2] + 25,
+          `real masked pixel did not brighten: ${baseMasked} -> ${litMasked}`);
+        assert(Math.abs(litUnmasked[0] - baseUnmasked[0]) <= 2 && Math.abs(litUnmasked[1] - baseUnmasked[1]) <= 2 && Math.abs(litUnmasked[2] - baseUnmasked[2]) <= 2,
+          `real unmasked pixel changed: ${baseUnmasked} -> ${litUnmasked}`);
+      });
+
+      await check("real daemon: hide and show brush layer toggles rendered masked pixels", async () => {
+        await rpage.click('[data-layer-visible="0"]');
+        await rpage.waitFor("okDevelop.state.canonical.layers?.[0]?.visible === false", {what: "layer hidden"});
+        await waitIdle(rpage);
+        const hiddenPx = await canvasRgbAt(rpage, 0.25, 0.75);
+        assert(Math.abs(hiddenPx[0] - baseMasked[0]) <= 2 && Math.abs(hiddenPx[1] - baseMasked[1]) <= 2,
+          `hidden layer did not revert to Base: ${hiddenPx} vs ${baseMasked}`);
+
+        await rpage.click('[data-layer-visible="0"]');
+        await rpage.waitFor("okDevelop.state.canonical.layers?.[0]?.visible === true", {what: "layer shown"});
+        await waitIdle(rpage);
+        const shownPx = await canvasRgbAt(rpage, 0.25, 0.75);
+        assert(shownPx[0] > baseMasked[0] + 25, `re-shown layer did not brighten: ${baseMasked} -> ${shownPx}`);
+      });
+
+      await check("real daemon: long/emoji layer names and undo/redo autosave without save errors", async () => {
+        const emojiBoundary = "a".repeat(45) + "🎨"; // "Rename layer: " + name = 60 code points / 61 UTF-16 units
+        const maxBytesName = "L".repeat(63);         // 63 UTF-8 bytes (> 60-rune edit label cap)
+
+        const renameTo = async (name) => {
+          await rpage.click('[data-action="rename-layer"]');
+          await rpage.waitFor("!!document.querySelector('dialog[open] input')", {what: "rename dialog"});
+          await rpage.eval(`(() => { const i = document.querySelector('dialog[open] input'); i.value = ${JSON.stringify(name)}; i.dispatchEvent(new Event('input', {bubbles: true})); })()`);
+          await rpage.press("Enter");
+          await rpage.waitFor(`!document.querySelector('dialog[open]') && okDevelop.state.canonical.layers?.[0]?.name === ${JSON.stringify(name)}`, {what: `renamed to ${name.slice(0, 20)}`});
+          await waitSaved(rpage);
+        };
+
+        await renameTo(emojiBoundary);
+        await renameTo(maxBytesName);
+
+        // Undo back to emojiBoundary, then back to Layer 1, then Redo to emojiBoundary — each must save cleanly.
+        await rpage.eval("document.activeElement?.blur()");
+        await rpage.press("z", {mods: [MOD]});
+        await rpage.waitFor(`okDevelop.state.canonical.layers?.[0]?.name === ${JSON.stringify(emojiBoundary)}`, {what: "undo to emoji name"});
+        await waitSaved(rpage);
+        await rpage.press("z", {mods: [MOD]});
+        await rpage.waitFor("okDevelop.state.canonical.layers?.[0]?.name === 'Layer 1'", {what: "undo to Layer 1"});
+        await waitSaved(rpage);
+        await rpage.press("z", {mods: [MOD, "Shift"]});
+        await rpage.waitFor(`okDevelop.state.canonical.layers?.[0]?.name === ${JSON.stringify(emojiBoundary)}`, {what: "redo to emoji name"});
+        await waitSaved(rpage);
+
+        const saveErrors = await rpage.eval("okDevelop.errors.filter((e) => e.where === 'save')");
+        assert(saveErrors.length === 0, `save errors on layer names/undo: ${JSON.stringify(saveErrors)}`);
+        const stored = await realDaemon.api("GET", `/api/assets/${raw.id}/edit`);
+        assert(stored.status === 200 && stored.data.params?.layers?.[0]?.name === emojiBoundary, `stored edit mismatch: ${JSON.stringify(stored.data)}`);
+        const hist = await realDaemon.api("GET", `/api/assets/${raw.id}/edit/history`);
+        assert(hist.status === 200 && hist.data.items.length >= 4, `edit history missing: ${JSON.stringify(hist.data)}`);
+      });
+
+      await check("real daemon: autosave + reopen (reload) persists layers and masked rendering", async () => {
+        await waitSaved(rpage);
+        const beforeReload = (await st(rpage)).canonical;
+        await reload(rpage);
+        await rpage.waitFor(`document.documentElement.dataset.backend === 'real' && okDevelop.state?.id === ${raw.id} && okDevelop.state.mode === 'edit' && Number(document.querySelector('.dev-canvas')?.dataset.frames) >= 1`, {timeout: 25000, what: "reopened real photo"});
+        await waitIdle(rpage);
+        const afterReload = await st(rpage);
+        assert(afterReload.selectedLayer === -1, `expected Base (-1) after reopen, got ${afterReload.selectedLayer}`);
+        assert(JSON.stringify(afterReload.canonical) === JSON.stringify(beforeReload),
+          `real reload mismatch:\n${JSON.stringify(afterReload.canonical)}\nvs\n${JSON.stringify(beforeReload)}`);
+        const reopenedMasked = await canvasRgbAt(rpage, 0.25, 0.75);
+        const reopenedUnmasked = await canvasRgbAt(rpage, 0.75, 0.75);
+        assert(reopenedMasked[0] > baseMasked[0] + 25, `reopened masked pixel not brightened: ${baseMasked} -> ${reopenedMasked}`);
+        assert(Math.abs(reopenedUnmasked[0] - baseUnmasked[0]) <= 2, `reopened unmasked pixel drifted: ${baseUnmasked} -> ${reopenedUnmasked}`);
+        await rpage.click('[data-layer-select="0"]');
+        await rpage.waitFor("okDevelop.state.selectedLayer === 0");
+        assert(await rpage.eval("document.querySelector('.dev-slider[data-param=exposure]').get() === 2"), "reopened layer exposure restored");
+      });
+
+      await check("real daemon: export with saved brush layer writes a valid JPEG", async () => {
+        if (!caps.includes("jpeg")) return;
+        const exportDir = join(realScratch, "export");
+        mkdirSync(exportDir, {recursive: true});
+        await rpage.eval("document.activeElement?.blur()");
+        await rpage.press("E", {mods: [MOD, "Shift"]});
+        await rpage.waitFor("document.querySelector('dialog.exp-dialog[open]')?.dataset.phase === 'form'", {timeout: 15000, what: "export dialog"});
+        await rpage.eval(`(() => { const set = (sel, v) => { const n = document.querySelector('dialog.exp-dialog[open] ' + sel); n.value = v; n.dispatchEvent(new Event('input', {bubbles: true})); n.dispatchEvent(new Event('change', {bubbles: true})); };
+          set('.exp-dest', ${JSON.stringify(exportDir)}); set('.exp-field[data-field=format] select', 'jpeg'); set('.exp-quality', '90'); set('.exp-field[data-field=size] select', 'long_edge'); set('.exp-long-edge', '600'); return true; })()`);
+        await rpage.press("Enter", {mods: [MOD]});
+        await rpage.waitFor("document.querySelector('dialog.exp-dialog[open]')?.dataset.phase === 'result'", {timeout: 60000, what: "export done"});
+        const files = readdirSync(exportDir).filter((f) => /\.jpe?g$/i.test(f));
+        assert(files.length === 1, `exported files: ${files}`);
+        const size = jpegSize(readFileSync(join(exportDir, files[0])));
+        assert(size && Math.max(size.w, size.h) === 600, `exported JPEG size: ${JSON.stringify(size)}`);
+        await rpage.press("Escape");
+        await rpage.waitFor("!document.querySelector('dialog[open]')");
+      });
+
+      await check("real daemon: no exceptions, console errors, CSP violations or unexpected HTTP errors", async () => {
+        const p = await problemsOf(rpage);
+        const bad = failedReqs.filter((f) => !(/^\/img\/(thumb|preview)\//.test(f.url) && f.status === 503));
+        assert(!p.length && !bad.length, [...p, ...bad.map((f) => `http ${f.status || f.error} ${f.url}`)].join("\n"));
+      });
+
+      await rpage.close();
+    }
+  }
 } catch (err) {
   failures.push(`harness: ${err.message}`);
   console.log(`  FAIL harness\n       ${err.message}`);
@@ -597,8 +819,10 @@ try {
   clearTimeout(watchdog);
   try { await browser?.close(); } catch { /* ignore */ }
   daemon?.kill("SIGTERM");
+  try { await realDaemon?.stop(); } catch { /* ignore */ }
   staticSrv?.close();
   if (scratch) rmSync(scratch, {recursive: true, force: true});
+  if (realScratch) rmSync(realScratch, {recursive: true, force: true});
 }
 
 console.log(`layers smoke: ${passed} passed, ${failures.length} failed`);

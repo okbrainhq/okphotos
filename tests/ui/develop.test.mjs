@@ -43,17 +43,24 @@ test("GENERIC_DEFAULTS is the document of PARAMS.md section 1, key order include
   assert.deepEqual(S.GENERIC_DEFAULTS, MP.DEFAULTS, "mock defaults differ");
 });
 
-// Parses the rows of the section-2 table: [keys…], type-and-range text, default text.
-function tableRows() {
-  const sec = /## 2\. Fields([\s\S]*?)\n## 3\./.exec(paramsDoc)[1];
+// Parses markdown table rows from a section: [keys…], type-and-range text, default text, meaning.
+function parseMarkdownTable(sec) {
   const rows = [];
   for (const line of sec.split("\n")) {
     if (!line.startsWith("| `")) continue;
     const cells = line.split("|").slice(1, -1).map((c) => c.trim());
     const keys = [...cells[0].matchAll(/`([^`]+)`/g)].map((x) => x[1]);
-    rows.push({keys, range: cells[1], def: cells[2]});
+    rows.push({keys, range: cells[1], def: cells[2], meaning: cells[3] || ""});
   }
   return rows;
+}
+function tableRows() {
+  const sec = /## 2\. Fields([\s\S]*?)\n### 2\.1\b/.exec(paramsDoc)[1];
+  return parseMarkdownTable(sec);
+}
+function layerTableRows() {
+  const sec = /### 2\.1 Brush layers[^\n]*([\s\S]*?)\n\*\*Curves\.\*\*/.exec(paramsDoc)[1];
+  return parseMarkdownTable(sec);
 }
 const num = (s) => Number(s.replace(/−/g, "-"));
 
@@ -63,6 +70,17 @@ test("every field of the PARAMS.md table is in the schema with its range and def
   const seen = new Set();
   for (const r of rows) {
     for (const key of r.keys) {
+      if (key === "layers") {
+        // Optional photo-local nested brush layers (section 2.1): omitted from GENERIC_DEFAULTS and GROUPS.
+        const lim = /0[–-](\d+)/.exec(r.range);
+        assert.ok(lim, `layers: no count limit in "${r.range}"`);
+        assert.equal(Number(lim[1]), S.LAYER_LIMITS.maxLayers, "layers maxLayers");
+        assert.match(r.def, /\[\]/);
+        assert.equal("layers" in S.GENERIC_DEFAULTS, false, "layers omitted from GENERIC_DEFAULTS");
+        assert.equal(S.groupOfTop("layers"), null, "layers belongs to no paste/preset group");
+        seen.add(key);
+        continue;
+      }
       const p = S.PARAM[key];
       assert.ok(p, `schema lacks ${key}`);
       seen.add(key);
@@ -95,7 +113,69 @@ test("every field of the PARAMS.md table is in the schema with its range and def
       assert.deepEqual(p.def, want, `${key} default`);
     }
   }
+  assert.ok(seen.has("layers"), "section 2 table must document layers");
   for (const p of S.PARAMS) assert.ok(seen.has(p.key), `schema has ${p.key}, PARAMS.md does not`);
+});
+
+test("PARAMS.md section 2.1 brush layers schema matches schema.js and mock/params.js", () => {
+  const sec21 = /### 2\.1 Brush layers[^\n]*([\s\S]*?)\n\*\*Curves\.\*\*/.exec(paramsDoc)[1];
+  const rows = layerTableRows();
+  const byKey = new Map(rows.flatMap((r) => r.keys.map((k) => [k, r])));
+
+  // Exact layer and stroke key lists in canonical order.
+  const layerKeys = [...byKey.keys()].filter((k) => !k.startsWith("strokes[]."));
+  const strokeKeys = [...byKey.keys()].filter((k) => k.startsWith("strokes[].")).map((k) => k.slice("strokes[].".length));
+  assert.deepEqual(layerKeys, S.LAYER_KEYS, "layer keys");
+  assert.deepEqual(strokeKeys, S.STROKE_KEYS, "stroke keys");
+
+  // Name UTF-8 byte range and default.
+  const nameLim = /1[–-](\d+) bytes/.exec(byKey.get("name").range);
+  assert.ok(nameLim, `name range: ${byKey.get("name").range}`);
+  assert.equal(Number(nameLim[1]), S.LAYER_LIMITS.maxNameBytes, "maxNameBytes");
+  assert.equal(S.fullLayer({}, 0).name, "Layer 1");
+  assert.equal(S.fullLayer({}, 2).name, "Layer 3");
+
+  // Visible, strokes, erase defaults.
+  assert.match(byKey.get("visible").range, /boolean/);
+  assert.equal(byKey.get("visible").def, "`true`");
+  assert.equal(S.fullLayer({}).visible, true);
+  assert.equal(byKey.get("strokes").def, "`[]`");
+  assert.deepEqual(S.fullLayer({}).strokes, []);
+  assert.match(byKey.get("strokes[].erase").range, /boolean/);
+  assert.equal(byKey.get("strokes[].erase").def, "`false`");
+
+  // Stroke size and feather ranges and defaults.
+  const sizeRange = /(−?-?[\d.]+) to (−?-?[\d.]+)/.exec(byKey.get("strokes[].size").range);
+  assert.ok(sizeRange);
+  assert.equal(S.LAYER_LIMITS.minSize, num(sizeRange[1]));
+  assert.equal(S.LAYER_LIMITS.maxSize, num(sizeRange[2]));
+  assert.equal(S.fullLayer({strokes: [{points: [[0.5, 0.5]]}]}).strokes[0].size, num(byKey.get("strokes[].size").def.replace(/`/g, "")));
+
+  const featherRange = /(−?-?[\d.]+) to (−?-?[\d.]+)/.exec(byKey.get("strokes[].feather").range);
+  assert.ok(featherRange);
+  assert.equal(S.LAYER_LIMITS.minFeather, num(featherRange[1]));
+  assert.equal(S.LAYER_LIMITS.maxFeather, num(featherRange[2]));
+  assert.equal(S.fullLayer({strokes: [{points: [[0.5, 0.5]]}]}).strokes[0].feather, num(byKey.get("strokes[].feather").def.replace(/`/g, "")));
+
+  // Local adjustments subset: allowed keys match LAYER_ADJ_KEYS and exclude global-only keys.
+  const adjMeaning = byKey.get("adjustments").meaning;
+  const localListed = [.../\):\s*([^—]+)/.exec(adjMeaning)[1].matchAll(/`(\w+)`/g)].map((m) => m[1]);
+  assert.deepEqual(localListed, S.LAYER_ADJ_KEYS, "local adjustment keys");
+  const forbiddenListed = [.../\(no ([^)]+)\)/.exec(adjMeaning)[1].matchAll(/`(\w+)`/g)].map((m) => m[1]);
+  for (const k of forbiddenListed) assert.equal(S.isLocalParamKey(k), false, `${k} must not be local`);
+
+  // Document-wide limits in prose match LAYER_LIMITS.
+  assert.equal(Number(/at most \*\*(\d+)\*\* layers/.exec(sec21)[1]), S.LAYER_LIMITS.maxLayers);
+  assert.equal(Number(/at most \*\*(\d+)\*\* strokes/.exec(sec21)[1]), S.LAYER_LIMITS.maxStrokes);
+  assert.equal(Number(/and \*\*(\d+)\*\* points/.exec(sec21)[1]), S.LAYER_LIMITS.maxPoints);
+
+  // Section 2.1 example layer parses cleanly and round-trips identically through schema.js and mock/params.js.
+  const ex = /```json\n([\s\S]*?)```/.exec(sec21);
+  assert.ok(ex, "section 2.1 example JSON not found");
+  const exampleDoc = {v: 1, layers: [JSON.parse(ex[1])]};
+  assert.equal(S.check(exampleDoc), null);
+  assert.deepEqual(S.canonical(S.fullParams(exampleDoc)), exampleDoc);
+  assert.deepEqual(MP.normalise(exampleDoc), exampleDoc);
 });
 
 test("white-balance presets and HSL bands follow PARAMS.md sections 3 and 4", () => {

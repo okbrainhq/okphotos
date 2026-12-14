@@ -119,6 +119,17 @@ export const isLocalParamKey = (key) => LAYER_ADJ_SET.has(String(key).split(".")
 const utf8Encoder = new TextEncoder();
 export const utf8ByteLength = (str) => utf8Encoder.encode(String(str)).length;
 
+// Edit history labels in PUT /api/assets/{id}/edit are capped at 60 Unicode code points (runes)
+// and must be non-empty. Slice by code points so astral characters (emoji) are never split into
+// invalid lone surrogates.
+export const MAX_EDIT_LABEL_CHARS = 60;
+export function clampEditLabel(label, max = MAX_EDIT_LABEL_CHARS) {
+  const s = String(label || "Edit");
+  const chars = Array.from(s);
+  const out = chars.length > max ? chars.slice(0, max).join("") : s;
+  return out || "Edit";
+}
+
 // ---- defaults --------------------------------------------------------------------------------
 
 export const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
