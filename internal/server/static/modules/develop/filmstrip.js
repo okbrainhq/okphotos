@@ -3,7 +3,7 @@
 // photo to develop it; Ctrl/Cmd+click toggles and Shift+click selects a range while keeping the
 // first-selected photo as the active sync source; Left/Right step through the strip.
 import {el, setText} from "../../lib/dom.js";
-import {setTip, iconButton} from "../../lib/components.js";
+import {setTip, iconButton, closeContextMenu} from "../../lib/components.js";
 
 const validId = (n) => Number.isSafeInteger(n) && n > 0;
 const uniqueIds = (arr) => [...new Set((arr || []).filter(validId))];
@@ -182,7 +182,7 @@ export function createStripSelection() {
   };
 }
 
-export function buildFilmstrip({thumbURL, onSelect, onStep}) {
+export function buildFilmstrip({thumbURL, onSelect, onStep, onContext}) {
   const list = el("div.filmstrip-list", {role: "listbox", "aria-label": "Photos", "aria-multiselectable": "true", tabindex: "-1"});
   const count = el("span.filmstrip-count.muted");
   const selCount = el("span.filmstrip-selected", {hidden: true});
@@ -196,6 +196,22 @@ export function buildFilmstrip({thumbURL, onSelect, onStep}) {
   let total = 0;
   let ctrlHandled = null;
   const cells = new Map();
+
+  node.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    const cell = e.target.closest(".filmstrip-cell");
+    if (!cell || cell.hidden) { closeContextMenu(); return; }
+    const id = Number(cell.dataset.id);
+    if (!validId(id)) { closeContextMenu(); return; }
+    // On macOS, Control+left-click fires contextmenu instead of click: keep multi-select toggle.
+    if (e.ctrlKey && e.button === 0) {
+      ctrlHandled = id;
+      setTimeout(() => { if (ctrlHandled === id) ctrlHandled = null; }, 0);
+      onSelect(id, {shift: e.shiftKey, mod: true});
+      return;
+    }
+    onContext?.(id, e);
+  });
 
   function paintCurrent({scroll = true} = {}) {
     const eff = selected.size ? selected : current != null ? new Set([current]) : new Set();
@@ -244,15 +260,6 @@ export function buildFilmstrip({thumbURL, onSelect, onStep}) {
         setTip(cell, `${a.name}${a.develop && !a.develop.ok ? ` · cannot be developed (${a.develop.reason})` : ""}`);
         cell.addEventListener("mousedown", (e) => {
           if (e.shiftKey) e.preventDefault();
-        });
-        // On macOS, Control+left-click fires contextmenu instead of click.
-        cell.addEventListener("contextmenu", (e) => {
-          if (e.ctrlKey && e.button === 0) {
-            e.preventDefault();
-            ctrlHandled = a.id;
-            setTimeout(() => { if (ctrlHandled === a.id) ctrlHandled = null; }, 0);
-            onSelect(a.id, {shift: e.shiftKey, mod: true});
-          }
         });
         cell.addEventListener("click", (e) => {
           if (ctrlHandled === a.id) { ctrlHandled = null; return; }

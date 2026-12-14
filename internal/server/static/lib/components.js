@@ -457,6 +457,9 @@ export function installTooltips(root = document.body) {
 // `submenu` may be an array of items or a function returning items (or a Promise of items).
 // Arrow keys, Home/End, Enter/Space, Esc, and typing the first letter work. Returns a close fn.
 let openMenu = null;
+export function closeContextMenu() {
+  openMenu?.close();
+}
 export function contextMenu(at, items, {label = "Menu", onClose = null} = {}) {
   openMenu?.close();
   const menu = el("div.context-menu", {role: "menu", "aria-label": label, tabindex: "-1"});

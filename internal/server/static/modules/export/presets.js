@@ -169,8 +169,8 @@ export async function runExportPreset(ctx, preset, {ids = []} = {}) {
   return {started: true, cancelled: false, jobId: res.job_id, dest: body.dest};
 }
 
-// Builds the "Export" submenu entry for the Library photo right-click context menu.
-export function exportMenuItem(ctx, {ids = [], openDialog = null} = {}) {
+// Builds the "Export" submenu entry for photo right-click context menus.
+export function exportMenuItem(ctx, {ids = [], openDialog = null, beforeRun = null} = {}) {
   return {
     label: "Export",
     glyph: "upload",
@@ -195,7 +195,10 @@ export function exportMenuItem(ctx, {ids = [], openDialog = null} = {}) {
             glyph: p.ask_dest ? "folder" : "upload",
             keys: p.ask_dest ? "Ask…" : null,
             dataset: {exportPreset: String(p.id), exportPresetName: p.name},
-            run: () => runExportPreset(ctx, p, {ids}),
+            run: async () => {
+              await beforeRun?.();
+              return runExportPreset(ctx, p, {ids});
+            },
           });
         }
       }

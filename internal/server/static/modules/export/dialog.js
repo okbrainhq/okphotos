@@ -217,7 +217,9 @@ function createDialog(ctx, target, attachId) {
         radio("ids", ids.length ? `The ${ids.length === 1 ? "selected photo" : `${ids.length.toLocaleString("en-US")} selected photos`}` : "Selected photos (nothing is selected)", !ids.length),
         hasFilter ? radio("filter", `Everything the current view shows: ${t.filterCount == null ? "all its" : t.filterCount.toLocaleString("en-US")} ${t.filterCount === 1 ? "photo" : "photos"}`, false) : null);
     } else {
-      scopeControl = el("p.exp-scope-one", ids.length ? (t.name ? `This photo: ${t.name}` : `Photo ${ids[0]}`) : "No photo is open.");
+      scopeControl = el("p.exp-scope-one", ids.length > 1
+        ? `The ${ids.length.toLocaleString("en-US")} selected photos`
+        : ids.length ? (t.name ? `This photo: ${t.name}` : `Photo ${ids[0]}`) : "No photo is open.");
     }
 
     // destination

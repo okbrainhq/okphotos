@@ -39,6 +39,7 @@ import {buildLeft} from "./develop/left.js";
 import {buildFilmstrip, createStripLoader, createStripSelection} from "./develop/filmstrip.js";
 import {chooseGroups, presetDialog, DEFAULT_COPY_GROUPS} from "./develop/dialogs.js";
 import {chartCard} from "./develop/chart.js";
+import {exportMenuItem} from "./export/presets.js";
 import {
   createDevelopEditEntry, executeDevelopPaste, sameEditDoc,
 } from "../lib/history.js";
@@ -182,7 +183,7 @@ function createDevelop(root, ctx) {
     onCopy: () => copySettings(), onPaste: () => pasteSettings(), onSync: () => syncSettings(), onReset: () => resetAll(),
   });
   const stripSel = createStripSelection();
-  const strip = buildFilmstrip({thumbURL: (a) => api.thumbURL(a), onSelect: (id, mods) => onStripSelect(id, mods), onStep: (d) => step(d)});
+  const strip = buildFilmstrip({thumbURL: (a) => api.thumbURL(a), onSelect: (id, mods) => onStripSelect(id, mods), onStep: (d) => step(d), onContext: (id, e) => stripMenu(id, e)});
 
   // toolbar
   const title = el("span.dev-title", "");
@@ -1119,9 +1120,11 @@ function createDevelop(root, ctx) {
     commit("Paste settings");
     ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings pasted", message: clipboard.groups.map((g) => GROUP_LABELS[g]).join(", ")});
   }
-  async function syncSettings() {
+  async function syncSettings(targetOverride = null) {
     if (S.mode !== "edit") return;
-    const targets = others();
+    const targets = targetOverride
+      ? [...new Set(targetOverride)].filter((id) => Number.isSafeInteger(id) && id > 0 && id !== S.id)
+      : others();
     if (!targets.length) { ctx.ui.toast({kind: "info", id: "dev-sync", title: "Nothing to sync to", message: "Select multiple photos in the filmstrip (Ctrl/Cmd+click or Shift+click) or Library to sync."}); return; }
     if (S.tool === "crop") commitCrop();
     const token = S.loadToken;
@@ -1227,6 +1230,77 @@ function createDevelop(root, ctx) {
     S.selection = stripSel.ids;
     strip.setSelection(S.selection, stripSel.active ?? S.id);
     left.setSync(others().length);
+  }
+  async function pasteToTargets(ids) {
+    if (!clipboard) {
+      ctx.ui.toast({kind: "info", id: "dev-clip", title: "Nothing to paste", message: `Copy settings first (${ctx.keys.format("Mod+Shift+C")}).`});
+      return;
+    }
+    const list = [...new Set((ids || []).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    if (!list.length) return;
+    const includesActive = list.includes(S.id);
+    const rest = list.filter((n) => n !== S.id);
+    if (includesActive && S.mode === "edit") pasteSettings();
+    if (rest.length) await pasteTo(rest, {params: clipboard.params, groups: clipboard.groups}, "Settings");
+  }
+  function stripMenu(id, e) {
+    const item = strip.items.find((a) => a.id === id) || (id === S.id ? S.asset : null);
+    const isActive = id === S.id;
+    const inSelection = stripSel.has(id);
+    const targetIds = inSelection ? (S.selection.length ? S.selection.slice() : [id]) : [id];
+    const canEdit = S.mode === "edit";
+    const canDevelop = !(item?.develop && !item.develop.ok);
+    const syncTargets = inSelection ? others() : (id !== S.id ? [id] : []);
+    const canSync = canEdit && syncTargets.length > 0 && (inSelection || canDevelop);
+    const canPaste = !!clipboard && (inSelection
+      ? (canEdit || targetIds.some((tid) => tid !== S.id && strip.items.find((a) => a.id === tid)?.develop?.ok !== false))
+      : (isActive ? canEdit : canDevelop));
+    const flushIfActive = targetIds.includes(S.id) ? () => S.saver?.flush() : null;
+
+    const items = [];
+    if (!isActive) {
+      items.push({label: "Open in Develop", glyph: "develop", run: () => onStripSelect(id, {})});
+    }
+    items.push({label: "Show in Library", glyph: "grid", keys: "G", run: () => ctx.navigate(`#library/grid?id=${id}`)});
+    items.push("-");
+    items.push(exportMenuItem(ctx, {
+      ids: targetIds,
+      openDialog: () => exportPhotos(targetIds),
+      beforeRun: flushIfActive,
+    }));
+    items.push("-");
+    items.push({
+      label: "Copy settings…",
+      glyph: "copy",
+      keys: ctx.keys.format("Mod+Shift+C"),
+      disabled: !isActive || !canEdit,
+      run: () => copySettings(),
+    });
+    items.push({
+      label: "Paste settings",
+      glyph: "paste",
+      keys: ctx.keys.format("Mod+Shift+V"),
+      disabled: !canPaste,
+      run: () => pasteToTargets(targetIds),
+    });
+    items.push({
+      label: inSelection ? "Sync settings…" : "Sync settings to this photo…",
+      glyph: "refresh",
+      keys: inSelection ? ctx.keys.format("Mod+Shift+S") : null,
+      disabled: !canSync,
+      run: () => syncSettings(inSelection ? null : syncTargets),
+    });
+    if (isActive) {
+      items.push("-");
+      items.push({
+        label: "Reset settings",
+        glyph: "undo",
+        danger: true,
+        disabled: !canEdit,
+        run: () => resetAll(),
+      });
+    }
+    contextMenu(e, items, {label: item?.name ? `Photo ${item.name}` : "Photo"});
   }
   function onStripSelect(id, mods) {
     const res = stripSel.click(id, mods, stripLoader.order.length ? stripLoader.order : strip.items.map((a) => a.id));
@@ -1621,14 +1695,21 @@ function createDevelop(root, ctx) {
     {keys: "Right", label: "Next photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop" && S.tool !== "brush", () => step(1))},
   ];
   for (const k of keys) ctx.keys.register(k);
-  // Export (WP-D6): the open photo, after its last edit is saved (the export reads the stored edit).
+  // Export (WP-D6): the open photo (or chosen filmstrip target(s)), after any open edit is saved
+  // (the export reads the stored edit).
+  async function exportPhotos(ids = null) {
+    const list = Array.isArray(ids) && ids.length ? [...new Set(ids)] : (S.id ? [S.id] : []);
+    if (!list.length || S.mode === "empty") return;
+    if (list.includes(S.id)) await S.saver?.flush();
+    const name = list.length === 1
+      ? (list[0] === S.id ? (S.asset?.name || null) : (strip.items.find((a) => a.id === list[0])?.name || null))
+      : null;
+    const x = await import("./export/dialog.js");
+    x.openExport(ctx, {from: "develop", ids: list, name});
+  }
   async function exportPhoto() {
     if (!S.id || S.mode === "empty") return;
-    const id = S.id;
-    const name = S.asset?.name || null;
-    await S.saver?.flush();
-    const x = await import("./export/dialog.js");
-    x.openExport(ctx, {from: "develop", ids: [id], name});
+    return exportPhotos([S.id]);
   }
   ctx.keys.register({keys: "Mod+Shift+E", label: "Export this photo…", group: "Photos", run: only(() => !!S.id && S.mode !== "empty", () => exportPhoto())});
 

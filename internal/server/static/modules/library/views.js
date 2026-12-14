@@ -3,13 +3,13 @@
 // views show the rendered preview (/img/preview) over the thumbnail, which is usually cached
 // already, and abandon a preview load when the photo changes.
 import {el} from "../../lib/dom.js";
-import {iconButton, setTip} from "../../lib/components.js";
+import {iconButton, setTip, closeContextMenu} from "../../lib/components.js";
 import {marksNode, paintMarks, badgesNode, paintBadges} from "./cells.js";
 
 // ---- filmstrip ---------------------------------------------------------------------------------
 
 const FW = 104; // cell pitch
-export function createFilmstrip({source, selection, thumbURL, onClick, onOpen, onAct, inQuick = () => false}) {
+export function createFilmstrip({source, selection, thumbURL, onClick, onOpen, onAct, onContext, inQuick = () => false}) {
   const sizer = el("div.lib-film-sizer");
   const node = el("div.lib-film", {tabindex: "-1", "aria-label": "Filmstrip"}, sizer);
   const active = new Map();
@@ -72,6 +72,12 @@ export function createFilmstrip({source, selection, thumbURL, onClick, onOpen, o
     onClick?.(c._id, c._index, e);
   });
   node.addEventListener("dblclick", (e) => { const c = e.target.closest(".lib-fcell"); if (c && c._id != null) onOpen?.(c._id); });
+  node.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    const c = e.target.closest(".lib-fcell");
+    if (!c || c.hidden || c._id == null) { closeContextMenu(); return; }
+    onContext?.(c._id, e);
+  });
 
   return {
     node,
