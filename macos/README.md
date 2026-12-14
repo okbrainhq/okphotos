@@ -1,35 +1,47 @@
 # macos/
 
-The OKPhotos menu bar app (WP-E4), ported from OKDisk's `macos/` (`~/data/projects/okdisk`,
-the OKDisk Server app): the same Objective-C launcher, menu, status glyph, icon renderer, bundle
-script and tests, renamed (`OD` → `OP`) and adapted to `okphotosd`.
+The OKPhotos macOS menu bar app (WP-E4), modeled on OKDisk's menu bar companion: a small
+Objective-C launcher, menu bar status item, icon renderer, bundle script, and non-GUI test suite
+wrapping `okphotosd` and `okphotoctl`.
 
-**Status: written on Linux, never built or run.** See "Checking it on a Mac" below.
+## What the app provides
 
-| File | What it is | Changed from OKDisk |
-|---|---|---|
-| `Launcher.m/.h` | starts and stops the daemon: private folder (0700, flock: one launcher per folder), `service.log` (0600), port check, readiness (the app's own child listening on 127.0.0.1:PORT, `GET /` answering 200), `SIGTERM` then `SIGKILL` after the stop grace | log banner; exit status 3 (another daemon holds STATE) gets its own message |
-| `MenuApp.m/.h` | the status item and menu: Start, Stop, Open OKPhotos, Show Service Log, Quit (graceful: waits for the daemon) | start grace 120 s, stop grace 45 s (the daemon's 30 s shutdown plus catalog close; same as the systemd unit) |
-| `MenuStatus.m/.h` | template icon: SF Symbol `camera`, drawn fallback | camera instead of a drive |
-| `AppConfig.m/.h` | launch arguments `--port N`, `--state-root DIR` | no `--python`; the root is left to the factory |
-| `PhotosConfig.m` | the OKPhotos command line and folders (OKDisk's `ServerConfig.m`) | new layout, below |
-| `PhotosApp.m` | `main` (OKDisk's `ServerApp.m`) | names |
-| `assets/render-icon.m` | the app icon, drawn with Core Graphics at every size | camera glyph |
-| `bundle.sh` | assembles and signs `OKPhotos.app` | names, version, otool gate on every binary, `LSMultipleInstancesProhibited` |
-| `tests/` | status button check, static bundle checks, launcher lifecycle with the real bundle or with stand-ins | names and flags |
-| `macos.mk` | the make targets (included by the root `Makefile`) | OKDisk's targets, renamed |
+- Menu bar icon (`LSUIElement`, no Dock icon): SF Symbol `camera` (with a drawn template fallback)
+  and a live tooltip (`OKPhotos: <status>`).
+- Auto-starts the bundled `okphotosd` on `127.0.0.1:8780` (override with `--port N`) with
+  `OKPHOTOS_CTL` pointing at the bundled `okphotoctl`.
+- Menu actions: live status line (`Starting…`, `Running on port 8780`, `Stopping…`, `Stopped`, or
+  failure detail), **Start**, **Stop**, **Open OKPhotos**, **Show Service Log**, and **Quit
+  OKPhotos** (waits for graceful daemon shutdown, up to 45 s, before exiting).
 
-## Build
+| File | What it is |
+|---|---|
+| `Launcher.m/.h` | Starts and stops `okphotosd`: private folder (`0700`, `flock`: one launcher per folder), `service.log` (`0600`), loopback port check, ownership + `GET /` readiness check, `SIGTERM` then `SIGKILL` after stop grace, dedicated message for exit status 3 (another daemon holds `STATE`). |
+| `MenuApp.m/.h` | Status item and menu (**Start**, **Stop**, **Open OKPhotos**, **Show Service Log**, **Quit OKPhotos**); 120 s start grace, 45 s stop grace (matching the daemon's 30 s shutdown plus catalog close). |
+| `MenuStatus.m/.h` | Monochrome menu bar template icon (SF Symbol `camera` with drawn fallback), tooltip and accessibility label. |
+| `AppConfig.m/.h` | Launch arguments `--port N` and `--state-root DIR`. |
+| `PhotosConfig.m` | Resolves bundled `okphotosd`/`okphotoctl`, sets `OKPHOTOS_CTL`, and picks default macOS folders or `--state-root` layout. |
+| `PhotosApp.m` | `main` entry point. |
+| `assets/render-icon.m` | Core Graphics generator for `OKPhotos.icns` (all 10 size/scale variants). |
+| `bundle.sh` | Assembles `OKPhotos.app`, enforces system-only dylibs via `otool -L`, signs ad hoc, validates plist and signature. |
+| `tests/` | AppKit status-button check, static bundle/icon/dylib/signature check, and launcher lifecycle checks (stand-ins and real relocated bundle). |
+| `macos.mk` | Make targets included by the root `Makefile`. |
+
+## Build and run from `main`
+
+Prerequisites on macOS 11+: Xcode Command Line Tools (`clang`, `codesign`, `iconutil`, `otool`,
+`plutil`) and Go 1.22+.
 
 ```sh
-make macos-app          # build/macos/OKPhotos.app
+git checkout main
+make macos-app          # builds build/macos/OKPhotos.app (core + okphotosd + launcher + icon)
 open build/macos/OKPhotos.app
 ```
 
-Needs the Xcode Command Line Tools (clang, codesign, iconutil, otool) and Go 1.22+. The app is
-built for the Mac's own architecture only, as OKDisk does (no universal binary). Every binary in
-the bundle links system libraries only (`/usr/lib`, `/System/Library`): `bundle.sh` fails
-otherwise, as does the root Makefile's own `otool` check on `okphotosd`.
+To install locally after building, copy `build/macos/OKPhotos.app` into `/Applications` (or run it
+directly from `build/macos/OKPhotos.app`). The app is built for the host Mac's architecture only
+(no universal binary). Every binary in the bundle links system libraries only (`/usr/lib`,
+`/System/Library`), enforced by `otool -L` in `bundle.sh` and the root `Makefile`.
 
 ```
 OKPhotos.app/Contents/
@@ -40,9 +52,9 @@ OKPhotos.app/Contents/
   Resources/OKPhotos.icns
 ```
 
-Signed ad hoc (`codesign --sign -`), like OKDisk: Gatekeeper will not open a copy downloaded from
-elsewhere without a right-click → Open. There is no notarisation and no launch-at-login (OKDisk
-has neither; add the app to System Settings → General → Login Items by hand).
+Signed ad hoc (`codesign --sign -`): a copy downloaded or transferred from another Mac will require
+right-click → Open (or clearing quarantine) under Gatekeeper. There is no notarization and no
+built-in launch-at-login toggle (add the app in System Settings → General → Login Items if desired).
 
 ## Folders
 
@@ -52,22 +64,24 @@ has neither; add the app to System Settings → General → Login Items by hand)
 | CACHE | `~/Library/Caches/OKPhotos` | `DIR/cache` |
 | launcher lock and `service.log` | `~/Library/Logs/OKPhotos` | `DIR` |
 
-STATE and CACHE are the daemon's own defaults, so the app and a hand-started `okphotosd` use the
-same library. A scratch run that touches none of them:
+`STATE` and `CACHE` match `okphotosd`'s own macOS defaults, so the app and a CLI-started
+`okphotosd` share the same library (and lock each other out cleanly if started at the same time).
+To run an isolated scratch instance without touching your real library, settings, or default port:
 
 ```sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/okphotos-menu.XXXXXXXX")
 open -n build/macos/OKPhotos.app --args --state-root "$scratch/app" --port 18780
 ```
 
-## Checking it on a Mac
+## Non-GUI checks and manual verification
 
 ```sh
-make test-macos-menu       # the status button (AppKit, no app launched)
+make test-macos-menu       # AppKit status button check (no app launched)
 make test-macos-launcher   # launcher lifecycle with stand-in helpers (no Go or core build)
-make test-macos            # the real bundle: plist, icons, dylibs, signature, then the launcher
-                           # lifecycle against a relocated copy with the real daemon
+make test-macos            # builds OKPhotos.app, checks plist/icons/dylibs/signature, menu button,
+                           # and relocated bundle lifecycle with the real okphotosd + okphotoctl
 ```
 
-None of these opens the app. Then by hand: open the scratch copy above, choose Open OKPhotos,
-Stop, Start, Quit while running; the port must be closed after Quit.
+None of these targets launches the GUI app or touches `~/Library/*` or port 8780. For manual GUI
+verification after building, launch the scratch command above and check **Open OKPhotos**, **Stop**,
+**Start**, **Show Service Log**, and **Quit OKPhotos** (verifying the port closes after Quit).
