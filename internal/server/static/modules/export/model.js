@@ -4,6 +4,7 @@
 // belongs, the job result as people read it, and which job the dialog shows when it opens.
 // No DOM: unit-tested under Node (tests/ui/export.test.mjs).
 import {tidyPath} from "../import/model.js";
+import {DEFAULT_NAMING, normaliseNaming, isDefaultNaming, validateNaming} from "./naming.js";
 
 // ---- options (API.md 6.6, nothing more) --------------------------------------------------------
 
@@ -67,6 +68,11 @@ export function normaliseSettings(raw) {
   for (const [k, list] of Object.entries(CHOICES)) if (list.includes(raw[k])) s[k] = raw[k];
   if (inRange(raw.quality, LIMITS.quality)) s.quality = raw.quality;
   if (inRange(raw.long_edge, LIMITS.long_edge)) s.long_edge = raw.long_edge;
+  if (typeof raw.ask_dest === "boolean") {
+    s.ask_dest = raw.ask_dest;
+    if (s.ask_dest) s.dest = "";
+  }
+  if (raw.naming && typeof raw.naming === "object") s.naming = normaliseNaming(raw.naming);
   return s;
 }
 
@@ -130,20 +136,26 @@ export function parseIntField(text) {
 }
 
 // settings → {field: message}; empty when the export may start. ctx: {caps, status, home, target}.
-export function validate(settings, {caps = null, status = null, home = null, target = null} = {}) {
+export function validate(settings, {caps = null, status = null, home = null, target = null, requireDest = !settings.ask_dest} = {}) {
   const errors = {};
-  const raw = String(settings.dest ?? "").trim();
-  const dest = tidyDest(raw, home);
-  if (!raw) errors.dest = "Choose the folder to export to.";
-  else if (!dest) errors.dest = "Type an absolute path: it starts with \"/\".";
-  else {
-    const problem = destProblem(dest, status);
-    if (problem) errors.dest = `${problem} Export to a folder outside it.`;
+  if (requireDest) {
+    const raw = String(settings.dest ?? "").trim();
+    const dest = tidyDest(raw, home);
+    if (!raw) errors.dest = "Choose the folder to export to.";
+    else if (!dest) errors.dest = "Type an absolute path: it starts with \"/\".";
+    else {
+      const problem = destProblem(dest, status);
+      if (problem) errors.dest = `${problem} Export to a folder outside it.`;
+    }
   }
   if (!CHOICES.format.includes(settings.format)) errors.format = "Choose a format.";
   else if (caps && !formatAvailable(caps, settings.format)) errors.format = "This format is not available in this build of the core.";
   if (settings.format === "jpeg" && !inRange(settings.quality, LIMITS.quality)) errors.quality = "Quality is a whole number from 1 to 100.";
   if (settings.size === "long_edge" && !inRange(settings.long_edge, LIMITS.long_edge)) errors.long_edge = "The long edge is a whole number of pixels from 16 to 65535.";
+  if (settings.naming && typeof settings.naming === "object") {
+    const ext = settings.format === "jpeg" ? ".jpg" : ".tif";
+    Object.assign(errors, validateNaming(settings.naming, {ext}));
+  }
   if (target) {
     if (target.scope === "ids" && !(target.ids?.length > 0)) errors.scope = "There are no photos to export.";
     else if (target.scope === "ids" && target.ids.length > LIMITS.ids) errors.scope = `At most ${LIMITS.ids.toLocaleString("en-US")} photos can be exported by id; export the filter instead.`;
@@ -154,9 +166,9 @@ export function validate(settings, {caps = null, status = null, home = null, tar
 
 // The POST /api/export body. target: {scope: "ids", ids} or {scope: "filter", filter} (a filter
 // query string, API.md 3.5: no leading "?"). JPEG-only fields are left out for TIFF.
-export function buildRequest(target, settings, {home = null} = {}) {
+export function buildRequest(target, settings, {home = null, dest = null} = {}) {
   const body = target.scope === "filter" ? {filter: String(target.filter ?? "").replace(/^\?/, "")} : {ids: [...new Set(target.ids)]};
-  body.dest = tidyDest(settings.dest, home);
+  body.dest = tidyDest(dest ?? settings.dest, home);
   body.format = settings.format;
   if (settings.format === "jpeg") {
     body.gpu = settings.gpu;
@@ -169,6 +181,15 @@ export function buildRequest(target, settings, {home = null} = {}) {
   body.sharpen = settings.sharpen;
   body.metadata = settings.metadata;
   body.on_conflict = settings.on_conflict;
+  if (settings.naming && !isDefaultNaming(settings.naming)) {
+    const n = normaliseNaming(settings.naming);
+    body.naming = {
+      template: n.template,
+      custom_text: n.custom_text,
+      seq_start: n.seq_start,
+      seq_pad: n.seq_pad,
+    };
+  }
   return body;
 }
 
@@ -181,7 +202,7 @@ export function errorField(err) {
   if (code === "bad_filter" || code === "asset_not_found") return "scope";
   if (code !== "bad_request" || !param) return null;
   if (param === "ids" || param === "filter") return "scope";
-  if (["dest", "format", "quality", "subsampling", "long_edge", "colorspace", "sharpen", "metadata", "on_conflict"].includes(param)) return param;
+  if (["dest", "format", "quality", "subsampling", "long_edge", "colorspace", "sharpen", "metadata", "on_conflict", "naming", "custom_text", "seq_start", "seq_pad"].includes(param)) return param;
   return null;
 }
 

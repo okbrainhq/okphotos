@@ -22,6 +22,7 @@ import {createLeftPanel, createRightPanel} from "./library/panels.js";
 import {createFolderController} from "./library/folders.js";
 import {createFilterBar} from "./library/filterbar.js";
 import {starClick, flagClick} from "./library/cells.js";
+import {exportMenuItem} from "./export/presets.js";
 
 const CSS = "./static/modules/library.css";
 const FOLDERS_CSS = "./static/modules/library/folders.css";
@@ -1075,6 +1076,8 @@ function createLibrary(root, ctx) {
     ctx.ui.contextMenu(e, [
       {label: "Open in loupe", glyph: "loupe", keys: "E", run: () => setView("loupe")},
       {label: "Open in Develop", glyph: "develop", keys: "D", disabled: a?.develop && !a.develop.ok, run: () => ctx.navigate("#develop")},
+      "-",
+      exportMenuItem(ctx, {ids, openDialog: () => openExport()}),
       "-",
       {label: "Flag as pick", glyph: "flag", keys: "P", run: () => mark({flag: "pick"}, {ids})},
       {label: "Flag as reject", glyph: "reject", keys: "X", run: () => mark({flag: "reject"}, {ids})},

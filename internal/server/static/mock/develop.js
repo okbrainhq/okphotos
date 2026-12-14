@@ -9,6 +9,7 @@ import {fail, badRequest, ts, isInt, cleanAbs, isInside, hex8, fnv, reqIds} from
 import {DEFAULTS, GROUPS, parseParams, canonicalParams, normalise, pasteGroups, checkGroups, clone, f32} from "./params.js";
 import {renderFrame, buildBase, histogram, wbPick, developedSize, AS_SHOT} from "./render.js";
 import {parseFilterString, select} from "./filter.js";
+import {DEFAULT_NAMING, validateNaming, renderFilename} from "../modules/export/naming.js";
 
 const PERSIST_KEY = "okphotos-mock-develop";
 
@@ -37,6 +38,8 @@ export class Develop {
     this.proxies = new Set(); // asset ids whose preview base was built once (WP-E3 proxies)
     this.presets = new Map();
     this.presetSeq = 0;
+    this.exportPresets = new Map();
+    this.exportPresetSeq = 0;
     const t = ts(Date.UTC(2026, 9, 1, 12));
     this.addPreset({name: "Warm contrast", groups: ["wb", "tone"], params: {v: 1, wb: {mode: "custom", temp: 6200, tint: 8}, contrast: 25, highlights: -20}}, t);
     this.addPreset({name: "Mono soft", groups: ["color", "tone"], params: {v: 1, saturation: -100, contrast: -10, shadows: 15}}, t);
@@ -69,6 +72,10 @@ export class Develop {
       this.presets = new Map(data.presets.map((p) => [p.id, p]));
       this.presetSeq = data.presetSeq || 0;
     }
+    if (Array.isArray(data.exportPresets)) {
+      this.exportPresets = new Map(data.exportPresets.map((p) => [p.id, p]));
+      this.exportPresetSeq = data.exportPresetSeq || 0;
+    }
   }
 
   save() {
@@ -78,7 +85,10 @@ export class Develop {
       return [id, {params: e.params, updated_at: e.updated_at, history: e.history.slice(0, 100), editRev: this.lib.editRev[id - 1], metaRev: this.lib.metaRev[id - 1]}];
     });
     try {
-      this.persist.setItem(this.persistKey(), JSON.stringify({edits, presets: [...this.presets.values()], presetSeq: this.presetSeq}));
+      this.persist.setItem(this.persistKey(), JSON.stringify({
+        edits, presets: [...this.presets.values()], presetSeq: this.presetSeq,
+        exportPresets: [...this.exportPresets.values()], exportPresetSeq: this.exportPresetSeq,
+      }));
     } catch { /* quota: persistence is best effort */ }
   }
 
@@ -450,6 +460,91 @@ export class Develop {
     return {deleted: id};
   }
 
+  // ---- export presets (6.6) ------------------------------------------------------------------
+
+  parseExportNaming(raw, ext) {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== "object" || Array.isArray(raw)) throw badRequest("naming", "naming must be an object");
+    for (const k of Object.keys(raw)) if (!["template", "custom_text", "seq_start", "seq_pad"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
+    const cfg = {
+      template: raw.template === undefined || raw.template === "" ? DEFAULT_NAMING.template : raw.template,
+      custom_text: raw.custom_text === undefined ? "" : raw.custom_text,
+      seq_start: raw.seq_start === undefined ? DEFAULT_NAMING.seq_start : raw.seq_start,
+      seq_pad: raw.seq_pad === undefined ? DEFAULT_NAMING.seq_pad : raw.seq_pad,
+    };
+    if (typeof cfg.template !== "string") throw badRequest("naming", "naming template must be a string");
+    if (typeof cfg.custom_text !== "string") throw badRequest("custom_text", "custom_text must be a string");
+    const errs = validateNaming(cfg, {ext});
+    const first = Object.keys(errs)[0];
+    if (first) throw badRequest(first, errs[first]);
+    return cfg;
+  }
+
+  listExportPresets() {
+    return {presets: [...this.exportPresets.values()].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.id - b.id).map((p) => clone(p))};
+  }
+
+  saveExportPreset(body) {
+    const allowed = ["id", "name", "ask_dest", "dest", "format", "gpu", "reencode", "quality", "subsampling", "long_edge", "colorspace", "sharpen", "metadata", "on_conflict", "naming"];
+    for (const k of Object.keys(body)) if (!allowed.includes(k)) throw badRequest(k, `unknown field "${k}"`);
+    if (body.id !== undefined && (!isInt(body.id) || !this.exportPresets.has(body.id))) throw fail(404, "preset_not_found", `no preset ${body.id}`);
+    if (typeof body.name !== "string") throw badRequest("name", "name is 1 to 100 characters");
+    const name = body.name.trim();
+    if ([...name].length < 1 || [...name].length > 100 || /[\x00-\x1f\x7f]/.test(name)) throw badRequest("name", "name is 1 to 100 characters");
+    const askDest = body.ask_dest === true;
+    if (body.ask_dest !== undefined && typeof body.ask_dest !== "boolean") throw badRequest("ask_dest", "ask_dest must be a boolean");
+    let dest = "";
+    if (!askDest) {
+      const cleaned = typeof body.dest === "string" && !/[\x00-\x1f\x7f]/.test(body.dest) ? cleanAbs(body.dest.trim()) : null;
+      if (cleaned === null) throw badRequest("dest", "dest must be an absolute path");
+      const roots = ["working", "picked", "backup"].map((r) => this.m.storage.roots[r].path).filter(Boolean);
+      if ([...roots, this.m.stateDir, this.m.cacheDir].some((r) => isInside(cleaned, r))) {
+        throw badRequest("dest", "dest must not be inside a storage root, the state or the cache directory");
+      }
+      dest = cleaned;
+    }
+    const opt = (k, values, dflt) => {
+      if (body[k] === undefined) return dflt;
+      if (!values.includes(body[k])) throw badRequest(k, `${k} must be one of ${values.join(", ")}`);
+      return body[k];
+    };
+    const format = opt("format", ["jpeg", "tiff8", "tiff16"], "jpeg");
+    const quality = body.quality === undefined ? 90 : body.quality;
+    if (!isInt(quality) || quality < 1 || quality > 100) throw badRequest("quality", "quality must be from 1 to 100");
+    const subsampling = opt("subsampling", ["444", "420"], "420");
+    const gpu = opt("gpu", [true, false], true);
+    const reencode = opt("reencode", [true, false], false);
+    const longEdge = body.long_edge === undefined ? 0 : body.long_edge;
+    if (!isInt(longEdge) || (longEdge !== 0 && (longEdge < 16 || longEdge > 65535))) throw badRequest("long_edge", "long_edge must be 0 or from 16 to 65535");
+    const colorspace = opt("colorspace", ["srgb"], "srgb");
+    const sharpen = opt("sharpen", ["none", "screen", "print"], "screen");
+    const metadata = opt("metadata", ["all", "no_gps", "none"], "all");
+    const onConflict = opt("on_conflict", ["suffix", "skip", "replace"], "suffix");
+    const ext = format === "jpeg" ? ".jpg" : ".tif";
+    const naming = this.parseExportNaming(body.naming, ext) || {...DEFAULT_NAMING};
+    for (const p of this.exportPresets.values()) {
+      if (p.id !== body.id && p.name.toLowerCase() === name.toLowerCase()) throw fail(409, "conflict", "an export preset with this name exists");
+    }
+    const now = ts(this.m.now());
+    const id = body.id ?? ++this.exportPresetSeq;
+    const createdAt = body.id ? this.exportPresets.get(body.id).created_at : now;
+    const preset = {
+      id, name, ask_dest: askDest, dest, format, gpu, reencode, quality, subsampling,
+      long_edge: longEdge, colorspace, sharpen, metadata, on_conflict: onConflict, naming,
+      created_at: createdAt, updated_at: now,
+    };
+    this.exportPresets.set(id, preset);
+    this.save();
+    return {preset: clone(preset)};
+  }
+
+  deleteExportPreset(id) {
+    if (!isInt(id) || !this.exportPresets.has(id)) throw fail(404, "preset_not_found", `no preset ${id}`);
+    this.exportPresets.delete(id);
+    this.save();
+    return {deleted: 1};
+  }
+
   // ---- export (6.6) --------------------------------------------------------------------------
   //
   // Checks run in the order of the real handler (internal/develop/export.go): body fields, ids or
@@ -466,7 +561,7 @@ export class Develop {
   //   - control.failNextExports(n, code) fails the next n items (io_error by default);
   //   - exportDelay (ms per item, default 30, divided by the mock's speed) paces the job.
   export(body) {
-    const allowed = ["ids", "filter", "dest", "format", "quality", "subsampling", "gpu", "reencode", "long_edge", "colorspace", "sharpen", "metadata", "on_conflict"];
+    const allowed = ["ids", "filter", "dest", "format", "quality", "subsampling", "gpu", "reencode", "long_edge", "colorspace", "sharpen", "metadata", "on_conflict", "naming"];
     for (const k of Object.keys(body)) if (!allowed.includes(k)) throw badRequest(k, `unknown field "${k}"`);
     if ((body.ids === undefined || body.ids === null) === (body.filter === undefined || body.filter === null)) throw badRequest("ids", "give exactly one of ids and filter");
     const useIds = body.ids !== undefined && body.ids !== null;
@@ -497,6 +592,8 @@ export class Develop {
     opt("sharpen", ["none", "screen", "print"], "screen");
     opt("metadata", ["all", "no_gps", "none"], "all");
     const onConflict = opt("on_conflict", ["suffix", "skip", "replace"], "suffix");
+    const ext = format === "jpeg" ? ".jpg" : ".tif";
+    const naming = this.parseExportNaming(body.naming, ext);
     let ids;
     if (!useIds) {
       const f = parseFilterString(body.filter, this.lib);
@@ -507,13 +604,13 @@ export class Develop {
       if (unknown.length) throw fail(404, "asset_not_found", "unknown asset ids", {ids: unknown});
     }
     this.makeDest(body.dest);
-    const ext = format === "jpeg" ? ".jpg" : ".tif";
     const exporter = this.m.coreCaps.includes("export");
     const job = this.m.jobs.start("export", {total: ids.length, unit: "assets", run: async (ctx) => {
       const result = {dest: body.dest, exported: 0, skipped: [], failed: [], files: []};
       ctx.partial = result;
       ctx.log("info", `export of ${ids.length} assets to ${body.dest}`);
       let warned = false;
+      let seq = naming ? naming.seq_start : 1;
       for (let k = 0; k < ids.length; k++) {
         const id = ids[k];
         const i = id - 1;
@@ -522,8 +619,17 @@ export class Develop {
         await ctx.sleep(this.exportDelay);
         if (!this.lib.has(id)) { result.failed.push({id, error: "asset_not_found", message: "the asset no longer exists"}); ctx.progress(k + 1); continue; }
         if (!this.lib.developOf(i).ok) { result.skipped.push({id, reason: "unsupported_file"}); ctx.progress(k + 1, undefined, name); continue; }
-        const stem = name.replace(/\.[^.]+$/, "");
-        let out = stem + ext;
+        let out;
+        if (naming) {
+          const cap = Number.isNaN(this.lib.captured[i]) ? "" : ts(this.lib.captured[i]).replace("Z", "");
+          const imp = ts(this.lib.imported[i]);
+          const r = renderFilename(naming, {name, captured_at: cap, imported_at: imp}, seq++, ext);
+          if (r.error) { result.failed.push({id, error: "bad_params", message: r.error}); ctx.progress(k + 1, undefined, name); continue; }
+          out = r.name;
+        } else {
+          out = name.replace(/\.[^.]+$/, "") + ext;
+        }
+        const stem = out.slice(0, out.length - ext.length);
         const exists = (n) => !!this.m.fs.stat(`${body.dest}/${n}`);
         if (exists(out)) {
           if (onConflict === "skip") { result.skipped.push({id, reason: "dest_exists"}); ctx.progress(k + 1, undefined, name); continue; }
