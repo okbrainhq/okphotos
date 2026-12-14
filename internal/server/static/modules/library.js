@@ -150,6 +150,7 @@ function createLibrary(root, ctx) {
     onClick: (id, index, e) => clickPhoto(id, e),
     onOpen: (id) => { selection.single(id); setView("loupe"); },
     onAct: (id, act, n) => cellAct(id, act, n),
+    onContext: (id, e) => cellMenu(id, e, {fromFilmstrip: true}),
   });
   const viewer = createViewer({
     source, selection, thumbURL, previewURL, inQuick,
@@ -1164,15 +1165,27 @@ function createLibrary(root, ctx) {
     }
   }
 
-  function cellMenu(id, e) {
-    if (!selection.has(id)) { selection.single(id); afterMove({reveal: false}); }
+  function cellMenu(id, e, {fromFilmstrip = false} = {}) {
+    if (!selection.has(id)) {
+      selection.single(id);
+      if (fromFilmstrip && state.view === "compare") {
+        compare.candidate = id === compare.select ? compare.candidate : id;
+      }
+      afterMove({reveal: false});
+    }
     const a = source.get(id);
-    const ids = markTargets();
+    const ids = fromFilmstrip ? selection.targets("grid") : markTargets();
     ctx.ui.contextMenu(e, [
-      {label: "Open in loupe", glyph: "loupe", keys: "E", run: () => setView("loupe")},
-      {label: "Open in Develop", glyph: "develop", keys: "D", disabled: a?.develop && !a.develop.ok, run: () => ctx.navigate("#develop")},
+      {label: "Open in loupe", glyph: "loupe", keys: "E", disabled: fromFilmstrip && state.view === "loupe" && selection.active === id, run: () => {
+        if (selection.active !== id) { selection.active = id; afterMove({reveal: false}); }
+        setView("loupe");
+      }},
+      {label: "Open in Develop", glyph: "develop", keys: "D", disabled: a?.develop && !a.develop.ok, run: () => {
+        if (selection.active !== id) { selection.active = id; afterMove({reveal: false}); }
+        ctx.navigate("#develop");
+      }},
       "-",
-      exportMenuItem(ctx, {ids, openDialog: () => openExport()}),
+      exportMenuItem(ctx, {ids, openDialog: () => openExport(ids)}),
       "-",
       {label: "Flag as pick", glyph: "flag", keys: "P", run: () => mark({flag: "pick"}, {ids})},
       {label: "Flag as reject", glyph: "reject", keys: "X", run: () => mark({flag: "reject"}, {ids})},
@@ -1185,17 +1198,17 @@ function createLibrary(root, ctx) {
 
   // Export (WP-D6): the photos marks apply to, or everything the view shows (sent as a filter,
   // or by explicit ids when viewing Quick Collection).
-  function openExport() {
+  function openExport(idsOverride = null) {
+    const sel = idsOverride ?? markTargets();
     if (state.quick) {
       const viewIds = [...source.ids];
-      const sel = markTargets();
       import("./export/dialog.js").then((x) => x.openExport(ctx, {
         from: "library", ids: sel.length ? sel : viewIds, viewIds, filter: null, filterCount: viewIds.length,
       }));
       return;
     }
     const filter = M.apiQuery(state).replace(/^\?/, "");
-    import("./export/dialog.js").then((x) => x.openExport(ctx, {from: "library", ids: markTargets(), filter, filterCount: source.count}));
+    import("./export/dialog.js").then((x) => x.openExport(ctx, {from: "library", ids: sel, filter, filterCount: source.count}));
   }
 
   function developHash() {
