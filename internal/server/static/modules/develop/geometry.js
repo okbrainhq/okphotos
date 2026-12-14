@@ -133,6 +133,63 @@ export function displayToUpright(x, y, rotate, flip) {
   return {u: a, v: y};
 }
 
+// ---- upright ↔ developed (full geometry: crop + straighten angle + rotate + flip_h) ----------
+// Matches core/src/geometry/developed.c (okp__geom_dev_to_base) and mock/render.js geometry().
+
+export function developedToUpright(dx, dy, p, W, H, {noCrop = false} = {}) {
+  const crop = noCrop ? {x: 0, y: 0, w: 1, h: 1, angle: 0} : p.crop;
+  const ax = p.flip_h ? 1 - dx : dx;
+  let sx;
+  let sy;
+  if (p.rotate === 90) { sx = dy; sy = 1 - ax; }
+  else if (p.rotate === 180) { sx = 1 - ax; sy = 1 - dy; }
+  else if (p.rotate === 270) { sx = 1 - dy; sy = ax; }
+  else { sx = ax; sy = dy; }
+  const cw = crop.w * W;
+  const ch = crop.h * H;
+  const cx = (crop.x + crop.w / 2) * W;
+  const cy = (crop.y + crop.h / 2) * H;
+  const rad = (crop.angle * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const lx = (sx - 0.5) * cw;
+  const ly = (sy - 0.5) * ch;
+  return {
+    u: (cx + lx * cos + ly * sin) / W,
+    v: (cy - lx * sin + ly * cos) / H,
+  };
+}
+
+export function uprightToDeveloped(u, v, p, W, H, {noCrop = false} = {}) {
+  const crop = noCrop ? {x: 0, y: 0, w: 1, h: 1, angle: 0} : p.crop;
+  const cw = crop.w * W;
+  const ch = crop.h * H;
+  const cx = (crop.x + crop.w / 2) * W;
+  const cy = (crop.y + crop.h / 2) * H;
+  const ox = u * W - cx;
+  const oy = v * H - cy;
+  const rad = (crop.angle * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const lx = ox * cos - oy * sin;
+  const ly = ox * sin + oy * cos;
+  const sx = lx / cw + 0.5;
+  const sy = ly / ch + 0.5;
+  let ax;
+  let ay;
+  if (p.rotate === 90) { ax = 1 - sy; ay = sx; }
+  else if (p.rotate === 180) { ax = 1 - sx; ay = 1 - sy; }
+  else if (p.rotate === 270) { ax = sy; ay = 1 - sx; }
+  else { ax = sx; ay = sy; }
+  return {x: p.flip_h ? 1 - ax : ax, y: ay};
+}
+
+// Brush radius in canvas device pixels: diameter `size` is a fraction of the shorter UNCROPPED
+// upright side min(W, H), and one developed pixel equals one upright pixel (up to integer rounding).
+export function brushRadiusCanvas(size, W, H, view) {
+  return (size * Math.min(W, H) * view.s) / 2;
+}
+
 // ---- crop frames ------------------------------------------------------------------------------
 
 // A frame is the crop in upright pixels: centre, size and angle (degrees, PARAMS.md 2).

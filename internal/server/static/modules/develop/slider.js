@@ -95,6 +95,7 @@ export function devSlider(row, {index = null, label = row.label, reset, onInput,
   const doReset = () => {
     if (disabled) return;
     const v = reset ? reset() : row.def;
+    if (v == null) return;
     range.value = String(toPos(v));
     emit(v, true);
   };

@@ -25,10 +25,11 @@ function groupPicker(initial, changed = null) {
 }
 
 // Resolves to the chosen groups, or null when cancelled.
-export function chooseGroups({title, message = "", confirmLabel = "OK", initial = DEFAULT_COPY_GROUPS, changed = null, cls = ""}) {
+export function chooseGroups({title, message = "", note = null, confirmLabel = "OK", initial = DEFAULT_COPY_GROUPS, changed = null, cls = ""}) {
   const picker = groupPicker(initial, changed);
+  const body = note ? el("div.dialog-body-grid", picker, el("p.dialog-note.muted", note)) : picker;
   const d = openDialog({
-    title, message, body: picker, size: "sm", cls: `dev-dialog ${cls}`.trim(), dismissValue: null,
+    title, message, body, size: "sm", cls: `dev-dialog ${cls}`.trim(), dismissValue: null,
     actions: [
       {label: "Cancel", value: null},
       {label: confirmLabel, kind: "primary", run: () => {
@@ -42,7 +43,7 @@ export function chooseGroups({title, message = "", confirmLabel = "OK", initial 
 }
 
 // Resolves to {name, groups} or null. `submit` may throw (a name conflict) to keep it open.
-export function presetDialog({title = "New preset", name = "", initial = DEFAULT_COPY_GROUPS, changed = null, submit}) {
+export function presetDialog({title = "New preset", name = "", note = null, initial = DEFAULT_COPY_GROUPS, changed = null, submit}) {
   const input = el("input", {type: "text", maxlength: "100", autocomplete: "off", spellcheck: "false", "aria-label": "Preset name"});
   input.value = name;
   const picker = groupPicker(initial, changed);
@@ -57,7 +58,7 @@ export function presetDialog({title = "New preset", name = "", initial = DEFAULT
   };
   d = openDialog({
     title, size: "sm", cls: "dev-dialog preset-dialog", dismissValue: null, initialFocus: input,
-    body: el("div.dialog-body-grid", el("label.dialog-field", el("span.field-label", "Name"), input), picker),
+    body: el("div.dialog-body-grid", el("label.dialog-field", el("span.field-label", "Name"), input), picker, note ? el("p.dialog-note.muted", note) : null),
     actions: [{label: "Cancel", value: null}, {label: "Save preset", kind: "primary", run}],
   });
   input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); d.run("Save preset"); } });
