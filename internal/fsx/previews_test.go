@@ -187,22 +187,28 @@ type mockOnlyVolume struct {
 	onFetch func(rel string)
 }
 
-func (m *mockOnlyVolume) Online() error                                             { return nil }
-func (m *mockOnlyVolume) Put(string, io.Reader, int64, time.Time) error             { return errors.ErrUnsupported }
-func (m *mockOnlyVolume) PutPart(int64, string, io.Reader, int64, time.Time) error  { return errors.ErrUnsupported }
-func (m *mockOnlyVolume) RemovePart(int64, string) error                            { return errors.ErrUnsupported }
-func (m *mockOnlyVolume) Stat(string) (int64, time.Time, error)                     { return 0, time.Time{}, errors.ErrUnsupported }
-func (m *mockOnlyVolume) Rename(string, string) error                               { return errors.ErrUnsupported }
-func (m *mockOnlyVolume) Remove(string) error                                       { return errors.ErrUnsupported }
-func (m *mockOnlyVolume) MkdirAll(string) error                                     { return errors.ErrUnsupported }
-func (m *mockOnlyVolume) Walk(string, func(string, int64, time.Time) error) error   { return errors.ErrUnsupported }
-func (m *mockOnlyVolume) FreeSpace() (int64, error)                                 { return 0, errors.ErrUnsupported }
-func (m *mockOnlyVolume) Probe(ProbeOptions) ProbeResult                            { return ProbeResult{} }
-func (m *mockOnlyVolume) State() State                                              { return State{Role: m.role, Status: StatusOnline} }
-func (m *mockOnlyVolume) Watch() (<-chan State, func())                             { return make(chan State), func() {} }
-func (m *mockOnlyVolume) Role() Role                                                { return m.role }
-func (m *mockOnlyVolume) LibraryID() string                                         { return m.lib }
-func (m *mockOnlyVolume) Path() RootPath                                            { return m.path }
+func (m *mockOnlyVolume) Online() error                                 { return nil }
+func (m *mockOnlyVolume) Put(string, io.Reader, int64, time.Time) error { return errors.ErrUnsupported }
+func (m *mockOnlyVolume) PutPart(int64, string, io.Reader, int64, time.Time) error {
+	return errors.ErrUnsupported
+}
+func (m *mockOnlyVolume) RemovePart(int64, string) error { return errors.ErrUnsupported }
+func (m *mockOnlyVolume) Stat(string) (int64, time.Time, error) {
+	return 0, time.Time{}, errors.ErrUnsupported
+}
+func (m *mockOnlyVolume) Rename(string, string) error { return errors.ErrUnsupported }
+func (m *mockOnlyVolume) Remove(string) error         { return errors.ErrUnsupported }
+func (m *mockOnlyVolume) MkdirAll(string) error       { return errors.ErrUnsupported }
+func (m *mockOnlyVolume) Walk(string, func(string, int64, time.Time) error) error {
+	return errors.ErrUnsupported
+}
+func (m *mockOnlyVolume) FreeSpace() (int64, error)      { return 0, errors.ErrUnsupported }
+func (m *mockOnlyVolume) Probe(ProbeOptions) ProbeResult { return ProbeResult{} }
+func (m *mockOnlyVolume) State() State                   { return State{Role: m.role, Status: StatusOnline} }
+func (m *mockOnlyVolume) Watch() (<-chan State, func())  { return make(chan State), func() {} }
+func (m *mockOnlyVolume) Role() Role                     { return m.role }
+func (m *mockOnlyVolume) LibraryID() string              { return m.lib }
+func (m *mockOnlyVolume) Path() RootPath                 { return m.path }
 func (m *mockOnlyVolume) Fetch(rel string, dst io.Writer) ([32]byte, int64, error) {
 	if m.onFetch != nil {
 		m.onFetch(rel)
