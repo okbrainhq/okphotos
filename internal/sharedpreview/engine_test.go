@@ -27,37 +27,37 @@ type fakeVolume struct {
 	id string
 }
 
-func (f *fakeVolume) Online() error                                                      { return nil }
-func (f *fakeVolume) Put(string, io.Reader, int64, time.Time) error                      { return nil }
-func (f *fakeVolume) Fetch(string, io.Writer) ([32]byte, int64, error)                   { return [32]byte{}, 0, nil }
-func (f *fakeVolume) Stat(string) (int64, time.Time, error)                              { return 0, time.Time{}, nil }
-func (f *fakeVolume) Rename(string, string) error                                        { return nil }
-func (f *fakeVolume) Remove(string) error                                                { return nil }
-func (f *fakeVolume) MkdirAll(string) error                                              { return nil }
-func (f *fakeVolume) Walk(string, func(string, int64, time.Time) error) error            { return nil }
-func (f *fakeVolume) PutPart(int64, string, io.Reader, int64, time.Time) error           { return nil }
-func (f *fakeVolume) RemovePart(int64, string) error                                     { return nil }
-func (f *fakeVolume) FreeSpace() (int64, error)                                          { return 1 << 40, nil }
-func (f *fakeVolume) Probe(fsx.ProbeOptions) fsx.ProbeResult                             { return fsx.ProbeResult{} }
-func (f *fakeVolume) State() fsx.State                                                   { return fsx.State{Status: fsx.StatusOnline} }
-func (f *fakeVolume) Watch() (<-chan fsx.State, func())                                  { return make(chan fsx.State), func() {} }
-func (f *fakeVolume) Role() fsx.Role                                                     { return fsx.RoleWorking }
-func (f *fakeVolume) LibraryID() string                                                  { return f.id }
-func (f *fakeVolume) Path() fsx.RootPath                                                 { return fsx.RootPath{} }
+func (f *fakeVolume) Online() error                                            { return nil }
+func (f *fakeVolume) Put(string, io.Reader, int64, time.Time) error            { return nil }
+func (f *fakeVolume) Fetch(string, io.Writer) ([32]byte, int64, error)         { return [32]byte{}, 0, nil }
+func (f *fakeVolume) Stat(string) (int64, time.Time, error)                    { return 0, time.Time{}, nil }
+func (f *fakeVolume) Rename(string, string) error                              { return nil }
+func (f *fakeVolume) Remove(string) error                                      { return nil }
+func (f *fakeVolume) MkdirAll(string) error                                    { return nil }
+func (f *fakeVolume) Walk(string, func(string, int64, time.Time) error) error  { return nil }
+func (f *fakeVolume) PutPart(int64, string, io.Reader, int64, time.Time) error { return nil }
+func (f *fakeVolume) RemovePart(int64, string) error                           { return nil }
+func (f *fakeVolume) FreeSpace() (int64, error)                                { return 1 << 40, nil }
+func (f *fakeVolume) Probe(fsx.ProbeOptions) fsx.ProbeResult                   { return fsx.ProbeResult{} }
+func (f *fakeVolume) State() fsx.State                                         { return fsx.State{Status: fsx.StatusOnline} }
+func (f *fakeVolume) Watch() (<-chan fsx.State, func())                        { return make(chan fsx.State), func() {} }
+func (f *fakeVolume) Role() fsx.Role                                           { return fsx.RoleWorking }
+func (f *fakeVolume) LibraryID() string                                        { return f.id }
+func (f *fakeVolume) Path() fsx.RootPath                                       { return fsx.RootPath{} }
 
 type fakeBackend struct {
-	mu                     sync.Mutex
-	files                  map[string][]byte
-	fetchBatchCalls        int
-	batchSizes             []int
-	activeBatches          int
-	maxConcurrentBatches   int
-	replaceCalls           int
-	replacedPaths          []string
-	activeReplacesByRel    map[string]int
-	maxConcurrentByRel     map[string]int
-	totalActiveReplaces    int
-	maxConcurrentReplaces  int
+	mu                    sync.Mutex
+	files                 map[string][]byte
+	fetchBatchCalls       int
+	batchSizes            []int
+	activeBatches         int
+	maxConcurrentBatches  int
+	replaceCalls          int
+	replacedPaths         []string
+	activeReplacesByRel   map[string]int
+	maxConcurrentByRel    map[string]int
+	totalActiveReplaces   int
+	maxConcurrentReplaces int
 
 	fetchHook   func(ctx context.Context, v fsx.Volume, paths []string, deliver func(int, []byte, error)) error
 	replaceHook func(ctx context.Context, v fsx.Volume, rel string, data []byte) error
@@ -475,9 +475,14 @@ func TestRenderUnsetVolumePreservesFallback(t *testing.T) {
 
 	var currentVol atomic.Pointer[fakeVolume]
 	eng, err := New(context.Background(), Config{
-		Cache:          ssd,
-		Fallback:       fb,
-		Volume:         func() fsx.Volume { if v := currentVol.Load(); v != nil { return v }; return nil },
+		Cache:    ssd,
+		Fallback: fb,
+		Volume: func() fsx.Volume {
+			if v := currentVol.Load(); v != nil {
+				return v
+			}
+			return nil
+		},
 		Lookup:         cat.Lookup,
 		FetchBatch:     be.FetchBatch,
 		ReplacePreview: be.ReplacePreview,
@@ -1339,14 +1344,14 @@ func TestEnsureBackfillReuseSkipRenderAndUnsupported(t *testing.T) {
 	be := newFakeBackend()
 	fb := &fakeRenderer{t: t, cache: ssd}
 
-	aCurrent := makeAsset(1, "raw", 1)     // already current on shared (both)
-	aLocalReuse := makeAsset(2, "raw", 0)  // missing on shared, both already in local cache
-	aPartial := makeAsset(3, "raw", 0)     // thumb current on shared, preview missing everywhere
-	aMissing := makeAsset(4, "jpeg", 0)    // missing everywhere
-	aVideo := makeAsset(5, "video", 0)     // unsupported
-	aHEIC := makeAsset(6, "other", 0)      // unsupported non-TIFF other
+	aCurrent := makeAsset(1, "raw", 1)    // already current on shared (both)
+	aLocalReuse := makeAsset(2, "raw", 0) // missing on shared, both already in local cache
+	aPartial := makeAsset(3, "raw", 0)    // thumb current on shared, preview missing everywhere
+	aMissing := makeAsset(4, "jpeg", 0)   // missing everywhere
+	aVideo := makeAsset(5, "video", 0)    // unsupported
+	aHEIC := makeAsset(6, "other", 0)     // unsupported non-TIFF other
 	aHEIC.DevelopReason = "other"
-	aDamaged := makeAsset(7, "raw", 0)     // damaged
+	aDamaged := makeAsset(7, "raw", 0) // damaged
 	aDamaged.Damaged = true
 	aDamaged.DevelopReason = "damaged"
 	aTIFFLocal := makeAsset(8, "other", 0) // TIFF present in local cache -> reuse & upload!

@@ -372,16 +372,55 @@ export class Storage {
 
   buildPreviews(body) {
     for (const k of Object.keys(body || {})) throw badRequest(k, `unknown field "${k}"`);
+    const busy = this.m.jobs.running("previews_build");
+    if (busy) throw fail(409, "job_running", "a previews_build job is already running", {job_id: busy.job.id});
     if (!this.online("previews")) throw fail(503, "root_offline", "the previews root is not online", {root: "previews"});
     const total = 12;
-    const job = this.m.jobs.start("previews_build", {total, unit: "photos", run: async (ctx) => {
+    const job = this.m.jobs.start("previews_build", {total, unit: "assets", run: async (ctx) => {
+      ctx.partial = {total, processed: 0, ensured: 0, skipped: 0, failed: 0};
       for (let i = 1; i <= total; i++) {
         ctx.progress(i, total, `building preview ${i} of ${total}`);
         await ctx.sleep(25);
+        ctx.partial = {total, processed: i, ensured: i, skipped: 0, failed: 0};
       }
-      return {built: total, skipped: 0, failed: 0};
+      return {total, processed: total, ensured: total, skipped: 0, failed: 0};
     }});
     return {job_id: job.id};
+  }
+
+  warmPreviews(body, signal) {
+    for (const k of Object.keys(body || {})) if (k !== "ids") throw badRequest(k, `unknown field "${k}"`);
+    if (body?.ids === undefined || body?.ids === null) throw badRequest("ids", "ids is required");
+    if (!Array.isArray(body.ids)) throw badRequest("ids", "ids must be an array");
+    if (body.ids.length > 64) throw badRequest("ids", "ids must list at most 64 asset ids");
+    const dedup = [];
+    const seen = new Set();
+    for (const id of body.ids) {
+      if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) {
+        throw badRequest("ids", "ids must contain positive integer ids");
+      }
+      if (!seen.has(id)) {
+        seen.add(id);
+        dedup.push(id);
+      }
+    }
+    if (signal?.aborted) {
+      throw (typeof DOMException === "function"
+        ? new DOMException("The operation was aborted.", "AbortError")
+        : Object.assign(new Error("aborted"), {name: "AbortError"}));
+    }
+    if (dedup.length === 0 || !this.online("previews")) return {ok: true};
+    for (const id of dedup) {
+      if (signal?.aborted) {
+        throw (typeof DOMException === "function"
+          ? new DOMException("The operation was aborted.", "AbortError")
+          : Object.assign(new Error("aborted"), {name: "AbortError"}));
+      }
+      if (!this.lib.has(id)) continue;
+      // Best-effort shared thumbnail warm: never reads or renders originals.
+      this.m.images.get("thumb", id * 7 + (this.lib.editRev[id - 1] || 0), this.lib.orient[id - 1] >= 5);
+    }
+    return {ok: true};
   }
 
   // ---- plan (8.2) ----------------------------------------------------------------------------

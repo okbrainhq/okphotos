@@ -133,6 +133,8 @@ const SHAPES = {
   "POST /api/storage/trash/empty": {status: 202, keys: K("job_id")},
   "POST /api/storage/rebuild": {status: 202, keys: K("job_id")},
   "POST /api/storage/rebuild/install": {status: 404, keys: K("error,message")},
+  "POST /api/storage/previews/build": {status: 202, keys: K("job_id")},
+  "POST /api/storage/previews/warm": K("ok"),
   "GET /api/backup": K("state,error,root,schedule,retention,last,last_attempt_at,next_at,snapshots"),
   "POST /api/backup/run": {status: 202, keys: K("job_id")},
   "POST /api/backup/restore": {status: 202, keys: K("job_id")},
@@ -171,6 +173,15 @@ describe("endpoint index (API.md section 12)", () => {
     const scan = await api.ok("POST", "/api/import/scan", {source: "/media/mock/CARD", dest_folder: "2026/2026-12 Card test"}, 202);
     ctx.scan = scan.scan_id;
     await api.waitJob(scan.job_id);
+    // configure the optional previews root so /api/storage/previews/* endpoints can be exercised
+    const rootsSet = await api.ok("PUT", "/api/storage/roots", {
+      working: "/mnt/mock/photos",
+      picked: "/mnt/mock/photos-picked",
+      backup: "/mnt/mock/okphotos-backup",
+      previews: "/mnt/mock/okphotos-previews",
+      create_markers: true,
+    });
+    for (const pj of rootsSet.probe_jobs) await api.waitJob(pj.job_id);
     // a long export to cancel
     const ids = (await api.ok("GET", "/api/assets/ids?kind=raw")).ids.slice(0, 3000);
     ctx.exportJob = (await api.ok("POST", "/api/export", {ids, dest: "/home/mock/Pictures/out"}, 202)).job_id;
@@ -233,7 +244,7 @@ describe("endpoint index (API.md section 12)", () => {
       case "GET /img/scan/{scan_id}/{index}": return ["GET", `/img/scan/${ctx.scan}/0`];
       case "POST /api/import": return ["POST", "/api/import", {scan_id: ctx.scan, exclude: ["DCIM/101MOCK/"]}];
       case "POST /api/import/in-place": return ["POST", "/api/import/in-place", {folder: "", tier: "working"}];
-      case "PUT /api/storage/roots": return ["PUT", "/api/storage/roots", {working: "/mnt/mock/photos", picked: "/mnt/mock/photos-picked", backup: "/mnt/mock/okphotos-backup"}];
+      case "PUT /api/storage/roots": return ["PUT", "/api/storage/roots", {working: "/mnt/mock/photos", picked: "/mnt/mock/photos-picked", backup: "/mnt/mock/okphotos-backup", previews: "/mnt/mock/okphotos-previews"}];
       case "POST /api/storage/roots/probe": return ["POST", "/api/storage/roots/probe", {role: "picked"}];
       case "GET /api/storage/plan/items": return ["GET", `/api/storage/plan/items?plan_id=${ctx.planId}&kind=promote&limit=5`];
       case "POST /api/storage/apply": return ["POST", "/api/storage/apply", {plan_id: ctx.planId}];
@@ -244,6 +255,8 @@ describe("endpoint index (API.md section 12)", () => {
       case "POST /api/storage/trash/empty": return ["POST", "/api/storage/trash/empty", {confirm: true}];
       case "POST /api/storage/rebuild": return ["POST", "/api/storage/rebuild", {}];
       case "POST /api/storage/rebuild/install": return ["POST", "/api/storage/rebuild/install", {rebuild_id: "rb_none"}];
+      case "POST /api/storage/previews/build": return ["POST", "/api/storage/previews/build", {}];
+      case "POST /api/storage/previews/warm": return ["POST", "/api/storage/previews/warm", {ids: [a.id, a.id + 1]}];
       case "POST /api/backup/run": return ["POST", "/api/backup/run", {}];
       case "POST /api/backup/restore": return ["POST", "/api/backup/restore", {snapshot: null, replace: true}];
       case "PUT /api/settings": return ["PUT", "/api/settings", {apply: {policy: "idle"}, backup: {retention: {daily: 9}}}];
@@ -315,6 +328,8 @@ describe("endpoint index (API.md section 12)", () => {
       if (entry === "GET /api/storage/plan") assert.deepEqual(r.data.groups.map((g) => g.kind), K("promote,demote,move,sidecar_put,trash"));
       if (entry === "GET /api/storage/cache") assert.deepEqual(r.data.kinds.map((k) => k.kind), K("thumbs,previews,embedded,originals,proxies"));
       if (entry === "GET /api/storage/roots") assert.deepEqual(r.data.roots.map((x) => x.role), K("working,picked,backup,previews"));
+      if (entry === "POST /api/storage/previews/build") assert.ok(typeof r.data.job_id === "string" && r.data.job_id.length > 0);
+      if (entry === "POST /api/storage/previews/warm") assert.equal(r.data.ok, true);
       if (entry === "POST /api/develop/histogram") for (const c of ["r", "g", "b", "luma"]) assert.equal(r.data[c].length, 256);
     }
   });
@@ -339,6 +354,24 @@ describe("endpoint index (API.md section 12)", () => {
     await res("/api/storage/apply", {plan_id: v.plan_id}, K("batch_id,ops,done,failed,blocked,skipped,retrying,bytes,by_kind"));
     await res("/api/export", {ids: [ctx.asset.id], dest: "/home/mock/x"}, K("dest,exported,skipped,failed,files"));
     await res("/api/storage/roots/probe", {role: "working"}, K("path,role,at,ok,steps,write_mbps,read_mbps,free_bytes_hint"));
+    const pb = await res("/api/storage/previews/build", {}, K("total,processed,ensured,skipped,failed"));
+    assert.ok(pb.total > 0);
+    assert.equal(pb.processed, pb.total);
+    assert.equal(pb.ensured + pb.skipped + pb.failed, pb.processed);
+    // warm validation and safe no-op when previews root is offline
+    assert.deepEqual(await api.ok("POST", "/api/storage/previews/warm", {ids: []}), {ok: true});
+    for (const bad of [{}, {ids: null}, {ids: [0]}, {ids: [-1]}, {ids: ["1"]}, {ids: [1], extra: true},
+      {ids: Array.from({length: 65}, (_, i) => i + 1)}]) {
+      const r = await api.call("POST", "/api/storage/previews/warm", bad);
+      assert.equal(r.status, 400, JSON.stringify(bad));
+      assert.equal(r.data.error, "bad_request", JSON.stringify(bad));
+    }
+    mock.control.setRootState("previews", "offline");
+    assert.deepEqual(await api.ok("POST", "/api/storage/previews/warm", {ids: [ctx.asset.id]}), {ok: true});
+    const buildOff = await api.call("POST", "/api/storage/previews/build", {});
+    assert.equal(buildOff.status, 503);
+    assert.equal(buildOff.data.error, "root_offline");
+    mock.control.setRootState("previews", "online");
     const scan = await api.ok("POST", "/api/import/scan", {source: "/home/mock/Pictures", dest_folder: "Home pictures"}, 202);
     await api.waitJob(scan.job_id);
     const imp = await res("/api/import", {scan_id: scan.scan_id}, K("import_id,dest_folder_id,imported,duplicates,excluded,damaged,collisions,failed"));
