@@ -32,6 +32,13 @@ export function buildLeft(h) {
     panelSection("History", el("div", historyList, savedHead, savedList), {actions: [undoBtn, redoBtn], id: "dev-left-history"}),
     panelSection("Settings", el("div.dev-actions", el("div.dev-row.wrap", copyBtn, pasteBtn, syncBtn, resetBtn), clip), {id: "dev-left-settings"}));
 
+  let disabled = false;
+  let syncCount = 0;
+  function paintSyncBtn() {
+    syncBtn.disabled = disabled || syncCount < 1;
+    setTip(syncBtn, syncCount ? `Sync settings to the ${syncCount} other selected photo${syncCount === 1 ? "" : "s"}` : "Select multiple photos in the filmstrip or Library to sync", "Mod+Shift+S");
+  }
+
   return {
     node,
     setInfo(pairs) {
@@ -73,7 +80,7 @@ export function buildLeft(h) {
       redoBtn.disabled = index >= entries.length - 1;
     },
     setClipboard(text) { setText(clip, text || "Clipboard empty"); },
-    setSync(n) { syncBtn.disabled = n < 1; setTip(syncBtn, n ? `Sync settings to the ${n} other selected photo${n === 1 ? "" : "s"}` : "Select several photos in the Library to sync", "Mod+Shift+S"); },
-    setDisabled(on) { for (const b of node.querySelectorAll("button")) b.disabled = !!on; },
+    setSync(n) { syncCount = n; paintSyncBtn(); },
+    setDisabled(on) { disabled = !!on; for (const b of node.querySelectorAll("button")) b.disabled = disabled; if (!disabled) paintSyncBtn(); },
   };
 }
