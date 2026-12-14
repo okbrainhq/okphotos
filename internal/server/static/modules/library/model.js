@@ -33,7 +33,7 @@ export function emptyFilter() {
 }
 
 export function defaultState() {
-  return {view: "grid", folder: null, recursive: true, collection: null, filter: emptyFilter(), sort: DEFAULT_SORT, off: false, lock: false, id: null};
+  return {view: "grid", folder: null, recursive: true, collection: null, quick: false, filter: emptyFilter(), sort: DEFAULT_SORT, off: false, lock: false, id: null};
 }
 
 export function cloneState(s) {
@@ -136,6 +136,8 @@ export function stateFromRoute(route) {
   s.view = VIEWS.includes(view) ? view : "grid";
   const p = route?.params instanceof URLSearchParams ? route.params : new URLSearchParams(route?.params || "");
   readFilterParams(p, s);
+  s.quick = p.get("quick") === "1";
+  if (s.quick) { s.folder = null; s.collection = null; s.recursive = true; }
   s.off = p.get("filters") === "off";
   s.lock = p.get("lock") === "1";
   s.id = /^\d+$/.test(p.get("id") || "") ? Number(p.get("id")) : null;
@@ -151,8 +153,8 @@ export function apiPairs(state, {filters = !state.off, sort = true} = {}) {
     if (state.recursive) out.push(["recursive", "1"]);
   }
   const f = state.filter;
-  // stacks=collapse hides a pair's JPEG; a kind filter without raw must see it (API.md 13.4).
-  if (filters && f.kind.length && !f.kind.includes("raw")) out.push(["stacks", "expand"]);
+  // stacks=collapse hides a pair's JPEG; a kind filter without raw (or Quick Collection) must see it (API.md 13.4).
+  if (state.quick || (filters && f.kind.length && !f.kind.includes("raw"))) out.push(["stacks", "expand"]);
   if (filters && f.rating) out.push(["rating", ratingString(f.rating)]);
   if (filters && f.flag.length) out.push(["flag", joinList(f.flag)]);
   if (filters && f.label.length) out.push(["label", joinList(f.label)]);
@@ -187,6 +189,14 @@ export const apiQuery = (state, opts) => {
 export function developHash(state, selection, source) {
   const id = selection.active;
   if (id == null) return null;
+  if (state.quick) {
+    const pairs = [["id", String(id)]];
+    const ids = selection.size > 1 && selection.size <= 5000 && selection.has(id)
+      ? [...selection.ids].sort((a, b) => source.indexOf(a) - source.indexOf(b))
+      : source.count > 0 && source.count <= 5000 ? [...source.ids] : [id];
+    pairs.push(["ids", ids.join(",")]);
+    return "#develop?" + encodePairs(pairs);
+  }
   const pairs = [["id", String(id)], ...apiPairs(state)];
   if (selection.size > 1 && selection.size <= 5000 && selection.has(id)) {
     const ids = [...selection.ids].sort((a, b) => source.indexOf(a) - source.indexOf(b));
@@ -212,6 +222,7 @@ export function needsListRefresh(state, reason) {
 // them back on restores them), plus the UI-only `filters=off`, `lock=1` and `id`.
 export function routeHash(state) {
   const pairs = apiPairs(state, {filters: true}).filter(([k]) => k !== "stacks");
+  if (state.quick) pairs.unshift(["quick", "1"]);
   if (state.folder != null && !state.recursive) pairs.splice(1, 0, ["recursive", "0"]);
   if (state.off) pairs.push(["filters", "off"]);
   if (state.lock) pairs.push(["lock", "1"]);
@@ -222,7 +233,7 @@ export function routeHash(state) {
 
 // The query string stored in a saved filter: filter and sort, plus the source when asked.
 export function savedQuery(state, {withSource = false} = {}) {
-  const s = withSource ? state : {...state, folder: null, collection: null};
+  const s = withSource ? {...state, quick: false} : {...state, folder: null, collection: null, quick: false};
   return encodePairs(apiPairs({...s, off: false}));
 }
 
@@ -231,6 +242,7 @@ export function stateFromQuery(query, base = defaultState()) {
   const s = cloneState(base);
   s.folder = null;
   s.collection = null;
+  s.quick = false;
   s.recursive = true;
   s.filter = emptyFilter();
   return readFilterParams(new URLSearchParams(String(query || "").replace(/^\?/, "")), s);
@@ -262,13 +274,14 @@ export function filterCount(f) {
   return n;
 }
 
-// A source change (folder, collection, all photographs). Without the lock the filter is cleared
-// (the sort stays); with it, the filter is kept.
-export function changeSource(state, {folder = null, collection = null, recursive = state.recursive}) {
+// A source change (folder, collection, Quick Collection, all photographs). Without the lock the
+// filter is cleared (the sort stays); with it, the filter is kept.
+export function changeSource(state, {folder = null, collection = null, quick = false, recursive = state.recursive}) {
   const s = cloneState(state);
-  s.folder = folder;
-  s.collection = collection;
-  s.recursive = folder == null ? true : recursive;
+  s.quick = !!quick;
+  s.folder = s.quick ? null : folder;
+  s.collection = s.quick ? null : collection;
+  s.recursive = s.folder == null ? true : recursive;
   if (!s.lock) s.filter = emptyFilter();
   s.id = null;
   return s;
@@ -406,6 +419,100 @@ export class MarkHistory {
   push(entry) { if (!entry?.items?.length) return; this.entries.push(entry); if (this.entries.length > this.limit) this.entries.shift(); }
   pop() { return this.entries.pop() || null; }
   get size() { return this.entries.length; }
+}
+
+// ---- Quick Collection (temporary, session-scoped, isolated per catalog) -------------------------
+
+export const QUICK_STORAGE_KEY = "okphotos.library.quick";
+
+// Identifies the active catalog so Quick Collection never mixes ids across catalogs or modes.
+export function catalogKey(status, mode = "real") {
+  const libId = status?.library?.library_id;
+  if (!libId) return null;
+  return `${mode || "real"}:${libId}:${status.state_dir || ""}`;
+}
+
+export class QuickCollection {
+  constructor(storage = null) {
+    this._storage = storage;
+    this._mem = new Map();
+    this.catalogKey = null;
+    this._ids = new Set();
+  }
+  get size() { return this._ids.size; }
+  get ids() { return [...this._ids]; }
+  has(id) { return this._ids.has(id); }
+
+  _readAll() {
+    if (!this._storage) return null;
+    try {
+      const raw = JSON.parse(this._storage.getItem(QUICK_STORAGE_KEY) || "null");
+      return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    } catch { return null; }
+  }
+  _save() {
+    if (!this.catalogKey) return;
+    this._mem.set(this.catalogKey, new Set(this._ids));
+    const all = this._readAll();
+    if (!all) return;
+    if (this._ids.size) all[this.catalogKey] = [...this._ids];
+    else delete all[this.catalogKey];
+    try { this._storage.setItem(QUICK_STORAGE_KEY, JSON.stringify(all)); } catch { /* private mode */ }
+  }
+
+  setCatalog(key) {
+    const next = key || null;
+    if (next === this.catalogKey) return false;
+    this.catalogKey = next;
+    if (!next) { this._ids = new Set(); return true; }
+    const all = this._readAll();
+    const saved = all && Array.isArray(all[next]) ? all[next] : null;
+    if (saved) {
+      this._ids = new Set(saved.filter((x) => Number.isInteger(x) && x > 0));
+      this._mem.set(next, new Set(this._ids));
+    } else if (this._mem.has(next)) {
+      this._ids = new Set(this._mem.get(next));
+    } else {
+      this._ids = new Set();
+    }
+    return true;
+  }
+
+  // Toggle: if every id in `ids` is already collected, remove them all; else add the missing ones.
+  toggle(ids) {
+    const uniq = [...new Set((ids || []).filter((x) => Number.isInteger(x) && x > 0))];
+    if (!uniq.length) return {action: "none", changed: [], count: this._ids.size};
+    return uniq.every((id) => this._ids.has(id)) ? this.remove(uniq) : this.add(uniq);
+  }
+  add(ids) {
+    const changed = [];
+    for (const id of ids || []) {
+      if (!Number.isInteger(id) || id <= 0 || this._ids.has(id)) continue;
+      this._ids.add(id);
+      changed.push(id);
+    }
+    if (changed.length) this._save();
+    return {action: "add", changed, count: this._ids.size};
+  }
+  remove(ids) {
+    const changed = [];
+    for (const id of ids || []) if (this._ids.delete(id)) changed.push(id);
+    if (changed.length) this._save();
+    return {action: "remove", changed, count: this._ids.size};
+  }
+  clear() {
+    const n = this._ids.size;
+    if (!n) return 0;
+    this._ids.clear();
+    this._save();
+    return n;
+  }
+  retain(has) {
+    let dropped = 0;
+    for (const id of [...this._ids]) if (!has(id)) { this._ids.delete(id); dropped++; }
+    if (dropped) this._save();
+    return dropped;
+  }
 }
 
 // Undo body of a marks response: rating and flag together (R1 stays out), label only where it changed.

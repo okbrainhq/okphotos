@@ -208,7 +208,7 @@ export function createFoldersSection({
   });
 
   let data = {folders: [], total: 0};
-  let current = {folder: null, collection: null, recursive: true, savedId: null};
+  let current = {folder: null, collection: null, quick: false, recursive: true, savedId: null};
   let editingId = null;
   let editingSaving = false;
   let editingInput = null;
@@ -257,7 +257,7 @@ export function createFoldersSection({
           "aria-expanded": kids ? String(open) : null,
         });
         row.style.paddingLeft = `${6 + depth * 14}px`;
-        if (current.folder === f.id && current.collection == null) row.setAttribute("aria-current", "true");
+        if (current.folder === f.id && current.collection == null && !current.quick) row.setAttribute("aria-current", "true");
         if (isEditing) row.classList.add("is-editing");
         setTip(row, `${f.path} · ${count(f.count)} here, ${count(f.count_recursive)} with subfolders`);
 
@@ -300,7 +300,7 @@ export function createFoldersSection({
     editingInput = mountedInput;
 
     setText(allRow.querySelector(".lib-tree-count"), count(data.total));
-    if (current.folder == null && current.collection == null && current.savedId == null) {
+    if (current.folder == null && current.collection == null && !current.quick && current.savedId == null) {
       allRow.setAttribute("aria-current", "true");
     } else {
       allRow.removeAttribute("aria-current");
@@ -444,7 +444,7 @@ export function createFoldersSection({
       return;
     }
     const onLabel = !!e.target.closest(".lib-tree-name");
-    const alreadySelected = current.folder === id && current.collection == null;
+    const alreadySelected = current.folder === id && current.collection == null && !current.quick;
     if (alreadySelected && onLabel && onRename && editingId == null && e.detail <= 1 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
       startRename(id);
       return;

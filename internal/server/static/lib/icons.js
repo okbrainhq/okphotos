@@ -23,6 +23,8 @@ export const PATHS = {
   // library views
   grid: "M3 3h5v5H3zm6.5 0h5v5h-5zM16 3h5v5h-5zM3 9.5h5v5H3zm6.5 0h5v5h-5zm6.5 0h5v5h-5zM3 16h5v5H3zm6.5 0h5v5h-5zm6.5 0h5v5h-5z",
   loupe: "M3 4h18v16H3zm3 13 4-5 3 3 2-2 3 4",
+  fullscreen: "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5",
+  "fullscreen-exit": "M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5",
   compare: "M3 5h8v14H3zm10 0h8v14h-8z",
   survey: "M2 6h6v5H2zm7 0h6v5H9zm7 0h6v5h-6zM2 13h6v5H2zm7 0h6v5H9z",
   filmstrip: "M2 6h20v12H2zm4 0v12M18 6v12M2 9h4m-4 3h4m-4 3h4m12-6h4m-4 3h4m-4 3h4",

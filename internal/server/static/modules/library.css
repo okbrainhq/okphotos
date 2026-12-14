@@ -227,3 +227,35 @@
 .lib-kw-head { margin-top: 4px; font-size: 11px; }
 .lib-kw-list { display: flex; flex-wrap: wrap; gap: 4px; }
 .lib-kw-item { min-height: 24px; padding: 1px 7px; gap: 6px; font-size: 11.5px; font-weight: 500; }
+
+/* ---- Quick Collection ------------------------------------------------------------------------------ */
+.lib-quick-row { display: flex; align-items: stretch; gap: 2px; margin-bottom: 4px; padding-bottom: 4px; border-bottom: 1px solid var(--soft-line); }
+.lib-quick-row .lib-quick { flex: 1; min-width: 0; }
+.lib-quick-clear { flex: none; width: 26px !important; min-height: 26px !important; padding: 0; }
+.lib-quick-clear svg { width: 13px; height: 13px; }
+.lib-quickbar {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+  padding: 5px 10px; background: var(--field); border-bottom: 1px solid var(--border); font-size: 12px; color: var(--text);
+}
+.lib-quickbar svg { width: 14px; height: 14px; color: var(--amber); }
+.lib-quickbar-text { font-weight: 600; color: var(--bright); }
+.lib-quickbar button.small { min-height: 26px; padding: 2px 9px; font-size: 12px; }
+.lib-qc-dot { width: 6px; height: 6px; flex: none; background: var(--amber); }
+.lib-qc-badge {
+  display: inline-grid; place-items: center; min-width: 22px; height: 15px; padding: 0 4px;
+  font-size: 9.5px; font-weight: 700; letter-spacing: .04em;
+  color: var(--amber); background: var(--amber-wash); border: 1px solid color-mix(in srgb, var(--amber) 55%, var(--border));
+}
+.lib-fcell.in-quick { box-shadow: inset 0 2px 0 var(--amber); }
+
+/* ---- Fullscreen photo view ------------------------------------------------------------------------- */
+.lib-fullscreen {
+  position: fixed; inset: 0; z-index: 55; display: flex; flex-direction: column;
+  background: var(--bg); outline: none; user-select: none; -webkit-user-select: none;
+}
+.lib-fs-exit {
+  position: absolute; top: 10px; left: 10px; z-index: 3;
+  background: var(--field); border-color: var(--border-hi); color: var(--bright);
+}
+.lib-fs-exit:hover:not(:disabled) { background: var(--hover); border-color: var(--bright); color: var(--bright); }
+.lib-fs-photo { margin: 14px 16px; }

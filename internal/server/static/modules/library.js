@@ -12,12 +12,12 @@
 // filterbar.js. Styles: modules/library.css.
 import {el, setText} from "../lib/dom.js";
 import {icon} from "../lib/icons.js";
-import {sidebar, iconButton, segmented, select, setTip, emptyState} from "../lib/components.js";
+import {sidebar, iconButton, button, segmented, select, setTip, emptyState} from "../lib/components.js";
 import {count, plural} from "../lib/format.js";
 import * as M from "./library/model.js";
 import {AssetSource} from "./library/data.js";
 import {createGrid} from "./library/grid.js";
-import {createFilmstrip, createViewer, previewWarmer} from "./library/views.js";
+import {createFilmstrip, createViewer, createFullscreenViewer, previewWarmer} from "./library/views.js";
 import {createLeftPanel, createRightPanel} from "./library/panels.js";
 import {createFolderController} from "./library/folders.js";
 import {createFilterBar} from "./library/filterbar.js";
@@ -35,8 +35,12 @@ const SORTS = [
 ];
 
 // Survives leaving and re-entering the module (an ES module is loaded once).
-const kept = {state: null, selection: null, undo: new M.MarkHistory()};
+const kept = {state: null, selection: null, undo: new M.MarkHistory(), quick: null};
 let instance = null;
+
+function safeSessionStorage() {
+  try { return globalThis.sessionStorage || null; } catch { return null; }
+}
 
 export default {
   async mount(root, ctx) {
@@ -72,11 +76,19 @@ function createLibrary(root, ctx) {
   const selection = kept.selection || new M.Selection();
   kept.selection = selection;
   const undoStack = kept.undo;
+  const quick = kept.quick || new M.QuickCollection(safeSessionStorage());
+  kept.quick = quick;
+  const inQuick = (id) => quick.has(id);
   const browserHistory = globalThis.history;
   const isMac = fmt("Mod+A").startsWith("⌘");
   let lastHash = null;
   let lastActiveIndex = 0;
   let disposed = false;
+  let fsActive = false;
+  let fsBrowser = false;
+  let fsExiting = false;
+  let fsMoved = false;
+  let fsReturnFocus = null;
   let compare = {select: null, candidate: null};
   let folders = {folders: [], total: 0};
   let savedFilters = [];
@@ -103,7 +115,8 @@ function createLibrary(root, ctx) {
       film.repaint(changed);
       viewer.repaint(changed);
     }
-    if (changed.has(selection.active) || state.view === "loupe") warmNearby();
+    if (fsActive) fsViewer.repaint(changed);
+    if (changed.has(selection.active) || state.view === "loupe" || fsActive) warmNearby();
     checkReady();
   }});
 
@@ -113,8 +126,8 @@ function createLibrary(root, ctx) {
   const nearby = previewWarmer();
   function warmNearby() {
     const i = selection.active == null ? -1 : source.indexOf(selection.active);
-    // Grid → loupe is common. In loupe prefer the next and previous photos.
-    const indexes = i < 0 ? [] : state.view === "grid" ? [i] : state.view === "loupe" ? [i + 1, i - 1] : [];
+    // Grid → loupe is common. In loupe or fullscreen prefer the next and previous photos.
+    const indexes = i < 0 ? [] : (state.view === "loupe" || fsActive) ? [i + 1, i - 1] : state.view === "grid" ? [i] : [];
     nearby.update(indexes.map((j) => {
       const a = source.get(source.ids[j]);
       return a && a.kind !== "video" ? previewURL(a) : null;
@@ -123,20 +136,20 @@ function createLibrary(root, ctx) {
 
   // ---- DOM ---------------------------------------------------------------------------------------
   const grid = createGrid({
-    source, selection, thumbURL,
+    source, selection, thumbURL, inQuick,
     onClick: (id, index, e) => clickPhoto(id, e),
     onOpen: (id) => { selection.single(id); setView("loupe"); },
     onAct: (id, act, n) => cellAct(id, act, n),
     onContext: (id, e) => cellMenu(id, e),
   });
   const film = createFilmstrip({
-    source, selection, thumbURL,
+    source, selection, thumbURL, inQuick,
     onClick: (id, index, e) => clickPhoto(id, e),
     onOpen: (id) => { selection.single(id); setView("loupe"); },
     onAct: (id, act, n) => cellAct(id, act, n),
   });
   const viewer = createViewer({
-    source, selection, thumbURL, previewURL,
+    source, selection, thumbURL, previewURL, inQuick,
     onAct: (id, act, n) => cellAct(id, act, n),
     onPick: (id, role) => {
       if (state.view === "compare") compare.focus = role;
@@ -144,6 +157,11 @@ function createLibrary(root, ctx) {
       if (state.view !== "survey") selection.ids.add(id);
       afterMove({reveal: false});
     },
+  });
+  const fsViewer = createFullscreenViewer({
+    source, thumbURL, previewURL, inQuick,
+    onAct: (id, act, n) => cellAct(id, act, n),
+    onExit: () => exitFullscreen(),
   });
 
   const bar = createFilterBar({
@@ -179,6 +197,8 @@ function createLibrary(root, ctx) {
     onSaveCurrent: () => saveCurrentFilter(),
     onSavedMenu: (f, at) => savedMenu(f, at),
     onCollectionMenu: (c, e) => collectionMenu(c, e),
+    onQuickClear: () => clearQuick(),
+    onQuickMenu: (e) => quickMenu(e),
     onCreateFolder: (parentId) => folderCtl.create(parentId),
     onRenameFolder: (f, name) => folderCtl.rename(f, name),
     onMoveFolder: (id, parentId) => folderCtl.move(id, parentId),
@@ -196,6 +216,7 @@ function createLibrary(root, ctx) {
 
   const viewSeg = segmented(M.VIEWS.map((v) => ({value: v, label: {grid: "Grid", loupe: "Loupe", compare: "Compare", survey: "Survey"}[v], glyph: v, keys: {grid: "G", loupe: "E", compare: "C", survey: "N"}[v]})),
     {value: state.view, label: "View", iconsOnly: true, onChange: (v) => setView(v)});
+  const fullscreenBtn = iconButton("fullscreen", "Fullscreen photo view", () => toggleFullscreen(), {cls: "small lib-fullscreen-btn", keys: "F", pressed: false});
   const sortSel = select(SORTS, {value: state.sort, label: "Sort order", onChange: (v) => apply({...M.cloneState(state), sort: v})});
   sortSel.classList.add("lib-sort");
   const sizeRange = el("input.lib-size", {type: "range", min: "90", max: "420", step: "10", "aria-label": "Thumbnail size"});
@@ -210,14 +231,21 @@ function createLibrary(root, ctx) {
   const leftBtn = iconButton("menu", "Left panel", () => togglePanel("left"), {cls: "small", keys: "F7", pressed: prefs.left});
   const rightBtn = iconButton("info", "Right panel", () => togglePanel("right"), {cls: "small", keys: "F8", pressed: prefs.right});
   const exportBtn = iconButton("upload", "Export the selection (or the view)", () => openExport(), {cls: "small lib-export", keys: "Mod+Shift+E"});
-  const toolbar = el("div.lib-toolbar", leftBtn, viewSeg, el("span.lib-tsep"), sortSel, el("span.lib-size-wrap", icon("grid"), sizeRange),
+  const toolbar = el("div.lib-toolbar", leftBtn, viewSeg, fullscreenBtn, el("span.lib-tsep"), sortSel, el("span.lib-size-wrap", icon("grid"), sizeRange),
     el("span.lib-spacer"), selNode, countNode, exportBtn, filterBtn, rightBtn);
+
+  const quickBarText = el("span.lib-quickbar-text");
+  const quickRemoveBtn = button("Remove selected", () => removeQuickSelected(), {cls: "small lib-quickbar-remove", keys: "B", title: "Remove selected photos from Quick Collection (does not delete photos)"});
+  const quickClearBtn = button("Clear", () => clearQuick(), {cls: "small quiet lib-quickbar-clear", title: "Clear Quick Collection (does not delete photos)"});
+  const quickAllBtn = button("All photographs", () => setSource({folder: null, collection: null}), {cls: "small quiet lib-quickbar-all", title: "Switch back to All photographs"});
+  const quickBar = el("div.lib-quickbar", {hidden: true, role: "region", "aria-label": "Quick Collection"},
+    icon("collection"), quickBarText, el("span.lib-spacer"), quickRemoveBtn, quickClearBtn, quickAllBtn);
 
   const stage = el("div.lib-stage", grid.node, viewer.node);
   const errorNode = el("div.lib-error", {hidden: true});
-  const center = el("div.lib-center", bar.node, errorNode, stage, film.node);
+  const center = el("div.lib-center", quickBar, bar.node, errorNode, stage, film.node);
   const body = el("div.lib-body", leftPanel, center, rightPanel);
-  const node = el("div.lib", {dataset: {view: state.view}}, toolbar, body);
+  const node = el("div.lib", {dataset: {view: state.view}}, toolbar, body, fsViewer.node);
 
   // ---- route ---------------------------------------------------------------------------------------
 
@@ -246,7 +274,7 @@ function createLibrary(root, ctx) {
   function apply(next, {fromRoute = false, push = false, t0 = performance.now(), keepActive = true} = {}) {
     const prev = state;
     state = next;
-    const queryChanged = M.apiQuery(prev) !== M.apiQuery(next) || source.query == null;
+    const queryChanged = M.apiQuery(prev) !== M.apiQuery(next) || !!prev.quick !== !!next.quick || source.query == null;
     paintChrome();
     if (prev.view !== next.view) showView();
     if (!fromRoute || location.hash !== M.routeHash({...state, id: selection.active})) writeHash({push: push && !fromRoute});
@@ -272,7 +300,25 @@ function createLibrary(root, ctx) {
     const query = M.apiQuery(state);
     let r;
     try {
-      r = await source.fetchIds(query, {quiet: true});
+      if (state.quick && quick.size === 0) {
+        source.idsCtl?.abort();
+        source.idsCtl = null;
+        r = {ids: [], matched: 0, total: 0, query: "quick=1"};
+      } else {
+        const raw = await source.fetchIds(query, {quiet: true});
+        if (state.quick) {
+          const qcSet = new Set(quick.ids);
+          const matchedIds = raw.ids.filter((id) => qcSet.has(id));
+          if ((!M.filterActive(state.filter) || state.off) && !raw.truncated && matchedIds.length < quick.size) {
+            const liveSet = new Set(matchedIds);
+            quick.retain((id) => liveSet.has(id));
+            paintQuickUI();
+          }
+          r = {ids: matchedIds, matched: matchedIds.length, total: quick.size, query: raw.query ? `quick=1&${raw.query}` : "quick=1", truncated: !!raw.truncated};
+        } else {
+          r = raw;
+        }
+      }
     } catch (err) {
       if (loading !== me) return;
       loading = null;
@@ -303,6 +349,10 @@ function createLibrary(root, ctx) {
     warmNearby();
     paintStatus();
     showView();
+    if (fsActive) {
+      if (!source.count || selection.active == null) exitFullscreen();
+      else fsViewer.show(selection.active);
+    }
     readyWait = {t0, query, keep};
     checkReady();
   }
@@ -313,7 +363,9 @@ function createLibrary(root, ctx) {
     const g = grid.geometry;
     const top = grid.node.scrollTop;
     const r = M.visibleRange(top, grid.node.clientHeight, g, 0);
-    if (state.view === "grid") {
+    if (fsActive) {
+      if (selection.active != null && !source.fresh(selection.active)) return;
+    } else if (state.view === "grid") {
       for (let i = r.first; i <= r.last; i++) if (!source.get(source.ids[i])) return;
     } else if (selection.active != null && !source.fresh(selection.active)) return;
     const w = readyWait;
@@ -359,6 +411,7 @@ function createLibrary(root, ctx) {
   }
   async function loadFacets() {
     facetsCtl?.abort();
+    if (state.quick) { bar.setFacets(null); return; }
     const ctl = new AbortController();
     facetsCtl = ctl;
     try {
@@ -429,11 +482,20 @@ function createLibrary(root, ctx) {
     filterBtn.classList.toggle("has-filter", n > 0);
     filterBtn.classList.toggle("filters-off", state.off && n > 0);
     const normal = M.normalQuery(state);
-    const savedId = savedFilters.find((f) => M.normalQuery(f.query) === normal && (M.filterActive(state.filter) || state.sort !== M.DEFAULT_SORT))?.id ?? null;
-    left.setCurrent({folder: state.folder, collection: state.collection, recursive: state.recursive, savedId});
+    const savedId = state.quick ? null : savedFilters.find((f) => M.normalQuery(f.query) === normal && (M.filterActive(state.filter) || state.sort !== M.DEFAULT_SORT))?.id ?? null;
+    left.setCurrent({folder: state.folder, collection: state.collection, quick: state.quick, recursive: state.recursive, savedId});
     left.setSaved(savedFilters);
     right.setKeywords(keywords, state.filter.keyword);
+    paintQuickUI();
     paintStatus();
+  }
+
+  function paintQuickUI() {
+    left.setQuickCount(quick.size);
+    quickBar.hidden = !state.quick;
+    setText(quickBarText, `Quick Collection · ${plural(quick.size, "photo")} (temporary, session only)`);
+    quickClearBtn.disabled = quick.size === 0;
+    quickRemoveBtn.disabled = !state.quick || markTargets().length === 0;
   }
 
   function paintStatus() {
@@ -454,15 +516,23 @@ function createLibrary(root, ctx) {
     setText(selNode, n > 1 ? `${count(n)} selected` : "");
     if (selection.active != null) lastActiveIndex = Math.max(0, source.indexOf(selection.active));
     node.dataset.active = selection.active ?? "";
+    quickRemoveBtn.disabled = !state.quick || markTargets().length === 0;
   }
 
   function paintEmpty() {
     const filtered = M.filterActive(state.filter) && !state.off;
+    if (state.quick && !filtered) {
+      grid.setEmpty(emptyState("collection", "Quick Collection is empty",
+        "Press B on selected photos in any folder to collect them here for this session.",
+        button("Show all photographs", () => setSource({folder: null, collection: null}), {kind: "primary"})));
+      return;
+    }
     grid.setEmpty(emptyState(filtered ? "filter" : "image", filtered ? "No photos match the filter" : "No photos here",
       filtered ? `${count(source.total)} photos in ${sourceName()}; the filter hides all of them.` : "Import photos or choose another folder."));
   }
 
   function sourceName() {
+    if (state.quick) return "Quick Collection";
     if (state.folder != null) return folders.folders.find((f) => f.id === state.folder)?.path || `folder ${state.folder}`;
     if (state.collection != null) return `collection ${collections.find((c) => c.id === state.collection)?.name || state.collection}`;
     return "the library";
@@ -511,6 +581,7 @@ function createLibrary(root, ctx) {
 
   function setView(v, {push = true} = {}) {
     if (!M.VIEWS.includes(v)) return;
+    if (fsActive) exitFullscreen({restoreFocus: false});
     if (v === "compare") { compare = {select: selection.active, candidate: null, focus: "select"}; }
     if (v === state.view) { showView(); return; }
     viewer.reset();
@@ -524,6 +595,110 @@ function createLibrary(root, ctx) {
     (v === "grid" ? grid.node : viewer.node).focus({preventScroll: true});
   }
 
+  // ---- fullscreen photo view (F / top-left icon) -------------------------------------------------
+
+  function enterFullscreen() {
+    if (fsActive || disposed) return;
+    if (!source.count) {
+      ctx.ui.toast({kind: "info", id: "lib-fullscreen", title: "No photo to view", timeout: 1500});
+      return;
+    }
+    if (selection.active == null) {
+      selection.single(source.ids[0]);
+      paintSelection();
+      loadDetailSoon();
+    }
+    fsReturnFocus = document.activeElement;
+    fsMoved = false;
+    fsActive = true;
+    fsBrowser = false;
+    fsExiting = false;
+    node.dataset.fullscreen = "1";
+    node.dataset.fullscreenMode = "fallback";
+    fullscreenBtn.setAttribute("aria-pressed", "true");
+    fsViewer.node.hidden = false;
+    fsViewer.show(selection.active);
+    warmNearby();
+    fsViewer.node.focus({preventScroll: true});
+    const target = document.documentElement;
+    if (document.fullscreenEnabled !== false && typeof target?.requestFullscreen === "function" && !document.fullscreenElement) {
+      try {
+        Promise.resolve(target.requestFullscreen()).then(() => {
+          if (disposed || !fsActive) {
+            if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
+              Promise.resolve(document.exitFullscreen()).catch(() => {});
+            }
+            return;
+          }
+          if (document.fullscreenElement) {
+            fsBrowser = true;
+            node.dataset.fullscreenMode = "browser";
+          }
+        }).catch(() => {
+          if (!disposed && fsActive) node.dataset.fullscreenMode = "fallback";
+        });
+      } catch {
+        node.dataset.fullscreenMode = "fallback";
+      }
+    }
+  }
+
+  function exitFullscreen({fromBrowser = false, restoreFocus = true} = {}) {
+    if (!fsActive) return;
+    fsActive = false;
+    const hadBrowser = fsBrowser;
+    fsBrowser = false;
+    fsViewer.node.hidden = true;
+    fsViewer.reset();
+    delete node.dataset.fullscreen;
+    delete node.dataset.fullscreenMode;
+    fullscreenBtn.setAttribute("aria-pressed", "false");
+    if (!fromBrowser && hadBrowser && document.fullscreenElement && typeof document.exitFullscreen === "function") {
+      fsExiting = true;
+      Promise.resolve(document.exitFullscreen()).catch(() => {}).finally(() => { fsExiting = false; });
+    }
+    const idx = selection.active == null ? -1 : source.indexOf(selection.active);
+    if (state.view === "compare" && fsMoved && selection.active != null && selection.active !== compare.select) {
+      compare.candidate = selection.active;
+      selection.ids = new Set([compare.select, compare.candidate].filter((x) => x != null));
+    }
+    if (state.view === "grid") {
+      grid.repaintSelection();
+      if (fsMoved && idx >= 0) grid.scrollToIndex(idx);
+    } else {
+      showView();
+      film.repaintSelection();
+      if (fsMoved && idx >= 0) film.reveal(idx);
+    }
+    paintSelection();
+    if (restoreFocus && !disposed) {
+      const target = (fsReturnFocus && fsReturnFocus.isConnected && !fsReturnFocus.closest("[hidden]"))
+        ? fsReturnFocus
+        : (state.view === "grid" ? grid.node : viewer.node);
+      target.focus({preventScroll: true});
+    }
+    fsReturnFocus = null;
+    fsMoved = false;
+  }
+
+  function toggleFullscreen() {
+    if (fsActive) exitFullscreen();
+    else enterFullscreen();
+  }
+
+  function onFullscreenChange() {
+    if (disposed) return;
+    if (document.fullscreenElement) {
+      if (fsActive) { fsBrowser = true; node.dataset.fullscreenMode = "browser"; }
+      return;
+    }
+    if (fsActive && fsBrowser && !fsExiting) {
+      fsBrowser = false;
+      exitFullscreen({fromBrowser: true});
+    }
+  }
+  document.addEventListener("fullscreenchange", onFullscreenChange);
+
   // ---- selection and navigation -------------------------------------------------------------------
 
   function clickPhoto(id, e) {
@@ -534,13 +709,14 @@ function createLibrary(root, ctx) {
 
   function afterMove({reveal = true} = {}) {
     const idx = source.indexOf(selection.active);
+    if (fsActive) fsViewer.show(selection.active);
     if (state.view === "grid") {
       grid.repaintSelection();
-      if (reveal) grid.scrollToIndex(idx);
+      if (reveal && !fsActive) grid.scrollToIndex(idx);
     } else {
-      showView();
+      if (!fsActive) showView();
       film.repaintSelection();
-      if (reveal) film.reveal(idx);
+      if (reveal && !fsActive) film.reveal(idx);
     }
     warmNearby();
     paintSelection();
@@ -551,6 +727,20 @@ function createLibrary(root, ctx) {
   function move(delta, {extend = false} = {}) {
     const n = source.count;
     if (!n) return;
+    if (fsActive) {
+      fsMoved = true;
+      if (state.view === "survey") {
+        const ids = surveyIds();
+        const i = ids.indexOf(selection.active);
+        const next = ids[Math.max(0, Math.min(ids.length - 1, (i < 0 ? 0 : i) + delta))];
+        selection.active = next;
+        return afterMove({reveal: false});
+      }
+      const cur = selection.active != null ? source.indexOf(selection.active) : -1;
+      const idx = cur < 0 ? 0 : Math.max(0, Math.min(n - 1, cur + delta));
+      selection.moveTo(source.ids[idx], {extend: false}, source.ids, (x) => source.indexOf(x));
+      return afterMove({reveal: false});
+    }
     if (state.view === "compare") return compareMove(delta);
     if (state.view === "survey") {
       const ids = surveyIds();
@@ -603,7 +793,10 @@ function createLibrary(root, ctx) {
 
   let markQueue = Promise.resolve();
 
-  function markTargets() { return selection.targets(state.view); }
+  function markTargets() {
+    if (fsActive) return selection.active == null ? [] : [selection.active];
+    return selection.targets(state.view);
+  }
 
   const MARK_FIELDS = ["rating", "flag", "label", "want_tier", "pending", "meta_rev", "tier", "damaged"];
   const pickFields = (a) => Object.fromEntries(MARK_FIELDS.filter((k) => a[k] !== undefined).map((k) => [k, a[k]]));
@@ -612,6 +805,7 @@ function createLibrary(root, ctx) {
     const set = new Set(ids);
     if (state.view === "grid") grid.repaint(set);
     else { film.repaint(set); viewer.repaint(set); }
+    if (fsActive) fsViewer.repaint(set);
   }
 
   // Applies a marks write to `ids` at once (prediction), then sends it and reconciles with the
@@ -692,10 +886,87 @@ function createLibrary(root, ctx) {
     apply(s, {t0});
   }
 
-  function setSource({folder = null, collection = null}) {
-    const s = M.changeSource(state, {folder, collection});
+  function setSource({folder = null, collection = null, quick: isQuick = false}) {
+    const s = M.changeSource(state, {folder, collection, quick: isQuick});
     apply(s, {keepActive: false});
     if (folder != null) left.reveal(folder);
+  }
+
+  // ---- Quick Collection (B, temporary, session-scoped) -------------------------------------------
+
+  function repaintQuick(ids = null) {
+    grid.repaintSelection();
+    film.repaintSelection();
+    const set = ids ? new Set(ids) : null;
+    viewer.repaint(set);
+    if (fsActive) fsViewer.repaint(set);
+  }
+
+  function ensureQuickCatalog() {
+    if (quick.catalogKey) return;
+    const st = ctx.store.get();
+    if (st.status) quick.setCatalog(M.catalogKey(st.status, st.mode));
+  }
+
+  function toggleQuick(ids = markTargets()) {
+    const ordered = [...new Set(ids)].sort((a, b) => source.indexOf(a) - source.indexOf(b));
+    if (!ordered.length) {
+      ctx.ui.toast({kind: "info", id: "lib-nothing", title: "No photo selected", timeout: 1500});
+      return;
+    }
+    ensureQuickCatalog();
+    const res = quick.toggle(ordered);
+    paintQuickUI();
+    repaintQuick(res.changed);
+    if (res.action === "add") {
+      ctx.ui.toast({kind: "info", id: "lib-quick", title: res.changed.length === 1 ? "Added to Quick Collection" : `Added ${count(res.changed.length)} photos to Quick Collection`, message: `${plural(res.count, "photo")} in Quick Collection`, timeout: 1800});
+    } else if (res.action === "remove") {
+      ctx.ui.toast({kind: "info", id: "lib-quick", title: res.changed.length === 1 ? "Removed from Quick Collection" : `Removed ${count(res.changed.length)} photos from Quick Collection`, message: `${plural(res.count, "photo")} in Quick Collection`, timeout: 1800});
+    }
+    if (state.quick) reload({keep: true});
+  }
+
+  function removeQuickSelected() {
+    const ids = markTargets();
+    if (!ids.length) return;
+    ensureQuickCatalog();
+    const res = quick.remove(ids);
+    if (!res.changed.length) return;
+    paintQuickUI();
+    repaintQuick(res.changed);
+    ctx.ui.toast({kind: "info", id: "lib-quick", title: res.changed.length === 1 ? "Removed from Quick Collection" : `Removed ${count(res.changed.length)} photos from Quick Collection`, message: "Photos stay in your library.", timeout: 2000});
+    if (state.quick) reload({keep: true});
+  }
+
+  function clearQuick() {
+    ensureQuickCatalog();
+    const n = quick.clear();
+    if (!n) return;
+    paintQuickUI();
+    repaintQuick();
+    ctx.ui.toast({kind: "info", id: "lib-quick", title: `Cleared Quick Collection (${plural(n, "photo")})`, message: "Photos stay in your library.", timeout: 2200});
+    if (state.quick) reload({keep: false});
+  }
+
+  function quickMenu(e) {
+    const ids = selection.targets("grid");
+    const addable = ids.filter((id) => !quick.has(id));
+    const removable = ids.filter((id) => quick.has(id));
+    ctx.ui.contextMenu(e, [
+      {label: "Show Quick Collection", glyph: "collection", run: () => setSource({quick: true})},
+      {label: `Add ${count(addable.length)} selected`, glyph: "plus", disabled: !addable.length, run: () => { ensureQuickCatalog(); const r = quick.add(addable); paintQuickUI(); repaintQuick(r.changed); if (state.quick) reload({keep: true}); }},
+      {label: `Remove ${count(removable.length)} selected`, glyph: "minus", disabled: !removable.length, run: () => { ensureQuickCatalog(); const r = quick.remove(removable); paintQuickUI(); repaintQuick(r.changed); if (state.quick) reload({keep: true}); }},
+      "-",
+      {label: "Clear Quick Collection", glyph: "x", disabled: quick.size === 0, run: () => clearQuick()},
+    ], {label: "Quick Collection"});
+  }
+
+  function syncCatalog(status, mode) {
+    const key = M.catalogKey(status, mode);
+    if (!quick.setCatalog(key)) return;
+    paintQuickUI();
+    repaintQuick();
+    if (state.quick && !disposed) reload({keep: false});
   }
 
   function toggleOff() {
@@ -814,8 +1085,17 @@ function createLibrary(root, ctx) {
     ], {label: "Photo"});
   }
 
-  // Export (WP-D6): the photos marks apply to, or everything the view shows (sent as a filter).
+  // Export (WP-D6): the photos marks apply to, or everything the view shows (sent as a filter,
+  // or by explicit ids when viewing Quick Collection).
   function openExport() {
+    if (state.quick) {
+      const viewIds = [...source.ids];
+      const sel = markTargets();
+      import("./export/dialog.js").then((x) => x.openExport(ctx, {
+        from: "library", ids: sel.length ? sel : viewIds, viewIds, filter: null, filterCount: viewIds.length,
+      }));
+      return;
+    }
     const filter = M.apiQuery(state).replace(/^\?/, "");
     import("./export/dialog.js").then((x) => x.openExport(ctx, {from: "library", ids: markTargets(), filter, filterCount: source.count}));
   }
@@ -833,9 +1113,11 @@ function createLibrary(root, ctx) {
   reg("E", "Loupe view", "Views", () => setView("loupe"));
   reg("C", "Compare view", "Views", () => setView("compare"));
   reg("N", "Survey view", "Views", () => setView("survey"));
+  reg("F", "Fullscreen photo view", "Views", () => toggleFullscreen(), {repeat: false});
   reg("Enter", "Loupe ↔ grid", "Views", () => setView(state.view === "grid" ? "loupe" : "grid"));
-  reg("Esc", "Back to the grid", "Views", () => setView("grid"), {when: () => state.view !== "grid"});
+  reg("Esc", "Exit fullscreen or back to the grid", "Views", () => { if (fsActive) exitFullscreen(); else setView("grid"); }, {when: () => fsActive || state.view !== "grid"});
   reg("D", "Open the photo in Develop", "Views", () => ctx.navigate("#develop"));
+  reg("B", "Add or remove from Quick Collection", "Quick Collection", () => toggleQuick(), {repeat: false});
   reg("P", "Flag as pick", "Marks", () => mark({flag: "pick"}, {advance: true}));
   reg("X", "Flag as reject", "Marks", () => mark({flag: "reject"}, {advance: true}));
   reg("U", "Remove flag", "Marks", () => mark({flag: "none"}, {advance: true}));
@@ -845,13 +1127,13 @@ function createLibrary(root, ctx) {
   reg("]", "Raise stars by one (picks)", "Marks", () => mark({rating_delta: 1}, {advance: true}));
   reg(["6", "7", "8", "9"], "Label red, yellow, green, blue (again: clear)", "Marks", (e, combo) => labelKey(M.LABEL_KEYS[combo]));
   reg("Mod+Z", "Undo the last mark", "Marks", () => { undo(); });
-  reg("\\", "Show or hide the filter bar", "Filters", () => toggleBar());
+  reg("\\", "Show or hide the filter bar", "Filters", () => { if (fsActive) exitFullscreen({restoreFocus: false}); toggleBar(); });
   reg("Mod+L", "Filters on or off", "Filters", () => toggleOff(), {allowInInput: true});
-  reg("Mod+F", "Text search", "Filters", () => { toggleBar(true); bar.focusText(); }, {allowInInput: true});
+  reg("Mod+F", "Text search", "Filters", () => { if (fsActive) exitFullscreen({restoreFocus: false}); toggleBar(true); bar.focusText(); }, {allowInInput: true});
   reg("Left", "Previous photo", "Navigation", () => move(-1));
   reg("Right", "Next photo", "Navigation", () => move(1));
-  reg("Up", "Row up (compare: candidate becomes select)", "Navigation", () => (state.view === "grid" ? move(-grid.cols) : state.view === "compare" ? compareSwap(true) : move(-1)));
-  reg("Down", "Row down (compare: swap)", "Navigation", () => (state.view === "grid" ? move(grid.cols) : state.view === "compare" ? compareSwap(false) : move(1)));
+  reg("Up", "Row up (compare: candidate becomes select)", "Navigation", () => (fsActive ? move(-1) : state.view === "grid" ? move(-grid.cols) : state.view === "compare" ? compareSwap(true) : move(-1)));
+  reg("Down", "Row down (compare: swap)", "Navigation", () => (fsActive ? move(1) : state.view === "grid" ? move(grid.cols) : state.view === "compare" ? compareSwap(false) : move(1)));
   reg("Shift+Left", "Extend the selection left", "Navigation", () => move(-1, {extend: state.view === "grid"}));
   reg("Shift+Right", "Extend the selection right", "Navigation", () => move(1, {extend: state.view === "grid"}));
   reg("Shift+Up", "Extend the selection up", "Navigation", () => move(-grid.cols, {extend: true}), {when: () => state.view === "grid"});
@@ -915,6 +1197,12 @@ function createLibrary(root, ctx) {
     loadKeywords();
   });
 
+  const offCatalog = ctx.store.select((s) => M.catalogKey(s.status, s.mode), () => {
+    const s = ctx.store.get();
+    syncCatalog(s.status, s.mode);
+  });
+  ctx.onCleanup(offCatalog);
+
   // ---- lifecycle -------------------------------------------------------------------------------------
 
   async function start() {
@@ -928,6 +1216,16 @@ function createLibrary(root, ctx) {
     leftPanel.hidden = !prefs.left;
     rightPanel.hidden = !prefs.right;
     grid.setSize(prefs.size);
+    const st0 = ctx.store.get();
+    const loadCatalog = st0.status
+      ? (quick.setCatalog(M.catalogKey(st0.status, st0.mode)), Promise.resolve())
+      : api.get("/api/status", {quiet: true, signal: ctx.signal}).then((st) => {
+          if (!disposed && st) syncCatalog(st, ctx.store.get().mode);
+        }).catch(() => {});
+    if (state.quick && !quick.catalogKey) {
+      await loadCatalog;
+      if (disposed) return;
+    }
     if (state.id != null) {
       if (selection.has(state.id)) selection.active = state.id;
       else selection.single(state.id);
@@ -935,20 +1233,23 @@ function createLibrary(root, ctx) {
     paintChrome();
     showView();
     writeHash();
-    await Promise.all([loadFolders(), loadSaved(), loadCollections(), loadKeywords(), reload({keep: false})]);
+    await Promise.all([loadCatalog, loadFolders(), loadSaved(), loadCollections(), loadKeywords(), reload({keep: false})]);
     if (disposed) return;
     loadFacetsSoon();
     loadDetailSoon(true);
     (state.view === "grid" ? grid.node : viewer.node).focus({preventScroll: true});
     // Test and debug hook (tests/ui/library.smoke.mjs).
     globalThis.okphotosLibrary = {
-      get state() { return M.cloneState(state); }, selection, source, grid, film, metrics,
+      get state() { return M.cloneState(state); }, selection, source, grid, film, metrics, quick,
+      get fullscreen() { return fsActive; },
       get undoDepth() { return undoStack.size; }, markQueue: () => markQueue,
     };
   }
 
   function dispose() {
     disposed = true;
+    document.removeEventListener("fullscreenchange", onFullscreenChange);
+    if (fsActive) exitFullscreen({restoreFocus: false});
     kept.state = M.cloneState({...state, id: selection.active});
     clearTimeout(hashTimer);
     clearTimeout(refreshTimer);

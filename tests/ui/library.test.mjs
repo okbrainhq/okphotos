@@ -286,3 +286,82 @@ test("AssetSource: batches, overrides survive refetches until settled, failures 
   assert.equal(s.get(2).rating, 5);
   s.dispose();
 });
+
+test("Quick Collection route, source changes, API query and Develop hash", () => {
+  const s = M.stateFromRoute(route("#library/grid?quick=1&sort=name:desc&id=42"));
+  assert.equal(s.quick, true);
+  assert.equal(s.folder, null);
+  assert.equal(s.collection, null);
+  assert.equal(s.sort, "name:desc");
+  assert.equal(s.id, 42);
+  assert.equal(M.routeHash(s), "#library/grid?quick=1&sort=name:desc&id=42");
+  assert.equal(M.apiQuery(s), "?stacks=expand&sort=name:desc", "API query uses stacks=expand and never sends unknown quick param");
+  assert.equal(M.savedQuery(s, {withSource: true}), "sort=name:desc", "saved filter query never includes quick");
+
+  // Switching to Quick Collection clears folder/collection; switching back to All clears quick.
+  const fromFolder = M.changeSource(M.stateFromRoute(route("#library?folder=7&flag=pick")), {quick: true});
+  assert.equal(fromFolder.quick, true);
+  assert.equal(fromFolder.folder, null);
+  assert.equal(M.filterActive(fromFolder.filter), false);
+  const backAll = M.changeSource(fromFolder, {folder: null, collection: null});
+  assert.equal(backAll.quick, false);
+  assert.equal(backAll.folder, null);
+
+  // Opening Develop from Quick Collection carries the Quick Collection ids instead of the whole library.
+  const sel = new M.Selection();
+  sel.single(42);
+  const fakeSource = {ids: [10, 42, 88], count: 3, indexOf: (id) => [10, 42, 88].indexOf(id)};
+  assert.equal(M.developHash(s, sel, fakeSource), "#develop?id=42&ids=10,42,88");
+});
+
+test("QuickCollection toggles, clears, persists in sessionStorage and never mixes catalogs", () => {
+  const bag = new Map();
+  const storage = {
+    getItem: (k) => (bag.has(k) ? bag.get(k) : null),
+    setItem: (k, v) => { bag.set(k, String(v)); },
+  };
+  const keyA = M.catalogKey({state_dir: "/tmp/a", library: {library_id: "aaa111"}}, "real");
+  const keyB = M.catalogKey({state_dir: "/tmp/b", library: {library_id: "bbb222"}}, "real");
+  const keyMock = M.catalogKey({state_dir: "/tmp/a", library: {library_id: "aaa111"}}, "mock");
+  assert.equal(M.catalogKey({library: null}, "real"), null);
+  assert.notEqual(keyA, keyB);
+  assert.notEqual(keyA, keyMock);
+
+  const qc = new M.QuickCollection(storage);
+  qc.setCatalog(keyA);
+  assert.deepEqual(qc.toggle([10, 20]), {action: "add", changed: [10, 20], count: 2});
+  // Partial overlap adds only the missing ids.
+  assert.deepEqual(qc.toggle([20, 30]), {action: "add", changed: [30], count: 3});
+  assert.deepEqual(qc.ids, [10, 20, 30]);
+  // Full overlap removes all toggled ids.
+  assert.deepEqual(qc.toggle([10, 30]), {action: "remove", changed: [10, 30], count: 1});
+  assert.deepEqual(qc.ids, [20]);
+
+  // Reloading in the same session restores the same catalog's items.
+  const qcReloaded = new M.QuickCollection(storage);
+  qcReloaded.setCatalog(keyA);
+  assert.deepEqual(qcReloaded.ids, [20]);
+
+  // Switching to another catalog starts empty and never leaks catalog A's ids.
+  qcReloaded.setCatalog(keyB);
+  assert.equal(qcReloaded.size, 0);
+  assert.deepEqual(qcReloaded.ids, []);
+  qcReloaded.toggle([99]);
+  assert.deepEqual(qcReloaded.ids, [99]);
+
+  // Mock mode with same library_id is also separate.
+  qcReloaded.setCatalog(keyMock);
+  assert.equal(qcReloaded.size, 0);
+
+  // Returning to catalog A restores catalog A's own items only.
+  qcReloaded.setCatalog(keyA);
+  assert.deepEqual(qcReloaded.ids, [20]);
+  assert.equal(qcReloaded.clear(), 1);
+  assert.equal(qcReloaded.size, 0);
+
+  // Null catalog clears active view without touching stored catalogs.
+  qcReloaded.setCatalog(keyB);
+  assert.deepEqual(qcReloaded.ids, [99]);
+  qcReloaded.setCatalog(null);
+  assert.equal(qcReloaded.size, 0);
+});
