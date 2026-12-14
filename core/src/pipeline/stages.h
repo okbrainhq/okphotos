@@ -280,8 +280,12 @@ typedef struct okp__channel_curves {
 /* Returns 1 when the master curve is the identity on 0..1 (look linear, contrast 0, no
  * curve.rgb): stage 10 is then the clamp kernel and the table is not filled. */
 int okp__curve_build(okp__curve *c, const okp_params *params);
+/* Same for a single layer's contrast and RGB curve (look is always OKP_LOOK_LINEAR). */
+int okp__curve_build_raw(okp__curve *c, uint32_t look, float contrast, const okp_curve *curve_rgb);
 /* Returns 1 when no channel has a curve (the table is then not filled). */
 int okp__channel_curves_build(okp__channel_curves *c, const okp_params *params);
+int okp__channel_curves_build_raw(okp__channel_curves *c, const okp_curve *cr, const okp_curve *cg,
+                                  const okp_curve *cb);
 
 /* ---- stage 11: colour in Oklab (colour.c) ---- */
 
@@ -305,6 +309,9 @@ typedef struct okp__colour {
 
 /* Returns 1 when stage 11 is the identity. */
 int okp__colour_build(okp__colour *c, const okp_params *params);
+int okp__colour_build_raw(okp__colour *c, float vibrance, float saturation,
+                          const float hsl_h[OKP_HSL_BANDS], const float hsl_s[OKP_HSL_BANDS],
+                          const float hsl_l[OKP_HSL_BANDS]);
 /* Weights of the eight HSL bands at an Oklch hue (radians, any value); they sum to 1. */
 void okp__hsl_band_weights(double hue, double w[OKP_HSL_BANDS]);
 
@@ -331,6 +338,8 @@ double okp__hue_of_index(double i);
 #define OKP__ST_TONE_LOCAL 0x20u /* stage 9, highlights and shadows (locally adaptive); runs
                                     before OKP__ST_TONE, which then holds whites and blacks only */
 
+struct okp__layers_plan;
+
 typedef struct okp__plan {
     uint32_t    stages;       /* OKP__ST_* : kernels that are not the identity */
     float       matrix[3][3]; /* stage 7 (white balance) times stage 8 (2^exposure) */
@@ -339,11 +348,23 @@ typedef struct okp__plan {
     okp__channel_curves channel_curves;
     okp__colour colour;
     okp__tone_local tone_local;
+    struct okp__layers_plan *layers; /* NULL when no active brush layers; freed by okp__plan_free */
 } okp__plan;
 
 /* Fills a plan (about 95 KB: allocate it, do not put it on the stack of a small thread). `base`
- * supplies the as-shot white balance and the pixels for wb.mode "auto". */
-int okp__plan_build(okp__plan *plan, const okp_base *base, const okp_params *params, okp_err *err);
+ * supplies the as-shot white balance and the pixels for wb.mode "auto". Call okp__plan_free to
+ * release any compiled brush layers before freeing the plan itself. */
+int  okp__plan_build(okp__plan *plan, const okp_base *base, const okp_params *params, okp_err *err);
+void okp__plan_free(okp__plan *plan);
+
+/* Builds compiled brush layers for `params` (layers.c). Sets *out = NULL when no active layers. */
+int  okp__layers_plan_build(struct okp__layers_plan **out, const okp_base *base, const okp_params *params,
+                            const double global_wb[3][3], okp_err *err);
+void okp__layers_plan_free(struct okp__layers_plan *lp);
+
+/* Same white-balance matrix helper as okp__wb_matrix, taking explicit profile and wb fields. */
+int  okp__wb_matrix_ex(const okp_base *base, const char *profile, uint32_t wb_mode, float wb_temp,
+                       float wb_tint, double m[3][3]);
 
 /* ---- stage 12: geometry and resampling (resample.c) ---- */
 
@@ -393,6 +414,12 @@ typedef struct okp__sampler {
     uint32_t  win_x, win_y;   /* base pixel at px[0]                                                     */
     uint32_t  x_begin;        /* AFFINE: the output column r[0], g[0], b[0] belong to (a strip may be
                                  resampled in column segments); 0 otherwise                              */
+    /* Uncropped upright isotropic metric map for brush layers: output pixel (ox, oy) maps to
+     * (mx0 + ox * mdxx + oy * mdyx, my0 + ox * mdxy + oy * mdyy) in units of the shorter
+     * uncropped upright side; the uncropped upright image covers [0, metric_w] x [0, metric_h]. */
+    double    mx0, my0;
+    double    mdxx, mdxy, mdyx, mdyy;
+    double    metric_w, metric_h;
 } okp__sampler;
 
 int  okp__sampler_init(okp__sampler *s, const okp_base *base, const okp__geom *g, const okp_view *view,
@@ -533,8 +560,12 @@ static inline void okp__tone_local_pos(const okp__tone_local *t, const okp__samp
 }
 
 /* Floats of scratch one strip needs: three padded planar rows of out_w pixels plus the
- * resampler's own (s->tmp_floats). */
-size_t okp__render_scratch_floats(const okp__sampler *s);
+ * resampler's own (s->tmp_floats), plus layer scratch when plan->layers is non-NULL. */
+size_t okp__render_scratch_floats(const okp__sampler *s, const okp__plan *plan);
+/* Applies all active brush layers to one rendered row in display-linear Rec.2020 (layers.c). */
+void   okp__layers_apply_row(const okp__kernels *k, const struct okp__layers_plan *lp,
+                             const okp__sampler *s, uint32_t oy, float *r, float *g, float *b,
+                             float *layer_scratch, size_t row_len);
 /* Renders output rows [y0, y1). `scratch` is 64-byte aligned, okp__render_scratch_floats long
  * and private to the caller. Returns OKP_OK or OKP_E_CANCELLED; checks the flag once per row. */
 int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float *scratch);

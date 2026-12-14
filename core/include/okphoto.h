@@ -49,7 +49,7 @@ extern "C" {
 /* ------------------------------------------------------------------------------------------ */
 
 #define OKP_VERSION_STRING "0.1.0-dev"
-#define OKP_ABI_VERSION    1
+#define OKP_ABI_VERSION    2
 
 /* Returns OKP_VERSION_STRING of the linked library. */
 const char *okp_version(void);
@@ -255,10 +255,14 @@ int okp_embedded_preview(okp_image *img, const uint8_t **jpeg, size_t *len, okp_
 /* Develop parameters (docs/PARAMS.md)                                                        */
 /* ------------------------------------------------------------------------------------------ */
 
-#define OKP_PARAMS_VERSION   1
-#define OKP_HSL_BANDS        8  /* red, orange, yellow, green, aqua, blue, purple, magenta       */
-#define OKP_CURVE_MAX_POINTS 16
-#define OKP_PROFILE_ID_MAX   32 /* including the terminating NUL                                 */
+#define OKP_PARAMS_VERSION    1
+#define OKP_HSL_BANDS         8    /* red, orange, yellow, green, aqua, blue, purple, magenta    */
+#define OKP_CURVE_MAX_POINTS  16
+#define OKP_PROFILE_ID_MAX    32   /* including the terminating NUL                              */
+#define OKP_MAX_LAYERS        8    /* maximum brush adjustment layers per document               */
+#define OKP_LAYER_NAME_MAX    64   /* 1..63 UTF-8 bytes plus terminating NUL                     */
+#define OKP_MAX_STROKES       256  /* maximum total brush strokes across all layers              */
+#define OKP_MAX_STROKE_POINTS 8192 /* maximum total stroke points across all layers              */
 
 typedef enum okp_look {
     OKP_LOOK_STANDARD = 0, /* profile base curve                              */
@@ -284,9 +288,43 @@ typedef struct okp_curve {
     float    pt[OKP_CURVE_MAX_POINTS][2]; /* [i][0] = x, [i][1] = y, both in 0..1 */
 } okp_curve;
 
+/* Local adjustments of one brush layer: sparse subset of v1 keys (docs/PARAMS.md). */
+typedef struct okp_layer_adjustments {
+    uint32_t  wb_mode;                    /* okp_wb_mode; OKP_WB_AS_SHOT = inherit (no-op)       */
+    float     wb_temp;                    /* Kelvin; meaningful only with OKP_WB_CUSTOM          */
+    float     wb_tint;                    /* -150..150; reset to 5500 / 0 outside custom         */
+    float     exposure;                   /* EV, -5..5                                           */
+    float     contrast, highlights, shadows, whites, blacks; /* -100..100                        */
+    okp_curve curve_rgb, curve_r, curve_g, curve_b;
+    float     vibrance, saturation;       /* -100..100                                           */
+    float     hsl_h[OKP_HSL_BANDS];       /* -100..100 per band                                  */
+    float     hsl_s[OKP_HSL_BANDS];
+    float     hsl_l[OKP_HSL_BANDS];
+} okp_layer_adjustments;
+
+/* One paint or erase stroke in uncropped upright normalised space (0..1). */
+typedef struct okp_stroke {
+    uint8_t  erase;       /* 0 = paint (max), 1 = erase (multiply by 1 - alpha)                  */
+    float    size;        /* diameter as fraction of shorter uncropped upright side, 0.001..1    */
+    float    feather;     /* fractional soft outer band, 0..1 (smoothstep)                       */
+    uint32_t point_start; /* first index in okp_params.stroke_points                             */
+    uint32_t point_count; /* number of points in this stroke (>= 1)                              */
+} okp_stroke;
+
+/* One brush adjustment layer (bottom-first in okp_params.layers). */
+typedef struct okp_layer {
+    char                  name[OKP_LAYER_NAME_MAX]; /* 1..63 UTF-8 bytes, NUL-terminated         */
+    uint8_t               visible;                  /* 0 or 1                                    */
+    okp_layer_adjustments adj;                      /* local adjustments                         */
+    uint32_t              stroke_start;             /* first index in okp_params.strokes         */
+    uint32_t              stroke_count;             /* number of strokes in this layer           */
+} okp_layer;
+
 /*
  * Parsed develop parameters, version 1. Plain data: copy it freely, no pointers inside. Produce
  * it with okp_params_init or okp_params_parse; ranges and semantics are in docs/PARAMS.md.
+ * Note: because the stroke point pool is stored inline as POD (~76 KB), allocate okp_params on
+ * the heap rather than on the stack of a small thread.
  */
 typedef struct okp_params {
     uint32_t version;                     /* OKP_PARAMS_VERSION                                  */
@@ -309,6 +347,12 @@ typedef struct okp_params {
     uint8_t  lens_distortion, lens_vignette, lens_ca; /* 0 or 1                                  */
     float    sharpen_amount;              /* 0..150                                              */
     float    sharpen_radius;              /* 0.5..3.0 pixels                                     */
+    uint32_t   layer_count;               /* 0..OKP_MAX_LAYERS                                   */
+    uint32_t   stroke_count;              /* 0..OKP_MAX_STROKES total across all layers          */
+    uint32_t   point_count;               /* 0..OKP_MAX_STROKE_POINTS total across all strokes   */
+    okp_layer  layers[OKP_MAX_LAYERS];
+    okp_stroke strokes[OKP_MAX_STROKES];
+    float      stroke_points[OKP_MAX_STROKE_POINTS][2]; /* [i][0] = x, [i][1] = y in 0..1        */
 } okp_params;
 
 /* Fills *p with the generic defaults of docs/PARAMS.md. */

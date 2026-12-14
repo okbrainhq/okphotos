@@ -61,7 +61,7 @@ int okp__geom_init(okp__geom *g, uint32_t base_w, uint32_t base_h, uint32_t orie
     return OKP_OK;
 }
 
-void okp__geom_dev_to_base(const okp__geom *g, double u, double v, double *bx, double *by)
+void okp__geom_dev_to_upright(const okp__geom *g, double u, double v, double *ux, double *uy)
 {
     /* developed -> cropped: undo flip_h, then undo the clockwise rotation. */
     if (g->flip_h) u = 1.0 - u;
@@ -75,8 +75,14 @@ void okp__geom_dev_to_base(const okp__geom *g, double u, double v, double *bx, d
     /* cropped -> upright: the crop rectangle is turned counter-clockwise by the crop angle, so
      * the picture inside it appears turned clockwise by that angle. */
     double lx = (s - 0.5) * g->cw, ly = (t - 0.5) * g->ch;
-    double ux = g->cx + lx * g->cos_a + ly * g->sin_a;
-    double uy = g->cy - lx * g->sin_a + ly * g->cos_a;
+    *ux = g->cx + lx * g->cos_a + ly * g->sin_a;
+    *uy = g->cy - lx * g->sin_a + ly * g->cos_a;
+}
+
+void okp__geom_dev_to_base(const okp__geom *g, double u, double v, double *bx, double *by)
+{
+    double ux, uy;
+    okp__geom_dev_to_upright(g, u, v, &ux, &uy);
     /* upright -> base: undo the EXIF orientation. */
     double W = g->base_w, H = g->base_h;
     switch (g->orientation) {

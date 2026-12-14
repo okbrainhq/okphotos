@@ -88,13 +88,15 @@ double okp__hue_of_index(double i)
     return h < 0.0 ? h + 2.0 * M_PI : h;
 }
 
-int okp__colour_build(okp__colour *c, const okp_params *p)
+int okp__colour_build_raw(okp__colour *c, float vibrance, float saturation,
+                          const float hsl_h[OKP_HSL_BANDS], const float hsl_s[OKP_HSL_BANDS],
+                          const float hsl_l[OKP_HSL_BANDS])
 {
     c->flags = 0;
     for (int i = 0; i < OKP_HSL_BANDS; i++)
-        if (p->hsl_h[i] != 0.0f || p->hsl_s[i] != 0.0f || p->hsl_l[i] != 0.0f) c->flags |= OKP__COLOUR_HSL;
-    if (p->vibrance != 0.0f) c->flags |= OKP__COLOUR_VIBRANCE;
-    if (p->saturation != 0.0f) c->flags |= OKP__COLOUR_SATURATION;
+        if (hsl_h[i] != 0.0f || hsl_s[i] != 0.0f || hsl_l[i] != 0.0f) c->flags |= OKP__COLOUR_HSL;
+    if (vibrance != 0.0f) c->flags |= OKP__COLOUR_VIBRANCE;
+    if (saturation != 0.0f) c->flags |= OKP__COLOUR_SATURATION;
     if (!c->flags) return 1;
 
     const okp__cs_tables *t = okp__cs();
@@ -106,8 +108,8 @@ int okp__colour_build(okp__colour *c, const okp_params *p)
             c->from_lab[i][j] = (float)t->lab_to_lms[i][j];
         }
     }
-    c->vibrance = p->vibrance / 100.0f;
-    c->saturation = 1.0f + p->saturation / 100.0f;
+    c->vibrance = vibrance / 100.0f;
+    c->saturation = 1.0f + saturation / 100.0f;
     if (c->saturation < 0.0f) c->saturation = 0.0f;
 
     if (c->flags & OKP__COLOUR_HSL) {
@@ -116,9 +118,9 @@ int okp__colour_build(okp__colour *c, const okp_params *p)
             double w[OKP_HSL_BANDS], h = 0.0, s = 0.0, l = 0.0;
             okp__hsl_band_weights(okp__hue_of_index((double)(i % OKP__HUE_LUT_N)), w);
             for (int k = 0; k < OKP_HSL_BANDS; k++) {
-                h += w[k] * p->hsl_h[k] / 100.0;
-                s += w[k] * p->hsl_s[k] / 100.0;
-                l += w[k] * p->hsl_l[k] / 100.0;
+                h += w[k] * hsl_h[k] / 100.0;
+                s += w[k] * hsl_s[k] / 100.0;
+                l += w[k] * hsl_l[k] / 100.0;
             }
             double turn = h * OKP__HSL_H_RANGE * M_PI / 180.0;
             double scale = 1.0 + s;
@@ -129,6 +131,11 @@ int okp__colour_build(okp__colour *c, const okp_params *p)
         }
     }
     return 0;
+}
+
+int okp__colour_build(okp__colour *c, const okp_params *p)
+{
+    return okp__colour_build_raw(c, p->vibrance, p->saturation, p->hsl_h, p->hsl_s, p->hsl_l);
 }
 
 /* Cube root of a value in 0..1 (clamped; NaN gives 0) from the table over sqrt(x). */

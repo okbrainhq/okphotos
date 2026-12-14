@@ -287,6 +287,10 @@ type pasteResult struct {
 
 // paste writes the merged edit of every target in one transaction: all or nothing.
 func (m *Module) paste(ctx context.Context, cat *catalog.Catalog, to []int64, source []byte, fields map[string]bool) (pasteResult, error) {
+	var err error
+	if source, err = stripLayers(source); err != nil {
+		return pasteResult{}, err
+	}
 	res := pasteResult{Updated: []pasteUpdated{}, Skipped: []pasteSkipped{}}
 	type target struct {
 		edit   []byte
@@ -325,7 +329,7 @@ func (m *Module) paste(ctx context.Context, cat *catalog.Catalog, to []int64, so
 	}
 	folders := map[int64]bool{}
 	var updatedIDs []int64
-	err := cat.Update(ctx, func(tx *catalog.Tx) error {
+	err = cat.Update(ctx, func(tx *catalog.Tx) error {
 		res.Updated, res.Skipped, updatedIDs = res.Updated[:0], res.Skipped[:0], updatedIDs[:0]
 		targets := make(map[int64]*target, len(ids))
 		for i := 0; i < len(ids); i += 500 {

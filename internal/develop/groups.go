@@ -11,8 +11,9 @@ import (
 // groupOrder lists the parameter groups of API.md 6.5 in their documented order.
 var groupOrder = []string{"profile", "wb", "tone", "curve", "color", "hsl", "crop", "lens", "sharpen"}
 
-// groupFields maps each group to its top-level PARAMS.md keys. Every key but "v" is in exactly
-// one group (TestGroupsCoverParams).
+// groupFields maps each group to its top-level PARAMS.md keys. Every global key but "v" is in
+// exactly one group (TestGroupsCoverParams); "layers" is photo-local and belongs to no group, so
+// paste/sync/presets never copy or store it and always preserve a target's own layers.
 var groupFields = map[string][]string{
 	"profile": {"profile", "look"},
 	"wb":      {"wb"},
@@ -73,6 +74,8 @@ func fieldsOf(groups []string) map[string]bool {
 // mergeGroups copies every field of the groups from source over target (both full params
 // documents, OKP_PARAMS_JSON_FULL) and returns the canonical result. Because the source is
 // full, a field it would omit counts as its generic default: a group is always copied whole.
+// Photo-local fields outside every group (such as "layers") are never copied from source and
+// are preserved untouched on target.
 func mergeGroups(target, source []byte, fields map[string]bool) ([]byte, error) {
 	var t, s map[string]json.RawMessage
 	if err := json.Unmarshal(target, &t); err != nil {
@@ -97,6 +100,20 @@ func mergeGroups(target, source []byte, fields map[string]bool) ([]byte, error) 
 		return nil, err
 	}
 	return imaging.CanonicalParams(doc, false)
+}
+
+// stripLayers removes the photo-local "layers" key from a full params JSON document so bulk
+// pastes do not re-scan source brush strokes on every target.
+func stripLayers(full []byte) ([]byte, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(full, &m); err != nil {
+		return nil, err
+	}
+	if _, ok := m["layers"]; !ok {
+		return full, nil
+	}
+	delete(m, "layers")
+	return json.Marshal(m)
 }
 
 // onlyGroups keeps the fields of the groups (and "v") of a canonical params document and

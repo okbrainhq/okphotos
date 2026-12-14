@@ -213,6 +213,21 @@ int okp__sampler_init(okp__sampler *s, const okp_base *base, const okp__geom *g,
     s->dyx = (cx - ax) / H;
     s->dyy = (cy - ay) / H;
 
+    /* Same affine map into uncropped upright isotropic shorter-side coordinates, for brush masks. */
+    const double S = (double)(g->up_w < g->up_h ? g->up_w : g->up_h);
+    double uax, uay, ubx, uby, ucx, ucy;
+    okp__geom_dev_to_upright(g, u0, v0, &uax, &uay);
+    okp__geom_dev_to_upright(g, u0 + vw, v0, &ubx, &uby);
+    okp__geom_dev_to_upright(g, u0, v0 + vh, &ucx, &ucy);
+    s->mx0 = uax / S;
+    s->my0 = uay / S;
+    s->mdxx = (ubx - uax) / (W * S);
+    s->mdxy = (uby - uay) / (W * S);
+    s->mdyx = (ucx - uax) / (H * S);
+    s->mdyy = (ucy - uay) / (H * S);
+    s->metric_w = (double)g->up_w / S;
+    s->metric_h = (double)g->up_h / S;
+
     int within = taps_for(hypot(s->dxx, s->dxy), &s->nx, &s->sx);
     within &= taps_for(hypot(s->dyx, s->dyy), &s->ny, &s->sy);
 

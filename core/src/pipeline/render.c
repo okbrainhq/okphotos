@@ -53,9 +53,11 @@ static size_t row_floats(uint32_t out_w)
     return (((size_t)out_w + OKP__ROW_PAD) + 15u) & ~(size_t)15u;
 }
 
-size_t okp__render_scratch_floats(const okp__sampler *s)
+size_t okp__render_scratch_floats(const okp__sampler *s, const okp__plan *plan)
 {
-    return 3 * row_floats(s->out_w) + ((s->tmp_floats + 15u) & ~(size_t)15u);
+    const size_t len = row_floats(s->out_w);
+    const size_t tmp = (s->tmp_floats + 15u) & ~(size_t)15u;
+    return 3 * len + tmp + (plan && plan->layers ? 5 * len : 0);
 }
 
 int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float *scratch)
@@ -64,7 +66,9 @@ int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float
     const okp__plan *plan = job->plan;
     const okp__sampler *s = job->sampler;
     const size_t n = s->out_w, len = row_floats(s->out_w);
+    const size_t tmp_aligned = (s->tmp_floats + 15u) & ~(size_t)15u;
     float *r = scratch, *g = scratch + len, *b = scratch + 2 * len, *tmp = scratch + 3 * len;
+    float *layer_scratch = plan->layers ? tmp + tmp_aligned : NULL;
     const int sixteen = job->fmt == OKP_PIX_RGBA16 || job->fmt == OKP_PIX_RGB16;
     const int channels = job->fmt == OKP_PIX_RGBA8 || job->fmt == OKP_PIX_RGBA16 ? 4 : 3;
 
@@ -88,6 +92,7 @@ int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float
             k->matrix(okp__srgb_to_rec2020, r, g, b, n);
         }
         if (plan->stages & OKP__ST_COLOUR) k->colour(&plan->colour, r, g, b, n);
+        if (plan->layers) okp__layers_apply_row(k, plan->layers, s, oy, r, g, b, layer_scratch, len);
         k->to_display(r, g, b, n);
         uint8_t *dst = job->dst + (size_t)oy * job->stride;
         if (sixteen) k->encode16(r, g, b, n, channels, dst);
@@ -138,7 +143,7 @@ int okp__render_rows_mt(const okp__render_job *job, uint32_t y0, uint32_t y1, co
     float **scratch = slots <= 64 ? local : calloc(slots, sizeof *scratch);
     if (!scratch) return okp__fail(err, OKP_E_NOMEM, "out of memory");
     scratch[0] = scratch0;
-    rows_mt m = {job, y0, scratch, okp__render_scratch_floats(job->sampler)};
+    rows_mt m = {job, y0, scratch, okp__render_scratch_floats(job->sampler, job->plan)};
     int rc = okp__pool_run(pool, rows, grain, threads, rows_piece, &m, job->cancel);
     for (uint32_t i = 1; i < slots; i++) okp__aligned_free(scratch[i]);
     if (!scratch0) okp__aligned_free(scratch[0]);
@@ -204,7 +209,7 @@ int okp_render(okp_base *base, const okp_params *params, const okp_view *view, o
     rc = okp__plan_build(plan, base, params, err);
     if (rc == OKP_OK) rc = okp__sampler_init(&sampler, base, &g, view, err);
     if (rc == OKP_OK) {
-        scratch = okp__aligned_alloc(okp__render_scratch_floats(&sampler) * sizeof(float));
+        scratch = okp__aligned_alloc(okp__render_scratch_floats(&sampler, plan) * sizeof(float));
         if (!scratch) rc = okp__fail(err, OKP_E_NOMEM, "out of memory");
     }
     if (rc == OKP_OK) {
@@ -226,6 +231,7 @@ int okp_render(okp_base *base, const okp_params *params, const okp_view *view, o
     }
     okp__aligned_free(scratch);
     okp__sampler_free(&sampler);
+    okp__plan_free(plan);
     okp__aligned_free(plan);
     return rc;
 }
