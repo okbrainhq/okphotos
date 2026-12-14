@@ -43,6 +43,7 @@ func (rs *reconcileSeam) session(env storageapi.Env) (*reconcile.Reconciler, err
 		Catalog: env.Catalog, Cache: env.Cache, Engine: env.Engine,
 		Working: env.Roots[fsx.RoleWorking], Picked: env.Roots[fsx.RolePicked],
 		StateDir: env.StateDir, Events: env.Events, Describe: env.Describe,
+		OnAssetAdded: env.OnAssetAdded,
 	})
 }
 

@@ -53,6 +53,8 @@ type Env struct {
 	// Describe is the import's first decode of a file found on a root (ingest.Ingester.Describe
 	// of the session): metadata, renditions, kind.
 	Describe func(ctx context.Context, localPath, name string, sha [32]byte, size int64) (catalog.NewAsset, error)
+	// OnAssetAdded is called after add in place or adopt repair commits a new asset to the catalog.
+	OnAssetAdded func(assetID int64)
 }
 
 // VerifyRequest is the body of POST /api/storage/verify, checked: Depth is "quick" or "deep",
@@ -114,8 +116,10 @@ func (s *Service) env(ss *session) Env {
 		d, err := ss.ing.Describe(ctx, p, name, sha, size, nil)
 		return d.Asset, err
 	}
+	libID := ss.id
 	return Env{LibraryID: ss.id, Catalog: ss.cat, Cache: s.cache, Roots: roots, Engine: ss.eng, StateDir: s.state,
-		Events: s.pub, Describe: describe}
+		Events: s.pub, Describe: describe,
+		OnAssetAdded: func(assetID int64) { s.schedulePreviewsForLibrary(libID, assetID) }}
 }
 
 // reconcileAtStart starts the quick verify of a restore whose reconcile has not completed (the

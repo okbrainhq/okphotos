@@ -104,6 +104,9 @@ type Config struct {
 	// TempDir, when set, returns the active runtime temporary directory for transient scratch
 	// files (scan thumbnail extraction, describe staging). Empty falls back to existing defaults.
 	TempDir func() string
+	// OnCommitted, when set, is called after an imported asset commits to the catalog (and for
+	// already-inserted assets when an interrupted import resumes). Must not block.
+	OnCommitted func(assetID int64)
 }
 
 // DefaultInboxMinFree is the default high-water mark: leave 20 GB free.

@@ -85,6 +85,7 @@ func registerModules(srv *server.Server) error {
 	dopt := develop.Options{
 		Catalog:      lib.Use,
 		EditsChanged: library.PlanChanged,
+		OnEditsSaved: func(ids []int64) { st.SchedulePreviews(ids...) },
 		Source:       developSource(ssd, st),
 		Proxies:      developProxies(ssd),
 		// Exports are the user's files outside the library: the permissions of their umask.
@@ -96,8 +97,10 @@ func registerModules(srv *server.Server) error {
 	}
 	dev := develop.Register(srv, dopt)
 	if realBases() {
-		library.SetRenditions(develop.Renditions{Module: dev, Cache: ssd})
+		st.SetRenditionFallback(develop.Renditions{Module: dev, Cache: ssd})
 	}
+	library.SetRenditions(st.Renditions())
+	srv.OnShutdown(st.ClosePreviews)
 	return nil
 }
 

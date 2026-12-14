@@ -220,7 +220,7 @@ func TestExclusiveKinds(t *testing.T) {
 			t.Errorf("%s may run several at once: %v", k, err)
 		}
 	}
-	want := map[Kind]bool{KindStorageApply: true, KindStorageVerify: true, KindBackup: true, KindRestore: true,
+	want := map[Kind]bool{KindStorageApply: true, KindStorageVerify: true, KindPreviewsBuild: true, KindBackup: true, KindRestore: true,
 		KindImport: true, KindImportInPlace: true, KindTrashEmpty: true, KindCatalogRebuild: true}
 	for _, k := range Kinds {
 		if k.Exclusive() != want[k] {

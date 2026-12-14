@@ -225,9 +225,15 @@ func (r *runner) run(ctx context.Context) error {
 		case stateCopied, stateInserted:
 			queued = append(queued, f)
 			r.total++
+			if f.state == stateInserted && f.assetID > 0 && r.in.cfg.OnCommitted != nil {
+				r.in.cfg.OnCommitted(f.assetID)
+			}
 		case stateStored, stateFailed:
 			r.total++
 			r.done++
+			if f.state == stateStored && f.assetID > 0 && r.in.cfg.OnCommitted != nil {
+				r.in.cfg.OnCommitted(f.assetID)
+			}
 		case stateDuplicate:
 			if f.status != string(StatusDuplicate) { // found while copying
 				r.total++
@@ -993,6 +999,9 @@ func (r *runner) insert(ctx context.Context, f *fileRow, meta *Meta, hasEmbedded
 	f.errCode, f.message = problem, problemMsg
 	r.mu.Unlock()
 	r.noteAsset(assetID, folderID, newFolder)
+	if r.in.cfg.OnCommitted != nil {
+		r.in.cfg.OnCommitted(assetID)
+	}
 	return true, nil
 }
 

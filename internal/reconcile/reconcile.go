@@ -108,6 +108,9 @@ type Config struct {
 	Now func() time.Time
 	// Logf is the daemon log (nil: log.Printf).
 	Logf func(format string, args ...any)
+	// OnAssetAdded, when set, is called after an asset is added to the catalog (add in place or
+	// adopt repair). Must not block.
+	OnAssetAdded func(assetID int64)
 }
 
 // DefaultDeepRate is the default read rate of a deep verify: 32 MiB/s, a third of what the
@@ -170,7 +173,7 @@ func New(cfg Config) (*Reconciler, error) {
 		logf:  cfg.Logf,
 		now:   cfg.Now,
 	}
-	r.cl = &cataloguer{cat: cfg.Catalog, cache: cfg.Cache, roots: r.roots, describe: cfg.Describe, now: cfg.Now, logf: cfg.Logf, pub: cfg.Events}
+	r.cl = &cataloguer{cat: cfg.Catalog, cache: cfg.Cache, roots: r.roots, describe: cfg.Describe, now: cfg.Now, logf: cfg.Logf, pub: cfg.Events, onAdded: cfg.OnAssetAdded}
 	cfg.Engine.SetAdopter(r.adoptRepair)
 	return r, nil
 }
@@ -198,7 +201,7 @@ func (r *Reconciler) busy() bool {
 		return r.cfg.Busy()
 	}
 	if m := r.cfg.Jobs; m != nil {
-		for _, k := range []jobs.Kind{jobs.KindStorageApply, jobs.KindImport, jobs.KindImportInPlace, jobs.KindExport} {
+		for _, k := range []jobs.Kind{jobs.KindStorageApply, jobs.KindImport, jobs.KindImportInPlace, jobs.KindExport, jobs.KindPreviewsBuild} {
 			if _, ok := m.Running(k); ok {
 				return true
 			}

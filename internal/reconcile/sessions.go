@@ -56,6 +56,9 @@ func (s *Sessions) For(cfg Config) (*Reconciler, error) {
 	if cfg.Now == nil {
 		cfg.Now = b.Now
 	}
+	if cfg.OnAssetAdded == nil {
+		cfg.OnAssetAdded = b.OnAssetAdded
+	}
 	r, err := New(cfg)
 	if err != nil {
 		return nil, err

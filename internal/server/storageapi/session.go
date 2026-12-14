@@ -13,6 +13,7 @@ import (
 	"okphotos/internal/server"
 	"okphotos/internal/server/config"
 	"okphotos/internal/server/events"
+	"okphotos/internal/sharedpreview"
 	"okphotos/internal/storage"
 )
 
@@ -24,6 +25,15 @@ type session struct {
 	paths map[fsx.Role]string
 	eng   *storage.Engine // nil unless both tier roots are configured
 	ing   *ingest.Ingester
+
+	ctx         context.Context
+	cancel      context.CancelFunc
+	preview     *sharedpreview.Engine
+	publisher   *previewPublisher
+	bgEnsureSem chan struct{}
+	bgMu        sync.Mutex
+	bgClosing   bool
+	bgWG        sync.WaitGroup
 
 	stop   chan struct{}
 	wg     sync.WaitGroup
@@ -61,6 +71,7 @@ func (s *Service) engineSettings() storage.Settings {
 
 // newIngester makes the import pipeline for a session with the current settings.
 func (s *Service) newIngester(ss *session) (*ingest.Ingester, error) {
+	libID := ss.id
 	return ingest.New(ingest.Config{
 		Catalog:      ss.cat,
 		Cache:        s.cache,
@@ -74,6 +85,7 @@ func (s *Service) newIngester(ss *session) (*ingest.Ingester, error) {
 		InboxMinFree: s.cfg.Get().Settings.Cache.InboxMinFreeBytes,
 		FreeBytes:    s.opt.FreeBytes,
 		TempDir:      s.srv.TempDir,
+		OnCommitted:  func(assetID int64) { s.schedulePreviewsForLibrary(libID, assetID) },
 	})
 }
 
@@ -92,8 +104,17 @@ func (s *Service) openSession(resume bool) error {
 		return err
 	}
 	f := s.cfg.Get()
-	ss := &session{id: s.lib.ID(), cat: cat, vols: map[fsx.Role]fsx.Volume{}, paths: map[fsx.Role]string{},
-		stop: make(chan struct{})}
+	sessCtx, sessCancel := context.WithCancel(s.ctx)
+	ss := &session{
+		id:          s.lib.ID(),
+		cat:         cat,
+		vols:        map[fsx.Role]fsx.Volume{},
+		paths:       map[fsx.Role]string{},
+		ctx:         sessCtx,
+		cancel:      sessCancel,
+		bgEnsureSem: make(chan struct{}, 1),
+		stop:        make(chan struct{}),
+	}
 	for _, role := range fsx.Roles {
 		p := f.Roots.Get(string(role))
 		if p == "" {
@@ -111,6 +132,10 @@ func (s *Service) openSession(resume bool) error {
 		}
 		ss.vols[role], ss.paths[role] = v, p
 	}
+	if err := s.initSessionPreviews(ss); err != nil {
+		ss.closePreviews()
+		return err
+	}
 	if w, p := ss.vols[fsx.RoleWorking], ss.vols[fsx.RolePicked]; w != nil && p != nil {
 		ec := storage.Config{
 			Catalog: cat, Cache: s.cache, Working: w, Picked: p, StateDir: s.state,
@@ -123,10 +148,12 @@ func (s *Service) openSession(resume bool) error {
 		}
 		eng, err := storage.New(ec)
 		if err != nil {
+			ss.closePreviews()
 			return err
 		}
 		if err := eng.Start(s.ctx); err != nil {
 			eng.Close()
+			ss.closePreviews()
 			return err
 		}
 		ss.eng = eng
@@ -136,6 +163,7 @@ func (s *Service) openSession(resume bool) error {
 		if ss.eng != nil {
 			ss.eng.Close()
 		}
+		ss.closePreviews()
 		return err
 	}
 	ss.ing = ing
@@ -176,6 +204,7 @@ func (s *Service) closeSession() {
 	if ss == nil {
 		return
 	}
+	ss.closePreviews()
 	close(ss.stop)
 	ss.wg.Wait()
 	if ss.detach != nil {

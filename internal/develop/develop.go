@@ -90,6 +90,9 @@ type Options struct {
 	// EditsChanged, when set, is called after a write changed edits (PUT edit, paste); the
 	// daemon wires it to libraryapi.API.PlanChanged (sidecars are out of date). Must not block.
 	EditsChanged func()
+	// OnEditsSaved, when set, is called after a write commits changed edits (PUT edit save or
+	// reset, or bulk paste) with the updated asset IDs. Must not block.
+	OnEditsSaved func(assetIDs []int64)
 	// Source resolves originals. Default SyntheticSource{}.
 	Source Source
 	// ImageDefaults, when set, returns the full image-default params of an asset that is not

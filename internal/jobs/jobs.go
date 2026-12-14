@@ -49,6 +49,7 @@ const (
 	KindStorageApply  Kind = "storage_apply"
 	KindStorageVerify Kind = "storage_verify"
 	KindStorageProbe  Kind = "storage_probe"
+	KindPreviewsBuild Kind = "previews_build"
 	KindTrashEmpty    Kind = "trash_empty"
 	KindBackup        Kind = "backup"
 	KindRestore       Kind = "restore"
@@ -59,7 +60,7 @@ const (
 
 // Kinds lists every kind in contract order.
 var Kinds = []Kind{KindImportScan, KindImport, KindImportInPlace, KindStorageApply, KindStorageVerify,
-	KindStorageProbe, KindTrashEmpty, KindBackup, KindRestore, KindExport, KindCatalogRebuild}
+	KindStorageProbe, KindPreviewsBuild, KindTrashEmpty, KindBackup, KindRestore, KindExport, KindCatalogRebuild}
 
 // Valid reports whether k is a kind of the contract.
 func (k Kind) Valid() bool {
@@ -75,7 +76,7 @@ func (k Kind) Valid() bool {
 // A second Start returns *RunningError.
 func (k Kind) Exclusive() bool {
 	switch k {
-	case KindStorageApply, KindStorageVerify, KindBackup, KindRestore, KindImport, KindImportInPlace, KindTrashEmpty,
+	case KindStorageApply, KindStorageVerify, KindPreviewsBuild, KindBackup, KindRestore, KindImport, KindImportInPlace, KindTrashEmpty,
 		KindCatalogRebuild:
 		return true
 	}
