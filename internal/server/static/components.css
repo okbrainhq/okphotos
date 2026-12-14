@@ -163,7 +163,13 @@ input:is([type=time], [type=date], [type=datetime-local]):focus-within { outline
 .menu-icon svg { width: 15px; height: 15px; }
 .menu-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .menu-keys { color: var(--muted); font-size: 11.5px; }
-.context-menu [role^=menuitem]:focus .menu-keys { color: var(--field); }
+.menu-chevron { display: inline-flex; align-items: center; color: var(--muted); }
+.menu-chevron svg { width: 13px; height: 13px; }
+.context-menu [role^=menuitem]:focus .menu-keys,
+.context-menu [role^=menuitem]:hover:not(:disabled) .menu-keys,
+.context-menu [role^=menuitem]:focus .menu-chevron,
+.context-menu [role^=menuitem]:hover:not(:disabled) .menu-chevron { color: var(--field); }
+.context-submenu { z-index: 81; }
 .menu-separator { height: 1px; margin: 4px 0; background: var(--border); }
 
 /* ---- dialogs (theme.css has the base) ---------------------------------------------------------- */

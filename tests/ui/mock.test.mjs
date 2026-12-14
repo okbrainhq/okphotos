@@ -103,6 +103,9 @@ const SHAPES = {
   "GET /api/presets": K("presets"),
   "POST /api/presets": K("preset"),
   "DELETE /api/presets/{id}": K("deleted"),
+  "GET /api/export/presets": K("presets"),
+  "POST /api/export/presets": K("preset"),
+  "DELETE /api/export/presets/{id}": K("deleted"),
   "GET /api/export/gpu": K("available"),
   "POST /api/export": {status: 202, keys: K("job_id")},
   "GET /api/fs/list": K("path,parent,in_root,entries,truncated"),
@@ -160,6 +163,7 @@ describe("endpoint index (API.md section 12)", () => {
     ctx.collection = (await api.ok("POST", "/api/collections", {name: "Test set"})).collection.id;
     ctx.collectionDel = (await api.ok("POST", "/api/collections", {name: "To delete"})).collection.id;
     ctx.presetDel = (await api.ok("POST", "/api/presets", {name: "To delete", groups: ["tone"], params: {v: 1, exposure: 1}})).preset.id;
+    ctx.exportPresetDel = (await api.ok("POST", "/api/export/presets", {name: "To delete", ask_dest: true, format: "jpeg"})).preset.id;
     ctx.session = (await api.ok("POST", "/api/develop/open", {id: ctx.asset.id})).session;
     const scan = await api.ok("POST", "/api/import/scan", {source: "/media/mock/CARD", dest_folder: "2026/2026-12 Card test"}, 202);
     ctx.scan = scan.scan_id;
@@ -215,6 +219,8 @@ describe("endpoint index (API.md section 12)", () => {
       case "POST /api/edits/paste": return ["POST", "/api/edits/paste", {from: a.id, to: [a.id + 1, a.id + 2], groups: ["tone"]}];
       case "POST /api/presets": return ["POST", "/api/presets", {name: "Index test", groups: ["color"], params: {v: 1, saturation: 20}}];
       case "DELETE /api/presets/{id}": return ["DELETE", `/api/presets/${ctx.presetDel}`];
+      case "POST /api/export/presets": return ["POST", "/api/export/presets", {name: "Index export", ask_dest: true, format: "jpeg", quality: 85, naming: {template: "{date}_{seq}", seq_start: 1, seq_pad: 3}}];
+      case "DELETE /api/export/presets/{id}": return ["DELETE", `/api/export/presets/${ctx.exportPresetDel}`];
       case "POST /api/export": return ["POST", "/api/export", {filter: "rating=eq:5&kind=raw", dest: "/home/mock/Pictures/export", format: "jpeg"}];
       case "GET /api/fs/list": return ["GET", "/api/fs/list?path=/media/mock/CARD/DCIM/100MOCK&files=1"];
       case "POST /api/import/scan": return ["POST", "/api/import/scan", {source: "/media/mock/ARCHIVE", dest_folder: "Archive"}];

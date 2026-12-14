@@ -17,6 +17,8 @@ import {el, render, setText, uid} from "../../lib/dom.js";
 import {icon} from "../../lib/icons.js";
 import {progressBar, badge, button, checkbox} from "../../lib/components.js";
 import * as M from "./model.js";
+import * as N from "./naming.js";
+import * as P from "./presets.js";
 import {chooseFolder} from "./folder.js";
 
 const CSS = "./static/modules/export/export.css";
@@ -56,6 +58,9 @@ function createDialog(ctx, target, attachId) {
   let status = store.get().status;
   let caps = M.capabilities(status);
   let settings = M.normaliseSettings(load(M.SETTINGS_KEY, null));
+  let presets = [];
+  let activePresetId = null;
+  let sampleAssets = null;
   let gpuAvailable = false;
   let home = null;
   let phase = "loading";
@@ -97,13 +102,15 @@ function createDialog(ctx, target, attachId) {
   async function start() {
     render(view, el("p.muted.exp-loading", el("span.spinner"), " Loading…"));
     setFooter([button("Close", () => d.close(), {kind: "primary"})], () => d.close());
-    const [st, list, gpu] = await Promise.all([
+    const [st, list, gpu, presetList] = await Promise.all([
       api.get("/api/status", {quiet: true}).catch(() => null),
       api.get("/api/jobs?kind=export&limit=20", {quiet: true}).then((r) => r.jobs).catch(() => []),
       api.get("/api/export/gpu", {quiet: true}).catch(() => null),
+      P.listExportPresets(api, {quiet: true}).catch(() => []),
     ]);
     if (closed) return;
     gpuAvailable = gpu?.available === true;
+    presets = presetList;
     if (st) status = st;
     caps = M.capabilities(status);
     const live = [...(store.get().jobs?.values?.() || [])];
@@ -214,12 +221,51 @@ function createDialog(ctx, target, attachId) {
     }
 
     // destination
+    const askDest = checkbox("Ask for destination folder every time", {checked: settings.ask_dest === true});
+    askDest.classList.add("exp-ask-dest");
     const destInput = el("input.exp-dest", {type: "text", spellcheck: "false", autocomplete: "off", placeholder: "/home/me/Pictures/export"});
-    destInput.value = settings.dest;
+    destInput.value = settings.ask_dest ? "" : settings.dest;
     const browseBtn = button("Choose…", () => browse(), {kind: "small", glyph: "folder", keys: "Mod+O", title: "Choose the folder"});
     const destRow = el("div.exp-dest-row", destInput, browseBtn);
+    const destWrap = el("div.exp-dest-wrap", destRow, askDest);
     destInput.addEventListener("input", () => setFieldError("dest", ""));
     destInput.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); submit(); } });
+
+    // presets
+    const presetSel = el("select.exp-preset-select", {"aria-label": "Export preset"});
+    const savePresetBtn = button("Save new…", () => savePresetAs(), {kind: "small", cls: "exp-preset-save", title: "Save current export options as a named preset"});
+    const updatePresetBtn = button("Update", () => updateSelectedPreset(), {kind: "small", cls: "exp-preset-update", title: "Update the selected preset with current options"});
+    const deletePresetBtn = button("Remove", () => removeSelectedPreset(), {kind: "small destructive", cls: "exp-preset-delete", title: "Remove the selected preset"});
+    const presetRow = el("div.exp-preset-row", presetSel, savePresetBtn, updatePresetBtn, deletePresetBtn);
+
+    // naming (Lightroom-like tokens + live preview)
+    const namingInit = N.normaliseNaming(settings.naming);
+    const tmplInput = el("input.exp-naming-template", {type: "text", spellcheck: "false", autocomplete: "off", placeholder: "{original}"});
+    tmplInput.value = namingInit.template;
+    const tokenBar = el("div.exp-tokens", {role: "group", "aria-label": "Insert naming tokens"},
+      N.NAMING_TOKENS.map((tk) => button(`+ ${tk.label}`, () => {
+        const res = N.insertToken(tmplInput.value, tk.token, tmplInput.selectionStart, tmplInput.selectionEnd);
+        tmplInput.value = res.value;
+        tmplInput.focus();
+        try { tmplInput.setSelectionRange(res.caret, res.caret); } catch { /* ignore */ }
+        setFieldError("naming", "");
+        paintNamingPreview();
+      }, {kind: "small quiet", cls: "exp-token-btn", title: `${tk.hint} (${tk.token})`})));
+    const customInput = el("input.exp-naming-custom", {type: "text", spellcheck: "false", autocomplete: "off", placeholder: "e.g. Kyoto"});
+    customInput.value = namingInit.custom_text;
+    const seqStartInput = el("input.exp-naming-seq-start", {type: "number", min: "1", max: "999999", step: "1", inputmode: "numeric"});
+    seqStartInput.value = String(namingInit.seq_start);
+    const seqPadSel = selectOf([1, 2, 3, 4, 5, 6].map((d) => ({value: String(d), label: `${d} (${"1".padStart(d, "0")})`})), String(namingInit.seq_pad), {label: "Sequence digits"});
+    seqPadSel.classList.add("exp-naming-seq-pad");
+    const namingPreview = el("div.exp-naming-preview", {"aria-live": "polite"});
+    const namingControls = el("div.exp-naming-stack",
+      tmplInput,
+      tokenBar,
+      el("div.exp-naming-grid",
+        fieldRow("custom_text", "Custom text", customInput),
+        fieldRow("seq_start", "Start #", seqStartInput),
+        fieldRow("seq_pad", "Digits", seqPadSel)),
+      namingPreview);
 
     // format and JPEG options
     const unavailable = (v) => !M.formatAvailable(caps, v);
@@ -259,7 +305,93 @@ function createDialog(ctx, target, attachId) {
     const keepCamera = checkbox("Copy unedited Leica Q2 JPEGs without recompressing", {checked: !settings.reencode});
     const cameraRow = el("div.exp-camera", keepCamera,
       el("small.muted", "When no crop or rotation is needed, keep the camera JPEG as stored, including its own metadata. Quality and subsampling apply only to rendered photos."));
-    form = {gpu, keepCamera, destInput, formatSel, quality, subSel, sizeSel, longEdge, csSel, sharpenSel, metaSel, conflictSel, jpegBox};
+    form = {
+      presetSel, updatePresetBtn, deletePresetBtn,
+      askDest, browseBtn, gpu, keepCamera, destInput, formatSel, quality, qualityRange, subSel, sizeSel, longEdge, csSel, sharpenSel, metaSel, conflictSel, jpegBox,
+      tmplInput, customInput, seqStartInput, seqPadSel, namingPreview,
+    };
+
+    const paintDestMode = () => {
+      const ask = askDest.input.checked;
+      destInput.disabled = ask;
+      browseBtn.disabled = ask;
+      if (ask) {
+        destInput.value = "";
+        destInput.placeholder = "Will ask for an external folder every time you export";
+        setFieldError("dest", "");
+      } else {
+        destInput.placeholder = "/home/me/Pictures/export";
+      }
+    };
+    const paintNamingPreview = () => {
+      const ext = formatSel.value === "jpeg" ? ".jpg" : ".tif";
+      const curNaming = readNaming();
+      const samples = sampleAssets || (t.name ? [{name: t.name, captured_at: ""}] : null);
+      const pv = N.previewFilenames(curNaming, samples, ext);
+      if (pv.error) {
+        namingPreview.classList.add("invalid");
+        render(namingPreview, el("span.error", pv.error));
+      } else {
+        namingPreview.classList.remove("invalid");
+        render(namingPreview, el("span.muted", "Preview: "), el("code.exp-preview-names", pv.names.join(", ")));
+      }
+    };
+    const paintPresets = () => {
+      presetSel.replaceChildren(el("option", {value: ""}, "— Saved presets —"));
+      for (const p of presets) {
+        presetSel.append(el("option", {value: String(p.id)}, p.ask_dest ? `${p.name} (ask folder)` : p.name));
+      }
+      if (activePresetId != null && !presets.some((p) => p.id === activePresetId)) activePresetId = null;
+      presetSel.value = activePresetId != null ? String(activePresetId) : "";
+      updatePresetBtn.disabled = activePresetId == null;
+      deletePresetBtn.disabled = activePresetId == null;
+    };
+    const applyPresetToForm = (p) => {
+      const s = M.fitSettings(P.presetToFormSettings(p), caps);
+      askDest.input.checked = s.ask_dest === true;
+      destInput.value = s.ask_dest ? "" : s.dest;
+      formatSel.value = s.format;
+      quality.value = String(s.quality);
+      qualityRange.value = String(s.quality);
+      subSel.value = s.subsampling;
+      gpu.input.checked = gpuAvailable && s.gpu;
+      keepCamera.input.checked = !s.reencode;
+      sizeSel.value = s.size;
+      longEdge.value = String(s.long_edge);
+      csSel.value = s.colorspace;
+      sharpenSel.value = s.sharpen;
+      metaSel.value = s.metadata;
+      conflictSel.value = s.on_conflict;
+      const nm = N.normaliseNaming(s.naming);
+      tmplInput.value = nm.template;
+      customInput.value = nm.custom_text;
+      seqStartInput.value = String(nm.seq_start);
+      seqPadSel.value = String(nm.seq_pad);
+      clearErrors();
+      paintDestMode();
+      paintDeps();
+      paintNamingPreview();
+    };
+    form.paintPresets = paintPresets;
+    form.paintNamingPreview = paintNamingPreview;
+    form.applyPresetToForm = applyPresetToForm;
+
+    presetSel.addEventListener("change", () => {
+      const id = presetSel.value ? Number(presetSel.value) : null;
+      activePresetId = id;
+      updatePresetBtn.disabled = id == null;
+      deletePresetBtn.disabled = id == null;
+      if (id != null) {
+        const p = presets.find((x) => x.id === id);
+        if (p) applyPresetToForm(p);
+      }
+    });
+    askDest.input.addEventListener("change", paintDestMode);
+    tmplInput.addEventListener("input", () => { setFieldError("naming", ""); setFieldError("custom_text", ""); paintNamingPreview(); });
+    customInput.addEventListener("input", () => { setFieldError("custom_text", ""); setFieldError("naming", ""); paintNamingPreview(); });
+    seqStartInput.addEventListener("input", () => { setFieldError("seq_start", ""); paintNamingPreview(); });
+    seqPadSel.addEventListener("change", () => { setFieldError("seq_pad", ""); paintNamingPreview(); });
+
     const paintDeps = () => {
       const jpeg = formatSel.value === "jpeg";
       jpegBox.hidden = !jpeg;
@@ -271,13 +403,15 @@ function createDialog(ctx, target, attachId) {
     };
     metaSel.addEventListener("change", paintDeps);
     sharpenSel.addEventListener("change", paintDeps);
-    formatSel.addEventListener("change", () => { setFieldError("format", ""); paintDeps(); });
+    formatSel.addEventListener("change", () => { setFieldError("format", ""); paintDeps(); paintNamingPreview(); });
     sizeSel.addEventListener("change", () => { paintDeps(); if (!longEdge.disabled) longEdge.focus(); });
 
     render(view, el("div.exp-form",
+      fieldRow("preset", "Preset", presetRow, {input: presetSel}),
       fieldRow("scope", "Photos", scopeControl),
-      fieldRow("dest", "Export to folder", destRow, {input: destInput, hint: "Created if it does not exist. Not inside a storage folder, STATE or the cache."}),
+      fieldRow("dest", "Export to folder", destWrap, {input: destInput, hint: "Created if it does not exist. Not inside a storage folder, STATE or the cache."}),
       note,
+      fieldRow("naming", "File naming", namingControls, {input: tmplInput}),
       el("div.exp-grid",
         fieldRow("format", "Format", formatSel),
         fieldRow("colorspace", "Colour space", csSel)),
@@ -289,15 +423,45 @@ function createDialog(ctx, target, attachId) {
         fieldRow("sharpen", "Output sharpening", sharpenSel, {hint: fallbackHint}),
         fieldRow("metadata", "Metadata (EXIF)", metaSel, {hint: fallbackHint})),
       fieldRow("on_conflict", "If the file exists", conflictSel)));
+    paintPresets();
+    paintDestMode();
     paintDeps();
+    paintNamingPreview();
     paintTitle();
     paintStrip();
     setFooter([
       button("Cancel", () => d.close()),
       button("Export", () => submit(), {kind: "primary", glyph: "upload", keys: "Mod+Enter", cls: "exp-go"}),
     ], () => submit());
-    destInput.focus();
-    destInput.select();
+    if (!askDest.input.checked) {
+      destInput.focus();
+      destInput.select();
+    } else {
+      presetSel.focus();
+    }
+    loadPreviewSamples(ids);
+  }
+
+  async function loadPreviewSamples(ids) {
+    const want = (ids || []).slice(0, 2);
+    if (!want.length || sampleAssets) return;
+    try {
+      const r = await api.post("/api/assets/batch", {ids: want}, {quiet: true});
+      if (closed || phase !== "form") return;
+      if (Array.isArray(r?.items) && r.items.length) {
+        sampleAssets = r.items.map((a) => ({name: a.name, captured_at: a.captured_at || "", imported_at: a.imported_at || ""}));
+        form?.paintNamingPreview?.();
+      }
+    } catch { /* sample fallback stays */ }
+  }
+
+  function readNaming() {
+    return {
+      template: form.tmplInput.value,
+      custom_text: form.customInput.value,
+      seq_start: M.parseIntField(form.seqStartInput.value),
+      seq_pad: M.parseIntField(form.seqPadSel.value),
+    };
   }
 
   function paintTitle() {
@@ -307,12 +471,104 @@ function createDialog(ctx, target, attachId) {
   }
 
   function readForm() {
+    const askDest = form.askDest.input.checked;
+    const naming = readNaming();
     return {
+      ask_dest: askDest,
       gpu: gpuAvailable ? form.gpu.input.checked : settings.gpu, reencode: !form.keepCamera.input.checked,
-      dest: form.destInput.value.trim(), format: form.formatSel.value, quality: M.parseIntField(form.quality.value),
+      dest: askDest ? "" : form.destInput.value.trim(), format: form.formatSel.value, quality: M.parseIntField(form.quality.value),
       subsampling: form.subSel.value, size: form.sizeSel.value, long_edge: M.parseIntField(form.longEdge.value),
       colorspace: form.csSel.value, sharpen: form.sharpenSel.value, metadata: form.metaSel.value, on_conflict: form.conflictSel.value,
+      naming,
     };
+  }
+
+  async function validateFormForPreset(s) {
+    if (!s.ask_dest && s.dest.startsWith("~") && home == null) {
+      home = await api.get("/api/fs/list", {quiet: true}).then((r) => r.path).catch(() => null);
+    }
+    const errors = M.validate(s, {caps, status, home, target: null, requireDest: !s.ask_dest});
+    const keys = Object.keys(errors);
+    if (keys.length) {
+      for (const k of keys) setFieldError(k, errors[k]);
+      const first = ["dest", "naming", "custom_text", "seq_start", "seq_pad", "format", "quality", "long_edge"].find((k) => errors[k]);
+      (fields[first]?.control?.querySelector?.("input:not([disabled])") || fields[first]?.control)?.focus?.();
+      return false;
+    }
+    return true;
+  }
+
+  async function refreshPresets(selectId = activePresetId) {
+    presets = await P.listExportPresets(api, {quiet: true}).catch(() => presets);
+    if (closed || phase !== "form") return;
+    activePresetId = selectId;
+    form?.paintPresets?.();
+  }
+
+  async function savePresetAs() {
+    if (phase !== "form") return;
+    clearErrors();
+    const s = readForm();
+    if (!(await validateFormForPreset(s))) return;
+    let saved = null;
+    const name = await ctx.ui.prompt({
+      title: "Save export preset",
+      label: "Preset name",
+      message: s.ask_dest
+        ? "Saves export options and naming. Will ask for an external folder every time."
+        : "Saves export options, naming and destination folder (photos are not saved).",
+      confirmLabel: "Save preset",
+      validate: (v) => P.validatePresetName(v),
+      submit: async (v) => {
+        const payload = P.formSettingsToPresetPayload(v, s, {home});
+        saved = await P.saveExportPreset(api, payload);
+      },
+    });
+    if (name == null || closed) return;
+    await refreshPresets(saved?.id ?? activePresetId);
+    ctx.ui.toast({kind: "success", id: "exp-preset", title: `Saved export preset “${saved?.name || name.trim()}”`, timeout: 2200});
+  }
+
+  async function updateSelectedPreset() {
+    if (phase !== "form" || activePresetId == null) return;
+    const cur = presets.find((p) => p.id === activePresetId);
+    if (!cur) return;
+    clearErrors();
+    const s = readForm();
+    if (!(await validateFormForPreset(s))) return;
+    try {
+      const payload = P.formSettingsToPresetPayload(cur.name, s, {id: cur.id, home});
+      const updated = await P.saveExportPreset(api, payload);
+      if (closed) return;
+      await refreshPresets(updated.id);
+      ctx.ui.toast({kind: "success", id: "exp-preset", title: `Updated export preset “${updated.name}”`, timeout: 2200});
+    } catch (err) {
+      if (closed) return;
+      const field = M.errorField(err);
+      const text = M.errorText(err, s.dest);
+      if (!(field && setFieldError(field, text))) d.setError(text);
+    }
+  }
+
+  async function removeSelectedPreset() {
+    if (phase !== "form" || activePresetId == null) return;
+    const cur = presets.find((p) => p.id === activePresetId);
+    if (!cur) return;
+    const ok = await ctx.ui.confirm({
+      title: "Remove export preset?",
+      message: `“${cur.name}” will be removed. Exported files and photos are not affected.`,
+      confirmLabel: "Remove",
+      destructive: true,
+    });
+    if (!ok || closed) return;
+    try {
+      await P.deleteExportPreset(api, cur.id);
+      if (closed) return;
+      await refreshPresets(null);
+      ctx.ui.toast({kind: "info", id: "exp-preset", title: `Removed export preset “${cur.name}”`, timeout: 2200});
+    } catch (err) {
+      if (!closed) d.setError(M.errorText(err));
+    }
   }
 
   function currentTarget() {
@@ -325,7 +581,7 @@ function createDialog(ctx, target, attachId) {
   }
 
   async function browse() {
-    if (phase !== "form") return;
+    if (phase !== "form" || form?.askDest?.input?.checked) return;
     const typed = M.tidyDest(form.destInput.value, home);
     const path = await chooseFolder(ctx, {start: typed, status});
     if (closed || phase !== "form") return;
@@ -338,27 +594,36 @@ function createDialog(ctx, target, attachId) {
     if (phase !== "form" || submitting) return;
     clearErrors();
     const s = readForm();
-    if (s.dest.startsWith("~") && home == null) {
+    if (!s.ask_dest && s.dest.startsWith("~") && home == null) {
       home = await api.get("/api/fs/list", {quiet: true}).then((r) => r.path).catch(() => null);
     }
     const tgt = currentTarget();
-    const errors = M.validate(s, {caps, status, home, target: tgt});
+    const errors = M.validate(s, {caps, status, home, target: tgt, requireDest: !s.ask_dest});
     const keys = Object.keys(errors);
     if (keys.length) {
       for (const k of keys) setFieldError(k, errors[k]);
-      const first = ["scope", "dest", "format", "quality", "long_edge"].find((k) => errors[k]);
+      const first = ["scope", "dest", "naming", "custom_text", "seq_start", "seq_pad", "format", "quality", "long_edge"].find((k) => errors[k]);
       (fields[first]?.control?.querySelector?.("input:not([disabled])") || fields[first]?.control)?.focus?.();
       return;
     }
-    const body = M.buildRequest(tgt, s, {home});
+    let chosenDest = null;
+    if (s.ask_dest) {
+      // Never cache or pre-fill a previous destination when ask_dest is enabled.
+      chosenDest = await chooseFolder(ctx, {start: null, status, title: "Choose the export folder"});
+      if (!chosenDest || closed || phase !== "form") return;
+    }
+    const body = M.buildRequest(tgt, s, {home, dest: chosenDest});
     if (!gpuAvailable && body.format === "jpeg") body.gpu = false;
     submitting = true;
     d.setBusy(true);
     for (const b of footer.querySelectorAll("button")) b.disabled = true;
     try {
       const r = await api.post("/api/export", body, {quiet: true});
-      settings = {...s, dest: body.dest};
-      save(M.SETTINGS_KEY, settings);
+      const remembered = s.ask_dest ? {...s, dest: ""} : {...s, dest: body.dest};
+      if (N.isDefaultNaming(remembered.naming)) delete remembered.naming;
+      if (!remembered.ask_dest) delete remembered.ask_dest;
+      settings = M.normaliseSettings(remembered);
+      save(M.SETTINGS_KEY, remembered);
       save(M.JOBS_KEY, M.rememberJob(loadMine(), {id: r.job_id, dest: body.dest, format: body.format, count: tgt.scope === "filter" ? tgt.count ?? null : body.ids.length, at: new Date().toISOString()}));
       if (closed) return;
       const known = store.get().jobs?.get?.(r.job_id);

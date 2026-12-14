@@ -237,6 +237,9 @@ const ROUTES = [
   ["GET", "/api/presets", (c, m) => m.develop.listPresets(), {q: []}],
   ["POST", "/api/presets", (c, m) => m.develop.savePreset(c.body)],
   ["DELETE", "/api/presets/{id}", (c, m) => m.develop.deletePreset(Number(c.params.id)), {q: []}],
+  ["GET", "/api/export/presets", (c, m) => m.develop.listExportPresets(), {q: []}],
+  ["POST", "/api/export/presets", (c, m) => m.develop.saveExportPreset(c.body)],
+  ["DELETE", "/api/export/presets/{id}", (c, m) => m.develop.deleteExportPreset(Number(c.params.id)), {q: []}],
   ["GET", "/api/export/gpu", () => ({available: false}), {q: []}],
   ["POST", "/api/export", (c, m) => accepted(m.develop.export(c.body))],
 

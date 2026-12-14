@@ -25,9 +25,24 @@ dialog.exp-dialog { width: min(620px, calc(100% - 28px)); max-height: calc(100vh
 .exp-radio.disabled { color: var(--dim); }
 .exp-radio input { accent-color: var(--text); margin: 0; width: 15px; height: 15px; }
 .exp-scope-one { font-size: 13.5px; overflow-wrap: anywhere; }
+.exp-dest-wrap { display: grid; gap: 6px; }
 .exp-dest-row { display: flex; gap: 8px; }
 .exp-dest-row input { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12.5px; }
+.exp-dest-row input:disabled { opacity: .65; }
 .exp-dest-row button { flex: none; }
+.exp-ask-dest { font-size: 12.5px; font-weight: 400; }
+.exp-preset-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.exp-preset-select { flex: 1 1 180px; min-width: 0; }
+.exp-preset-row button { flex: none; }
+.exp-naming-stack { display: grid; gap: 8px; }
+.exp-naming-template { font-family: var(--mono); font-size: 12.5px; }
+.exp-tokens { display: flex; flex-wrap: wrap; gap: 6px; }
+.exp-token-btn { font-size: 12px !important; min-height: 26px !important; padding: 2px 8px !important; border: 1px solid var(--border) !important; background: var(--panel) !important; }
+.exp-token-btn:hover { border-color: var(--border-hi) !important; }
+.exp-naming-grid { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(0, 0.9fr) minmax(0, 1fr); gap: 10px; }
+.exp-naming-preview { font-size: 12px; padding: 6px 8px; border: 1px solid var(--border); background: var(--panel); overflow-wrap: anywhere; }
+.exp-naming-preview.invalid { border-color: color-mix(in srgb, var(--red) 55%, var(--border)); }
+.exp-preview-names { font-family: var(--mono); font-size: 12px; color: var(--bright); }
 .exp-caps { display: flex; gap: 9px; align-items: flex-start; border-color: color-mix(in srgb, var(--amber) 55%, var(--border)); background: var(--amber-wash); }
 .exp-caps svg { width: 16px; height: 16px; flex: none; margin-top: 1px; color: var(--amber); }
 .exp-quality-slider { display: flex; align-items: center; padding-top: 22px; }
@@ -91,6 +106,6 @@ dialog.exp-folder-dialog .dialog-body { grid-template-rows: auto auto minmax(0, 
 .exp-empty { padding: 10px; font-size: 12.5px; }
 
 @media (max-width: 560px) {
-  .exp-grid, .exp-jpeg { grid-template-columns: minmax(0, 1fr); }
+  .exp-grid, .exp-jpeg, .exp-naming-grid { grid-template-columns: minmax(0, 1fr); }
   .exp-quality-slider { padding-top: 0; }
 }

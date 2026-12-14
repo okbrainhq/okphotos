@@ -1085,6 +1085,15 @@ backend. This probes the server, not the browser, and does not guarantee any pho
 | `sharpen` | `none`, `screen` (default), `print` | output sharpening (pipeline stage 14, after the resize): `screen` is the edit's own `sharpen` params; `print` the same with `amount` × 1.5 (at most 150) and `radius` × 1.5 (at most 3); `none` none |
 | `metadata` | `all` (default), `no_gps`, `none` | EXIF written to the output: the source's camera, lens, exposure and capture time (with UTC offsets), copyright and artist, and its GPS position unless `no_gps`; orientation 1 (the pixels are upright), the output's size, `Software`. Never maker notes, serial numbers or a thumbnail. `none` writes no EXIF (the ICC profile stays) |
 | `on_conflict` | `suffix` (default), `skip`, `replace` | when the output file name exists: add `-2`, `-3`, …; skip; or replace |
+| `naming` | object, optional | Lightroom-like output naming: `{template, custom_text, seq_start, seq_pad}`. Tokens: `{original}`, `{custom}`, `{date}`, `{date:YYYYMMDD}`, `{seq}` / `{seq:1..6}`. Default is `{original}` (asset stem + output extension). Path separators, control characters, `.` / `..` / leading `.`, unknown tokens and names over 255 bytes are refused (`400 bad_request`) |
+
+**Export presets.** Saved, reusable export settings (stored in the catalog; photo ids and filter scopes are never persisted):
+
+**GET /api/export/presets** → `{"presets": [{id, name, ask_dest, dest, format, gpu, reencode, quality, subsampling, long_edge, colorspace, sharpen, metadata, on_conflict, naming, created_at, updated_at}]}` ordered by name.
+
+**POST /api/export/presets** creates a preset, or replaces the one with `"id"` (`404 preset_not_found`). Name: 1 to 100 characters, unique case-insensitively (`409 conflict`). When `ask_dest` is `true`, `dest` is cleared and never cached; when `false`, `dest` must be an absolute path outside storage roots, STATE and CACHE. Response `{"preset": {…}}`.
+
+**DELETE /api/export/presets/{id}** → `{"deleted": 1}`. `404 preset_not_found`.
 
 **Camera JPEG passthrough.** With no saved edit, a full-frame Leica Original default, orientation
 1 and no crop, a full-size JPEG export (`long_edge: 0`, `metadata: all`, sharpening other than
@@ -2010,6 +2019,7 @@ that are not in the PLAN section 8 list (section 13).
 | `POST /api/develop/wb-pick` + | 6.4 | C3 |
 | `POST /api/edits/paste` | 6.5 | C3 |
 | `GET /api/presets`, `POST /api/presets`, `DELETE /api/presets/{id}` + | 6.5 | C3 |
+| `GET /api/export/presets`, `POST /api/export/presets`, `DELETE /api/export/presets/{id}` | 6.6 | C3 |
 | `GET /api/export/gpu`, `POST /api/export` | 6.6 | C3 |
 | `GET /api/fs/list` | 7 | C4 |
 | `GET /api/import/sources` | 7 | C4 |

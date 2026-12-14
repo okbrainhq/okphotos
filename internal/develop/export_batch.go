@@ -29,7 +29,7 @@ type exportItem struct {
 }
 
 // Read each asset and edit in a short catalog visit: a restore may swap catalogs.
-func (m *Module) readExport(ctx context.Context, id int64, o exportOpts) *exportItem {
+func (m *Module) readExport(ctx context.Context, id int64, o exportOpts, seq int) *exportItem {
 	item := new(exportItem)
 	item.err = m.useCatalog(func(cat *catalog.Catalog) error {
 		a, err := cat.Asset(ctx, id)
@@ -44,8 +44,20 @@ func (m *Module) readExport(ctx context.Context, id int64, o exportOpts) *export
 	if item.err == nil {
 		if item.asset.DevelopReason != "" {
 			item.skip = "unsupported_file"
+		} else if o.naming != nil {
+			name, err := o.naming.render(item.asset, seq, o.ext, o.dest)
+			if err != nil {
+				item.err = err
+			} else {
+				item.name = name
+			}
 		} else {
-			item.name = strings.TrimSuffix(item.asset.Name, path.Ext(item.asset.Name)) + o.ext
+			name := strings.TrimSuffix(item.asset.Name, path.Ext(item.asset.Name)) + o.ext
+			if err := validateExportFilename(name, o.dest); err != nil {
+				item.err = err
+			} else {
+				item.name = name
+			}
 		}
 	}
 	return item
@@ -110,12 +122,23 @@ func (m *Module) runExport(ctx context.Context, t *jobs.Task, ids []int64, o exp
 	}
 	defer names.close()
 	lookahead := runtime.GOMAXPROCS(0) > 1 && physicalMemory() >= 8<<30
+	nextSeq := 1
+	if o.naming != nil {
+		nextSeq = o.naming.cfg.SeqStart
+	}
+	readNext := func(id int64) *exportItem {
+		it := m.readExport(ctx, id, o, nextSeq)
+		if it.err == nil && it.skip == "" && it.name != "" {
+			nextSeq++
+		}
+		return it
+	}
 	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
 		if cur == nil {
-			cur = m.readExport(ctx, id, o)
+			cur = readNext(id)
 		}
 		t.Progress(int64(i), total, cur.asset.Name)
 		// Only decide a skip once every preceding item has been published or
@@ -127,8 +150,8 @@ func (m *Module) runExport(ctx context.Context, t *jobs.Task, ids []int64, o exp
 			cur.start(ctx, local)
 		}
 		if lookahead && i+1 < len(ids) && ctx.Err() == nil {
-			next = m.readExport(ctx, ids[i+1], o)
-			deferSkip := o.onConflict == "skip" && (strings.EqualFold(cur.name, next.name) || names.exists(next.name))
+			next = readNext(ids[i+1])
+			deferSkip := o.onConflict == "skip" && (catalog.Fold(cur.name) == catalog.Fold(next.name) || names.exists(next.name))
 			if next.name != "" && !deferSkip && ctx.Err() == nil {
 				next.start(ctx, local)
 			}

@@ -68,6 +68,9 @@ var planned = []struct {
 	{"GET", "/api/presets", "C3", true},
 	{"POST", "/api/presets", "C3", true},
 	{"DELETE", "/api/presets/{id}", "C3", true},
+	{"GET", "/api/export/presets", "C3", true},
+	{"POST", "/api/export/presets", "C3", true},
+	{"DELETE", "/api/export/presets/{id}", "C3", true},
 	{"GET", "/api/export/gpu", "C3", true},
 	{"POST", "/api/export", "C3", true},
 	// Import (C4)

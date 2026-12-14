@@ -21,7 +21,7 @@ const fsErrorText = (err, path) => {
 };
 
 // Resolves to the chosen absolute path, or null.
-export function chooseFolder(ctx, {start = null, status = null} = {}) {
+export function chooseFolder(ctx, {start = null, status = null, title = "Choose the export folder"} = {}) {
   const api = ctx.api;
   const crumbBar = el("nav.exp-crumbs", {"aria-label": "Path"});
   const listId = uid("exp-dirs");
@@ -35,7 +35,7 @@ export function chooseFolder(ctx, {start = null, status = null} = {}) {
   let seq = 0;
 
   const d = ctx.ui.dialog({
-    title: "Choose the export folder", body, size: "md", cls: "exp-folder-dialog", initialFocus: list,
+    title, body, size: "md", cls: "exp-folder-dialog", initialFocus: list,
     actions: [
       {label: "Cancel", value: null},
       {label: "Choose this folder", kind: "primary", run: () => {

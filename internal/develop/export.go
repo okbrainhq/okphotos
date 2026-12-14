@@ -35,6 +35,7 @@ type exportOpts struct {
 	onConflict  string // suffix, skip, replace
 	noGPU       bool
 	reencode    bool // opt out of automatic camera JPEG extraction
+	naming      *exportNaming
 }
 
 type exportStats struct {
@@ -81,19 +82,20 @@ func oneOf(param string, v *string, def string, allowed ...string) (string, *ser
 // POST /api/export → 202 {"job_id"}
 func (m *Module) handleExport(w http.ResponseWriter, r *http.Request, _ server.Params) {
 	var req struct {
-		IDs         []int64 `json:"ids"`
-		Filter      *string `json:"filter"`
-		Dest        *string `json:"dest"`
-		Format      *string `json:"format"`
-		Quality     *int    `json:"quality"`
-		Subsampling *string `json:"subsampling"`
-		LongEdge    *int    `json:"long_edge"`
-		Colorspace  *string `json:"colorspace"`
-		Sharpen     *string `json:"sharpen"`
-		Metadata    *string `json:"metadata"`
-		OnConflict  *string `json:"on_conflict"`
-		GPU         *bool   `json:"gpu"`
-		Reencode    bool    `json:"reencode"`
+		IDs         []int64          `json:"ids"`
+		Filter      *string          `json:"filter"`
+		Dest        *string          `json:"dest"`
+		Format      *string          `json:"format"`
+		Quality     *int             `json:"quality"`
+		Subsampling *string          `json:"subsampling"`
+		LongEdge    *int             `json:"long_edge"`
+		Colorspace  *string          `json:"colorspace"`
+		Sharpen     *string          `json:"sharpen"`
+		Metadata    *string          `json:"metadata"`
+		OnConflict  *string          `json:"on_conflict"`
+		GPU         *bool            `json:"gpu"`
+		Reencode    bool             `json:"reencode"`
+		Naming      *exportNamingReq `json:"naming"`
 	}
 	if herr := decode(r, &req); herr != nil {
 		server.WriteError(w, herr)
@@ -111,6 +113,9 @@ func (m *Module) handleExport(w http.ResponseWriter, r *http.Request, _ server.P
 		req.Sharpen, req.Metadata, req.OnConflict)
 	o.reencode = req.Reencode
 	o.noGPU = req.GPU != nil && !*req.GPU
+	if herr == nil && req.Naming != nil {
+		o.naming, herr = parseExportNaming(req.Naming, o.ext)
+	}
 	if herr != nil {
 		server.WriteError(w, herr)
 		return
@@ -210,7 +215,7 @@ func missingAssets(ctx context.Context, cat *catalog.Catalog, ids []int64) ([]in
 func (m *Module) exportOptions(dest, format *string, quality *int, subsampling *string, longEdge *int,
 	colorspace, sharpen, metadata, onConflict *string) (exportOpts, *server.HTTPError) {
 	var o exportOpts
-	if dest == nil || !filepath.IsAbs(*dest) {
+	if dest == nil || hasControlOrNUL(*dest) || !filepath.IsAbs(*dest) {
 		return o, server.BadRequest("dest", "dest must be an absolute path")
 	}
 	o.dest = filepath.Clean(*dest)
@@ -382,7 +387,10 @@ func exportErrorCode(err error) (string, string) {
 	var ro *RootOfflineError
 	var nf *catalog.NotFoundError
 	var ce *imaging.Error
+	var ne *exportNameError
 	switch {
+	case errors.As(err, &ne):
+		return "bad_params", ne.msg
 	case errors.As(err, &ro):
 		return "root_offline", ro.Error()
 	case errors.As(err, &nf):

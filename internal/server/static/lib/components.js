@@ -453,19 +453,128 @@ export function installTooltips(root = document.body) {
 // ---- context menu ------------------------------------------------------------------------------
 
 // Opens a menu at a mouse event's position or below an anchor element. items:
-// [{label, glyph?, keys?, run(), disabled?, danger?, checked?} | "-" (separator)].
+// [{label, glyph?, keys?, run(), disabled?, danger?, checked?, dataset?, submenu?} | "-" (separator)].
+// `submenu` may be an array of items or a function returning items (or a Promise of items).
 // Arrow keys, Home/End, Enter/Space, Esc, and typing the first letter work. Returns a close fn.
 let openMenu = null;
 export function contextMenu(at, items, {label = "Menu", onClose = null} = {}) {
   openMenu?.close();
   const menu = el("div.context-menu", {role: "menu", "aria-label": label, tabindex: "-1"});
   const entries = [];
+  let activeSub = null; // {menu, trigger, seq}
+  let subSeq = 0;
+
+  function closeSub(focusTrigger = false) {
+    if (!activeSub) return;
+    const prevTrigger = activeSub.trigger;
+    activeSub.menu.remove();
+    prevTrigger.setAttribute("aria-expanded", "false");
+    activeSub = null;
+    if (focusTrigger && prevTrigger.isConnected) prevTrigger.focus();
+  }
+
+  function positionSub(subMenu, trigger) {
+    const tr = trigger.getBoundingClientRect();
+    const sr = subMenu.getBoundingClientRect();
+    let x = tr.right - 2;
+    if (x + sr.width > innerWidth - 4) x = Math.max(4, tr.left - sr.width + 2);
+    let y = tr.top - 4;
+    if (y + sr.height > innerHeight - 4) y = Math.max(4, innerHeight - sr.height - 4);
+    subMenu.style.left = `${Math.max(4, Math.round(x))}px`;
+    subMenu.style.top = `${Math.max(4, Math.round(y))}px`;
+  }
+
+  function buildSubEntries(subMenu, subItems, trigger) {
+    subMenu.replaceChildren();
+    const subEntries = [];
+    for (const item of subItems) {
+      if (item === "-" || item?.separator) { subMenu.append(el("div.menu-separator", {role: "separator"})); continue; }
+      const b = el("button", {type: "button", role: item.checked == null ? "menuitem" : "menuitemcheckbox", class: item.danger ? "danger" : null, disabled: !!item.disabled, tabindex: "-1", dataset: item.dataset || null});
+      if (item.checked != null) b.setAttribute("aria-checked", String(!!item.checked));
+      b.append(el("span.menu-icon", item.glyph ? icon(item.glyph) : item.checked ? icon("check") : null), el("span.menu-label", item.label), item.keys ? el("span.menu-keys", item.keys) : null);
+      b.addEventListener("click", () => { close(); item.run?.(); });
+      subEntries.push(b);
+      subMenu.append(b);
+    }
+    subMenu._entries = subEntries;
+    positionSub(subMenu, trigger);
+    return subEntries;
+  }
+
+  function openSub(item, trigger, {focusFirst = false} = {}) {
+    if (activeSub?.trigger === trigger) {
+      if (focusFirst) {
+        const first = (activeSub.menu._entries || []).find((b) => !b.disabled);
+        first?.focus();
+      }
+      return;
+    }
+    closeSub(false);
+    const seq = ++subSeq;
+    const subMenu = el("div.context-menu.context-submenu", {role: "menu", "aria-label": item.label, tabindex: "-1"});
+    trigger.setAttribute("aria-expanded", "true");
+    document.body.append(subMenu);
+    activeSub = {menu: subMenu, trigger, seq};
+    subMenu.addEventListener("keydown", (e) => {
+      const list = (subMenu._entries || []).filter((b) => !b.disabled);
+      const i = list.indexOf(document.activeElement);
+      const focusSub = (idx) => { if (list.length) list[(idx + list.length) % list.length].focus(); };
+      if (e.key === "ArrowDown") focusSub(i + 1);
+      else if (e.key === "ArrowUp") focusSub(i - 1);
+      else if (e.key === "Home") focusSub(0);
+      else if (e.key === "End") focusSub(-1);
+      else if (e.key === "ArrowLeft" || e.key === "Escape") closeSub(true);
+      else if (e.key === "Tab") close();
+      else if (e.key.length === 1 && /\S/.test(e.key)) {
+        const k = e.key.toLowerCase();
+        const j = list.findIndex((b, n) => n > i && b.textContent.trim().toLowerCase().startsWith(k));
+        const hit = j >= 0 ? j : list.findIndex((b) => b.textContent.trim().toLowerCase().startsWith(k));
+        if (hit >= 0) focusSub(hit);
+      } else return;
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    const raw = typeof item.submenu === "function" ? item.submenu() : item.submenu;
+    if (raw && typeof raw.then === "function") {
+      buildSubEntries(subMenu, [{label: "Loading…", disabled: true}], trigger);
+      raw.then((resolved) => {
+        if (!menu.isConnected || activeSub?.seq !== seq) return;
+        const list = buildSubEntries(subMenu, Array.isArray(resolved) ? resolved : [], trigger);
+        if (focusFirst) list.find((b) => !b.disabled)?.focus();
+      }).catch(() => {
+        if (!menu.isConnected || activeSub?.seq !== seq) return;
+        buildSubEntries(subMenu, [{label: "Unavailable", disabled: true}], trigger);
+      });
+    } else {
+      const list = buildSubEntries(subMenu, Array.isArray(raw) ? raw : [], trigger);
+      if (focusFirst) list.find((b) => !b.disabled)?.focus();
+    }
+  }
+
   for (const item of items) {
     if (item === "-" || item?.separator) { menu.append(el("div.menu-separator", {role: "separator"})); continue; }
-    const b = el("button", {type: "button", role: item.checked == null ? "menuitem" : "menuitemcheckbox", class: item.danger ? "danger" : null, disabled: !!item.disabled, tabindex: "-1"});
+    const hasSub = item.submenu != null;
+    const cls = [item.danger ? "danger" : null, hasSub ? "has-submenu" : null].filter(Boolean).join(" ") || null;
+    const b = el("button", {type: "button", role: item.checked == null ? "menuitem" : "menuitemcheckbox", class: cls, disabled: !!item.disabled, tabindex: "-1", dataset: item.dataset || null});
     if (item.checked != null) b.setAttribute("aria-checked", String(!!item.checked));
-    b.append(el("span.menu-icon", item.glyph ? icon(item.glyph) : item.checked ? icon("check") : null), el("span.menu-label", item.label), item.keys ? el("span.menu-keys", item.keys) : null);
-    b.addEventListener("click", () => { close(); item.run?.(); });
+    if (hasSub) {
+      b.setAttribute("aria-haspopup", "menu");
+      b.setAttribute("aria-expanded", "false");
+    }
+    b.append(
+      el("span.menu-icon", item.glyph ? icon(item.glyph) : item.checked ? icon("check") : null),
+      el("span.menu-label", item.label),
+      hasSub ? el("span.menu-chevron", icon("chevron")) : (item.keys ? el("span.menu-keys", item.keys) : null),
+    );
+    if (hasSub) {
+      b._submenuItem = item;
+      b.addEventListener("pointerenter", () => { if (!b.disabled) openSub(item, b, {focusFirst: false}); });
+      b.addEventListener("click", (e) => { e.stopPropagation(); if (!b.disabled) openSub(item, b, {focusFirst: true}); });
+    } else {
+      b.addEventListener("pointerenter", () => closeSub(false));
+      b.addEventListener("click", () => { close(); item.run?.(); });
+    }
     entries.push(b);
     menu.append(b);
   }
@@ -492,25 +601,28 @@ export function contextMenu(at, items, {label = "Menu", onClose = null} = {}) {
   menu.addEventListener("keydown", (e) => {
     const list = enabled();
     const i = list.indexOf(document.activeElement);
-    if (e.key === "ArrowDown") focusAt(i + 1);
-    else if (e.key === "ArrowUp") focusAt(i - 1);
-    else if (e.key === "Home") focusAt(0);
-    else if (e.key === "End") focusAt(-1);
+    const cur = list[i];
+    if (e.key === "ArrowDown") { closeSub(false); focusAt(i + 1); }
+    else if (e.key === "ArrowUp") { closeSub(false); focusAt(i - 1); }
+    else if (e.key === "Home") { closeSub(false); focusAt(0); }
+    else if (e.key === "End") { closeSub(false); focusAt(-1); }
+    else if (e.key === "ArrowRight" && cur?._submenuItem) openSub(cur._submenuItem, cur, {focusFirst: true});
     else if (e.key === "Escape" || e.key === "Tab") close();
     else if (e.key.length === 1 && /\S/.test(e.key)) {
       const k = e.key.toLowerCase();
       const j = list.findIndex((b, n) => n > i && b.textContent.trim().toLowerCase().startsWith(k));
       const hit = j >= 0 ? j : list.findIndex((b) => b.textContent.trim().toLowerCase().startsWith(k));
-      if (hit >= 0) focusAt(hit);
+      if (hit >= 0) { closeSub(false); focusAt(hit); }
     } else return;
     e.preventDefault();
     e.stopPropagation();
   });
-  const outside = (e) => { if (!menu.contains(e.target)) close(); };
+  const outside = (e) => { if (!menu.contains(e.target) && !activeSub?.menu?.contains(e.target)) close(); };
   setTimeout(() => document.addEventListener("pointerdown", outside, true), 0);
   const stopBlur = on(window, "blur", () => close());
   function close() {
     if (!menu.isConnected) return;
+    closeSub(false);
     document.removeEventListener("pointerdown", outside, true);
     stopBlur();
     menu.remove();
