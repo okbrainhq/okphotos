@@ -7,7 +7,7 @@
 // module pushes state back with sync(params, caps). Dragged sliders are never touched by sync.
 import {el, setText} from "../../lib/dom.js";
 import {panelSection, segmented, select, checkbox, iconButton, button, tabs, setTip} from "../../lib/components.js";
-import {GENERIC_DEFAULTS, CAMERA_BW, isOriginal, sameTreatment, PARAMS, PANELS, WB_MODES, WB_LABELS, HSL_BANDS, HSL_SWATCH, getPath, wbValues, isLocalParamKey} from "./schema.js";
+import {GENERIC_DEFAULTS, CAMERA_BW, CAMERA_COLOR, isOriginal, sameTreatment, PARAMS, PANELS, WB_MODES, WB_LABELS, HSL_BANDS, HSL_SWATCH, getPath, wbValues, isLocalParamKey} from "./schema.js";
 import {devSlider} from "./slider.js";
 import {curveEditor} from "./curve-editor.js";
 import {ASPECTS} from "./geometry.js";
@@ -177,13 +177,17 @@ export function buildPanels(h) {
       const original = button("Leica Original", () => h.onTreatment(getBaseDefaults(), "Leica Original"), {
         cls: "small grow", title: "Edit the full-resolution JPEG inside the DNG. Reset to remove all edits.",
       });
-      const camera = button("Camera B&W", () => h.onTreatment(CAMERA_BW, "Camera B&W"), {
-        cls: "small grow", title: "Match the monochrome preview using Saturation and the RGB curve",
-      });
-      const colour = button("RAW colour", () => h.onTreatment(GENERIC_DEFAULTS, "RAW colour"), {
-        cls: "small grow", title: "Return Saturation and the RGB curve to standard colour",
-      });
-      const treatments = el("div.dev-sources", {hidden: true}, original, el("div.dev-row", camera, colour));
+      const rawButtons = new Map();
+      function rawButton(label, source, title) {
+        const b = button(label, () => h.onTreatment(source, label), {cls: "small grow", title});
+        rawButtons.set(b, source);
+        return b;
+      }
+      const colour = rawButton("RAW colour", GENERIC_DEFAULTS, "Return to the standard RAW colour treatment");
+      const cameraBW = rawButton("Camera B&W", CAMERA_BW, "Match the monochrome preview using Saturation and the RGB curve");
+      const cameraColor = rawButton("Camera Color", CAMERA_COLOR, "Approximate Leica Q2 JPEG colours on RAW with an editable RGB curve, Saturation and HSL");
+      const treatments = el("div.dev-sources", {hidden: true},
+        el("div.dev-row", original, colour), el("div.dev-row", cameraBW, cameraColor));
       const profPill = el("span.global-pill", {hidden: true}, "Global");
       const profSwitch = button("Edit Base", () => h.onSelectBase?.(), {cls: "small quiet global-switch-btn", title: "Switch to global Base to change Profile or Look"});
       profSwitch.dataset.action = "switch-base";
@@ -202,11 +206,13 @@ export function buildPanels(h) {
         profPill.hidden = !isLayer;
         profLock.hidden = !isLayer;
         profSwitch.disabled = globalDisabled;
-        for (const b of [original, camera, colour]) b.disabled = globalDisabled || isLayer;
         if (treatments.hidden) return;
+        original.disabled = globalDisabled || isLayer;
         original.setAttribute("aria-pressed", String(isOriginal(baseParams)));
-        camera.setAttribute("aria-pressed", String(sameTreatment(baseParams, CAMERA_BW)));
-        colour.setAttribute("aria-pressed", String(sameTreatment(baseParams, GENERIC_DEFAULTS)));
+        for (const [b, source] of rawButtons) {
+          b.disabled = original.disabled;
+          b.setAttribute("aria-pressed", String(sameTreatment(baseParams, source)));
+        }
       });
       content.prepend(profSection);
     }
