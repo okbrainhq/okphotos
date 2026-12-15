@@ -13,11 +13,14 @@ import {
 
 const validId = (n) => Number.isSafeInteger(n) && n > 0;
 const uniqueIds = (arr) => [...new Set((arr || []).filter(validId))];
-const DEV_CELL_PITCH = 92; // 88 px cell + 4 px flex gap (develop.css)
+const DEV_CELL_PITCH = 92; // 88 px cell + 4 px gap (develop.css)
 const DEV_LIST_PAD = 8;
 const DEV_OVERSCAN = 3;
 const DEV_FAST = 2.5;
 const DEV_SETTLE_MS = 90;
+const STRIP_BATCH = 200;
+const STRIP_BATCH_CONCURRENT = 2;
+const STRIP_CACHE_MAX = 20000;
 
 // Pure Lightroom-like multi-selection state for the Develop filmstrip (unit-tested under Node).
 // Selection lives independently of the rendered window / available strip list:
@@ -26,11 +29,28 @@ const DEV_SETTLE_MS = 90;
 //   - ids keeps the selected asset ids in selection order so deselecting active promotes the next.
 export function createStripSelection() {
   let ids = [];
+  let idSet = new Set();
   let active = null;
   let anchor = null;
   let scope = null;
   let order = [];
+  let orderPos = null;
 
+  const setIds = (next) => {
+    ids = next;
+    idSet = new Set(next);
+  };
+  const indexInOrder = (list, id) => {
+    if (list === order) {
+      if (!orderPos) {
+        orderPos = new Map();
+        for (let i = 0; i < order.length; i++) orderPos.set(order[i], i);
+      }
+      const p = orderPos.get(id);
+      return p === undefined ? -1 : p;
+    }
+    return list.indexOf(id);
+  };
   const others = (sourceId = active) => ids.filter((id) => id !== sourceId);
   const snapshot = (prevActive = active, prevIds = ids) => ({
     active,
@@ -48,22 +68,23 @@ export function createStripSelection() {
     get order() { return order.slice(); },
     get ids() { return ids.slice(); },
     get size() { return ids.length; },
-    has(id) { return ids.includes(id); },
+    has(id) { return idSet.has(id); },
     others,
     // Updates the available strip order without altering the user's current selection.
     setOrder(next) {
       order = uniqueIds(next);
+      orderPos = null;
     },
     // Guarantees the opened photo is represented while async scope metadata is still loading.
     ensureActive(id) {
       if (!validId(id)) return snapshot();
       const prevActive = active;
       const prevIds = ids.slice();
-      if (ids.includes(id)) {
+      if (idSet.has(id)) {
         active = id;
-        if (anchor == null || !ids.includes(anchor)) anchor = id;
+        if (anchor == null || !idSet.has(anchor)) anchor = id;
       } else {
-        ids = [id];
+        setIds([id]);
         active = id;
         anchor = id;
       }
@@ -80,26 +101,37 @@ export function createStripSelection() {
       if (nextScope !== scope) {
         scope = nextScope;
         if (seeded.length) {
-          ids = cur != null && !seeded.includes(cur) ? [cur, ...seeded] : seeded;
+          setIds(cur != null && !seeded.includes(cur) ? [cur, ...seeded] : seeded);
           active = cur ?? ids[0] ?? null;
           anchor = active;
         } else {
-          ids = cur != null ? [cur] : [];
+          setIds(cur != null ? [cur] : []);
           active = cur;
           anchor = cur;
         }
       } else if (cur == null) {
-        ids = [];
+        setIds([]);
         active = null;
         anchor = null;
-      } else if (ids.includes(cur)) {
+      } else if (idSet.has(cur)) {
         active = cur;
-        if (anchor == null || !ids.includes(anchor)) anchor = cur;
+        if (anchor == null || !idSet.has(anchor)) anchor = cur;
       } else {
-        ids = [cur];
+        setIds([cur]);
         active = cur;
         anchor = cur;
       }
+      return snapshot(prevActive, prevIds);
+    },
+    // Selects every photo in the strip, keeping the current active photo as the primary source.
+    selectAll(orderOverride = null) {
+      const prevActive = active;
+      const prevIds = ids.slice();
+      const list = Array.isArray(orderOverride) && orderOverride.length ? uniqueIds(orderOverride) : order;
+      if (!list.length) return snapshot(prevActive, prevIds);
+      setIds(list.slice());
+      if (active == null || !idSet.has(active)) active = ids[0] ?? null;
+      anchor = active;
       return snapshot(prevActive, prevIds);
     },
     // Applies a filmstrip thumbnail click (plain, Ctrl/Cmd toggle, or Shift range).
@@ -110,44 +142,45 @@ export function createStripSelection() {
       const list = Array.isArray(orderOverride) && orderOverride.length ? uniqueIds(orderOverride) : order;
 
       if (shift) {
-        const aId = anchor != null && list.includes(anchor) ? anchor : active != null && list.includes(active) ? active : id;
-        const ai = list.indexOf(aId);
-        const bi = list.indexOf(id);
+        const aId = anchor != null && indexInOrder(list, anchor) >= 0 ? anchor : active != null && indexInOrder(list, active) >= 0 ? active : id;
+        const ai = indexInOrder(list, aId);
+        const bi = indexInOrder(list, id);
         if (ai >= 0 && bi >= 0) {
           const [lo, hi] = ai <= bi ? [ai, bi] : [bi, ai];
           const range = list.slice(lo, hi + 1);
           if (mod) {
             const next = ids.slice();
-            for (const x of range) if (!next.includes(x)) next.push(x);
-            ids = next;
-            if (active == null || !ids.includes(active)) active = aId;
+            const seen = new Set(next);
+            for (const x of range) if (!seen.has(x)) { seen.add(x); next.push(x); }
+            setIds(next);
+            if (active == null || !idSet.has(active)) active = aId;
           } else {
-            ids = range;
-            if (active == null || !ids.includes(active)) active = aId;
+            setIds(range);
+            if (active == null || !idSet.has(active)) active = aId;
           }
           anchor = aId;
           return snapshot(prevActive, prevIds);
         }
         if (mod) {
-          if (!ids.includes(id)) ids = [...ids, id];
+          if (!idSet.has(id)) setIds([...ids, id]);
           if (active == null) active = id;
           anchor = id;
           return snapshot(prevActive, prevIds);
         }
-        ids = [id];
+        setIds([id]);
         active = id;
         anchor = id;
         return snapshot(prevActive, prevIds);
       }
 
       if (mod) {
-        if (ids.includes(id)) {
+        if (idSet.has(id)) {
           if (ids.length <= 1) {
             active = id;
             anchor = id;
             return snapshot(prevActive, prevIds);
           }
-          ids = ids.filter((x) => x !== id);
+          setIds(ids.filter((x) => x !== id));
           if (id === active) {
             active = ids[0];
             anchor = active;
@@ -155,14 +188,14 @@ export function createStripSelection() {
             anchor = active;
           }
         } else {
-          ids = [...ids, id];
+          setIds([...ids, id]);
           if (active == null) active = id;
           anchor = id;
         }
         return snapshot(prevActive, prevIds);
       }
 
-      ids = [id];
+      setIds([id]);
       active = id;
       anchor = id;
       return snapshot(prevActive, prevIds);
@@ -173,22 +206,23 @@ export function createStripSelection() {
       const prevActive = active;
       const prevIds = ids.slice();
       if (!validId(id)) return snapshot(prevActive, prevIds);
-      if (ids.includes(id)) {
+      if (idSet.has(id)) {
         active = id;
-        if (anchor == null || !ids.includes(anchor)) anchor = id;
+        if (anchor == null || !idSet.has(anchor)) anchor = id;
       } else {
-        ids = [id];
+        setIds([id]);
         active = id;
         anchor = id;
       }
       return snapshot(prevActive, prevIds);
     },
     clear() {
-      ids = [];
+      setIds([]);
       active = null;
       anchor = null;
       scope = null;
       order = [];
+      orderPos = null;
     },
   };
 }
@@ -199,7 +233,8 @@ export function buildFilmstrip({
   canWarm = () => false,
   maxConcurrent = STRIP_IMAGE_CONCURRENCY,
 }) {
-  const list = el("div.filmstrip-list", {role: "listbox", "aria-label": "Photos", "aria-multiselectable": "true", tabindex: "-1"});
+  const sizer = el("div.filmstrip-sizer");
+  const list = el("div.filmstrip-list", {role: "listbox", "aria-label": "Photos", "aria-multiselectable": "true", tabindex: "-1"}, sizer);
   const count = el("span.filmstrip-count.muted");
   const selCount = el("span.filmstrip-selected", {hidden: true});
   const prev = iconButton("chevron-left", "Previous photo", () => onStep(-1), {keys: "←", cls: "small filmstrip-prev"});
@@ -207,10 +242,13 @@ export function buildFilmstrip({
   const node = el("div.filmstrip", el("div.filmstrip-bar", prev, count, next, selCount), list);
   const images = createImageScheduler({maxConcurrent});
   const warmer = createPreviewWarmup({api, enabled: canWarm});
-  let items = [];
+
+  // Virtualized full-order state + bounded LRU summary cache fetched on demand.
+  let order = [];
+  let posMap = null;
   let current = null;
   let selected = new Set();
-  let offset = 0;  // index of items[0] in the whole list
+  let offset = 0;  // legacy window offset (0 in virtualized mode)
   let total = 0;
   let ctrlHandled = null;
   let raf = 0;
@@ -218,7 +256,185 @@ export function buildFilmstrip({
   let lastT = 0;
   let fast = false;
   let settleTimer = 0;
-  const cells = new Map();
+  let disposed = false;
+
+  const activeCells = new Map(); // order index -> button.filmstrip-cell
+  const freeCells = [];
+  const cache = new Map();       // asset id -> summary
+  const inflight = new Set();    // asset ids currently being fetched via /api/assets/batch
+  let wanted = [];
+  let batchRunning = 0;
+  let batchCtl = new AbortController();
+  let batchEpoch = 0;
+
+  function indexOfId(id) {
+    if (id == null) return -1;
+    if (!posMap) {
+      posMap = new Map();
+      for (let i = 0; i < order.length; i++) posMap.set(order[i], i);
+    }
+    const idx = posMap.get(id);
+    return idx === undefined ? -1 : idx;
+  }
+
+  function putCache(a) {
+    if (!a || !validId(a.id)) return;
+    cache.delete(a.id);
+    cache.set(a.id, a);
+    if (cache.size > STRIP_CACHE_MAX) {
+      let drop = cache.size - Math.floor(STRIP_CACHE_MAX * 0.85);
+      for (const k of cache.keys()) { if (drop-- <= 0) break; cache.delete(k); }
+    }
+  }
+
+  function resetBatches() {
+    batchEpoch++;
+    batchCtl.abort();
+    batchCtl = new AbortController();
+    wanted = [];
+    inflight.clear();
+  }
+
+  function wantSummaries(primary, secondary = []) {
+    if (!api || disposed) return;
+    const out = [];
+    const seen = new Set();
+    for (const group of [primary, secondary]) {
+      for (const id of group) {
+        if (!validId(id) || seen.has(id) || cache.has(id) || inflight.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+        if (out.length >= 600) break;
+      }
+    }
+    wanted = out;
+    pumpBatches();
+  }
+
+  function pumpBatches() {
+    if (!api || disposed) return;
+    while (batchRunning < STRIP_BATCH_CONCURRENT && wanted.length) {
+      const chunk = [];
+      while (chunk.length < STRIP_BATCH && wanted.length) {
+        const id = wanted.shift();
+        if (!cache.has(id) && !inflight.has(id)) chunk.push(id);
+      }
+      if (!chunk.length) break;
+      fetchSummaryBatch(chunk);
+    }
+  }
+
+  async function fetchSummaryBatch(ids) {
+    batchRunning++;
+    for (const id of ids) inflight.add(id);
+    const epoch = batchEpoch;
+    const signal = batchCtl.signal;
+    let changed = false;
+    try {
+      const res = await api.post("/api/assets/batch", {ids}, {quiet: true, signal});
+      if (disposed || epoch !== batchEpoch) return;
+      for (const a of res?.items || []) {
+        putCache(a);
+        changed = true;
+      }
+    } catch {
+      /* aborted or offline: visible cells stay placeholder until next scroll/reload */
+    } finally {
+      for (const id of ids) inflight.delete(id);
+      batchRunning--;
+    }
+    if (disposed || epoch !== batchEpoch) return;
+    if (changed) scheduleVisible();
+    pumpBatches();
+  }
+
+  function newCell() {
+    const img = el("img", {alt: "", decoding: "async", draggable: "false"});
+    const vc = el("span.filmstrip-vc", {hidden: true}, "VC");
+    const cell = el("button.filmstrip-cell", {type: "button", role: "option"}, img, vc);
+    cell._img = img;
+    cell._vc = vc;
+    cell._want = null;
+    cell._index = -1;
+    cell._id = null;
+    cell._summary = null;
+    cell.addEventListener("mousedown", (e) => {
+      if (e.shiftKey) e.preventDefault();
+    });
+    cell.addEventListener("click", (e) => {
+      const id = cell._id;
+      if (!validId(id)) return;
+      if (ctrlHandled === id) { ctrlHandled = null; return; }
+      ctrlHandled = null;
+      onSelect(id, {shift: e.shiftKey, mod: Boolean(e.ctrlKey || e.metaKey)});
+    });
+    list.append(cell);
+    return cell;
+  }
+
+  function clearCellImage(cell) {
+    images.cancel(cell._img);
+    cell._want = null;
+    cell._img.hidden = false;
+    cell.classList.remove("noimg");
+  }
+
+  function paintCellSelection(cell) {
+    const id = cell._id;
+    const eff = selected.size ? selected : current != null ? new Set([current]) : new Set();
+    const isActive = id === current;
+    const isSel = isActive || eff.has(id);
+    cell.setAttribute("aria-selected", String(isSel));
+    if (isActive) cell.setAttribute("aria-current", "true");
+    else cell.removeAttribute("aria-current");
+    cell.classList.toggle("selected", isSel);
+    cell.classList.toggle("active", isActive);
+    cell.dataset.role = isActive ? "source" : isSel ? "selected" : "";
+  }
+
+  function paintCellMeta(cell, i, id) {
+    if (cell._index !== i) {
+      cell._index = i;
+      cell.style.transform = `translateX(${DEV_LIST_PAD + i * DEV_CELL_PITCH}px)`;
+    }
+    if (cell._id !== id) {
+      cell._id = id;
+      cell._summary = null;
+      cell.dataset.id = String(id);
+      clearCellImage(cell);
+    }
+    const a = cache.get(id) || null;
+    if (cell._summary !== a) {
+      cell._summary = a;
+      const isVC = !!a?.copy_of;
+      cell._vc.hidden = !isVC;
+      cell.dataset.kind = String(a?.kind || "").toUpperCase();
+      cell.classList.toggle("no-develop", !!(a?.develop && !a.develop.ok));
+      cell.classList.toggle("is-vcopy", isVC);
+      if (a) {
+        setTip(cell, `${a.name}${isVC ? ` · virtual copy (${a.copy_name || "Copy"})` : ""}${a.develop && !a.develop.ok ? ` · cannot be developed (${a.develop.reason})` : ""}`);
+      } else {
+        setTip(cell, "");
+      }
+    }
+    paintCellSelection(cell);
+  }
+
+  function updateSizer() {
+    const n = order.length;
+    sizer.style.width = n ? `${n * DEV_CELL_PITCH - 4 + DEV_LIST_PAD * 2}px` : "0px";
+  }
+
+  function scrollIndexIntoView(i) {
+    if (i < 0 || i >= order.length) return;
+    const x = DEV_LIST_PAD + i * DEV_CELL_PITCH;
+    const w = list.clientWidth || 800;
+    if (x < list.scrollLeft) {
+      list.scrollLeft = Math.max(0, x - DEV_LIST_PAD);
+    } else if (x + DEV_CELL_PITCH > list.scrollLeft + w) {
+      list.scrollLeft = Math.max(0, x + DEV_CELL_PITCH - w + DEV_LIST_PAD);
+    }
+  }
 
   node.addEventListener("contextmenu", (e) => {
     e.preventDefault();
@@ -236,16 +452,23 @@ export function buildFilmstrip({
     onContext?.(id, e);
   });
 
+  list.addEventListener("wheel", (e) => {
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      list.scrollLeft += e.deltaY;
+      e.preventDefault();
+    }
+  }, {passive: false});
+
   function scheduleVisible({immediateWarm = false, settled = false} = {}) {
     raf = 0;
-    if (node.hidden || !items.length) {
+    if (node.hidden || !order.length) {
       images.cancelPending();
       warmer.abort();
       return;
     }
     const left = list.scrollLeft || 0;
     const w = list.clientWidth || 800;
-    const n = items.length;
+    const n = order.length;
     const now = performance.now();
     const dt = now - lastT;
     const dist = Math.abs(left - lastLeft);
@@ -270,70 +493,97 @@ export function buildFilmstrip({
     const first = Math.max(0, inViewFirst - DEV_OVERSCAN);
     const last = Math.min(n - 1, inViewLast + DEV_OVERSCAN);
 
-    const curIdx = items.findIndex((a) => a.id === current);
+    const curIdx = indexOfId(current);
     const orderedVis = stripPriorityIndices(inViewFirst, inViewLast, curIdx);
     const visOrder = new Map();
     const visibleIds = [];
     for (let k = 0; k < orderedVis.length; k++) {
       const idx = orderedVis[k];
       visOrder.set(idx, k);
-      const a = items[idx];
-      if (!a) continue;
-      if (!thumbURL(a)) continue;
-      visibleIds.push(a.id);
+      const id = order[idx];
+      if (id == null) continue;
+      const a = cache.get(id);
+      if (a && !thumbURL(a)) continue;
+      visibleIds.push(id);
     }
 
     images.batch(() => {
-      for (let i = 0; i < n; i++) {
-        const a = items[i];
-        const cell = cells.get(a.id);
-        if (!cell) continue;
-        const img = cell._img;
+      for (const [i, cell] of activeCells) {
         if (i < first || i > last) {
-          if (images.has(img) || cell._want) {
-            images.cancel(img);
-            cell._want = null;
-            img.hidden = false;
-            cell.classList.remove("noimg");
-          }
+          activeCells.delete(i);
+          clearCellImage(cell);
+          freeCells.push(cell);
+        }
+      }
+      for (let i = first; i <= last; i++) {
+        let cell = activeCells.get(i);
+        if (!cell) {
+          cell = freeCells.pop() || newCell();
+          cell.hidden = false;
+          activeCells.set(i, cell);
+        }
+        const id = order[i];
+        paintCellMeta(cell, i, id);
+        const a = cache.get(id);
+        if (!a) {
+          clearCellImage(cell);
           continue;
         }
         const url = thumbURL(a);
         cell._want = url || null;
         if (!url) {
-          images.cancel(img);
-          img.hidden = true;
+          images.cancel(cell._img);
+          cell._img.hidden = true;
           cell.classList.add("noimg");
           continue;
         }
         const vis = visOrder.get(i);
         const priority = vis !== undefined ? 0 : 1;
-        const order = vis !== undefined
+        const priOrder = vis !== undefined
           ? vis
           : (i > inViewLast ? (i - inViewLast) * 2 : (inViewFirst - i) * 2 + 1);
-        images.schedule(img, {
+        images.schedule(cell._img, {
           url,
           priority,
-          order,
+          order: priOrder,
           onLoad: () => {
             if (cell._want === url) {
-              img.hidden = false;
+              cell._img.hidden = false;
               cell.classList.remove("noimg");
             }
           },
           onError: () => {
             if (cell._want === url) {
-              img.hidden = true;
+              cell._img.hidden = true;
               cell.classList.add("noimg");
             }
           },
         });
+      }
+      for (const cell of freeCells) {
+        if (!cell.hidden) {
+          cell.hidden = true;
+          cell._index = -1;
+          cell._id = null;
+          cell._summary = null;
+          cell.removeAttribute("data-id");
+          clearCellImage(cell);
+        }
       }
       if (!fast) {
         warmer.hint(visibleIds, {immediate: immediateWarm || settled});
         images.setPaused(false);
       }
     });
+
+    if (last >= first) {
+      const primary = order.slice(inViewFirst, inViewLast + 1);
+      const secondary = fast ? [] : [
+        ...order.slice(inViewLast + 1, Math.min(n, last + 40)),
+        ...order.slice(Math.max(0, first - 40), inViewFirst).reverse(),
+      ];
+      wantSummaries(primary, secondary);
+    }
   }
 
   const schedule = () => { if (!raf) raf = requestAnimationFrame(() => scheduleVisible()); };
@@ -341,73 +591,81 @@ export function buildFilmstrip({
   const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => { if (!node.hidden) schedule(); }) : null;
   ro?.observe(list);
 
-  function paintCurrent({scroll = true} = {}) {
+  function paintBar() {
     const eff = selected.size ? selected : current != null ? new Set([current]) : new Set();
     const multi = eff.size > 1;
     node.classList.toggle("has-multi", multi);
     node.dataset.selectedCount = String(eff.size);
-    for (const [id, c] of cells) {
-      const isActive = id === current;
-      const isSel = isActive || eff.has(id);
-      c.setAttribute("aria-selected", String(isSel));
-      if (isActive) c.setAttribute("aria-current", "true");
-      else c.removeAttribute("aria-current");
-      c.classList.toggle("selected", isSel);
-      c.classList.toggle("active", isActive);
-      c.dataset.role = isActive ? "source" : isSel ? "selected" : "";
-      if (scroll && isActive) c.scrollIntoView?.({block: "nearest", inline: "nearest"});
-    }
-    const i = items.findIndex((a) => a.id === current);
-    setText(count, items.length ? `${i >= 0 ? (offset + i + 1).toLocaleString("en-US") : "–"} of ${Math.max(total, items.length).toLocaleString("en-US")}` : "");
+    const i = indexOfId(current);
+    const n = Math.max(total, order.length);
+    setText(count, n ? `${i >= 0 ? (offset + i + 1).toLocaleString("en-US") : "–"} of ${n.toLocaleString("en-US")}` : "");
     setText(selCount, multi ? `${eff.size.toLocaleString("en-US")} selected` : "");
     selCount.hidden = !multi;
     prev.disabled = i <= 0;
-    next.disabled = i < 0 || i >= items.length - 1;
+    next.disabled = i < 0 || i >= order.length - 1;
+  }
+
+  function paintCurrent({scroll = true} = {}) {
+    paintBar();
+    if (scroll) {
+      const i = indexOfId(current);
+      if (i >= 0) scrollIndexIntoView(i);
+    }
+    for (const cell of activeCells.values()) paintCellSelection(cell);
+  }
+
+  function clearCells() {
+    for (const cell of activeCells.values()) {
+      clearCellImage(cell);
+      cell.remove();
+    }
+    for (const cell of freeCells) {
+      clearCellImage(cell);
+      cell.remove();
+    }
+    activeCells.clear();
+    freeCells.length = 0;
+  }
+
+  function installOrder(nextOrder, currentId, {windowOffset = 0, windowTotal = null} = {}) {
+    clearTimeout(settleTimer);
+    settleTimer = 0;
+    fast = false;
+    lastT = 0;
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    images.clear();
+    warmer.abort();
+    resetBatches();
+    clearCells();
+    if (!sizer.isConnected) list.prepend(sizer);
+    order = uniqueIds(nextOrder);
+    posMap = null;
+    offset = windowOffset;
+    total = windowTotal ?? order.length;
+    current = currentId;
+    node.hidden = order.length <= 1;
+    updateSizer();
+    paintBar();
+    const i = indexOfId(current);
+    if (i >= 0) scrollIndexIntoView(i);
+    else list.scrollLeft = 0;
+    scheduleVisible({immediateWarm: true});
   }
 
   return {
     node,
-    // arr: the summaries shown; window: {offset, total} when they are a slice of a longer list.
+    // Virtualized full-order entry point: shows all items in `ids` with bounded DOM & on-demand metadata.
+    setOrder(ids, currentId) {
+      installOrder(ids, currentId, {windowOffset: 0, windowTotal: (ids || []).length});
+    },
+    // Legacy/direct entry point with already-fetched summaries (also used to clear with []).
     set(arr, currentId, window = null) {
-      clearTimeout(settleTimer);
-      settleTimer = 0;
-      fast = false;
-      lastT = 0;
-      if (raf) { cancelAnimationFrame(raf); raf = 0; }
-      images.clear();
-      warmer.abort();
-      items = arr || [];
-      offset = window?.offset ?? 0;
-      total = window?.total ?? items.length;
-      current = currentId;
-      cells.clear();
-      node.hidden = items.length <= 1;
-      const frag = document.createDocumentFragment();
-      for (const a of items) {
-        // No thumbnail (404 no_preview, 503 while the root is offline): the file's kind instead
-        // of the browser's broken-image glyph. The viewport scheduler assigns `src` boundedly.
-        const img = el("img", {alt: "", decoding: "async", draggable: "false"});
-        const isVC = !!a.copy_of;
-        const vc = el("span.filmstrip-vc", {hidden: !isVC}, "VC");
-        const cell = el("button.filmstrip-cell", {type: "button", role: "option", dataset: {id: String(a.id), kind: String(a.kind || "").toUpperCase()}, class: [a.develop && !a.develop.ok ? "no-develop" : null, isVC ? "is-vcopy" : null].filter(Boolean).join(" ") || null}, img, vc);
-        cell._img = img;
-        cell._vc = vc;
-        cell._want = null;
-        setTip(cell, `${a.name}${isVC ? ` · virtual copy (${a.copy_name || "Copy"})` : ""}${a.develop && !a.develop.ok ? ` · cannot be developed (${a.develop.reason})` : ""}`);
-        cell.addEventListener("mousedown", (e) => {
-          if (e.shiftKey) e.preventDefault();
-        });
-        cell.addEventListener("click", (e) => {
-          if (ctrlHandled === a.id) { ctrlHandled = null; return; }
-          ctrlHandled = null;
-          onSelect(a.id, {shift: e.shiftKey, mod: Boolean(e.ctrlKey || e.metaKey)});
-        });
-        cells.set(a.id, cell);
-        frag.append(cell);
-      }
-      list.replaceChildren(frag);
-      paintCurrent({scroll: true});
-      scheduleVisible({immediateWarm: true});
+      const listArr = arr || [];
+      for (const a of listArr) putCache(a);
+      installOrder(listArr.map((a) => a.id), currentId, {
+        windowOffset: window?.offset ?? 0,
+        windowTotal: window?.total ?? listArr.length,
+      });
     },
     setCurrent(id) {
       const changed = id !== current;
@@ -434,39 +692,64 @@ export function buildFilmstrip({
         scheduleVisible();
       }
     },
+    reveal(id) {
+      const i = indexOfId(id);
+      if (i < 0) return false;
+      scrollIndexIntoView(i);
+      clearTimeout(settleTimer);
+      settleTimer = 0;
+      fast = false;
+      lastT = 0;
+      scheduleVisible({settled: true});
+      return true;
+    },
     // Replace one item (a new edit_rev gives a new thumbnail URL).
     update(asset) {
-      const i = items.findIndex((a) => a.id === asset.id);
-      if (i < 0) return;
-      items[i] = {...items[i], ...asset};
+      if (!asset || !validId(asset.id)) return;
+      const prevAsset = cache.get(asset.id);
+      if (prevAsset) putCache({...prevAsset, ...asset});
       warmer.invalidate([asset.id]);
-      const cell = cells.get(asset.id);
-      const url = thumbURL(items[i]);
+      const i = indexOfId(asset.id);
+      const cell = i >= 0 ? activeCells.get(i) : null;
+      const curAsset = cache.get(asset.id);
+      const url = curAsset ? thumbURL(curAsset) : null;
       if (cell && url !== cell._want) {
         images.cancel(cell._img);
         cell._want = null;
+        cell._summary = null;
         scheduleVisible();
       }
     },
+    get(id) { return cache.get(id) || null; },
+    hasId(id) { return indexOfId(id) >= 0; },
     invalidateWarm: (ids) => warmer.invalidate(ids),
     onWarmConfigChange: () => { if (!node.hidden) warmer.onEnabledChange(); else warmer.abort(); },
     neighbour(step) {
-      const i = items.findIndex((a) => a.id === current);
+      const i = indexOfId(current);
       if (i < 0) return null;
-      return items[i + step] || null;
+      const id = order[i + step];
+      if (id == null) return null;
+      return cache.get(id) || {id};
     },
-    get items() { return items; },
-    // True when the photo sits near an end of a window that has more photos beyond it.
+    get order() { return order.slice(); },
+    get items() {
+      const out = [];
+      for (const id of order) {
+        const a = cache.get(id);
+        if (a) out.push(a);
+      }
+      return out;
+    },
+    // In virtualized mode every id in order is reachable without reloading a window.
     nearEdge(id) {
-      const i = items.findIndex((a) => a.id === id);
-      if (i < 0) return true;
-      return (i < 20 && offset > 0) || (i >= items.length - 20 && offset + items.length < total);
+      return indexOfId(id) < 0;
     },
     stats: () => {
       const is = images.stats();
       const ws = warmer.stats();
       return {
-        items: items.length,
+        items: order.length,
+        cells: activeCells.size + freeCells.length,
         loads: is.loads,
         cancelled: is.cancelled,
         completed: is.completed,
@@ -480,19 +763,23 @@ export function buildFilmstrip({
       };
     },
     dispose() {
+      disposed = true;
       ro?.disconnect();
       clearTimeout(settleTimer);
       if (raf) cancelAnimationFrame(raf);
+      resetBatches();
       images.clear();
       warmer.dispose();
-      cells.clear();
-      items = [];
+      clearCells();
+      cache.clear();
+      order = [];
+      posMap = null;
     },
   };
 }
 
 // Retain the order, not thousands of DOM nodes. The same list drives the
-// window and speculation, so looking past a window never needs another GET.
+// virtualized strip and speculation, so scrolling past 96 photos never drops items.
 export function createStripLoader(api, strip, {onOrder = null} = {}) {
   let order = [], scope = null, paintedScope = null;
   let ctl, timer, ready = false, upcoming = null, warmed = [], warmedAt = 0;
@@ -544,7 +831,14 @@ export function createStripLoader(api, strip, {onOrder = null} = {}) {
         onOrder?.(order);
       }
       const at = order.indexOf(id);
-      if (paintedScope === key && !strip.nearEdge(id)) {
+      if (typeof strip.setOrder === "function") {
+        if (paintedScope === key) {
+          strip.setCurrent(id);
+        } else {
+          strip.setOrder(order, id);
+          paintedScope = key;
+        }
+      } else if (paintedScope === key && !strip.nearEdge(id)) {
         strip.setCurrent(id);
       } else {
         const offset = Math.max(0, at - 48);
@@ -561,7 +855,7 @@ export function createStripLoader(api, strip, {onOrder = null} = {}) {
       for (let i = at + 1; i < Math.min(order.length, at + 49) && upcoming.length < 3; i++) {
         const n = order[i];
         if (!Number.isSafeInteger(n) || n <= 0 || n === id || upcoming.includes(n)) continue;
-        const a = strip.items.find((item) => item.id === n);
+        const a = typeof strip.get === "function" ? strip.get(n) : strip.items.find((item) => item.id === n);
         if (a?.develop?.ok === false || (a?.kind && a.kind !== "raw")) continue;
         upcoming.push(n);
       }

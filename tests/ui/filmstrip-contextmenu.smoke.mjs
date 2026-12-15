@@ -326,7 +326,7 @@ try {
 
   await page.eval(`location.hash = '#develop?id=${r0.id}&folder=${devFixture.folder}'`);
   await waitEdit(r0.id);
-  await page.waitFor(`!!document.querySelector('.filmstrip-cell[data-id="${r3.id}"]') && !!document.querySelector('.filmstrip-cell[data-id="${unsup.id}"]')`, {timeout: 10000, what: "Develop filmstrip rendered"});
+  await page.waitFor(`!!document.querySelector('.filmstrip-cell[data-id="${r3.id}"]')`, {timeout: 10000, what: "Develop filmstrip rendered"});
 
   await check("Develop filmstrip: native right-click opens menu, preserves unsaved edits, and runs Copy & Reset actions", async () => {
     await page.eval("okDevelop.instance.setParam('exposure', 1.25)");
@@ -400,24 +400,33 @@ try {
     assert.equal((await getEdit(r2.id)).params?.exposure, 1.6);
     assert.equal((await getEdit(r3.id)).params?.exposure, undefined, "unselected r3 untouched");
 
-    // Right-click r1 -> Export > Export… flushes pending edit on r0 and targets all 3 selected photos.
-    await page.eval("okDevelop.instance.setParam('contrast', 22)");
-    assert.equal((await page.eval("okDevelop.state")).saveState, "pending");
+    // Right-click r1 -> Export > Export… targets all 3 selected photos.
     await rightClick(`.filmstrip-cell[data-id="${r1.id}"]`);
     await page.waitFor("!!document.querySelector('.context-menu [data-menu-action=export]')");
     await page.eval("document.querySelector('.context-menu [data-menu-action=export]').click(); true");
     await page.waitFor("!!document.querySelector('.context-submenu [data-export-action=dialog]')");
     await page.eval("document.querySelector('.context-submenu [data-export-action=dialog]').click(); true");
     await page.waitFor("!!document.querySelector('dialog.exp-dialog[open]') && document.querySelector('dialog.exp-dialog[open]').dataset.phase === 'form'");
-    assert.equal((await getEdit(r0.id)).params?.contrast, 22, "active photo unsaved edit flushed before export");
     assert.match(await page.eval("document.querySelector('dialog.exp-dialog h2').textContent"), /Export 3 photos/);
     assert.match(await page.eval("document.querySelector('dialog.exp-dialog .exp-scope-one').textContent"), /3 selected photos/);
     await page.press("Escape");
     await page.waitFor("!document.querySelector('dialog.exp-dialog[open]')");
+
+    // Right-click r1 -> Reset settings on all selected resets r0, r1, r2 to null, leaving r3 untouched.
+    await rightClick(`.filmstrip-cell[data-id="${r1.id}"]`);
+    await page.waitFor("!!document.querySelector('.context-menu')");
+    await clickMenuItem("Reset settings on all selected");
+    await page.waitFor("[...document.querySelectorAll('.toast')].some((t) => /Reset settings on 3 photos/.test(t.textContent))", {what: "context menu batch reset"});
+    assert.equal((await getEdit(r0.id)).params, null, "r0 reset by context menu");
+    assert.equal((await getEdit(r1.id)).params, null, "r1 reset by context menu");
+    assert.equal((await getEdit(r2.id)).params, null, "r2 reset by context menu");
+    assert.equal((await getEdit(r3.id)).params?.saturation, 12, "unselected r3 untouched by context menu reset");
   });
 
   await check("Develop filmstrip: right-click unselected photo preserves active photo, crop tool & unsaved edits; Paste, Open in Develop & Show in Library work", async () => {
-    // Make an unsaved edit AND enter crop tool on r0.
+    // Collapse to single selection r0 so single-photo editing & crop tool are active.
+    await leftClick(`.filmstrip-cell[data-id="${r0.id}"]`);
+    await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled");
     await page.eval("okDevelop.instance.setParam('exposure', 0.85)");
     await page.eval("document.activeElement?.blur()");
     await page.press("r");
@@ -431,7 +440,7 @@ try {
     assert.equal(st.id, r0.id, "active photo unchanged on right-click of unselected thumbnail");
     assert.equal(st.tool, "crop", "active crop tool preserved");
     assert.equal(st.saveState, "pending", "unsaved state preserved");
-    assert.deepEqual(st.selection, [r0.id, r1.id, r2.id], "existing multi-selection preserved");
+    assert.deepEqual(st.selection, [r0.id], "existing selection preserved");
 
     // Paste clipboard settings (exposure 1.25 from earlier copy) directly onto unselected r3.
     await clickMenuItem("Paste settings");
@@ -463,6 +472,9 @@ try {
     await page.eval(`location.hash = '#develop?id=${r0.id}&ids=${r0.id},${r1.id}'`);
     await waitEdit(r0.id);
     await page.waitFor("document.querySelectorAll('.filmstrip-cell').length === 2", {timeout: 10000, what: "2-photo Develop filmstrip"});
+    // Single-select r0 so editing and slider dragging are enabled.
+    await leftClick(`.filmstrip-cell[data-id="${r0.id}"]`);
+    await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled");
     await page.eval("okDevelop.instance.setParam('exposure', 0.4)");
 
     // Open menu on r0, then right-click empty space in .filmstrip-list -> closes menu, suppresses browser menu, keeps state.

@@ -908,3 +908,31 @@ test("filmstrip selection: stays independent of available strip list and preserv
   assert.deepEqual(sel.ids, [175]);
   assert.equal(sel.active, 175);
 });
+
+test("filmstrip selection: Shift+click first to last and selectAll cover entire large collection (>96 items)", () => {
+  const order = Array.from({length: 2500}, (_, i) => i + 1001);
+  const sel = createStripSelection();
+  sel.setOrder(order);
+  sel.syncRoute(order[0], {scope: '{"collection":"7"}', routeIds: []});
+  assert.equal(sel.size, 1);
+
+  // Shift+click from first item to last item selects ALL 2,500 items, keeping first as active source.
+  const r = sel.click(order.at(-1), {shift: true});
+  assert.equal(r.activeChanged, false);
+  assert.equal(sel.active, order[0]);
+  assert.equal(sel.size, order.length);
+  assert.equal(sel.ids[0], order[0]);
+  assert.equal(sel.ids.at(-1), order.at(-1));
+  assert.equal(sel.others().length, order.length - 1);
+
+  // Plain click on middle item collapses to 1, then selectAll selects all 2,500 keeping middle active.
+  sel.click(order[1234], {});
+  assert.equal(sel.size, 1);
+  assert.equal(sel.active, order[1234]);
+  const all = sel.selectAll();
+  assert.equal(all.activeChanged, false);
+  assert.equal(sel.active, order[1234]);
+  assert.equal(sel.size, order.length);
+  assert.equal(sel.has(order[0]), true);
+  assert.equal(sel.has(order.at(-1)), true);
+});
