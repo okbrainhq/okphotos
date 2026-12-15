@@ -2129,17 +2129,22 @@ to reproduce any proprietary algorithm.
   for scale-1 camera JPEGs, or the scale-8 overview `tiles->proxy` for scale-1 tiled RAW bases)
   and freed in `okp_base_free`.
   - **Coarse grid (`<= 256` cells along long edge, `OKP__PRESENCE_COARSE`):** area-downsampled
-    linear RGB shared by Dehaze and Clarity.
-  - **Fine grid (`<= 1024` cells along long edge, `OKP__PRESENCE_FINE`):** serves Texture's two
-    medium-frequency scales (256 is too coarse for medium surface texture). When `src` already
-    has long edge `<= 1024` (including scale-8 overviews of <= 50 MP RAW files), the fine grid
-    reads `src->px` directly with zero extra RGB storage.
-  - **Cache invalidation keys:** global Dehaze caches `(A_t, B_t)` and neutral airlight keyed
-    only on `matrix[3][3]`; Clarity, Texture and layer Dehaze transform their grids row by row
-    through the exact upstream scalar kernels (`matrix -> dehaze -> tone_local -> tone ->
-    curve/clamp01`) and cache keyed on `matrix[3][3]` + `dehaze` + tone/look/contrast/RGB curve.
-    Dragging `texture`, `clarity`, `dehaze`, colour/HSL, or geometry sliders never reallocates
-    or rebuilds unrelated grids.
+    linear RGB directly from the canonical `src->px` overview (never chained from `fine_rgb`, so
+    identical settings produce byte-identical output regardless of control activation order),
+    shared by Dehaze and Clarity.
+  - **Fine grid (`<= 1024` cells along long edge, `OKP__PRESENCE_FINE`):** area-downsampled from
+    `src->px` for Texture's two medium-frequency scales (256 is too coarse for medium surface
+    texture). When `src` already has long edge `<= 1024` (including scale-8 overviews of <= 50 MP
+    RAW files), the fine grid reads `src->px` directly with zero extra RGB storage.
+  - **Cache invalidation keys & cancellation:** global Dehaze caches `(A_t, B_t)` and neutral
+    airlight keyed only on `matrix[3][3]`; Clarity, Texture and layer Dehaze transform their grids
+    row by row through the exact upstream scalar kernels (`matrix -> dehaze -> tone_local -> tone
+    -> curve/clamp01`) and cache keyed on `matrix[3][3]` + `dehaze` + tone/look/contrast/RGB
+    curve. Dragging `texture`, `clarity`, `dehaze`, colour/HSL, or geometry sliders never
+    reallocates or rebuilds unrelated grids. Grid downsampling, upstream grid transforms,
+    dark-channel minimum filtering and guided-filter passes check `okp_cancel` cooperatively (both
+    between worker-pool pieces and within loops) and return `OKP_E_CANCELLED` without publishing
+    partial or stale cache entries.
 - **Geometry, seams and black borders:** all filter radii are fixed fractions of the uncropped
   grid long edge (never output pixels). Per-row kernels sample cached fields via `okp__grid_pos`
   using the sampler's affine base map, matching `tone_local.c`. Previews, zoomed sub-views,
