@@ -14,8 +14,8 @@
  * Shared uncropped grids (scale-consistency rule, matching tone_local.c):
  *  - Coarse grid (<= OKP__PRESENCE_COARSE = 256 cells along long edge): serves Dehaze dark
  *    channel + guided transmission refinement and Clarity wide self-guided local contrast.
- *  - Fine grid (<= OKP__PRESENCE_FINE = 1024 cells along long edge): serves Texture's two
- *    edge-protected guided scales (band-pass + smooth coring). For bases/overviews whose long
+ *  - Fine grid (<= OKP__PRESENCE_FINE = 1024 cells along long edge): serves Texture's
+ *    noise prefilter and edge-aware band-pass. For bases/overviews whose long
  *    edge is already <= 1024 (including scale-8 overviews of <= 50 MP RAW files), the fine
  *    grid reads src->px directly with zero extra RGB storage.
  *  - All radii are fractions of the uncropped grid long edge, never output pixels. Sampling uses
@@ -41,23 +41,21 @@
 #define DEHAZE_PATCH_REF   3u
 #define DEHAZE_GUIDE_REF   10u
 #define DEHAZE_GUIDE_EPS   0.002
-#define DEHAZE_OMEGA       0.90f
+#define DEHAZE_OMEGA       0.94f
 #define DEHAZE_T_MIN       0.22f
 #define DEHAZE_SHADOW_FLR  0.10f
-#define DEHAZE_NEG_BETA    0.60
+#define DEHAZE_NEG_BETA    0.56
 #define DEHAZE_NEG_LUT_N   1024
 
-/* Clarity: broad self-guided radius (~3.5% of long edge), perceptual edge eps. */
-#define CLARITY_RADIUS_REF 9u
-#define CLARITY_EPS        0.006
+/* Clarity: broad self-guided radius (~4.7% of long edge), perceptual edge eps. */
+#define CLARITY_RADIUS_REF 12u
+#define CLARITY_EPS        0.032
 
-/* Texture: two edge-protected guided scales on the <= 1024 fine grid (~0.10% and ~0.49% of long
- * edge), perceptual edge eps, smooth coring threshold and soft excursion bound. */
-#define TEX_R1_REF         1u
-#define TEX_R2_REF         5u
-#define TEX_EPS            0.006
-#define TEX_CORE_THR       0.006f
-#define TEX_SOFT_LIMIT     0.18f
+/* Texture: one-cell binomial prefilter, medium guided surround, and perceptual coring. */
+#define TEX_RADIUS_REF     8u
+#define TEX_EPS            0.028
+#define TEX_CORE_THR       0.0045f
+#define TEX_SOFT_LIMIT     0.13f
 
 /* Minimum cell count to dispatch grid filtering across worker pool threads. */
 #define GRID_MT_MIN_CELLS  32768u
@@ -640,17 +638,15 @@ static int box_mean_pair(const float *s0, const float *s1, float *d0, float *d1,
 /* ---- guided filters (He, Sun & Tang TPAMI 2013) ---- */
 
 /* General guided filter of `src` guided by `guide` (src == guide is self-guided).
+ * Caller supplies six scratch planes for self guidance or eight for cross guidance.
  * Writes (h + 1) rows of 2 * (w + 1) interleaved (A, B) floats into `ab`. Returns OKP_OK on success. */
 static int guided_filter_ab(const float *guide, const float *src, uint32_t w, uint32_t h, uint32_t radius,
-                            double eps, float *ab, const okp_ctx *ctx, const okp_cancel *cancel)
+                            double eps, float grid_weight, float *ab, float *buf, const okp_ctx *ctx,
+                            const okp_cancel *cancel)
 {
     if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
     const size_t n = (size_t)w * h;
     const int self = src == guide;
-    const size_t planes = self ? 6u : 8u;
-    float *buf = malloc(n * planes * sizeof(float));
-    if (!buf) return OKP_E_NOMEM;
-
     float *ii = buf;
     float *mi = buf + n;
     float *mii = buf + 2 * n;
@@ -660,18 +656,37 @@ static int guided_filter_ab(const float *guide, const float *src, uint32_t w, ui
 
     for (size_t i = 0; i < n; i++) ii[i] = guide[i] * guide[i];
     int rc = box_mean_pair(guide, ii, mi, mii, t0, t1, w, h, radius, ctx, cancel);
-    if (rc != OKP_OK) {
-        free(buf);
-        return rc;
-    }
+    if (rc != OKP_OK) return rc;
 
     if (self) {
+        /* Compare net directional change across each window to its contrast. Signed
+         * gradients cancel on repeating detail, not across a single step (span^2 >=
+         * 4*variance). Protect the step here, not by attenuating every residual again.
+         * Reuse dead planes: box_mean_pair finishes both horizontal reads into t0/t1
+         * before the vertical pass writes the results back. */
+        const float span = (float)radius + 0.5f;
+        for (uint32_t y = 0; y < h; y++) {
+            if ((y & 31u) == 0 && okp__cancelled(cancel)) return OKP_E_CANCELLED;
+            for (uint32_t x = 0; x < w; x++) {
+                const size_t i = (size_t)y * w + x;
+                ii[i] = span * (guide[i + (x + 1 < w)] - guide[i - (x > 0)]);
+                b_arr[i] = span * (guide[i + (y + 1 < h ? w : 0)] - guide[i - (y ? w : 0)]);
+            }
+        }
+        rc = box_mean_pair(ii, b_arr, ii, b_arr, t0, t1, w, h, radius, ctx, cancel);
+        if (rc != OKP_OK) return rc;
         for (size_t i = 0; i < n; i++) {
             double var = (double)mii[i] - (double)mi[i] * (double)mi[i];
             if (!(var > 0.0)) var = 0.0;
-            const double a = var / (var + eps);
-            ii[i] = (float)a;
-            b_arr[i] = (float)((double)mi[i] * (1.0 - a));
+            const float change2 = ii[i] * ii[i] + b_arr[i] * b_arr[i];
+            const float edge = smoothstepf(2.1f, 3.7f, change2 / ((float)var + 0.0001f));
+            /* Do not amplify grain on flat patches. The Texture guide has
+             * already passed a binomial low-pass, so its noise floor is lower. */
+            const float threshold = grid_weight > 0.0f ? 0.00015f : 0.000045f;
+            const float detail = smoothstepf(0.000005f, threshold, (float)var);
+            const double blend = detail * (1.0 - edge) * eps / (var + eps);
+            ii[i] = (float)(1.0 - blend);
+            b_arr[i] = (float)(mi[i] * blend);
         }
     } else {
         float *ip = buf + 6 * n;
@@ -679,10 +694,7 @@ static int guided_filter_ab(const float *guide, const float *src, uint32_t w, ui
         for (size_t i = 0; i < n; i++) ip[i] = guide[i] * src[i];
         /* Re-use t0/t1 as scratch; output mean_p -> mp, mean_ip -> b_arr. */
         rc = box_mean_pair(src, ip, mp, b_arr, t0, t1, w, h, radius, ctx, cancel);
-        if (rc != OKP_OK) {
-            free(buf);
-            return rc;
-        }
+        if (rc != OKP_OK) return rc;
         for (size_t i = 0; i < n; i++) {
             double var = (double)mii[i] - (double)mi[i] * (double)mi[i];
             if (!(var > 0.0)) var = 0.0;
@@ -695,14 +707,8 @@ static int guided_filter_ab(const float *guide, const float *src, uint32_t w, ui
 
     /* Second pass: average a and b -> mi, mii. */
     rc = box_mean_pair(ii, b_arr, mi, mii, t0, t1, w, h, radius, ctx, cancel);
-    if (rc != OKP_OK) {
-        free(buf);
-        return rc;
-    }
-    if (okp__cancelled(cancel)) {
-        free(buf);
-        return OKP_E_CANCELLED;
-    }
+    if (rc != OKP_OK) return rc;
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
 
     /* Interleave with 1-cell border replication for branch-free bilinear sampling. */
     const size_t row = 2u * ((size_t)w + 1u);
@@ -713,52 +719,32 @@ static int guided_filter_ab(const float *guide, const float *src, uint32_t w, ui
         const float *pb = mii + (size_t)sy * w;
         for (uint32_t x = 0; x <= w; x++) {
             const uint32_t sx = x < w ? x : w - 1u;
-            o[2 * x] = pa[sx];
-            o[2 * x + 1] = pb[sx];
+            /* For Clarity, evaluate most of the residual on the coarse grid:
+             * retain only a little full-res guidance, not sensor-frequency gain. */
+            const float coarse = grid_weight * (1.0f - pa[sx]);
+            o[2 * x] = pa[sx] + coarse;
+            o[2 * x + 1] = pb[sx] - coarse * guide[(size_t)sy * w + sx];
         }
     }
-    free(buf);
     return OKP_OK;
 }
 
-/* Self-guided filter evaluated on the grid itself: out[i] = A[i] * guide[i] + B[i].
- * Optionally writes the averaged edge slope A[i] into `out_a` (if non-NULL).
- * `scratch` holds 6 * w * h floats provided by caller so two scales share one allocation. */
-static int guided_self_eval(const float *guide, uint32_t w, uint32_t h, uint32_t radius, double eps,
-                            float *out, float *out_a, float *scratch, const okp_ctx *ctx,
-                            const okp_cancel *cancel)
+/* [1 2 1]/4 in each direction nulls Nyquist before detail extraction, without
+ * losing most of a 6-10 cell texture as two stacked box filters would. */
+static void texture_prefilter(float *p, float *tmp, uint32_t w, uint32_t h)
 {
-    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
-    const size_t n = (size_t)w * h;
-    float *ii = scratch;
-    float *mi = scratch + n;
-    float *mii = scratch + 2 * n;
-    float *t0 = scratch + 3 * n;
-    float *t1 = scratch + 4 * n;
-    float *b_arr = scratch + 5 * n;
-
-    for (size_t i = 0; i < n; i++) ii[i] = guide[i] * guide[i];
-    int rc = box_mean_pair(guide, ii, mi, mii, t0, t1, w, h, radius, ctx, cancel);
-    if (rc != OKP_OK) return rc;
-    for (size_t i = 0; i < n; i++) {
-        double var = (double)mii[i] - (double)mi[i] * (double)mi[i];
-        if (!(var > 0.0)) var = 0.0;
-        const double a = var / (var + eps);
-        ii[i] = (float)a;
-        b_arr[i] = (float)((double)mi[i] * (1.0 - a));
-    }
-    rc = box_mean_pair(ii, b_arr, mi, mii, t0, t1, w, h, radius, ctx, cancel);
-    if (rc != OKP_OK) return rc;
-    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
-    if (out_a) {
-        for (size_t i = 0; i < n; i++) {
-            out_a[i] = mi[i];
-            out[i] = mi[i] * guide[i] + mii[i];
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            const size_t i = (size_t)y * w + x;
+            tmp[i] = 0.25f * (p[i - (x > 0)] + 2.0f * p[i] + p[i + (x + 1 < w)]);
         }
-    } else {
-        for (size_t i = 0; i < n; i++) out[i] = mi[i] * guide[i] + mii[i];
     }
-    return OKP_OK;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            const size_t i = (size_t)y * w + x;
+            p[i] = 0.25f * (tmp[i - (y ? w : 0)] + 2.0f * tmp[i] + tmp[i + (y + 1 < h ? w : 0)]);
+        }
+    }
 }
 
 /* ---- O(N) separable 2D sliding-window minimum for the dark channel ---- */
@@ -831,7 +817,7 @@ static int dehaze_from_coarse_rgb(const float *rgb, uint32_t cw, uint32_t ch, co
     ensure_luts();
     const float *oetf = okp__cs()->oetf;
     const size_t n = (size_t)cw * ch;
-    float *buf = malloc(n * 4 * sizeof(float));
+    float *buf = malloc(n * 12 * sizeof(float));
     if (!buf) return OKP_E_NOMEM;
     float *d0 = buf;
     float *dark = buf + n;
@@ -943,16 +929,30 @@ static int dehaze_from_coarse_rgb(const float *rgb, uint32_t cw, uint32_t ch, co
     const float A = clampf((float)a_raw, 0.15f, 1.0f);
     const float A_veil = clampf((float)a_raw, 0.78f, 0.92f);
 
-    /* Raw transmission with smooth clear-albedo rolloff: keeps genuinely clear low-dark-channel
-     * regions close to t = 1 while preserving full physical haze estimation where dark/A is high. */
+    /* Keep the wide minimum for airlight. Blend a 3x3 minimum into depth so
+     * a dark branch does not clear its entire neighbourhood. Reuse the spent
+     * luminance plane; the small stencil needs no second deque allocation. */
     const float inv_A = 1.0f / A;
-    for (size_t i = 0; i < n; i++) {
-        const float nd = clamp01f(dark[i] * inv_A);
-        const float nd_eff = (nd * nd) / (nd + 0.08f);
-        d0[i] = 1.0f - DEHAZE_OMEGA * nd_eff;
+    for (uint32_t y = 0; y < ch; y++) {
+        for (uint32_t x = 0; x < cw; x++) {
+            const size_t i = (size_t)y * cw + x;
+            float near = d0[i];
+            for (uint32_t j = y ? y - 1 : 0; j <= y + 1 && j < ch; j++) {
+                const float *line = d0 + (size_t)j * cw;
+                for (uint32_t k = x ? x - 1 : 0; k <= x + 1 && k < cw; k++)
+                    if (line[k] < near) near = line[k];
+            }
+            const float nd = clamp01f((0.35f * dark[i] + 0.65f * near) * inv_A);
+            const float knee = 0.15f - 0.135f * smoothstepf(0.12f, 0.32f, nd);
+            /* A small share of the cell-to-patch difference restores depth
+             * where even the small minimum is nearly black. */
+            const float spread = 0.26f * (d0[i] - near) + 0.32f * (near - dark[i]);
+            const float mixed = spread * inv_A * (1.0f - smoothstepf(0.01f, 0.07f, nd));
+            lum[i] = 1.0f - DEHAZE_OMEGA * clamp01f(nd * nd / (nd + knee) + mixed);
+        }
     }
 
-    rc = guided_filter_ab(guide, d0, cw, ch, r_guide, DEHAZE_GUIDE_EPS, ab, ctx, cancel);
+    rc = guided_filter_ab(guide, lum, cw, ch, r_guide, DEHAZE_GUIDE_EPS, 0.0f, ab, buf + 4 * n, ctx, cancel);
     free(buf);
     if (rc != OKP_OK) return rc;
     *out_A = A;
@@ -1156,14 +1156,14 @@ static int build_clarity_cache(okp_base *src, struct okp__presence_cache *c, con
         if (!c->clar_ab) return OKP_E_NOMEM;
     }
     const size_t n = (size_t)c->cw * c->ch;
-    float *p = malloc(n * sizeof(float));
+    float *p = malloc(7 * n * sizeof(float));
     if (!p) return OKP_E_NOMEM;
     const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
     rc = transform_grid(c->coarse_rgb, (size_t)c->cw * 3u, c->cw, c->ch, plan, ctx, cancel, p, NULL);
     if (rc == OKP_OK) {
         const uint32_t cl = c->cw > c->ch ? c->cw : c->ch;
         const uint32_t r_clar = scaled_radius(cl, CLARITY_RADIUS_REF, OKP__PRESENCE_COARSE, 2u);
-        rc = guided_filter_ab(p, p, c->cw, c->ch, r_clar, CLARITY_EPS, c->clar_ab, ctx, cancel);
+        rc = guided_filter_ab(p, p, c->cw, c->ch, r_clar, CLARITY_EPS, 0.78f, c->clar_ab, p + n, ctx, cancel);
     }
     free(p);
     if (rc != OKP_OK) return rc;
@@ -1185,14 +1185,11 @@ static int build_texture_cache(okp_base *src, struct okp__presence_cache *c, con
         if (!c->tex_band) return OKP_E_NOMEM;
     }
     const size_t n = (size_t)c->fw * c->fh;
-    /* p (1) + q1 (1) + q2 (1) + a2 (1) + guided scratch (6) = 10 planes of float. */
-    float *buf = malloc(n * 10u * sizeof(float));
+    const size_t row = (size_t)c->fw + 1u;
+    float *buf = malloc((7u * n + 2u * row * (c->fh + 1u)) * sizeof(float));
     if (!buf) return OKP_E_NOMEM;
     float *p = buf;
-    float *q1 = buf + n;
-    float *q2 = buf + 2u * n;
-    float *a2 = buf + 3u * n;
-    float *gscratch = buf + 4u * n;
+    float *ab = buf + 7u * n;
 
     const float *src_rgb = c->fine_rgb ? c->fine_rgb : src->px;
     const size_t src_stride = c->fine_rgb ? (size_t)c->fw * 3u : src->stride;
@@ -1201,21 +1198,12 @@ static int build_texture_cache(okp_base *src, struct okp__presence_cache *c, con
     rc = transform_grid(src_rgb, src_stride, c->fw, c->fh, plan, ctx, cancel, p, NULL);
     if (rc == OKP_OK) {
         const uint32_t fl = c->fw > c->fh ? c->fw : c->fh;
-        const uint32_t r1 = scaled_radius(fl, TEX_R1_REF, OKP__PRESENCE_FINE, 1u);
-        uint32_t r2 = scaled_radius(fl, TEX_R2_REF, OKP__PRESENCE_FINE, 2u);
-        if (r2 <= r1) r2 = r1 + 1u;
-
-        rc = guided_self_eval(p, c->fw, c->fh, r1, TEX_EPS, q1, NULL, gscratch, ctx, cancel);
-        if (rc == OKP_OK) rc = guided_self_eval(p, c->fw, c->fh, r2, TEX_EPS, q2, a2, gscratch, ctx, cancel);
-
-        /* Band-pass = (q1 - q2) * (1 - A_med)^2: the squared edge-protection factor suppresses
-         * residual guided-filter boundary halo on hard step edges from O(eps/Delta) to
-         * O(eps^3/Delta^5) while preserving medium-frequency surface texture. Smooth quadratic
-         * coring then suppresses residual fine noise. */
+        const uint32_t radius = scaled_radius(fl, TEX_RADIUS_REF, OKP__PRESENCE_FINE, 3u);
+        texture_prefilter(p, ab, c->fw, c->fh);
+        rc = guided_filter_ab(p, p, c->fw, c->fh, radius, TEX_EPS, 0.0f, ab, p + n, ctx, cancel);
         if (rc == OKP_OK) {
             const float thr2 = TEX_CORE_THR * TEX_CORE_THR;
             const float inv_lim = 1.0f / TEX_SOFT_LIMIT;
-            const size_t row = (size_t)c->fw + 1u;
             for (uint32_t y = 0; y <= c->fh; y++) {
                 if ((y & 31u) == 0 && okp__cancelled(cancel)) {
                     rc = OKP_E_CANCELLED;
@@ -1223,17 +1211,15 @@ static int build_texture_cache(okp_base *src, struct okp__presence_cache *c, con
                 }
                 const uint32_t sy = y < c->fh ? y : c->fh - 1u;
                 float *o = c->tex_band + (size_t)y * row;
-                const float *p1 = q1 + (size_t)sy * c->fw;
-                const float *p2 = q2 + (size_t)sy * c->fw;
-                const float *pa = a2 + (size_t)sy * c->fw;
+                const float *src_row = p + (size_t)sy * c->fw;
+                const float *coeff = ab + 2u * y * row;
                 for (uint32_t x = 0; x <= c->fw; x++) {
                     const uint32_t sx = x < c->fw ? x : c->fw - 1u;
-                    const float ea = clamp01f(1.0f - pa[sx]);
-                    const float d = (p1[sx] - p2[sx]) * (ea * ea);
+                    const float d = (1.0f - coeff[2 * x]) * src_row[sx] - coeff[2 * x + 1];
                     const float d2 = d * d;
                     const float cored = d * (d2 / (d2 + thr2));
                     const float ad = cored < 0.0f ? -cored : cored;
-                    o[x] = cored / (1.0f + ad * inv_lim);
+                    o[x] = cored / sqrtf(1.0f + (ad * inv_lim) * (ad * inv_lim));
                 }
             }
         }
@@ -1379,6 +1365,24 @@ static inline float sample_1(const float *grid, size_t row, float gx_max, float 
     return v0 + fy * (v1 - v0);
 }
 
+/* Linear Rec.2020 -> sRGB extrema. Differences around green preserve exact
+ * neutrals; a neutral veil subtracts equally in either set of primaries. */
+static inline void display_bounds(float r, float g, float b, float *lo, float *hi)
+{
+    const float dr = r - g, db = b - g;
+    const float (*m)[3] = okp__rec2020_to_srgb;
+    const float sr = g + m[0][0] * dr + m[0][2] * db;
+    const float sg = g + m[1][0] * dr + m[1][2] * db;
+    const float sb = g + m[2][0] * dr + m[2][2] * db;
+    *lo = fminf(sr, fminf(sg, sb));
+    *hi = fmaxf(sr, fmaxf(sg, sb));
+}
+
+static inline float presence_amount(float s)
+{
+    return s * (1.0f + 0.9f * fabsf(s) * (1.0f - fabsf(s)));
+}
+
 void okp__k_dehaze(const okp__dehaze *d, const float pos[4], const float *ref_luma,
                    float *restrict r, float *restrict g, float *restrict b, size_t n)
 {
@@ -1392,6 +1396,7 @@ void okp__k_dehaze(const okp__dehaze *d, const float pos[4], const float *ref_lu
     const float strength = d->strength;
 
     if (strength > 0.0f) {
+        const float amount = presence_amount(strength);
         const float A = d->airlight;
         const float c_hl = 0.12f * A;
         for (size_t i = 0; i < n; i++) {
@@ -1402,25 +1407,25 @@ void okp__k_dehaze(const okp__dehaze *d, const float pos[4], const float *ref_lu
             sample_ab(ab, row, gxm, gym, p0 + (float)i * p1, p2 + (float)i * p3, &a_t, &b_t);
             const float t_est = clampf(a_t * guide + b_t, 0.10f, 1.0f);
             const float h = 1.0f - t_est;
-            float t_eff = 1.0f - strength * h;
+            float t_eff = 1.0f - amount * h;
             if (t_eff < DEHAZE_T_MIN) t_eff = DEHAZE_T_MIN;
 
-            /* Highlight protection above airlight A: strictly monotonic C1 shoulder. */
-            float hi = cr > cg ? cr : cg;
-            if (cb > hi) hi = cb;
+            /* Bound the boost above airlight by both its shoulder and display headroom. */
+            float lo, hi;
+            display_bounds(cr, cg, cb, &lo, &hi);
             if (hi > A && c_hl > 1e-12f) {
                 const float inv_raw = 1.0f / t_eff;
-                const float inv_hl = 1.0f + (inv_raw - 1.0f) * (c_hl / (c_hl + (hi - A)));
-                t_eff = 1.0f / inv_hl;
+                const float extra = (inv_raw - 1.0f) * (c_hl / (c_hl + (hi - A)));
+                const float room = fmaxf(0.0f, 1.0f - hi);
+                t_eff = 1.0f / (1.0f + extra * room / (room + extra * (hi - A) + 1e-6f));
             }
 
-            /* Shadow protection: smooth p=8 min of veil and lo * (1 - floor * t_eff) keeps
-             * pure black at 0, wide-gamut negatives untouched, and shadows above floor. */
-            float lo = cr < cg ? cr : cg;
-            if (cb < lo) lo = cb;
+            /* Smooth p=8 minimum. Reserve a little more of the weakest display
+             * channel near black, where quantisation alone can lose the colour. */
             const float veil = A * (1.0f - t_eff);
             if (!(lo > 0.0f) || !(veil > 1e-12f)) continue;
-            const float cap = lo * (1.0f - DEHAZE_SHADOW_FLR * t_eff);
+            const float shadow_floor = DEHAZE_SHADOW_FLR + 0.40f * (1.0f - smoothstepf(0.0f, 0.018f, lo));
+            const float cap = lo * (1.0f - shadow_floor * t_eff);
             const float mn = veil < cap ? veil : cap;
             const float mx = veil > cap ? veil : cap;
             const float u = mn / mx;
@@ -1436,7 +1441,7 @@ void okp__k_dehaze(const okp__dehaze *d, const float pos[4], const float *ref_lu
             b[i] = (cb - veil_eff) * inv_sh;
         }
     } else if (strength < 0.0f) {
-        const float s = -strength;
+        const float s = -strength * (0.7f - 0.3f * strength);
         const float A_veil = d->airlight_veil;
         const float c_hl = 0.25f * A_veil;
         const float inv_hmax = 1.0f / DEHAZE_OMEGA;
@@ -1488,8 +1493,11 @@ void okp__k_presence(const okp__presence *p, const float tex_pos[4], const float
     const float cxm = p->cx_max, cym = p->cy_max;
     const float cp0 = clar_pos[0], cp1 = clar_pos[1], cp2 = clar_pos[2], cp3 = clar_pos[3];
 
-    const float c_gain = p->clarity >= 0.0f ? (1.35f * p->clarity) : (0.90f * p->clarity);
-    const float t_gain_base = p->texture >= 0.0f ? (2.10f * p->texture) : (1.48f * p->texture);
+    /* Lift the middle of the range without steepening the slope at zero.
+     * Negative detail removal stays bounded by the original band. */
+    const float c = p->clarity, t = p->texture;
+    const float c_gain = (c >= 0.0f ? 1.95f : 0.86f) * presence_amount(c);
+    const float t_gain_base = (t >= 0.0f ? 2.45f : 1.02f) * presence_amount(t);
 
     for (size_t i = 0; i < n; i++) {
         const float cr = r[i], cg = g[i], cb = b[i];
@@ -1506,13 +1514,9 @@ void okp__k_presence(const okp__presence *p, const float tex_pos[4], const float
             const float base_p = clamp01f(ac * P_ref + bc);
             float d_clar = P_ref - base_p;
             const float ad = d_clar < 0.0f ? -d_clar : d_clar;
-            d_clar /= (1.0f + ad * 4.0f);
-            /* Squared edge protection (1 - A)^2 suppresses guided-filter boundary halos on hard
-             * step edges while keeping moderate midtone local contrast strong. */
-            const float ea = clamp01f(1.0f - ac);
-            const float w_edge = ea * ea;
-            const float w_mid = smoothstepf(0.06f, 0.34f, base_p) * (1.0f - smoothstepf(0.64f, 0.92f, base_p));
-            const float eff_c = c_gain * w_mid * w_edge;
+            d_clar /= (1.0f + ad * 2.8f);
+            const float w_mid = smoothstepf(0.035f, 0.29f, base_p) * (1.0f - smoothstepf(0.69f, 0.96f, base_p));
+            const float eff_c = c_gain * w_mid;
             dP += eff_c * d_clar;
             if (eff_c < 0.0f) neg_clar_scale = 1.0f + eff_c;
         }
@@ -1525,7 +1529,10 @@ void okp__k_presence(const okp__presence *p, const float tex_pos[4], const float
         }
 
         if (dP == 0.0f) continue;
-        const float P_out = clamp01f(P + dP);
+        /* Reserve endpoint headroom even when both bands reinforce one another. */
+        const float room = dP < 0 ? P : 1.0f - P;
+        const float z = dP / (room + 1e-6f);
+        const float P_out = clamp01f(P + dP / sqrtf(1.0f + z * z));
         const float Y_out = eotf_at(eotf, P_out);
         float gain = Y_out / lum;
         if (lum < 2e-4f) {
@@ -1534,17 +1541,15 @@ void okp__k_presence(const okp__presence *p, const float tex_pos[4], const float
         }
         gain = clampf(gain, 0.1f, 4.0f);
 
-        /* Keep saturated highlights strictly inside display [0, 1] without hue twist;
-         * neutrals have hi == lum and Y_out <= 1 so they keep R == G == B bit for bit. */
-        float hi = cr > cg ? cr : cg;
-        if (cb > hi) hi = cb;
-        if (gain > 1.0f && hi > 1e-6f) {
-            if (hi > 0.85f && !(hi <= lum + 1e-5f)) {
-                const float w_sat = 1.0f - smoothstepf(0.85f, 1.0f, hi);
-                gain = 1.0f + (gain - 1.0f) * w_sat;
-            }
-            const float max_g = 1.0f / hi;
-            if (gain > max_g) gain = max_g;
+        /* Roll off toward the first display channel that would clip. */
+        float lo, hi;
+        display_bounds(cr, cg, cb, &lo, &hi);
+        if (gain < 1.0f && lo > 0.0f && lo < 0.002f) {
+            gain = 1.0f + (gain - 1.0f) * smoothstepf(0.0f, 0.002f, lo);
+        } else if (gain > 1.0f) {
+            const float headroom = fmaxf(0.0f, 1.0f - hi);
+            const float z_hi = (gain - 1.0f) * hi / (headroom + 1e-6f);
+            gain = 1.0f + (gain - 1.0f) / sqrtf(1.0f + z_hi * z_hi);
         }
         r[i] = cr * gain;
         g[i] = cg * gain;

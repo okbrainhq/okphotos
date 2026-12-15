@@ -657,6 +657,112 @@ static void test_clarity_scale_midtone_and_sign(void)
 
 /* ---- 4. Halo measurements on hard step edges (0.5..6 stops) ---- */
 
+/* Fine ridges, uneven larger forms, a cool veil, and dark occluders close
+ * enough to spoil a single wide minimum. Exercise quantised output, not just
+ * floating-point contrast ratios on isolated waves. */
+static void scene_mixed(double u, double v, uint32_t x, uint32_t y, float rgb[3])
+{
+    double ridge = sin(0.53 * x + 2.3 * sin(0.11 * y)) * cos(0.31 * y);
+    double broad = sin(0.068 * x + 2.0 * sin(0.041 * y)) * cos(0.05 * y);
+    double p = 0.40 + 0.16 * broad + 0.085 * ridge + 0.06 * sin(23.0 * v);
+    double l = okp__srgb_eotf(p);
+    double veil = 0.045 + 0.055 * u;
+    if (v < 0.08) {
+        l = 0.72;
+    } else if ((x + y / 4) % 29 < 4) {
+        l = 0.006;
+        veil = 0.0;
+    }
+    rgb[0] = (float)(0.95 * l + veil);
+    rgb[1] = (float)(l + veil);
+    rgb[2] = (float)(1.08 * l + veil);
+}
+
+static void test_mixed_response(void)
+{
+    const okp_view views[] = {{0, 0, 1, 1, SW / 2, SH / 2, 0, OKP_CS_SRGB},
+                              {0.25, 0.25, 0.5, 0.5, SW / 2, SH / 2, 0, OKP_CS_SRGB}};
+    const int levels[] = {-100, -50, 10, 50, 100};
+    const double minimum[][5] = {{2, 1, 0.3, 3, 5}, {3, 1.5, 0.4, 4, 6}, {15, 8, 0.3, 4, 7}};
+    okp_image *img = NULL;
+    okp_base *b = scene_base(SW, SH, scene_mixed, &img);
+    okp_params *p = new_linear_params();
+    float *slider[] = {&p->texture, &p->clarity, &p->dehaze};
+    for (int v = 0; v < 2; v++) {
+        const size_t n = (size_t)views[v].out_w * views[v].out_h;
+        uint8_t *ref = render8(b, p, &views[v]);
+        for (int k = 0; k < 3; k++) {
+            double mae[5];
+            for (int j = 0; j < 5; j++) {
+                *slider[k] = (float)levels[j];
+                uint8_t *out = render8(b, p, &views[v]);
+                double total = 0, signed_sum = 0;
+                size_t clipped = 0;
+                for (size_t i = 0; i < 4 * n; i += 4) {
+                    for (int c = 0; c < 3; c++) {
+                        int delta = out[i + c] - ref[i + c];
+                        total += abs(delta);
+                        signed_sum += delta;
+                        clipped += out[i + c] == 0 || out[i + c] == 255;
+                    }
+                }
+                mae[j] = total / (3 * n);
+                CHECK(mae[j] > minimum[k][j]);
+                CHECK(clipped < n / 1000);
+                if (k == 2) CHECK(signed_sum * levels[j] < 0);
+                okp_pixels_free(out);
+            }
+            printf("     mixed %s %s MAE (-100,-50,+10,+50,+100): %.2f %.2f %.2f %.2f %.2f\n",
+                   v ? "crop" : "fit", k == 0 ? "texture" : k == 1 ? "clarity" : "dehaze",
+                   mae[0], mae[1], mae[2], mae[3], mae[4]);
+            CHECK(mae[0] > 1.35 * mae[1] && mae[4] > 1.35 * mae[3]);
+            CHECK(mae[2] < 0.25 * mae[3] && mae[2] < 4.0);
+            *slider[k] = 0;
+        }
+        okp_pixels_free(ref);
+    }
+    free(p);
+    okp_base_free(b);
+    okp_close(img);
+}
+
+/* Off-grid slanted step with modest sensor grain on both sides. */
+static void scene_slanted(double u, double v, uint32_t x, uint32_t y, float rgb[3])
+{
+    uint32_t h = 1664525u * x + 1013904223u * y;
+    h = (h ^ (h >> 16)) * 2246822519u;
+    double noise = ((double)(h >> 16) / 65535.0 - 0.5) * 0.024;
+    double p = (u + 0.31 * v < 0.66 ? 0.32 : 0.79) + noise;
+    rgb[0] = rgb[1] = rgb[2] = (float)okp__srgb_eotf(p);
+}
+
+static void test_noisy_edge(void)
+{
+    const okp_view v = {0, 0, 1, 1, SW, SH, 0, OKP_CS_SRGB};
+    okp_image *img = NULL;
+    okp_base *b = scene_base(SW, SH, scene_slanted, &img);
+    okp_params *p = new_linear_params();
+    double *ref = render_enc_luma(b, p, &v), rms0;
+    region_stats(ref, SW, 32, 192, 32, SH - 32, NULL, &rms0);
+    for (int k = 0; k < 4; k++) {
+        p->texture = k < 2 ? (k == 0 ? 100 : -100) : 0;
+        p->clarity = k < 2 ? 0 : (k == 2 ? 100 : -100);
+        double *out = render_enc_luma(b, p, &v), rms;
+        region_stats(out, SW, 32, 192, 32, SH - 32, NULL, &rms);
+        double worst = 0;
+        for (size_t i = 32 * SW; i < (SH - 32) * SW; i++)
+            worst = fmax(worst, fabs(out[i] - ref[i]));
+        printf("     noisy step %d RMS ratio %.3f, max delta %.2f codes\n", k, rms / rms0, 255 * worst);
+        CHECK(rms < 1.2 * rms0);
+        CHECK(worst < 0.03);
+        free(out);
+    }
+    free(ref);
+    free(p);
+    okp_base_free(b);
+    okp_close(img);
+}
+
 static void test_halos(void)
 {
     static const double contrasts[] = {0.5, 1.0, 2.0, 4.0, 6.0};
@@ -1443,6 +1549,8 @@ int main(void)
     RUN(test_noop_and_validation);
     RUN(test_texture_selectivity_and_sign);
     RUN(test_clarity_scale_midtone_and_sign);
+    RUN(test_mixed_response);
+    RUN(test_noisy_edge);
     RUN(test_halos);
     RUN(test_dehaze_physical_spatial_and_sign);
     RUN(test_geometry_seams_tiles_export_and_layers);

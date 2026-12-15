@@ -2133,7 +2133,7 @@ to reproduce any proprietary algorithm.
     identical settings produce byte-identical output regardless of control activation order),
     shared by Dehaze and Clarity.
   - **Fine grid (`<= 1024` cells along long edge, `OKP__PRESENCE_FINE`):** area-downsampled from
-    `src->px` for Texture's two medium-frequency scales (256 is too coarse for medium surface
+    `src->px` for Texture's prefilter and medium surround (256 is too coarse for medium surface
     texture). When `src` already has long edge `<= 1024` (including scale-8 overviews of <= 50 MP
     RAW files), the fine grid reads `src->px` directly with zero extra RGB storage.
   - **Cache invalidation keys & cancellation:** global Dehaze caches `(A_t, B_t)` and neutral
@@ -2167,45 +2167,48 @@ neutral with zero colour tint.
      dark-channel cells (falling back to the 98th percentile luminance when dark channel is near
      zero), clamped to `[0.15, 1.0]` for positive Dehaze and `[0.78, 0.92]` (`A_veil`) for
      negative Dehaze. Scalar `A` ensures strictly zero chromatic tint.
-  3. Clear-albedo rolloff `nd_eff = nd^2 / (nd + 0.08)` with `nd = clamp01(dark / A)` keeps
-     genuinely clear low-dark-channel regions near `t = 1` while retaining full physical
-     sensitivity where haze is present: `t_raw = 1 - 0.90 * nd_eff`.
-  4. Guided filter (`r_guide ~ 3.9%` of long edge, `eps = 0.002`) guided by perceptual luminance
-     produces bilinearly upsampled `(A_t, B_t)` so `t_est = clamp(A_t * P + B_t, 0.10, 1.0)`
-     follows fine full-resolution edges without halos.
-  5. **Positive Dehaze (`s > 0`):** bounded inverse scattering `t_eff = max(1 - s * (1 - t_est),
-     0.22)` with a C1 monotonic highlight shoulder above `A` (`c_hl = 0.12 * A`) and smooth p=8
-     shadow floor protection (`cap = min(R,G,B) * (1 - 0.10 * t_eff)`) so pure black stays `0`,
-     deep shadows are never crushed to zero, and specular highlights above `A` stay bounded.
-  6. **Negative Dehaze (`s < 0`):** physical forward scattering `I_out = I * t_add + A_veil *
-     (1 - t_add)` with `t_add = exp(-0.60 * |s| * (0.20 + 0.80 * h_norm))` (LUT-evaluated) and
-     highlight protection above `A_veil`. Adds a visible veil and spatial optical depth even on
-     completely clear scenes while deepening distant/bright areas more than dark foregrounds.
-- **Clarity (`clarity != 0`):**
-  1. Wide self-guided filter on the coarse perceptual lightness grid (`r_clar ~ 3.5%` of long
-     edge, `eps = 0.006`), upsampled as `(A_c, B_c)` to compute `base_p = clamp01(A_c * P + B_c)`
-     and soft-bounded detail `d_clar = (P - base_p) / (1 + 4 * |P - base_p|)`.
-  2. Squared edge-protection weight `w_edge = (1 - A_c)^2` suppresses guided-filter boundary
-     residuals on hard step edges from `O(eps / Delta)` to `O(eps^3 / Delta^5)`.
-  3. Smooth midtone taper `w_mid = ss(0.06, 0.34, base_p) * (1 - ss(0.64, 0.92, base_p))`
-     concentrates local contrast in midtones while protecting deep shadows and highlights.
-  4. Asymmetric signed gain (`+1.35` / `-0.90`) prevents phase inversion at `-100`.
-- **Texture (`texture != 0`):**
-  1. Two self-guided scales on the fine perceptual lightness grid (`r1 ~ 0.10%`, `r2 ~ 0.49%` of
-     long edge, `eps = 0.006`), yielding smooth-fine `q1`, smooth-medium `q2`, and edge slope `A2`.
-  2. Band-pass `(q1 - q2) * (1 - A2)^2` rejects both pixel-scale noise/finest detail (`P - q1`)
-     and coarse edges/forms (`q2`), with squared edge protection suppressing hard-edge halos.
-  3. Smooth quadratic coring `d * d^2 / (d^2 + 0.006^2)` suppresses small-amplitude noise in the
-     passband, followed by a soft excursion bound (`0.18`).
-  4. Applied in `okp__k_presence` with gentle endpoint taper `ss(0.02, 0.12, P) * (1 - ss(0.88,
-     0.99, P))` and signed gain (`+2.10` / `-1.48`); when both Clarity and Texture are negative,
-     Texture's negative gain scales by `(1 + eff_c)` so combined `-100 / -100` cannot invert
-     contrast.
-- **Luminance-only application (Texture & Clarity):** `P_out = clamp01(P + dP)` maps back to
-  linear luminance `Y_out = EOTF(P_out)` and scales `(R, G, B)` by the common scalar `Y_out / Y`
-  (smoothly damped near black, clamped to `[0.1, 4.0]`, with a highlight saturation guard above
-  `max(R, G, B) > 0.85` and hard `<= 1 / max(R, G, B)` cap). Hue ratios stay invariant and
-  neutrals stay bit-exact neutral.
+  3. Estimate local depth from 35% wide minimum and 65% 3×3 minimum. Divide by `A` and
+     clamp to get `nd`. Use `nd² / (nd + knee)` with the knee falling smoothly from `0.15`
+     to `0.015` over `nd = 0.12…0.32`. Where minima approach zero, retain a fraction of
+     the differences between the cell and the two patch scales. A dark branch no longer
+     erases the depth of the whole patch. Subtract `0.94` times the bounded estimate from
+     unity to get raw transmission.
+  4. Guided refinement on perceptual lightness (radius ~3.9%, `eps = 0.002`) produces
+     bilinearly sampled coefficients for `t_est = clamp(A_t * P + B_t, 0.10, 1.0)`.
+  5. **Positive** uses bounded inverse scattering: `t_eff = max(1 - amount(s) * (1 - t_est),
+     0.22)`. Above `A`, limit the inverse boost by the airlight shoulder and remaining display
+     headroom. A smooth p=8 minimum limits the subtracted veil to the weakest linear sRGB
+     channel times `1 - floor * t_eff`. The floor rises from 10% to 50% near black to guard
+     against quantisation. Nonpositive minima bypass removal; black stays black.
+  6. **Negative** adds neutral airlight `A_veil` by forward scattering. Optical depth is
+     `0.56 * |s| * (0.7 + 0.3 * |s|) * (0.20 + 0.80 * h_norm)`. Use the exponential LUT
+     and protect highlights above `A_veil`. This keeps the maximum veil strong while
+     easing smaller negative edits.
+- **Signed response:** for Texture, Clarity and positive Dehaze, the normalised slider `s`
+  maps to `amount(s) = s * (1 + 0.9 * |s| * (1 - |s|))`. This preserves the slope at zero
+  and endpoints while lifting half travel to 61.25% of the full amount.
+- **Edge and noise protection:** both self-guided filters compare the squared net change across
+  a window (mean centred gradient times window width, squared magnitude) with its lightness
+  variance plus `0.0001`. Gradients cancel on repeating detail but reinforce across a step.
+  As this ratio rises from 2.1 to 3.7, smoothly move the filter toward identity. Also taper
+  to identity in nearly flat windows. Apply these weights **once**, before averaging the
+  guided coefficients, not again to the filtered residual. All scratch planes are part of
+  the grid builder's allocation; no new per-row storage or strength-dependent cache key.
+- **Clarity:** coarse self-guided surround (radius 12 at 256 cells, `eps = 0.032`). Fold
+  78% grid-evaluated and 22% pixel-guided residual into the same two coefficients before
+  interpolation. This favours broad forms over grain. Divide the residual by `1 + 2.8 * |d|`,
+  taper with `ss(0.035, 0.29, base_p) * (1 - ss(0.69, 0.96, base_p))`, and use positive
+  gain 1.95 or negative magnitude 0.86 times the signed amount.
+- **Texture:** prefilter perceptual lightness with `[1 2 1]/4` in both axes to reject
+  pixel alternation. Subtract its self-guided surround (radius 8 at 1024 cells, minimum 3
+  for small overviews, `eps = 0.028`). Apply `d * d² / (d² + 0.0045²)` and softly limit
+  the band toward ±0.13. Use gains 2.45 / 1.02 and the endpoint taper `ss(0.02, 0.12, P) *
+  (1 - ss(0.88, 0.99, P))`. With both controls negative, reduce Texture removal by the
+  fraction already removed by Clarity to avoid reversing contrast.
+- **Luminance-only application:** softly limit the combined lightness delta to the available
+  distance to black or white. Convert back with the EOTF and apply one common RGB gain,
+  bounded to `[0.1, 4]` and rolled off near the first display channel to clip. The sRGB
+  extrema are evaluated as differences from green so neutrals remain neutral.
 
 ### 23.4 Brush layers, export, measured behaviour and trade-offs
 
@@ -2221,20 +2224,26 @@ neutral with zero colour tint.
   warp), so CPU and GPU exports are byte-identical. `okp__k_dehaze` and `okp__k_presence` are
   shared scalar kernels across the scalar, AVX2 and NEON dispatch tables, guaranteeing 0-ULP
   scalar/SIMD agreement and deterministic 1- vs N-thread output.
-- **Measured signal & runtime (`core/tests/test_presence.c`, Apple Silicon, 10-thread pool):**
-  - Texture RMS ratio (`+100` / `-100`): 2-px checker `1.000 / 1.000`; tiny 10-px coring zone
-    `1.093 / 0.935`; medium 10-px texture `1.675 / 0.526`; coarse 80-px wave `1.022 / 0.984`.
-  - Clarity broad wave (`lambda=72`): `+100: 1.766`, `-100: 0.490` (Texture `+100`: `1.047`);
-    midtone taper (`+100` RMS gain): shadow `0.004`, midtone `1.056`, highlight `0.000`.
-  - Hard step-edge halos (`0.5..6.0` stops, `+100`): Texture `0.005–0.088` stops, Clarity
-    `0.004–0.053` stops.
-  - Dehaze split clear/hazy (`+100`): hazy mean `-0.184` (`2.59x` RMS) vs clear `-0.030`
-    (`1.14x` RMS); clear landscape (`-100`): foreground veil lift `+0.176` sRGB, linear
-    transmission `0.88x` foreground vs `0.64x` bright background.
-  - 2048 × 1366 preview of 47 MP scale-4 base (cold / warm slider drag): baseline `~3 ms`,
-    Dehaze `~8–11 ms / 7–9 ms`, Clarity `~9–13 ms / 8–11 ms`, Texture `~18–20 ms / 7–8 ms`, all
-    three `~23–26 ms` cold, `~14–15 ms` warm (dragging Texture/Clarity), `~20–24 ms` warm
-    (dragging Dehaze, which intentionally rebuilds downstream Texture/Clarity grids).
+- **Native checks (`core/tests/test_presence.c`):** Texture RMS ratios at +100 / −100 were
+  2.838 / 0.226 on 10-pixel detail, 1.000 / 1.000 on a two-pixel checker and 1.001 / 0.999
+  on an 80-pixel wave. Clarity gave 2.654 / 0.262 on a 72-pixel wave. The suite also checks
+  quantised mixed-contrast output at −100, −50, +10, +50 and +100, a noisy slanted edge,
+  clean 0.5–6 stop steps, split atmospheric depth, layer geometry and export parity.
+- **Photograph check:** mean absolute 8-bit RGB change from neutral, equally weighted across
+  alpine lake, misty peaks and valley haze (linear look, 1200-pixel Fit / 400×400 native crops).
+  These measure visibility, not a quality score. The subjects are landscapes, not portraits.
+
+  | Control and view | −100 | −50 | +10 | +50 | +100 |
+  |---|---:|---:|---:|---:|---:|
+  | Texture Fit | 2.35 | 1.44 | 0.61 | 3.33 | 5.23 |
+  | Texture 1:1 | 3.50 | 2.15 | 0.91 | 5.03 | 7.90 |
+  | Clarity Fit | 2.86 | 1.75 | 0.69 | 3.81 | 6.00 |
+  | Clarity 1:1 | 5.17 | 3.17 | 1.27 | 6.78 | 10.42 |
+  | Dehaze Fit | 28.93 | 15.60 | 1.20 | 8.51 | 16.97 |
+  | Dehaze 1:1 | 39.02 | 21.25 | 0.65 | 3.72 | 6.18 |
+
+  At ±50 and ±100, the largest increases over neutral in pixels with **any** channel at
+  0 / 255 were 0.326 / 0.0053 percentage points at Fit and 0.043 / 0.0038 points at 1:1.
 - **Assumptions and trade-offs:**
   - `tone_local.c`'s luminance grid (`okp_base.tone_grid`) remains keyed solely on `matrix`
     weights rather than being invalidated by `dehaze`; this keeps `tone_local.c` untouched and
@@ -2242,12 +2251,12 @@ neutral with zero colour tint.
     pre-dehaze coarse guide coefficients when combined with heavy Dehaze.
   - Single-image dark-channel airlight estimation works best when at least a small patch of sky
     or dense horizon haze is visible; on sky-less hazy crops, `A` anchors to the brightest
-    hazy patch (still selectively clearing haze without tinting or clipping, though with less
+    hazy patch (still selectively clearing haze with less
     absolute mean darkening than when sky is present).
   - Texture's fine grid caps at `1024` long edge (so scale-8 RAW overviews and preview scales
     share the same spatial band without full-res pyramids); very fine sub-pixel/1-px grain at
     47 MP 1:1 is intentionally outside Texture's passband.
   - `okp__k_dehaze` and `okp__k_presence` are currently scalar C across ISAs (chosen for
     exact scalar/SIMD bit-identity and low code complexity); warm 2048 × 1366 renders run at
-    `7–15 ms` on 10 threads and can be SIMD-vectorised later if single-threaded 4K interactive
+    about `6–10 ms` per single control on the tested 10-thread Mac and can be SIMD-vectorised later if single-threaded 4K interactive
     budgets tighten.
