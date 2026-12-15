@@ -296,27 +296,84 @@ export function createFilmstrip({
 
 // ---- one photo ----------------------------------------------------------------------------------
 
-// A photo frame: the thumbnail at once, the high-res preview after a short dwell so rapid
-// stepping skips intermediate 2048 px fetches. Detaching/changing photo cancels any pending
-// dwell timer and aborts in-flight loads so stale photos never paint.
-export function photoFrame(cls = "", {previewDelayMs = DEFAULT_LOUPE_DWELL_MS} = {}) {
+const OUTGOING_GRACE_MS = 60;
+const FULL_FADE_SETTLE_MS = 160;
+
+function decodeImage(img) {
+  if (typeof img?.decode !== "function") return Promise.resolve();
+  return img.decode().catch(() => {});
+}
+
+// A photo frame:
+// - When the high-res /img/preview is already prefetched & decoded in `previewCache`, it paints
+//   immediately at full resolution (skipping the thumbnail, dwell timer, and fade).
+// - Otherwise it shows the thumbnail immediately, keeps the previous photo briefly (<= 60 ms)
+//   so switching never flashes blank, defers the high-res /img/preview until a short dwell
+//   (or 0 ms if already warming in flight), decodes the high-res bitmap before revealing it,
+//   and smoothly cross-fades over the still-visible thumbnail.
+// - Detaching/changing photo cancels any pending dwell timer and aborts in-flight loads so
+//   stale photos never paint.
+export function photoFrame(cls = "", {
+  previewDelayMs = DEFAULT_LOUPE_DWELL_MS,
+  previewCache = null,
+  onSettled = null,
+} = {}) {
   const note = el("span.lib-photo-note");
   const node = el("div.lib-photo", {class: cls || null}, note);
   let cur = null;
   let gen = 0;
   let dwellTimer = 0;
-  let images = []; // [{img, scheduler}]
+  let outgoingTimer = 0;
+  let settleTimer = 0;
+  let images = [];   // [{kind, url, img, scheduler, loaded, visible}]
+  let outgoing = []; // [{kind, url, img, scheduler, loaded, visible}]
+  let activeCache = previewCache;
 
-  function cleanup() {
+  function releaseRec(rec) {
+    rec.img.onload = rec.img.onerror = null;
+    if (rec.img.parentNode === node) rec.img.remove();
+    if (!rec.scheduler && rec.kind === "full" && rec.loaded && rec.url && activeCache?.retain?.(rec.url, rec.img)) {
+      return;
+    }
+    if (rec.scheduler) rec.scheduler.cancel(rec.img);
+    rec.img.removeAttribute("src");
+  }
+
+  function clearOutgoing() {
+    clearTimeout(outgoingTimer);
+    outgoingTimer = 0;
+    for (const rec of outgoing) releaseRec(rec);
+    outgoing = [];
+  }
+
+  function cleanup({keepOutgoing = false} = {}) {
     clearTimeout(dwellTimer);
     dwellTimer = 0;
+    clearTimeout(settleTimer);
+    settleTimer = 0;
+    let kept = null;
+    if (keepOutgoing) {
+      // Keep only the single topmost already-visible layer (full over thumb) as outgoing.
+      kept = images.find((r) => r.kind === "full" && r.visible && r.loaded)
+        || images.find((r) => r.kind === "thumb" && r.visible && r.loaded)
+        || null;
+    }
     for (const rec of images) {
-      if (rec.scheduler) rec.scheduler.cancel(rec.img);
-      rec.img.onload = rec.img.onerror = null;
-      rec.img.removeAttribute("src");
-      rec.img.remove();
+      if (rec === kept) {
+        rec.img.onload = rec.img.onerror = null;
+        rec.img.classList.add("lib-photo-outgoing");
+        continue;
+      }
+      releaseRec(rec);
     }
     images = [];
+    if (!keepOutgoing) {
+      clearOutgoing();
+    } else if (kept) {
+      clearOutgoing();
+      outgoing = [kept];
+      outgoingTimer = setTimeout(clearOutgoing, OUTGOING_GRACE_MS);
+    }
   }
 
   node.show = (a, {
@@ -327,38 +384,117 @@ export function photoFrame(cls = "", {previewDelayMs = DEFAULT_LOUPE_DWELL_MS} =
     scheduler = null,
     priority = 0,
     order = 0,
+    previewCache: cacheOverride = undefined,
+    onSettled: settledOverride = undefined,
   } = {}) => {
+    const cache = cacheOverride === undefined ? previewCache : cacheOverride;
+    const notifySettled = settledOverride === undefined ? onSettled : settledOverride;
+    activeCache = cache;
     const tUrl = a && thumbURL ? thumbURL(a) : null;
     const pUrl = a && loadPreview && previewURL ? previewURL(a) : null;
     const key = a ? `${a.id}:${a.sha}:${a.edit_rev}:${pUrl ? "1" : "0"}` : null;
     if (key === cur) return;
     cur = key;
     gen++;
-    cleanup();
-    node.classList.remove("full");
+    const hasVisual = Boolean(a && (tUrl || pUrl));
+    cleanup({keepOutgoing: hasVisual});
+    node.classList.remove("full", "full-fade", "full-settled");
     node.dataset.id = a ? String(a.id) : "";
     note.textContent = "";
     if (!a) return;
     if (!tUrl && !pUrl) {
       note.textContent = a.kind === "video" ? "Video: no preview" : "No preview";
+      notifySettled?.(a, {full: false, url: null});
       return;
     }
     const myGen = gen;
-    let remaining = (tUrl ? 1 : 0) + (pUrl ? 1 : 0);
+    const cachedFull = Boolean(pUrl && cache?.isReady?.(pUrl));
+    const warmingFull = Boolean(pUrl && !cachedFull && cache?.isLoading?.(pUrl));
+    let fullShown = false;
+    let thumbRec = null;
+    let settledNotified = false;
+    let remaining = (cachedFull ? 0 : (tUrl ? 1 : 0)) + (pUrl ? 1 : 0);
 
-    const startImage = (kind, url, imgPriority) => {
+    const fireSettled = (full, url) => {
+      if (settledNotified || myGen !== gen) return;
+      settledNotified = true;
+      notifySettled?.(a, {full, url});
+    };
+
+    const revealFull = (rec, url, {instant = false} = {}) => {
+      if (myGen !== gen || !images.includes(rec)) return;
+      fullShown = true;
+      rec.loaded = true;
+      rec.visible = true;
+      if (!rec.scheduler) cache?.retain?.(url, rec.img);
+      const overThumb = !instant && Boolean(thumbRec && thumbRec.visible);
+      if (overThumb) {
+        node.classList.add("full-fade");
+        rec.img.hidden = false;
+        // Commit opacity: 0 before adding .full so full-res smoothly cross-fades over the thumb.
+        void rec.img.offsetWidth;
+        node.classList.add("full");
+        clearOutgoing();
+        const finishFade = () => {
+          if (myGen !== gen) return;
+          clearTimeout(settleTimer);
+          settleTimer = 0;
+          node.classList.add("full-settled");
+          if (thumbRec) thumbRec.visible = false;
+        };
+        rec.img.addEventListener("transitionend", (e) => {
+          if (e.propertyName === "opacity") finishFade();
+        }, {once: true});
+        settleTimer = setTimeout(finishFade, FULL_FADE_SETTLE_MS);
+      } else {
+        rec.img.hidden = false;
+        node.classList.add("full", "full-settled");
+        clearOutgoing();
+        if (thumbRec) thumbRec.visible = false;
+      }
+      fireSettled(true, url);
+    };
+
+    const revealThumb = (rec) => {
+      if (myGen !== gen || !images.includes(rec) || fullShown) return;
+      rec.loaded = true;
+      rec.visible = true;
+      rec.img.hidden = false;
+      clearOutgoing();
+    };
+
+    const startImage = (kind, url, imgPriority, {syncDecode = false} = {}) => {
       if (myGen !== gen) return;
-      const img = el(`img.lib-photo-${kind}`, {alt: "", draggable: "false", decoding: "async", hidden: true});
-      const rec = {img, scheduler};
+      const img = el(`img.lib-photo-${kind}`, {
+        alt: "",
+        draggable: "false",
+        decoding: syncDecode ? "sync" : "async",
+        hidden: true,
+      });
+      const rec = {kind, url, img, scheduler, loaded: false, visible: false};
       images.push(rec);
+      if (kind === "thumb") thumbRec = rec;
       const onLoad = () => {
         if (myGen !== gen || !images.includes(rec)) return;
-        img.hidden = false;
-        if (kind === "full") node.classList.add("full");
+        if (kind === "full") {
+          decodeImage(img).then(() => revealFull(rec, url, {instant: cachedFull}));
+        } else {
+          decodeImage(img).then(() => revealThumb(rec));
+        }
       };
       const onError = () => {
         if (myGen !== gen || !images.includes(rec)) return;
-        if (!--remaining) note.textContent = "No preview";
+        if (kind === "full" && cachedFull && tUrl && !thumbRec) {
+          remaining++;
+          startImage("thumb", tUrl, priority);
+        }
+        if (!--remaining) {
+          clearOutgoing();
+          note.textContent = "No preview";
+          fireSettled(false, null);
+        } else if (kind === "full") {
+          fireSettled(false, null);
+        }
       };
       node.insertBefore(img, note);
       const fp = kind === "full" ? "high" : "auto";
@@ -371,12 +507,28 @@ export function photoFrame(cls = "", {previewDelayMs = DEFAULT_LOUPE_DWELL_MS} =
         img.onload = onLoad;
         img.onerror = onError;
         img.src = url;
+        if (img.complete && img.naturalWidth > 0) {
+          img.onload = img.onerror = null;
+          if (kind === "full") {
+            if (cachedFull) {
+              revealFull(rec, url, {instant: true});
+            } else {
+              decodeImage(img).then(() => revealFull(rec, url, {instant: false}));
+            }
+          } else {
+            decodeImage(img).then(() => revealThumb(rec));
+          }
+        }
       }
     };
 
+    if (cachedFull) {
+      startImage("full", pUrl, priority + 1, {syncDecode: true});
+      return;
+    }
     if (tUrl) startImage("thumb", tUrl, priority);
     if (pUrl) {
-      const delay = tUrl ? (delayOverride ?? previewDelayMs) : 0;
+      const delay = !tUrl || warmingFull ? 0 : (delayOverride ?? previewDelayMs);
       if (delay > 0) {
         dwellTimer = setTimeout(() => {
           dwellTimer = 0;
@@ -385,9 +537,11 @@ export function photoFrame(cls = "", {previewDelayMs = DEFAULT_LOUPE_DWELL_MS} =
       } else {
         startImage("full", pUrl, priority + 1);
       }
+    } else {
+      fireSettled(false, null);
     }
   };
-  node.dispose = () => { cur = null; gen++; cleanup(); };
+  node.dispose = () => { cur = null; gen++; cleanup({keepOutgoing: false}); };
   return node;
 }
 
@@ -426,6 +580,8 @@ export function createViewer({
   inQuick = () => false,
   api = null,
   canWarm = () => false,
+  previewCache = null,
+  onSettled = null,
   previewDelayMs = DEFAULT_LOUPE_DWELL_MS,
   maxConcurrent = DEFAULT_IMAGE_CONCURRENCY,
 }) {
@@ -437,7 +593,7 @@ export function createViewer({
   let layoutKey = "";
 
   function pane(role) {
-    const frame = photoFrame("", {previewDelayMs});
+    const frame = photoFrame("", {previewDelayMs, previewCache});
     const info = infoBar();
     const tag = role ? el("span.lib-pane-role", role === "select" ? "Select" : role === "candidate" ? "Candidate" : "") : null;
     const p = el("div.lib-pane", {dataset: {role: role || "single"}}, tag, frame, info);
@@ -486,11 +642,12 @@ export function createViewer({
   });
 
   function frameOpts(kind, k, id, focus) {
+    const settled = onSettled ? (a, info) => onSettled(kind, a, info, k) : null;
     if (kind === "loupe") {
-      return {thumbURL, previewURL, previewDelayMs, loadPreview: true, scheduler: null};
+      return {thumbURL, previewURL, previewDelayMs, loadPreview: true, scheduler: null, previewCache, onSettled: settled};
     }
     if (kind === "compare") {
-      return {thumbURL, previewURL, previewDelayMs, loadPreview: true, scheduler: images, priority: 0, order: k};
+      return {thumbURL, previewURL, previewDelayMs, loadPreview: true, scheduler: images, priority: 0, order: k, previewCache, onSettled: settled};
     }
     // Survey: bound concurrent loads and avoid 2048 px preview fan-out for dense multi-tile grids.
     return {
@@ -501,7 +658,15 @@ export function createViewer({
       scheduler: images,
       priority: 0,
       order: id === focus ? 0 : k + 1,
+      previewCache,
+      onSettled: settled,
     };
+  }
+
+  function aroundIds(id) {
+    const idx = id == null ? -1 : source.indexOf(id);
+    if (idx < 0) return [];
+    return [source.ids[idx + 1], source.ids[idx - 1], source.ids[idx + 2], source.ids[idx - 2]].filter((x) => x != null);
   }
 
   // ids: the photos shown, in pane order. focus: the id marks go to.
@@ -528,7 +693,12 @@ export function createViewer({
         p.node.hidden = id == null && kind !== "loupe";
       });
     });
-    source.want(validIds);
+    const secondary = kind === "loupe"
+      ? aroundIds(validIds[0])
+      : kind === "compare"
+        ? aroundIds(ids[1] ?? validIds[0])
+        : [];
+    source.want(validIds, secondary);
   }
 
   function repaint(changed) {
@@ -568,9 +738,11 @@ export function createViewer({
 export function createFullscreenViewer({
   source, thumbURL, previewURL, onAct, onExit,
   inQuick = () => false,
+  previewCache = null,
+  onSettled = null,
   previewDelayMs = DEFAULT_LOUPE_DWELL_MS,
 }) {
-  const frame = photoFrame("lib-fs-photo", {previewDelayMs});
+  const frame = photoFrame("lib-fs-photo", {previewDelayMs, previewCache, onSettled});
   const info = infoBar();
   const exitBtn = iconButton("fullscreen-exit", "Exit fullscreen", () => onExit?.(), {cls: "small lib-fs-exit"});
   setTip(exitBtn, "Exit fullscreen", "F / Esc");
@@ -585,15 +757,21 @@ export function createFullscreenViewer({
   function show(id) {
     curId = id ?? null;
     const a = curId == null ? null : source.get(curId);
-    frame.show(a, {thumbURL, previewURL, previewDelayMs});
-    info.paint(a, curId == null ? -1 : source.indexOf(curId), source.count, curId != null && inQuick(curId));
-    if (curId != null) source.want([curId]);
+    frame.show(a, {thumbURL, previewURL, previewDelayMs, previewCache, onSettled});
+    const idx = curId == null ? -1 : source.indexOf(curId);
+    info.paint(a, idx, source.count, curId != null && inQuick(curId));
+    if (curId != null) {
+      const around = idx >= 0
+        ? [source.ids[idx + 1], source.ids[idx - 1], source.ids[idx + 2], source.ids[idx - 2]].filter((x) => x != null)
+        : [];
+      source.want([curId], around);
+    }
   }
   function repaint(changed = null) {
     if (curId == null) return;
     if (changed && !changed.has(curId)) return;
     const a = source.get(curId);
-    frame.show(a, {thumbURL, previewURL, previewDelayMs});
+    frame.show(a, {thumbURL, previewURL, previewDelayMs, previewCache, onSettled});
     info.paint(a, source.indexOf(curId), source.count, inQuick(curId));
   }
   function reset() {
@@ -609,27 +787,146 @@ export function createFullscreenViewer({
   return {node, exitBtn, show, repaint, reset, dispose};
 }
 
-// Keep at most two low-priority renditions, and only once focus settles.
-// These images are never attached to a pane; the browser shares the URL cache.
-export function previewWarmer({delayMs = 90} = {}) {
-  const images = new Map();
-  let timer;
-  function update(urls) {
-    clearTimeout(timer);
-    const wanted = [...new Set(urls.filter(Boolean))].slice(0, 2);
-    for (const [url, img] of images) if (!wanted.includes(url)) {
-      img.removeAttribute("src");
-      images.delete(url);
+// Keep at most `max` low-priority speculative fetches in flight (once focus settles) and retain
+// a bounded LRU (`readyMax`) of decoded Image objects so navigating to prefetched or recently
+// viewed photos paints at full resolution immediately with zero blur-to-sharp transition.
+export function previewWarmer({delayMs = 90, max = 2, readyMax = 8} = {}) {
+  const cap = Math.max(1, Math.floor(Number(max) || 2));
+  const readyCap = Math.max(cap, Math.floor(Number(readyMax) || 8));
+  const loading = new Map(); // url -> {img, aborted}
+  const ready = new Map();   // url -> img (LRU order: oldest first, newest last)
+  let timer = 0;
+  const stats = {loads: 0, completed: 0, aborted: 0, errors: 0};
+
+  function evict(img) {
+    if (!img) return;
+    img.onload = null;
+    img.onerror = null;
+    if (!img.isConnected) img.removeAttribute?.("src");
+  }
+
+  function touchReady(url, img) {
+    if (!url || !img) return false;
+    const prev = ready.get(url);
+    if (prev && !prev.isConnected && img.isConnected) {
+      // Keep the existing off-DOM pinned Image so we don't churn elements; just bump recency.
+      ready.delete(url);
+      ready.set(url, prev);
+      return false;
     }
-    if (wanted.some((url) => !images.has(url))) timer = setTimeout(() => {
-      for (const url of wanted) if (!images.has(url)) {
+    if (prev && prev !== img) evict(prev);
+    ready.delete(url);
+    ready.set(url, img);
+    while (ready.size > readyCap) {
+      const oldestKey = ready.keys().next().value;
+      const oldestImg = ready.get(oldestKey);
+      ready.delete(oldestKey);
+      evict(oldestImg);
+    }
+    return true;
+  }
+
+  function abortLoading(keepSet) {
+    for (const [url, rec] of [...loading]) {
+      if (keepSet && keepSet.has(url)) continue;
+      loading.delete(url);
+      rec.aborted = true;
+      stats.aborted++;
+      evict(rec.img);
+    }
+  }
+
+  function pause({preserve = null} = {}) {
+    clearTimeout(timer);
+    timer = 0;
+    const keep = preserve ? new Set(Array.isArray(preserve) ? preserve.filter(Boolean) : [preserve]) : null;
+    abortLoading(keep);
+  }
+
+  function update(urls, {delayMs: delayOverride = undefined, preserve = null} = {}) {
+    clearTimeout(timer);
+    timer = 0;
+    const unique = [...new Set((urls || []).filter(Boolean))];
+    const toFetch = [];
+    for (const url of unique) {
+      if (ready.has(url)) {
+        touchReady(url, ready.get(url));
+        continue;
+      }
+      if (toFetch.length < cap) toFetch.push(url);
+    }
+    const keep = new Set(toFetch);
+    if (preserve) {
+      for (const u of (Array.isArray(preserve) ? preserve : [preserve])) if (u) keep.add(u);
+    }
+    abortLoading(keep);
+
+    const missing = toFetch.filter((url) => !loading.has(url) && !ready.has(url));
+    if (!missing.length) return;
+
+    const wait = delayOverride === undefined ? delayMs : delayOverride;
+    const startFetch = () => {
+      timer = 0;
+      for (const url of toFetch) {
+        if (loading.has(url) || ready.has(url)) continue;
         const img = new Image();
         img.fetchPriority = "low";
         img.decoding = "async";
-        images.set(url, img);
+        const rec = {img, aborted: false};
+        loading.set(url, rec);
+        stats.loads++;
+        const finish = () => {
+          if (rec.aborted || loading.get(url) !== rec) return;
+          img.onload = null;
+          img.onerror = null;
+          decodeImage(img).then(() => {
+            if (rec.aborted || loading.get(url) !== rec) return;
+            loading.delete(url);
+            touchReady(url, img);
+            stats.completed++;
+          });
+        };
+        img.onload = finish;
+        img.onerror = () => {
+          if (rec.aborted || loading.get(url) !== rec) return;
+          loading.delete(url);
+          stats.errors++;
+          evict(img);
+        };
         img.src = url;
+        if (img.complete && img.naturalWidth > 0 && loading.get(url) === rec) finish();
       }
-    }, delayMs);
+    };
+    if (wait > 0) timer = setTimeout(startFetch, wait);
+    else startFetch();
   }
-  return {update, clear: () => update([])};
+
+  function retain(url, img) {
+    if (!url || !img) return false;
+    const inflight = loading.get(url);
+    if (inflight) {
+      loading.delete(url);
+      inflight.aborted = true;
+      if (inflight.img !== img) evict(inflight.img);
+    }
+    return touchReady(url, img);
+  }
+
+  function clear() {
+    clearTimeout(timer);
+    timer = 0;
+    abortLoading(null);
+    for (const img of ready.values()) evict(img);
+    ready.clear();
+  }
+
+  return {
+    update,
+    pause,
+    retain,
+    clear,
+    isReady: (url) => Boolean(url && ready.has(url)),
+    isLoading: (url) => Boolean(url && loading.has(url)),
+    stats: () => ({...stats, loading: loading.size, ready: ready.size}),
+  };
 }

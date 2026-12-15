@@ -122,9 +122,15 @@
 .lib-pane.active .lib-pane-role { color: var(--bright); border-color: var(--border-hi); }
 .lib-photo { position: relative; flex: 1; min-height: 0; margin: 10px; }
 .lib-photo img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-.lib-photo-full { opacity: 0; }
+.lib-photo-thumb { z-index: 1; }
+.lib-photo-full { z-index: 2; opacity: 0; }
+.lib-photo.full-fade .lib-photo-full { transition: opacity 130ms ease-out; }
 .lib-photo.full .lib-photo-full { opacity: 1; }
-.lib-photo.full .lib-photo-thumb { visibility: hidden; }
+.lib-photo.full-settled .lib-photo-thumb { visibility: hidden; }
+.lib-photo img.lib-photo-outgoing { z-index: 0; opacity: 1; visibility: visible; transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .lib-photo.full-fade .lib-photo-full { transition: none; }
+}
 .lib-photo-note { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 12px; }
 .lib-info { flex: none; display: flex; align-items: center; gap: 14px; min-height: 34px; padding: 4px 10px; border-top: 1px solid var(--soft-line); background: var(--field); font-size: 12px; }
 .lib-info-text { flex: 1 1 auto; min-width: 0; display: flex; gap: 10px; align-items: baseline; overflow: hidden; white-space: nowrap; }

@@ -122,22 +122,92 @@ function createLibrary(root, ctx) {
       viewer.repaint(changed);
     }
     if (fsActive) fsViewer.repaint(changed);
-    if (changed.has(selection.active) || state.view === "loupe" || fsActive) warmNearby();
+    if (changed.has(selection.active) || state.view === "loupe" || state.view === "compare" || fsActive) warmNearby();
     checkReady();
   }});
 
   const thumbURL = (a) => api.thumbURL(a);
   const previewURL = (a) => api.previewURL(a);
 
-  const nearby = previewWarmer({delayMs: 220});
+  const nearby = previewWarmer({delayMs: 75, max: 2, readyMax: 8});
+  let lastDir = 1; // +1 forward, -1 backward: orders next/prev prefetch in travel direction
+  const settledPreview = {loupe: null, fs: null, compare: null};
+  const assetKey = (a) => (a ? `${a.id}:${a.sha}:${a.edit_rev}` : null);
+
+  function activePreviewUrl() {
+    const id = !fsActive && state.view === "compare" ? compare.candidate : selection.active;
+    const a = id == null ? null : source.get(id);
+    return a && a.kind !== "video" ? previewURL(a) : null;
+  }
+
+  function nearbyCandidateIds() {
+    const active = selection.active;
+    if (active == null) return [];
+    if (fsActive && state.view === "survey") {
+      const ids = surveyIds();
+      const i = ids.indexOf(active);
+      if (i < 0) return [];
+      return [ids[i + lastDir], ids[i - lastDir], ids[i + 2 * lastDir]].filter((x) => x != null && x !== active);
+    }
+    if (fsActive || state.view === "loupe") {
+      const i = source.indexOf(active);
+      if (i < 0) return [];
+      return [source.ids[i + lastDir], source.ids[i - lastDir], source.ids[i + 2 * lastDir]].filter((x) => x != null && x !== active);
+    }
+    if (state.view === "compare") {
+      const cand = compare.candidate;
+      if (cand == null) return [];
+      const ids = source.ids;
+      const start = source.indexOf(cand);
+      if (start < 0) return [];
+      const stepFrom = (from, d) => {
+        let j = from + d;
+        while (j >= 0 && j < ids.length && ids[j] === compare.select) j += d;
+        return j >= 0 && j < ids.length ? ids[j] : null;
+      };
+      const first = stepFrom(start, lastDir);
+      const opp = stepFrom(start, -lastDir);
+      const second = first != null ? stepFrom(source.indexOf(first), lastDir) : null;
+      return [first, opp, second].filter((x) => x != null && x !== cand && x !== compare.select);
+    }
+    if (state.view === "grid") return [active];
+    return [];
+  }
+
+  function isCurrentPreviewSettled() {
+    if (fsActive) {
+      const a = selection.active == null ? null : source.get(selection.active);
+      return Boolean(a && settledPreview.fs === assetKey(a));
+    }
+    if (state.view === "loupe") {
+      const a = selection.active == null ? null : source.get(selection.active);
+      return Boolean(a && settledPreview.loupe === assetKey(a));
+    }
+    if (state.view === "compare") {
+      const a = compare.candidate == null ? null : source.get(compare.candidate);
+      return Boolean(a && settledPreview.compare === assetKey(a));
+    }
+    return state.view === "grid";
+  }
+
   function warmNearby() {
-    const i = selection.active == null ? -1 : source.indexOf(selection.active);
-    // Grid → loupe is common. In loupe or fullscreen prefer the next and previous photos.
-    const indexes = i < 0 ? [] : (state.view === "loupe" || fsActive) ? [i + 1, i - 1] : state.view === "grid" ? [i] : [];
-    nearby.update(indexes.map((j) => {
-      const a = source.get(source.ids[j]);
+    const ids = nearbyCandidateIds();
+    if (!ids.length) {
+      nearby.pause();
+      return;
+    }
+    // Just like Develop's first-frame gate, wait until the current photo's full preview
+    // has settled before prefetching neighbour previews so speculative work never competes.
+    if (!isCurrentPreviewSettled()) {
+      nearby.pause({preserve: activePreviewUrl()});
+      return;
+    }
+    const delay = !fsActive && state.view === "grid" ? 180 : 75;
+    const urls = ids.map((id) => {
+      const a = source.get(id);
       return a && a.kind !== "video" ? previewURL(a) : null;
-    }));
+    });
+    nearby.update(urls, {delayMs: delay, preserve: activePreviewUrl()});
   }
 
   // ---- DOM ---------------------------------------------------------------------------------------
@@ -157,6 +227,16 @@ function createLibrary(root, ctx) {
   });
   const viewer = createViewer({
     source, selection, thumbURL, previewURL, inQuick, api, canWarm: canWarmPreviews,
+    previewCache: nearby,
+    onSettled: (kind, a) => {
+      if (kind === "loupe" && a?.id === selection.active) {
+        settledPreview.loupe = assetKey(a);
+        if (!fsActive && state.view === "loupe") warmNearby();
+      } else if (kind === "compare" && a?.id === compare.candidate) {
+        settledPreview.compare = assetKey(a);
+        if (!fsActive && state.view === "compare") warmNearby();
+      }
+    },
     onAct: (id, act, n) => cellAct(id, act, n),
     onPick: (id, role) => {
       if (state.view === "compare") compare.focus = role;
@@ -167,6 +247,13 @@ function createLibrary(root, ctx) {
   });
   const fsViewer = createFullscreenViewer({
     source, thumbURL, previewURL, inQuick,
+    previewCache: nearby,
+    onSettled: (a) => {
+      if (a?.id === selection.active) {
+        settledPreview.fs = assetKey(a);
+        if (fsActive) warmNearby();
+      }
+    },
     onAct: (id, act, n) => cellAct(id, act, n),
     onExit: () => exitFullscreen(),
   });
@@ -286,6 +373,7 @@ function createLibrary(root, ctx) {
     if (prev.view !== next.view) showView();
     if (!fromRoute || location.hash !== M.routeHash({...state, id: selection.active})) writeHash({push: push && !fromRoute});
     if (queryChanged) {
+      settledPreview.loupe = settledPreview.fs = settledPreview.compare = null;
       nearby.clear();
       // The grid first: facet counts are asked for once the cells in view are painted.
       clearTimeout(facetsTimer);
@@ -574,7 +662,7 @@ function createLibrary(root, ctx) {
     const enteringFilm = film.node.hidden && v !== "grid";
     film.node.hidden = v === "grid";
     if (hideGrid) grid.suspend();
-    if (v === "grid") { film.suspend(); viewer.reset(); grid.update({immediateWarm: true}); return; }
+    if (v === "grid") { film.suspend(); viewer.reset(); settledPreview.loupe = settledPreview.compare = null; grid.update({immediateWarm: true}); return; }
     if (selection.active == null && source.count) {
       // The view shows the first photo: make it the active one everywhere (metadata, filmstrip).
       selection.single(source.ids[0]);
@@ -594,6 +682,7 @@ function createLibrary(root, ctx) {
     if (v === "compare") { compare = {select: selection.active, candidate: null, focus: "select"}; }
     if (v === state.view) { showView(); return; }
     viewer.reset();
+    settledPreview.loupe = settledPreview.compare = null;
     apply({...M.cloneState(state), view: v}, {push});
     warmNearby();
     requestAnimationFrame(() => {
@@ -659,6 +748,7 @@ function createLibrary(root, ctx) {
     fsBrowser = false;
     fsViewer.node.hidden = true;
     fsViewer.reset();
+    settledPreview.fs = null;
     delete node.dataset.fullscreen;
     delete node.dataset.fullscreenMode;
     fullscreenBtn.setAttribute("aria-pressed", "false");
@@ -679,6 +769,7 @@ function createLibrary(root, ctx) {
       film.repaintSelection();
       if (fsMoved && idx >= 0) film.reveal(idx);
     }
+    warmNearby();
     paintSelection();
     if (restoreFocus && !disposed) {
       const target = (fsReturnFocus && fsReturnFocus.isConnected && !fsReturnFocus.closest("[hidden]"))
@@ -711,6 +802,9 @@ function createLibrary(root, ctx) {
   // ---- selection and navigation -------------------------------------------------------------------
 
   function clickPhoto(id, e) {
+    const prevIdx = selection.active != null ? source.indexOf(selection.active) : -1;
+    const nextIdx = source.indexOf(id);
+    if (prevIdx >= 0 && nextIdx >= 0 && nextIdx !== prevIdx) lastDir = nextIdx < prevIdx ? -1 : 1;
     selection.click(id, {shift: e.shiftKey, mod: isMac ? e.metaKey : e.ctrlKey}, source.ids, (x) => source.indexOf(x));
     if (state.view === "compare") { compare.candidate = id === compare.select ? compare.candidate : id; }
     afterMove({reveal: false});
@@ -736,6 +830,7 @@ function createLibrary(root, ctx) {
   function move(delta, {extend = false} = {}) {
     const n = source.count;
     if (!n) return;
+    if (delta !== 0) lastDir = delta < 0 ? -1 : 1;
     if (fsActive) {
       fsMoved = true;
       if (state.view === "survey") {
@@ -765,6 +860,7 @@ function createLibrary(root, ctx) {
   }
 
   function compareMove(delta) {
+    if (delta !== 0) lastDir = delta < 0 ? -1 : 1;
     compareIds();
     const ids = source.ids;
     let i = source.indexOf(compare.candidate);
@@ -1298,6 +1394,10 @@ function createLibrary(root, ctx) {
         grid.invalidateWarm(null);
         film.invalidateWarm(null);
         viewer.invalidateWarm(null);
+        if (d.reason === "restore") {
+          settledPreview.loupe = settledPreview.fs = settledPreview.compare = null;
+          nearby.clear();
+        }
       }
     }
     if (!M.needsListRefresh(state, d.reason)) {
@@ -1431,7 +1531,7 @@ function createLibrary(root, ctx) {
     (state.view === "grid" ? grid.node : viewer.node).focus({preventScroll: true});
     // Test and debug hook (tests/ui/library.smoke.mjs).
     globalThis.okphotosLibrary = {
-      get state() { return M.cloneState(state); }, selection, source, grid, film, viewer, metrics, quick,
+      get state() { return M.cloneState(state); }, selection, source, grid, film, viewer, nearby, metrics, quick,
       get fullscreen() { return fsActive; },
       get undoDepth() { return ctx.history.undoCount; },
       markQueue: () => markQueue.then(() => ctx.history.settled()),

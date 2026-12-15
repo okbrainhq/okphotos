@@ -70,6 +70,65 @@ test("Library abandons outdated previews and caps the settled neighbourhood", (t
   assert.deepEqual(removed, ["a", "b"]);
 });
 
+test("previewWarmer decodes into ready LRU, skips cached URLs, preserves active in-flight, and evicts oldest", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const created = new Map();
+  const removed = [];
+  globalThis.Image = class {
+    set src(url) {
+      this.url = url;
+      created.set(url, this);
+    }
+    decode() { return Promise.resolve(); }
+    removeAttribute() { removed.push(this.url); }
+  };
+  t.after(() => delete globalThis.Image);
+
+  const warm = previewWarmer({delayMs: 50, max: 2, readyMax: 3});
+  warm.update(["p1", "p2"]);
+  t.mock.timers.tick(60);
+  assert.equal(warm.isLoading("p1"), true);
+  assert.equal(warm.isLoading("p2"), true);
+  assert.equal(warm.isReady("p1"), false);
+
+  // Finish p1: moves from loading -> ready after decode().
+  created.get("p1").onload();
+  await tick();
+  assert.equal(warm.isLoading("p1"), false);
+  assert.equal(warm.isReady("p1"), true);
+
+  // Pause preserving p2: keeps p2 in flight and preserves ready LRU (p1).
+  warm.pause({preserve: "p2"});
+  assert.equal(warm.isLoading("p2"), true);
+  assert.equal(warm.isReady("p1"), true);
+
+  // Finish p2 -> ready LRU now has [p1, p2].
+  created.get("p2").onload();
+  await tick();
+  assert.equal(warm.isReady("p2"), true);
+
+  // Asking for [p3, p1, p4]: p1 is already ready so both uncached slots go to p3 and p4.
+  warm.update(["p3", "p1", "p4"]);
+  t.mock.timers.tick(60);
+  assert.equal(warm.isLoading("p3"), true);
+  assert.equal(warm.isLoading("p4"), true);
+
+  // Finish p3 and p4 -> readyMax=3 evicts p2 (p1 was touched more recently than p2).
+  created.get("p3").onload();
+  created.get("p4").onload();
+  await tick();
+  assert.equal(warm.isReady("p1"), true);
+  assert.equal(warm.isReady("p3"), true);
+  assert.equal(warm.isReady("p4"), true);
+  assert.equal(warm.isReady("p2"), false);
+  assert.ok(removed.includes("p2"), `expected p2 evicted, removed=${JSON.stringify(removed)}`);
+
+  warm.clear();
+  assert.equal(warm.isReady("p1"), false);
+  assert.equal(warm.isReady("p3"), false);
+  assert.equal(warm.isReady("p4"), false);
+});
+
 function harness(t) {
   t.mock.timers.enable({apis: ["setTimeout"]});
   const calls = [];
