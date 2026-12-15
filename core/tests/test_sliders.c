@@ -673,6 +673,248 @@ static void test_hsl(void)
     CHECK(worst < 0.03); /* no jumps between neighbouring hues */
 }
 
+/*
+ * Black-and-white mixer (HSL lightness before saturation -100): every band's lightness slider
+ * still drives the brightness of its original hue while producing strictly neutral R == G == B
+ * pixels, leaving greys alone, and staying invariant to hsl.h, hsl.s and vibrance.
+ */
+static void test_bw_mixer(void)
+{
+    static const uint32_t looks[2] = {OKP_LOOK_LINEAR, OKP_LOOK_STANDARD};
+    double us[OKP_HSL_BANDS];
+    for (int band = 0; band < OKP_HSL_BANDS; band++) {
+        double weight;
+        us[band] = band_position(band, &weight);
+        CHECK(weight > 0.99);
+    }
+
+    for (int l = 0; l < 2; l++) {
+        okp_params base_bw = look_params(looks[l]);
+        base_bw.saturation = -100;
+
+        /* Every band's hsl.l monotonically controls brightness of that band's colour in B&W,
+         * stays strictly neutral (R == G == B), and leaves the opposite band and greys alone. */
+        for (int band = 0; band < OKP_HSL_BANDS; band++) {
+            char what[32];
+            snprintf(what, sizeof what, "bw hsl.l[%d]", band);
+            double delta = sweep(&base_bw, F(hsl_l) + (size_t)band * sizeof(float), -100, 100, 20, us[band], V_PASTEL,
+                                 m_lightness, +1, what);
+            CHECK(delta > 0.2);
+
+            okp_params hi = base_bw, lo = base_bw;
+            hi.hsl_l[band] = 100;
+            lo.hsl_l[band] = -100;
+            double r_hi[3], r_lo[3], r_base[3];
+            patch(&hi, us[band], V_PASTEL, r_hi);
+            patch(&lo, us[band], V_PASTEL, r_lo);
+            CHECK(r_hi[0] == r_hi[1] && r_hi[1] == r_hi[2]);
+            CHECK(r_lo[0] == r_lo[1] && r_lo[1] == r_lo[2]);
+            CHECK(r_hi[0] > r_lo[0] + 0.15);
+
+            /* Opposite band and mid-grey are unaffected. */
+            const double far = us[(band + 4) % OKP_HSL_BANDS];
+            patch(&base_bw, far, V_PASTEL, r_base);
+            patch(&hi, far, V_PASTEL, r_hi);
+            CHECK(r_hi[0] == r_hi[1] && r_hi[1] == r_hi[2]);
+            CHECK_NEAR(r_hi[0], r_base[0], 5e-4);
+            patch(&base_bw, 0.5, V_RAMP, r_base);
+            patch(&hi, 0.5, V_RAMP, r_hi);
+            CHECK(r_hi[0] == r_hi[1] && r_hi[1] == r_hi[2]);
+            CHECK_NEAR(r_hi[0], r_base[0], 4e-5);
+        }
+
+        /* With saturation = -100, hsl.h, hsl.s and vibrance must NOT alter the B&W mix or break
+         * exact neutrality (hsl.l uses the original hue and chroma before saturation zeroes them). */
+        okp_params mix_a = base_bw, mix_b = base_bw;
+        for (int b = 0; b < OKP_HSL_BANDS; b++) {
+            mix_a.hsl_l[b] = (float)(b % 2 ? 80 : -70);
+            mix_b.hsl_l[b] = mix_a.hsl_l[b];
+            mix_b.hsl_h[b] = (float)(b % 2 ? -90 : 90);
+            mix_b.hsl_s[b] = (float)(b % 2 ? 100 : -100);
+        }
+        mix_b.vibrance = 100;
+        for (int i = 1; i < 20; i++) {
+            double a[3], b[3];
+            patch(&mix_a, i / 20.0, V_SWEEP, a);
+            patch(&mix_b, i / 20.0, V_SWEEP, b);
+            CHECK(a[0] == a[1] && a[1] == a[2]);
+            CHECK(b[0] == b[1] && b[1] == b[2]);
+            CHECK(a[0] == b[0]);
+            patch(&mix_a, i / 20.0, V_PASTEL, a);
+            patch(&mix_b, i / 20.0, V_PASTEL, b);
+            CHECK(a[0] == a[1] && a[1] == a[2]);
+            CHECK(b[0] == b[1] && b[1] == b[2]);
+            CHECK(a[0] == b[0]);
+        }
+    }
+}
+
+/*
+ * HSL hue wrap across the 0 / 2*pi seam (between magenta 328.36 deg and red 29.23 deg) and
+ * near-neutral stability: no discontinuity at b = 0, clean hue rotation across 0 deg, and
+ * smooth fade-out as chroma approaches zero (with exact neutrals staying bit-exact grey).
+ */
+static void test_hsl_wrap_and_near_neutrals(void)
+{
+    okp_params p = look_params(OKP_LOOK_LINEAR);
+    okp__colour *c = malloc(sizeof *c);
+
+    /* 1. Direct kernel continuity right across the Oklab 0 / 360 deg seam (a > 0, b crosses 0)
+     * with opposing sliders on magenta (band 7) and red (band 0). */
+    p.hsl_h[7] = 100, p.hsl_h[0] = -100;
+    p.hsl_s[7] = 80, p.hsl_s[0] = -80;
+    p.hsl_l[7] = 100, p.hsl_l[0] = -100;
+    CHECK_EQ_INT(okp__colour_build(c, &p), 0);
+
+    static const double angles_deg[7] = {-1.0, -0.1, -1e-4, 0.0, 1e-4, 0.1, 1.0};
+    double prev_rgb[3] = {0, 0, 0};
+    for (int i = 0; i < 7; i++) {
+        double h = angles_deg[i] * 3.14159265358979323846 / 180.0;
+        double lab[3] = {0.65, 0.08 * cos(h), 0.08 * sin(h)}, work[3];
+        okp__oklab_to_work(lab, work);
+        float r = (float)work[0], g = (float)work[1], b = (float)work[2];
+        okp__k_colour(c, &r, &g, &b, 1);
+        if (i > 0) {
+            double maxd = fmax(fabs(r - prev_rgb[0]), fmax(fabs(g - prev_rgb[1]), fabs(b - prev_rgb[2])));
+            double bound = 0.03 * fabs(angles_deg[i] - angles_deg[i - 1]) + 1e-4;
+            CHECK(maxd < bound);
+        }
+        prev_rgb[0] = r, prev_rgb[1] = g, prev_rgb[2] = b;
+    }
+
+    /* 2. Hue rotation wraps cleanly across 0 / 360 deg for both magenta (+100 -> ~358 deg) and
+     * red (-100 -> ~359 deg) through full okp_render. */
+    double w_red, w_mag;
+    double u_red = band_position(0, &w_red), u_mag = band_position(7, &w_mag);
+    CHECK(w_red > 0.99 && w_mag > 0.99);
+    {
+        okp_params base_p = look_params(OKP_LOOK_LINEAR), q;
+        double a[3], b[3];
+        patch(&base_p, u_mag, V_PASTEL, a);
+        q = base_p;
+        q.hsl_h[7] = 100;
+        patch(&q, u_mag, V_PASTEL, b);
+        double dh = m_hue_deg(b) - m_hue_deg(a);
+        dh -= 360.0 * floor((dh + 180.0) / 360.0);
+        CHECK(dh > 24.0 && dh < 32.0);
+        CHECK_NEAR(m_chroma(b), m_chroma(a), 0.02);
+
+        patch(&base_p, u_red, V_PASTEL, a);
+        q = base_p;
+        q.hsl_h[0] = -100;
+        patch(&q, u_red, V_PASTEL, b);
+        dh = m_hue_deg(b) - m_hue_deg(a);
+        dh -= 360.0 * floor((dh + 180.0) / 360.0);
+        CHECK(dh < -24.0 && dh > -32.0);
+        CHECK_NEAR(m_chroma(b), m_chroma(a), 0.02);
+    }
+
+    /* 3. Near-neutral stability: exact neutral stays bit-exact grey; tiny chromas fade lightness
+     * smoothly with C^2 / (C^2 + 0.04^2) and show no discontinuity near C = 0 across any hue. */
+    p = look_params(OKP_LOOK_LINEAR);
+    p.saturation = 100, p.vibrance = 100;
+    for (int k = 0; k < OKP_HSL_BANDS; k++) {
+        p.hsl_h[k] = (float)(k % 2 ? 100 : -100);
+        p.hsl_s[k] = 100;
+        p.hsl_l[k] = (float)(k % 2 ? 100 : -100);
+    }
+    CHECK_EQ_INT(okp__colour_build(c, &p), 0);
+    {
+        float g0 = 0.25f, r = g0, g = g0, b = g0;
+        okp__k_colour(c, &r, &g, &b, 1);
+        CHECK(r == g && g == b);
+        CHECK_NEAR(r, g0, 1e-6);
+
+        static const double chromas[5] = {1e-6, 1e-4, 0.002, 0.005, 0.01};
+        static const double hues[6] = {0.0, 0.5, 1.5, 3.14159265, 4.7, 6.28};
+        for (int ci = 0; ci < 5; ci++) {
+            double max_dL = 0, max_out_c = 0;
+            for (int hi = 0; hi < 6; hi++) {
+                double lab_in[3] = {0.6, chromas[ci] * cos(hues[hi]), chromas[ci] * sin(hues[hi])}, work[3], lab_out[3];
+                okp__oklab_to_work(lab_in, work);
+                float rr = (float)work[0], gg = (float)work[1], bb = (float)work[2];
+                okp__k_colour(c, &rr, &gg, &bb, 1);
+                double outw[3] = {rr, gg, bb};
+                okp__work_to_oklab(outw, lab_out);
+                double dL = fabs(lab_out[0] - 0.6);
+                double oc = hypot(lab_out[1], lab_out[2]);
+                if (dL > max_dL) max_dL = dL;
+                if (oc > max_out_c) max_out_c = oc;
+            }
+            /* Lightness delta bounded by 0.6 * 0.4 * C^2 / (C^2 + 0.04^2) + float slack. */
+            const double c2 = chromas[ci] * chromas[ci];
+            const double bound_dL = 0.6 * 0.4 * (c2 / (c2 + 0.04 * 0.04)) + 1e-4;
+            CHECK(max_dL <= bound_dL);
+            /* Chroma at most 2 (hsl.s +100) * 2 (vib +100) * 2 (sat +100) = 8x input chroma. */
+            CHECK(max_out_c <= 8.05 * chromas[ci] + 1e-5);
+        }
+    }
+    free(c);
+}
+
+/*
+ * Exposure + hue/saturation interactions: in linear look, non-clipping exposure changes preserve
+ * Oklab hue across saturation, vibrance and HSL adjustments; exposure remains monotonic with
+ * colour sliders active; overexposure + saturation -100 + HSL lightness stays strictly neutral.
+ */
+static void test_exposure_colour_interactions(void)
+{
+    double us[OKP_HSL_BANDS];
+    for (int band = 0; band < OKP_HSL_BANDS; band++) {
+        double weight;
+        us[band] = band_position(band, &weight);
+        CHECK(weight > 0.99);
+    }
+
+    /* 1. Non-clipping exposure changes (-2 EV to 0 EV) keep Oklab hue stable with saturation,
+     * vibrance and HSL hue/sat active. */
+    okp_params p = look_params(OKP_LOOK_LINEAR);
+    p.saturation = 30;
+    p.vibrance = 40;
+    for (int b = 0; b < OKP_HSL_BANDS; b++) {
+        p.hsl_h[b] = (float)(b % 2 ? 35 : -35);
+        p.hsl_s[b] = (float)(b % 2 ? 20 : -20);
+    }
+    for (int band = 0; band < OKP_HSL_BANDS; band++) {
+        double ref[3], cur[3];
+        p.exposure = -1.0f;
+        patch(&p, us[band], V_PASTEL, ref);
+        const double h0 = m_hue_deg(ref);
+        static const float evs[3] = {-2.0f, -1.5f, -0.5f};
+        double prev_luma = -1.0;
+        for (int ei = 0; ei < 3; ei++) {
+            p.exposure = evs[ei];
+            patch(&p, us[band], V_PASTEL, cur);
+            double dh = m_hue_deg(cur) - h0;
+            dh -= 360.0 * floor((dh + 180.0) / 360.0);
+            CHECK(fabs(dh) < 0.75);
+            double lum = m_luma(cur);
+            CHECK(lum > prev_luma);
+            prev_luma = lum;
+        }
+    }
+
+    /* 2. Overexposure (+2.5 EV and +4.0 EV) with saturation -100 + HSL lightness B&W mixer stays
+     * strictly neutral (R == G == B) and monotonic with exposure on saturated and HDR patches. */
+    p = look_params(OKP_LOOK_LINEAR);
+    p.saturation = -100;
+    for (int b = 0; b < OKP_HSL_BANDS; b++) p.hsl_l[b] = (float)(b % 2 ? 100 : -100);
+    CHECK(sweep(&p, F(exposure), -3, 4, 28, U_SKIN, V_PATCH, m_luma, +1, "exposure+bw") > 0.5);
+    static const float hot_ev[2] = {2.5f, 4.0f};
+    for (int ei = 0; ei < 2; ei++) {
+        p.exposure = hot_ev[ei];
+        for (int i = 1; i < 10; i++) {
+            double rgb[3];
+            patch(&p, i / 10.0, V_SWEEP, rgb);
+            CHECK(rgb[0] == rgb[1] && rgb[1] == rgb[2]);
+            CHECK(rgb[0] >= 0.0 && rgb[0] <= 1.0);
+            patch(&p, i / 10.0, V_HIRAMP, rgb);
+            CHECK(rgb[0] == rgb[1] && rgb[1] == rgb[2]);
+            CHECK(rgb[0] >= 0.0 && rgb[0] <= 1.0);
+        }
+    }
+}
+
 int main(void)
 {
     okp_err err;
@@ -691,6 +933,9 @@ int main(void)
     RUN(test_white_balance);
     RUN(test_saturation_vibrance);
     RUN(test_hsl);
+    RUN(test_bw_mixer);
+    RUN(test_hsl_wrap_and_near_neutrals);
+    RUN(test_exposure_colour_interactions);
     okp_base_free(base);
     okp_close(img);
     okp_ctx_free(ctx);
