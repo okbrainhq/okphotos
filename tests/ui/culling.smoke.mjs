@@ -77,8 +77,7 @@ try {
   assert.deepEqual(await page.eval("saves"), [`/api/assets/${selected[0]}/edit`]);
   await page.press("g");
   await page.waitFor(ready);
-  assert.ok(await page.eval("warm[1].signal.aborted && okphotosLibrary.selection.active === order[1252]"));
-  await page.press("ArrowRight");
+  assert.ok(await page.eval("warm[1].signal.aborted && okphotosLibrary.selection.active === order[1253]"));
   await page.press("ArrowRight");
   await page.press("d");
   await page.waitFor("opens.length === 3 && warm.length === 3");

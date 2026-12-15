@@ -91,6 +91,7 @@ export default {
     debug.instance = null;
     if (c) await c.stop();
   },
+  libraryHash(target) { return current?.libraryHash?.(target) ?? null; },
   onRoute(route) { return current?.route(route); },
 };
 
@@ -218,15 +219,19 @@ function createDevelop(root, ctx) {
   const brushBtn = iconButton("brush", "Add a brush layer and start painting", () => toggleBrush(), {keys: "K", pressed: false, cls: "small"});
   brushBtn.dataset.toolBtn = "brush";
   const clipBtn = iconButton("clip", "Show clipping", () => toggleClipping(), {keys: "J", pressed: false, cls: "small"});
+  const fullscreenBtn = iconButton("fullscreen", "Fullscreen photo view", () => toggleFullscreen(), {keys: "F", pressed: false, cls: "small dev-fullscreen-btn"});
   const saveBadge = el("button.dev-save.badge", {type: "button", dataset: {state: "idle"}}, "–");
   saveBadge.addEventListener("click", () => S.saver?.flush());
   const exportBtn = iconButton("upload", "Export this photo", () => exportPhoto(), {keys: "Mod+Shift+E", cls: "small dev-export"});
   const toolbar = el("div.dev-toolbar",
     el("div.dev-heading", title, sub),
-    el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, brushBtn, clipBtn, el("span.sep"), saveBadge, exportBtn));
+    el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, brushBtn, clipBtn, fullscreenBtn, el("span.sep"), saveBadge, exportBtn));
 
   const stripLoader = createStripLoader(api, strip, {onOrder: (ids) => stripSel.setOrder(ids)});
   const opening = el("div.dev-opening");
+  const fsExitBtn = iconButton("fullscreen-exit", "Exit fullscreen", () => exitFullscreen(), {cls: "small dev-fs-exit"});
+  setTip(fsExitBtn, "Exit fullscreen", "F / Esc");
+  fsExitBtn.hidden = true;
   const stageMsg = el("div.dev-stage-msg", {hidden: true, role: "status"});
   const beforeBadge = el("span.dev-before-badge", {hidden: true}, "Before");
   const baseBadge = el("span.dev-base-badge", {hidden: true}, spinner("Loading"), el("span", "Loading"));
@@ -235,7 +240,7 @@ function createDevelop(root, ctx) {
   const offlineBadge = el("span.dev-offline-badge", {hidden: true, role: "status",
     title: "The original is not on this machine and its storage root is offline. Editing and saving work; 1:1 and export need the original."},
     "Preview only · original offline");
-  view.node.append(opening, beforeBadge, baseBadge, offlineBadge, toolHint, stageMsg);
+  view.node.append(opening, fsExitBtn, beforeBadge, baseBadge, offlineBadge, toolHint, stageMsg);
   function paintFullRes() { offlineBadge.hidden = !(S.session && S.caps?.develop && S.caps.full_res === false); }
 
   const leftPanel = sidebar(left.node, {side: "left", width: 240, min: 200, max: 420, storageKey: "okphotos.develop.left", label: "Develop: presets and history"});
@@ -744,7 +749,93 @@ function createDevelop(root, ctx) {
     commit("Reset");
   }
 
-  // ---- before / after, clipping ---------------------------------------------------------------------
+  // ---- before / after, clipping, fullscreen ----------------------------------------------------------
+  let fsActive = false;
+  let fsBrowser = false;
+  let fsExiting = false;
+  let fsReturnFocus = null;
+
+  function enterFullscreen() {
+    if (fsActive || S.stopped) return;
+    if (S.mode === "empty" || !S.id) {
+      ctx.ui.toast({kind: "info", id: "dev-fullscreen", title: "No photo to view", timeout: 1500});
+      return;
+    }
+    if (S.tool === "crop") {
+      ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop, then enter fullscreen."});
+      return;
+    }
+    if (S.tool === "brush") finishBrush();
+    else if (S.tool === "wb") setTool(null);
+    fsReturnFocus = document.activeElement;
+    fsActive = true;
+    fsBrowser = false;
+    fsExiting = false;
+    editor.dataset.fullscreen = "1";
+    editor.dataset.fullscreenMode = "fallback";
+    fullscreenBtn.setAttribute("aria-pressed", "true");
+    fsExitBtn.hidden = false;
+    view.node.focus({preventScroll: true});
+    const target = document.documentElement;
+    if (document.fullscreenEnabled !== false && typeof target?.requestFullscreen === "function" && !document.fullscreenElement) {
+      try {
+        Promise.resolve(target.requestFullscreen()).then(() => {
+          if (S.stopped || !fsActive) {
+            if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
+              Promise.resolve(document.exitFullscreen()).catch(() => {});
+            }
+            return;
+          }
+          if (document.fullscreenElement) {
+            fsBrowser = true;
+            editor.dataset.fullscreenMode = "browser";
+          }
+        }).catch(() => {
+          if (!S.stopped && fsActive) editor.dataset.fullscreenMode = "fallback";
+        });
+      } catch {
+        editor.dataset.fullscreenMode = "fallback";
+      }
+    }
+  }
+  function exitFullscreen({fromBrowser = false, restoreFocus = true} = {}) {
+    if (!fsActive) return;
+    fsActive = false;
+    const hadBrowser = fsBrowser;
+    fsBrowser = false;
+    fsExitBtn.hidden = true;
+    delete editor.dataset.fullscreen;
+    delete editor.dataset.fullscreenMode;
+    fullscreenBtn.setAttribute("aria-pressed", "false");
+    if (!fromBrowser && hadBrowser && document.fullscreenElement && typeof document.exitFullscreen === "function") {
+      fsExiting = true;
+      Promise.resolve(document.exitFullscreen()).catch(() => {}).finally(() => { fsExiting = false; });
+    }
+    if (restoreFocus && !S.stopped) {
+      const target = (fsReturnFocus && fsReturnFocus.isConnected && !fsReturnFocus.closest("[hidden]"))
+        ? fsReturnFocus
+        : view.node;
+      target.focus({preventScroll: true});
+    }
+    fsReturnFocus = null;
+  }
+  function toggleFullscreen() {
+    if (fsActive) exitFullscreen();
+    else enterFullscreen();
+  }
+  function onFullscreenChange() {
+    if (S.stopped) return;
+    if (document.fullscreenElement) {
+      if (fsActive) { fsBrowser = true; editor.dataset.fullscreenMode = "browser"; }
+      return;
+    }
+    if (fsActive && fsBrowser && !fsExiting) {
+      fsBrowser = false;
+      exitFullscreen({fromBrowser: true});
+    }
+  }
+  document.addEventListener("fullscreenchange", onFullscreenChange);
+
   function setBefore(on) {
     S.before = on;
     beforeBtn.setAttribute("aria-pressed", String(on));
@@ -801,6 +892,7 @@ function createDevelop(root, ctx) {
   function togglePicker() {
     if (!canSingleEdit()) return;
     if (S.tool === "crop") { ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop, then pick the white balance."}); return; }
+    if (fsActive) exitFullscreen({restoreFocus: false});
     setTool(S.tool === "wb" ? null : "wb");
     syncUI();
   }
@@ -835,6 +927,7 @@ function createDevelop(root, ctx) {
       return;
     }
     if (S.tool === "brush") { finishBrush(); return; }
+    if (fsActive) exitFullscreen({restoreFocus: false});
     if (activeLayer()) startBrush(S.selectedLayer);
     else addBrushLayer();
   }
@@ -1025,6 +1118,22 @@ function createDevelop(root, ctx) {
     const D = G.developedSize(c, S.W, S.H);
     panels.setCropInfo({aspect: aspectId, portrait, text: `${D.w} × ${D.h}`});
   }
+  function focusCropPanel() {
+    const cropSec = panels.sections.get("crop");
+    if (!cropSec) return;
+    cropSec.open = true;
+    const scroller = rightPanel.scroller;
+    if (scroller) {
+      const stickyH = hist.node.offsetHeight || 0;
+      const sr = scroller.getBoundingClientRect();
+      const cr = cropSec.getBoundingClientRect();
+      scroller.scrollTop = Math.max(0, scroller.scrollTop + (cr.top - sr.top) - stickyH);
+    }
+    const active = document.activeElement;
+    if (!cropSec.contains(active) || active === panels.cropUI.toggle) {
+      cropSec.focus({preventScroll: true});
+    }
+  }
   function toggleCrop() {
     if (!canSingleEdit()) return;
     if (S.tool === "crop") return commitCrop();
@@ -1038,11 +1147,13 @@ function createDevelop(root, ctx) {
       });
       return;
     }
+    if (fsActive) exitFullscreen({restoreFocus: false});
     if (S.tool === "wb") setTool(null);
     if (S.before) setBefore(false);
     S.draft = {crop: clone(S.params.crop), rotate: S.params.rotate, flip_h: S.params.flip_h};
     setTool("crop");
     panels.setCropActive(true);
+    focusCropPanel();
     updateGeometry({reset: true});
     cropTool.open();
     paintCropInfo();
@@ -1547,6 +1658,7 @@ function createDevelop(root, ctx) {
 
     for (const b of [beforeBtn, cropBtn, pickBtn, brushBtn]) b.disabled = !singleEditable;
     clipBtn.disabled = multiLock;
+    fullscreenBtn.disabled = S.mode === "empty" || !S.id;
     setTip(exportBtn, multi ? `Export ${S.selection.length.toLocaleString("en-US")} selected photos` : "Export this photo", "Mod+Shift+E");
 
     if (S.mode === "edit") syncUI({invalidateMask: true});
@@ -1714,6 +1826,7 @@ function createDevelop(root, ctx) {
   }
 
   function setMode(mode) {
+    if (mode === "empty" && fsActive) exitFullscreen({restoreFocus: false});
     S.mode = mode;
     editor.hidden = mode === "empty";
     startPage.hidden = mode !== "empty";
@@ -2042,8 +2155,9 @@ function createDevelop(root, ctx) {
     {keys: "}", label: "More brush feather", group: "Tools", run: () => updateBrush({feather: Math.round((S.brush.feather + 0.1) * 100) / 100}), when: () => S.tool === "brush"},
     {keys: "J", label: "Show clipping", group: "View", run: only(() => !isMulti(), () => toggleClipping())},
     {keys: "Z", label: "Zoom: fit or 1:1", group: "View", run: only(() => S.mode === "edit" && S.tool !== "crop", () => view.toggleZoom())},
+    {keys: "F", label: "Fullscreen photo view", group: "View", run: only(() => S.mode !== "empty" && !!S.id, () => toggleFullscreen()), repeat: false},
     {keys: "Enter", label: "Apply crop or finish painting", group: "Tools", run: () => (S.tool === "crop" ? commitCrop() : finishBrush()), when: () => S.tool === "crop" || S.tool === "brush"},
-    {keys: "Esc", label: "Cancel crop, finish painting, or stop picker", group: "Tools", run: () => (S.tool === "crop" ? cancelCrop() : S.tool === "brush" ? finishBrush() : setTool(null)), when: () => !!S.tool},
+    {keys: "Esc", label: "Cancel crop, finish painting, stop picker, or exit fullscreen", group: "Tools", run: () => (S.tool === "crop" ? cancelCrop() : S.tool === "brush" ? finishBrush() : S.tool ? setTool(null) : exitFullscreen()), when: () => !!S.tool || fsActive},
     {keys: "Mod+A", label: "Select all photos in filmstrip", group: "Photos", run: only(() => S.mode !== "empty" && (stripLoader.order.length > 1 || strip.order.length > 1), () => selectAllStrip())},
     {keys: "Mod+Shift+C", label: "Copy settings", group: "Settings", run: only(editing, () => copySettings())},
     {keys: "Mod+Shift+V", label: "Paste settings", group: "Settings", run: only(() => editing() || (isMulti() && canBatchEdit()), () => pasteSettings())},
@@ -2165,6 +2279,8 @@ function createDevelop(root, ctx) {
     },
     async stop() {
       S.stopped = true;
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      if (fsActive) exitFullscreen({restoreFocus: false});
       stripLoader.cancel();
       strip.dispose();
       detailCtl?.abort();
@@ -2179,10 +2295,15 @@ function createDevelop(root, ctx) {
       panels.destroy();
     },
     route,
+    libraryHash(target = "#library") {
+      if (!S.id || S.mode === "empty") return null;
+      const base = String(target || "#library").split("?")[0] || "#library";
+      return `${base}?id=${S.id}`;
+    },
     // For tests and the debug hook.
     state: () => ({
       id: S.id, mode: S.mode, session: S.session, params: S.params && clone(S.params), canonical: S.params && canonical(S.params), reset: S.reset,
-      defaults: S.defaults && clone(S.defaults), tool: S.tool, draft: S.draft && clone(S.draft), before: S.before, clipping: S.clipping,
+      defaults: S.defaults && clone(S.defaults), tool: S.tool, draft: S.draft && clone(S.draft), before: S.before, clipping: S.clipping, fullscreen: fsActive,
       selectedLayer: S.selectedLayer, brush: {...S.brush}, inspectMask: S.inspectMask, maskOverlayVisible: isMaskOverlayVisible(),
       strokeStats: S.params ? docStrokeStats(S.params) : null, cursor: brushTool.cursorState(),
       saveState: S.saver?.state ?? null, rev: S.saver?.rev ?? null, history: S.history ? {index: S.history.index, labels: S.history.list().map((e) => e.label)} : null,
