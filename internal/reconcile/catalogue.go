@@ -314,7 +314,7 @@ func (c *cataloguer) insertDescribed(ctx context.Context, f *fetched, n catalog.
 			out.status, out.assetID = statusKnown, id
 			return err
 		}
-		if id, err := conn.QueryInt64("SELECT id FROM assets WHERE sha256 = ?", f.sha[:]); err == nil {
+		if id, err := conn.QueryInt64("SELECT id FROM assets WHERE copy_of IS NULL AND (sha256 = ? OR file_sha256 = ?) ORDER BY id LIMIT 1", f.sha[:], f.sha[:]); err == nil {
 			out.status, out.assetID = statusDuplicate, id
 			return nil
 		} else if err != sqlite.ErrNoRows {
@@ -339,7 +339,7 @@ func (c *cataloguer) insertDescribed(ctx context.Context, f *fetched, n catalog.
 		switch {
 		case errors.As(err, &ce) && ce.Code == "duplicate":
 			out.status = statusDuplicate
-			out.assetID, err = conn.QueryInt64("SELECT id FROM assets WHERE sha256 = ?", f.sha[:])
+			out.assetID, err = conn.QueryInt64("SELECT id FROM assets WHERE copy_of IS NULL AND (sha256 = ? OR file_sha256 = ?) ORDER BY id LIMIT 1", f.sha[:], f.sha[:])
 			return err
 		case errors.As(err, &ce):
 			out.status = statusConflict
@@ -497,7 +497,7 @@ func (c *cataloguer) repoint(ctx context.Context, id int64, f *fetched, sr sidec
 		var metaDefault bool
 		var sha []byte
 		var folder int64
-		err := conn.QueryRow(`SELECT tier, stored_path, meta_rev, sidecar_rev_stored, sha256, folder_id,
+		err := conn.QueryRow(`SELECT tier, stored_path, meta_rev, sidecar_rev_stored, coalesce(file_sha256, sha256), folder_id,
 			rating = 0 AND flag = 'none' AND label = 'none' AND edit_json IS NULL
 			AND NOT EXISTS (SELECT 1 FROM asset_keywords k WHERE k.asset_id = assets.id)
 			FROM assets WHERE id = ?`, id).Scan(&tier, &stored, &metaRev, &sidecarRev, &sha, &folder, &metaDefault)
@@ -593,7 +593,7 @@ func (c *cataloguer) adoptFile(ctx context.Context, role, rel string, assetID in
 		var tier, stored string
 		var size int64
 		err := c.cat.View(ctx, func(conn *sqlite.Conn) error {
-			return conn.QueryRow("SELECT sha256, tier, stored_path, size FROM assets WHERE id = ?", assetID).Scan(&sha, &tier, &stored, &size)
+			return conn.QueryRow("SELECT coalesce(file_sha256, sha256), tier, stored_path, size FROM assets WHERE id = ?", assetID).Scan(&sha, &tier, &stored, &size)
 		})
 		switch {
 		case err == sqlite.ErrNoRows:

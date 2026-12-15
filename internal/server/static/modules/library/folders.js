@@ -65,8 +65,12 @@ export function parseAssetDragData(raw) {
 // Validates dropping `assetIds` onto `targetFolderId`, returning which ids actually need moving.
 // Assets must belong to a folder (targetFolderId == null is refused). If every dragged photo is
 // already in `targetFolderId`, returns `{ok: true, noop: true, moveIds: [], error: null}`.
+// When `getCopyOf` is provided, virtual copies cannot be moved independently of their master
+// (matching MoveAssets); moving a master (directly or via stack expansion) moves its copies too.
 export function canMoveAssetsToFolder(folders, assetIds, targetFolderId, {
   getFolderId = null,
+  getCopyOf = null,
+  getStack = null,
   currentFolderId = null,
   recursive = true,
 } = {}) {
@@ -97,6 +101,33 @@ export function canMoveAssetsToFolder(folders, assetIds, targetFolderId, {
   }
   if (!moveIds.length) {
     return {ok: true, noop: true, moveIds: [], error: null};
+  }
+  if (typeof getCopyOf === "function") {
+    const moveSet = new Set(moveIds);
+    const draggedStackIds = new Set();
+    let hasUnknownStackExpansion = false;
+    if (typeof getStack === "function") {
+      for (const id of moveIds) {
+        const st = getStack(id);
+        if (st && st.id != null && st.count > 1) {
+          draggedStackIds.add(st.id);
+          hasUnknownStackExpansion = true;
+        }
+      }
+    }
+    for (const id of moveIds) {
+      const masterId = getCopyOf(id);
+      if (!masterId) continue;
+      if (moveSet.has(masterId)) continue;
+      if (typeof getStack === "function") {
+        const masterStack = getStack(masterId);
+        if (masterStack && masterStack.id != null && draggedStackIds.has(masterStack.id)) continue;
+        // If the master is not cached (e.g., hidden member of a collapsed stack) and a multi-member
+        // stack is in the drag set, defer to the server's stack expansion check.
+        if (masterStack === undefined && hasUnknownStackExpansion) continue;
+      }
+      return {ok: false, noop: false, moveIds: [], error: "Virtual copies stay in their original photo's folder."};
+    }
   }
   return {ok: true, noop: false, moveIds, error: null};
 }

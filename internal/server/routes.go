@@ -41,6 +41,8 @@ var planned = []struct {
 	{"POST", "/api/assets/marks", "C2", true},
 	{"POST", "/api/assets/trash", "C2", true},
 	{"POST", "/api/assets/move", "C2", true},
+	{"POST", "/api/assets/virtual-copy", "C2", true},
+	{"POST", "/api/assets/duplicate", "C2", true},
 	{"GET", "/api/filters", "C2", true},
 	{"POST", "/api/filters", "C2", true},
 	{"DELETE", "/api/filters/{id}", "C2", true},

@@ -84,7 +84,7 @@ func Migrate(ctx context.Context, db *sqlite.DB) error {
 	if err != nil {
 		return err
 	}
-	return db.Write(ctx, func(c *sqlite.Conn) error {
+	return db.WriteMigration(ctx, func(c *sqlite.Conn) error {
 		if err := c.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
 			version    INTEGER PRIMARY KEY,
 			name       TEXT NOT NULL,

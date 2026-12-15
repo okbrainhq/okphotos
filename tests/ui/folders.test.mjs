@@ -180,6 +180,36 @@ test("photo drag helpers: draggedAssetIds, parseAssetDragData, and canMoveAssets
   // Uncached asset ids in non-recursive current folder -> noop; recursive -> allowed.
   assert.deepEqual(F.canMoveAssetsToFolder(folders, [99], 2, {getFolderId, currentFolderId: 2, recursive: false}), {ok: true, noop: true, moveIds: [], error: null});
   assert.deepEqual(F.canMoveAssetsToFolder(folders, [99], 2, {getFolderId, currentFolderId: 2, recursive: true}), {ok: true, noop: false, moveIds: [99], error: null});
+
+  // Virtual copies cannot be moved independently of their master, unless their master moves too
+  // (directly or via stack expansion).
+  const assets = new Map([
+    [10, {folder_id: 2, copy_of: null, stack: null}],
+    [11, {folder_id: 2, copy_of: 10, stack: null}],             // VC of 10
+    [20, {folder_id: 2, copy_of: null, stack: {id: 20, count: 2}}], // RAW top of stack 20
+    [21, {folder_id: 2, copy_of: null, stack: {id: 20, count: 2}}], // JPEG sibling in stack 20
+    [22, {folder_id: 2, copy_of: 21, stack: null}],             // VC of cached stack sibling 21
+    [23, {folder_id: 2, copy_of: 29, stack: null}],             // VC of uncached hidden member 29
+  ]);
+  const vcOpts = {
+    getFolderId: (id) => assets.get(id)?.folder_id ?? null,
+    getCopyOf: (id) => assets.get(id)?.copy_of ?? null,
+    getStack: (id) => (assets.has(id) ? assets.get(id).stack : undefined),
+  };
+  // Standalone VC onto another folder -> rejected.
+  const vcAlone = F.canMoveAssetsToFolder(folders, [11], 3, vcOpts);
+  assert.equal(vcAlone.ok, false);
+  assert.match(vcAlone.error, /virtual copies/i);
+  // Standalone VC onto its own folder -> noop.
+  assert.deepEqual(F.canMoveAssetsToFolder(folders, [11], 2, vcOpts), {ok: true, noop: true, moveIds: [], error: null});
+  // Master + its VC together -> allowed.
+  assert.deepEqual(F.canMoveAssetsToFolder(folders, [10, 11], 3, vcOpts), {ok: true, noop: false, moveIds: [10, 11], error: null});
+  // Stack top + VC of cached stack sibling -> allowed (stack expansion moves sibling).
+  assert.deepEqual(F.canMoveAssetsToFolder(folders, [20, 22], 3, vcOpts), {ok: true, noop: false, moveIds: [20, 22], error: null});
+  // Stack top + VC of uncached master -> deferred to server when a multi-member stack is dragged.
+  assert.deepEqual(F.canMoveAssetsToFolder(folders, [20, 23], 3, vcOpts), {ok: true, noop: false, moveIds: [20, 23], error: null});
+  // Non-stacked photo + VC of uncached master -> rejected (no stack expansion possible).
+  assert.equal(F.canMoveAssetsToFolder(folders, [10, 23], 3, vcOpts).ok, false);
 });
 
 test("defaultNewFolderParentId picks the right parent folder in Import Destination", () => {

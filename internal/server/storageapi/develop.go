@@ -19,8 +19,9 @@ import (
 // and checks size and SHA-256. A root that is not online is *develop.RootOfflineError (503
 // root_offline): nothing is attempted on it.
 func (s *Service) FetchOriginal(ctx context.Context, a *catalog.Asset, w io.Writer) error {
-	role := fsx.Role(a.Tier)
-	if role != fsx.RoleWorking && role != fsx.RolePicked || a.StoredPath == "" {
+	role := fsx.Role(a.FileTier())
+	storedPath := a.FileStoredPath()
+	if role != fsx.RoleWorking && role != fsx.RolePicked || storedPath == "" {
 		return &develop.RootOfflineError{Root: "working"}
 	}
 	sess := s.current()
@@ -41,7 +42,7 @@ func (s *Service) FetchOriginal(ctx context.Context, a *catalog.Asset, w io.Writ
 			return err
 		}
 	}
-	sum, n, err := fsx.FetchContext(ctx, v, a.StoredPath, w)
+	sum, n, err := fsx.FetchContext(ctx, v, storedPath, w)
 	if err != nil {
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
@@ -54,7 +55,8 @@ func (s *Service) FetchOriginal(ctx context.Context, a *catalog.Asset, w io.Writ
 		}
 		return err
 	}
-	if n != a.Size || !bytes.Equal(sum[:], a.SHA256[:]) {
+	wantSHA := a.FileSHA256()
+	if n != a.Size || !bytes.Equal(sum[:], wantSHA[:]) {
 		return fmt.Errorf("storageapi: the %s copy of asset %d does not match its size or SHA-256 (verify the library)", role, a.ID)
 	}
 	return nil
@@ -64,8 +66,8 @@ func (s *Service) FetchOriginal(ctx context.Context, a *catalog.Asset, w io.Writ
 // asset's original from is online (WP-E3: capabilities.full_res of a session opened from a
 // proxy). It reads nothing but the root's marker, which fsx caches.
 func (s *Service) OriginalOnline(a *catalog.Asset) bool {
-	role := fsx.Role(a.Tier)
-	if role != fsx.RoleWorking && role != fsx.RolePicked || a.StoredPath == "" {
+	role := fsx.Role(a.FileTier())
+	if role != fsx.RoleWorking && role != fsx.RolePicked || a.FileStoredPath() == "" {
 		return false
 	}
 	sess := s.current()
@@ -78,10 +80,11 @@ func (s *Service) OriginalOnline(a *catalog.Asset) bool {
 // InboxOriginal is develop.CacheSource.Inbox: the inbox copy of an asset that is not stored on
 // a root yet (STATE/inbox/<import_id>/<sha>.<ext>), or "".
 func (s *Service) InboxOriginal(a *catalog.Asset) string {
-	if a.ImportID == "" {
+	importID := a.FileImportID()
+	if importID == "" {
 		return ""
 	}
-	p := storage.InboxFile(s.state, a.ImportID, a.SHA(), a.Name)
+	p := storage.InboxFile(s.state, importID, a.FileSHA(), a.FileName())
 	if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() || st.Size() != a.Size {
 		return ""
 	}

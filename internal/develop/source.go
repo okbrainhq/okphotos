@@ -122,23 +122,23 @@ func (s CacheSource) Available(a *catalog.Asset) bool {
 }
 
 func (s CacheSource) local(a *catalog.Asset) bool {
-	if s.Inbox != nil && a.Tier == "" && s.Inbox(a) != "" {
+	if s.Inbox != nil && a.FileTier() == "" && s.Inbox(a) != "" {
 		return true
 	}
 	return s.Cache.Contains(cache.Originals, originalKey(a))
 }
 
 // Key implements Source.
-func (s CacheSource) Key(a *catalog.Asset) string { return "sha:" + a.SHA() }
+func (s CacheSource) Key(a *catalog.Asset) string { return "sha:" + a.FileSHA() }
 
 func originalKey(a *catalog.Asset) cache.Key {
 	// The cache names an original <sha>.<ext> with the import's extension, lower case
 	// (STORAGE.md 4); an extension it would refuse is stored as "bin".
-	ext := cache.NormExt(path.Ext(a.Name))
+	ext := cache.NormExt(path.Ext(a.FileName()))
 	if len(ext) > 16 || strings.Trim(ext, "abcdefghijklmnopqrstuvwxyz0123456789") != "" {
 		ext = ""
 	}
-	return cache.Key{SHA: a.SHA(), Ext: ext}
+	return cache.Key{SHA: a.FileSHA(), Ext: ext}
 }
 
 // Acquire implements Source.
@@ -152,7 +152,7 @@ func (s CacheSource) AcquireLocal(ctx context.Context, a *catalog.Asset) (Origin
 }
 
 func (s CacheSource) acquire(ctx context.Context, a *catalog.Asset, fetch func(context.Context, *catalog.Asset, io.Writer) error) (Original, error) {
-	if s.Inbox != nil && a.Tier == "" {
+	if s.Inbox != nil && a.FileTier() == "" {
 		if p := s.Inbox(a); p != "" {
 			return Original{Path: p}, nil
 		}
@@ -180,10 +180,10 @@ func (s CacheSource) acquire(ctx context.Context, a *catalog.Asset, fetch func(c
 }
 
 func rootOf(a *catalog.Asset) string {
-	if a.Tier == "" {
-		return "working"
+	if t := a.FileTier(); t != "" {
+		return t
 	}
-	return a.Tier
+	return "working"
 }
 
 type fetchWriter struct {

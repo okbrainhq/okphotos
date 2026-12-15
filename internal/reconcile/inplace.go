@@ -150,7 +150,7 @@ func (r *Reconciler) AddInPlace(ctx context.Context, req InPlaceRequest, t Progr
 	// Places the catalog or a live operation accounts for are known without reading them.
 	places := map[string]bool{}
 	if err := r.cat.View(ctx, func(conn *sqlite.Conn) error {
-		rows := conn.Query("SELECT tier, stored_path FROM assets WHERE tier <> ''")
+		rows := conn.Query("SELECT tier, stored_path FROM assets WHERE copy_of IS NULL AND tier <> ''")
 		for rows.Next() {
 			places[rows.Text(0)+"\x00"+rows.Text(1)] = true
 		}

@@ -691,24 +691,38 @@ An asset whose values end up unchanged keeps its `pending` as it was. An `assets
 `reason: "marks"` (listing the assets that changed) and a `plan`
 event follow on SSE.
 
-### 4.6 Trash and moving assets
+### 4.6 Trash, moving, virtual copies and duplicating assets
 
-**POST /api/assets/trash** `{"ids": [N…], "trashed": true, "with_stack": true}` → sets or clears
-`trashed_at` (desired state). `ids` 1 to 50,000; `with_stack` defaults to `true`.
+**POST /api/assets/trash** `{"ids": [N…], "trashed": true, "with_stack": true, "with_copies": false}` → sets or clears
+`trashed_at` (desired state). `ids` 1 to 50,000; `with_stack` defaults to `true`, `with_copies` defaults to `false`.
 
-Response: `{"assets": [{"id": N, "trashed_at": TS|null, "meta_rev": N, "pending": Pending|null}]}`.
+Response: `{"assets": [{"id": N, "trashed_at": TS|null, "meta_rev": N, "pending": Pending|null, "deleted"?: true}]}`.
 
-Trashed assets leave every list unless `trashed=1` is given. The file moves to
+Trashed assets leave every list unless `trashed=1` is given. Deleting standalone virtual copies removes
+only their catalog rows (`"deleted": true`) without touching the underlying file. Trashing a master that
+still has non-trashed virtual copies fails with `409 has_virtual_copies` (listing surviving virtual copy `ids`) unless `"with_copies": true` is passed, in which case the master and its virtual
+copies are trashed together (and restored together when the master is restored). The file moves to
 `.okphotos/trash/` on its root when the `trash` operation is applied (8.3). Clearing `trashed`
 before that cancels the operation; after it, a `move` operation (from the trash path back to
 `want_path`, STORAGE.md 8.4) brings the file back. Files are
 removed only by "Empty trash" (8.7). `404 asset_not_found` as in 4.5.
 
 **POST /api/assets/move** `{"ids": [N…], "folder_id": N, "with_stack": true}` → sets `want_path`
-to the target folder, keeping file names. Response:
+to the target folder, keeping file names. Moving a master relocates its virtual copies with it; moving a
+virtual copy independently fails with `409 virtual_copy`. Response:
 `{"assets": [{"id": N, "folder_id": N, "name": TEXT, "want_path": PATH, "pending": Pending|null}]}`.
 A name already used in the target folder (case-insensitive) by a different asset: `409 conflict`
 with `ids` listing the colliding assets; nothing is applied. `404 folder_not_found`.
+
+**POST /api/assets/virtual-copy** `{"ids": [N…]}` → creates one virtual copy per requested asset in the
+same folder, sharing the underlying original file with independent edits, marks, keywords, renditions
+and export names (`<stem> (Copy N).<ext>`). Copying a virtual copy links `copy_of` directly to the root
+master while snapshotting the requested copy's edits and marks. Response: `{"assets": [AssetSummary…]}`.
+
+**POST /api/assets/duplicate** `{"ids": [N…]}` → creates an independent file copy on disk in the same
+folder (`<stem> copy.<ext>`, `<stem> copy 2.<ext>`, …) with the source asset's current edits, marks and
+keywords. Works on both originals and virtual copies. Response: `{"assets": [AssetSummary…]}`. `503 root_offline`
+if the source original is not locally available and its storage root is offline.
 
 ### 4.7 Saved filters
 
@@ -2014,6 +2028,9 @@ started after the change. The PUT is always followed by a `settings` event.
 | `folder_not_found` | 404 | | |
 | `folder_exists` | 409 | | sibling folder with the same name (case-insensitive) |
 | `folder_not_empty` | 409 | | delete of a folder with assets or subfolders |
+| `has_virtual_copies` | 409 | `ids` | trashing an original with surviving virtual copies without `with_copies: true` |
+| `virtual_copy` | 409 | `ids` | operation not allowed directly on a virtual copy (e.g. moving without its master) |
+| `trashed` | 409 | `ids` | operation cannot run on a trashed photo (e.g. virtual copy or duplicate) |
 | `filter_not_found`, `preset_not_found`, `keyword_not_found`, `collection_not_found` | 404 | | |
 | `no_preview` | 404 | | no rendition exists for this asset or scan item |
 | `unsupported_file` | 409 | `reason` | the asset cannot be developed (4.1 `develop.reason`) |
@@ -2067,7 +2084,7 @@ that are not in the PLAN section 8 list (section 13).
 | `GET /api/assets/ids` +, `POST /api/assets/batch` + | 4.3 | C2 |
 | `GET /api/assets/facets` | 4.4 | C2 |
 | `POST /api/assets/marks` | 4.5 | C2 |
-| `POST /api/assets/trash` +, `POST /api/assets/move` + | 4.6 | C2 |
+| `POST /api/assets/trash` +, `POST /api/assets/move` +, `POST /api/assets/virtual-copy` +, `POST /api/assets/duplicate` + | 4.6 | C2 |
 | `GET /api/filters`, `POST /api/filters`, `DELETE /api/filters/{id}` | 4.7 | C2 |
 | `GET /api/keywords` +, `POST /api/assets/keywords` + | 4.8 | C2 |
 | `GET /api/collections` +, `POST /api/collections` +, `POST /api/collections/{id}/assets` +, `DELETE /api/collections/{id}` + | 4.8 | C2 |

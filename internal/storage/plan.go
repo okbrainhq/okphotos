@@ -160,7 +160,7 @@ func computePlan(conn *sqlite.Conn, env planEnv) (*Plan, error) {
 	// An asset with a live operation gets nothing new (7.3); an asset not stored yet is the
 	// business of its store operation (row 1).
 	rows := conn.Query("SELECT " + assetRowCols + ` FROM assets a
-		WHERE a.sync_pending = 1 AND a.live_ops = 0 AND a.tier <> '' ORDER BY a.id`)
+		WHERE a.copy_of IS NULL AND a.sync_pending = 1 AND a.live_ops = 0 AND a.tier <> '' ORDER BY a.id`)
 	var pending []asset
 	for rows.Next() {
 		pending = append(pending, scanAssetRow(rows))

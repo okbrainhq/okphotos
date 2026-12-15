@@ -229,6 +229,7 @@ func Register(srv *server.Server, opt Options) (*Service, error) {
 
 	s.api.SetPlanSource(s.planEvent)
 	s.api.SetRenditions(s.Renditions())
+	s.api.SetDuplicator(s)
 	s.lib.SetStatusHook(s.statusHook)
 	s.cache.SetOnEvict(s.onCacheEvict)
 	srv.OnInput(s.touch)

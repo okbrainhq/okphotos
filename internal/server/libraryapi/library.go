@@ -301,8 +301,8 @@ func libraryStatus(ctx context.Context, c *catalog.Catalog, id string) (*server.
 			(SELECT count(*) FROM assets),
 			(SELECT count(*) FROM assets WHERE trashed = 1),
 			(SELECT count(*) FROM assets WHERE tier = 'picked' AND trashed = 0),
-			(SELECT count(*) FROM assets WHERE tier = ''),
-			(SELECT ifnull(sum(size), 0) FROM assets WHERE tier = ''),
+			(SELECT count(*) FROM assets WHERE copy_of IS NULL AND tier = ''),
+			(SELECT ifnull(sum(size), 0) FROM assets WHERE copy_of IS NULL AND tier = ''),
 			(SELECT count(*) FROM assets a INDEXED BY assets_facets WHERE a.trashed IN (0, 1) AND a.stack_top IN (0, 1)
 				AND a.facet_key >= 16384 AND a.sync_pending = 1 AND a.tier <> '' AND a.live_ops = 0)
 			  + (SELECT count(*) FROM ops WHERE state IN ('queued','running','retrying','blocked')),

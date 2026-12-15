@@ -206,6 +206,8 @@ const (
 	ReasonCollections = "collections"
 	ReasonThumbs      = "thumbs"
 	ReasonRestore     = "restore"
+	ReasonCopy        = "copy"
+	ReasonDuplicate   = "duplicate"
 )
 
 // MaxAssetIDs is the largest id list an `assets` event carries; beyond it the event says "many".

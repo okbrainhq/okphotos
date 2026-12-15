@@ -279,7 +279,8 @@ export class Develop {
   }
 
   base(s) {
-    if (!s.base) s.base = buildBase(s.W, s.H, s.id % 8);
+    const baseId = this.lib.copyOf[s.id - 1] || s.id;
+    if (!s.base) s.base = buildBase(s.W, s.H, baseId % 8);
     return s.base;
   }
 

@@ -163,6 +163,8 @@ export function createRightPanel({onAddKeyword, onRemoveKeyword, onKeywordFilter
     if (!d) { meta.replaceChildren(); chips.replaceChildren(); return; }
     const rows = [
       ["File", d.name],
+      d.copy_of ? ["Virtual copy", `${d.copy_name || "Copy"}${d.copy_master_name ? ` · shares ${d.copy_master_name}` : " · shares original file"}`] : null,
+      d.virtual_copies?.length ? ["Virtual copies", String(d.virtual_copies.length)] : null,
       ["Folder", d.folder != null ? el("button.lib-link", {type: "button", dataset: {folder: String(d.folder_id)}}, d.folder || "(top level)") : null],
       ["Captured", d.captured_at ? `${d.captured_at.replace("T", " ")}${d.captured_offset ? ` ${d.captured_offset}` : ""}` : "unknown"],
       ["Camera", [d.make, d.model].filter(Boolean).join(" ") || "–"],

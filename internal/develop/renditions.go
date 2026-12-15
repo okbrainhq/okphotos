@@ -144,7 +144,7 @@ func (r Renditions) render(ctx context.Context, kind cache.Kind, a catalog.Asset
 }
 
 func (r Renditions) tryCachedEmbedded(ctx context.Context, a catalog.Asset, kind cache.Kind, w io.Writer) (bool, error) {
-	h, err := r.Cache.Get(cache.Embedded, cache.Key{SHA: a.SHA()})
+	h, err := r.Cache.Get(cache.Embedded, cache.Key{SHA: a.FileSHA()})
 	if err != nil {
 		return false, nil
 	}
@@ -261,7 +261,7 @@ func (r Renditions) jpeg(ctx context.Context, a catalog.Asset, kind cache.Kind, 
 
 // Embedded restores the camera JPEG unchanged, independent of the current edit.
 func (r Renditions) Embedded(ctx context.Context, a catalog.Asset) (*cache.Handle, error) {
-	return r.Cache.GetOrFetch(ctx, cache.Embedded, cache.Key{SHA: a.SHA()}, func(ctx context.Context, w io.Writer) error {
+	return r.Cache.GetOrFetch(ctx, cache.Embedded, cache.Key{SHA: a.FileSHA()}, func(ctx context.Context, w io.Writer) error {
 		m := r.Module
 		runCtx, done, err := m.beginWork(ctx)
 		if err != nil {

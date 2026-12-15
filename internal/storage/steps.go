@@ -301,8 +301,11 @@ func (e *Engine) stepStore(op *Op, a *asset) error {
 	case StepCommit:
 		// The commit point: from here on the working root holds the verified copy.
 		err := e.advance(op, StepUnpin, nil, func(tx *catalog.Tx, n *Op) error {
-			return tx.Conn().Exec(`UPDATE assets SET tier = 'working', stored_path = ?, stored_verified_at = ?,
-				local_state = 'cached' WHERE id = ? AND tier = ''`, dst, catalog.FormatTime(tx.Now()), a.ID)
+			if err := tx.Conn().Exec(`UPDATE assets SET tier = 'working', stored_path = ?, stored_verified_at = ?,
+				local_state = 'cached' WHERE id = ? AND tier = ''`, dst, catalog.FormatTime(tx.Now()), a.ID); err != nil {
+				return err
+			}
+			return tx.Conn().Exec(`UPDATE assets SET tier = 'working', local_state = 'cached' WHERE copy_of = ?`, a.ID)
 		})
 		if err == nil {
 			e.assetsEvent(events.ReasonStorage, a)
@@ -348,8 +351,11 @@ func (e *Engine) storeUnpin(op *Op, root fsx.Volume, dst string, a *asset) error
 			n := *op
 			n.Step, n.detail = StepPut, opDetail{}
 			if err := e.save(op, n, func(tx *catalog.Tx, _ *Op) error {
-				return tx.Conn().Exec(`UPDATE assets SET tier = '', stored_path = '', stored_verified_at = NULL,
-					local_state = 'inbox' WHERE id = ? AND tier = 'working' AND stored_path = ?`, a.ID, dst)
+				if err := tx.Conn().Exec(`UPDATE assets SET tier = '', stored_path = '', stored_verified_at = NULL,
+					local_state = 'inbox' WHERE id = ? AND tier = 'working' AND stored_path = ?`, a.ID, dst); err != nil {
+					return err
+				}
+				return tx.Conn().Exec(`UPDATE assets SET tier = '', local_state = 'inbox' WHERE copy_of = ?`, a.ID)
 			}); err != nil {
 				return err
 			}
@@ -374,7 +380,10 @@ func (e *Engine) storeUnpin(op *Op, root fsx.Volume, dst string, a *asset) error
 		}
 	}
 	err := e.advance(op, StepUnpin, func(n *Op) { n.State = StateDone }, func(tx *catalog.Tx, _ *Op) error {
-		return tx.Conn().Exec("UPDATE assets SET local_state = ? WHERE id = ? AND tier <> ''", local, a.ID)
+		if err := tx.Conn().Exec("UPDATE assets SET local_state = ? WHERE id = ? AND tier <> ''", local, a.ID); err != nil {
+			return err
+		}
+		return tx.Conn().Exec("UPDATE assets SET local_state = ? WHERE copy_of = ?", local, a.ID)
 	})
 	if err == nil {
 		e.assetsEvent(events.ReasonStorage, a)
@@ -519,8 +528,11 @@ func (e *Engine) stepTier(op *Op, a *asset) error {
 			if cur.metaDefault() {
 				rev = cur.MetaRev
 			}
-			return tx.Conn().Exec(`UPDATE assets SET tier = ?, stored_path = ?, stored_verified_at = ?, sidecar_rev_stored = ?
-				WHERE id = ?`, op.dstRoot(), dst, catalog.FormatTime(tx.Now()), rev, a.ID)
+			if err := tx.Conn().Exec(`UPDATE assets SET tier = ?, stored_path = ?, stored_verified_at = ?, sidecar_rev_stored = ?
+				WHERE id = ?`, op.dstRoot(), dst, catalog.FormatTime(tx.Now()), rev, a.ID); err != nil {
+				return err
+			}
+			return tx.Conn().Exec(`UPDATE assets SET tier = ? WHERE copy_of = ?`, op.dstRoot(), a.ID)
 		})
 		if err == nil {
 			e.assetsEvent(events.ReasonStorage, a)
@@ -613,8 +625,11 @@ func (e *Engine) takeBack(op *Op, a *asset, dstRoot fsx.Volume, present bool, ms
 	n.Step, n.State, n.detail, n.NextTryAt = StepLocal, StateFailed, opDetail{}, nil
 	n.LastError = &OpError{Code: CodeHashMismatch, Message: msg}
 	if err := e.save(op, n, func(tx *catalog.Tx, _ *Op) error {
-		return tx.Conn().Exec(`UPDATE assets SET tier = ?, stored_path = ?, stored_verified_at = NULL, sidecar_rev_stored = ?
-			WHERE id = ? AND tier = ? AND stored_path = ?`, op.srcRoot(), op.srcPath(), prev, a.ID, op.dstRoot(), op.dstPath())
+		if err := tx.Conn().Exec(`UPDATE assets SET tier = ?, stored_path = ?, stored_verified_at = NULL, sidecar_rev_stored = ?
+			WHERE id = ? AND tier = ? AND stored_path = ?`, op.srcRoot(), op.srcPath(), prev, a.ID, op.dstRoot(), op.dstPath()); err != nil {
+			return err
+		}
+		return tx.Conn().Exec(`UPDATE assets SET tier = ? WHERE copy_of = ?`, op.srcRoot(), a.ID)
 	}); err != nil {
 		return err
 	}

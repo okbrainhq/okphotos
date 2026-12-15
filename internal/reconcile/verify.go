@@ -359,7 +359,7 @@ func (a *arow) stableWith(b *arow) bool {
 		a.sidecarRev == b.sidecarRev && a.verifiedAt == b.verifiedAt && a.liveOps == 0 && b.liveOps == 0
 }
 
-const arowCols = `a.id, a.sha256, a.size, a.name, ifnull(a.import_id, ''), a.tier, a.stored_path, a.want_tier, a.want_path,
+const arowCols = `a.id, coalesce(a.file_sha256, a.sha256), a.size, a.name, ifnull(a.import_id, ''), a.tier, a.stored_path, a.want_tier, a.want_path,
  a.meta_rev, a.sidecar_rev_stored,
  a.rating = 0 AND a.flag = 'none' AND a.label = 'none' AND a.edit_json IS NULL
    AND NOT EXISTS (SELECT 1 FROM asset_keywords k WHERE k.asset_id = a.id),
@@ -387,7 +387,7 @@ func (v *verifier) snapshot(ctx context.Context) (*snapshot, error) {
 	s := &snapshot{assets: map[int64]*arow{}, places: map[string]bool{}, liveOp: map[int64]bool{}}
 	in := "('" + strings.Join(v.roles, "','") + "')"
 	err := v.r.cat.View(ctx, func(conn *sqlite.Conn) error {
-		rows := conn.Query("SELECT " + arowCols + " FROM assets a WHERE a.tier IN " + in)
+		rows := conn.Query("SELECT " + arowCols + " FROM assets a WHERE a.copy_of IS NULL AND a.tier IN " + in)
 		for rows.Next() {
 			a := scanArow(rows)
 			s.assets[a.id] = &a
@@ -885,7 +885,7 @@ func (v *verifier) hashPhase(ctx context.Context) (done bool, err error) {
 	var total int64
 	if err := v.r.cat.View(ctx, func(conn *sqlite.Conn) error {
 		var err error
-		total, err = conn.QueryInt64("SELECT ifnull(sum(size), 0) FROM assets WHERE tier IN "+in+" AND substr(stored_path, 1, length(?1)) <> ?1", catalog.TrashPrefix)
+		total, err = conn.QueryInt64("SELECT ifnull(sum(size), 0) FROM assets WHERE copy_of IS NULL AND tier IN "+in+" AND substr(stored_path, 1, length(?1)) <> ?1", catalog.TrashPrefix)
 		return err
 	}); err != nil {
 		return false, err
@@ -906,7 +906,7 @@ func (v *verifier) hashPhase(ctx context.Context) (done bool, err error) {
 		}
 		var a *arow
 		err := v.r.cat.View(ctx, func(conn *sqlite.Conn) error {
-			rows := conn.Query("SELECT "+arowCols+" FROM assets a WHERE a.id > ?1 AND a.tier IN "+in+
+			rows := conn.Query("SELECT "+arowCols+" FROM assets a WHERE a.copy_of IS NULL AND a.id > ?1 AND a.tier IN "+in+
 				" AND substr(a.stored_path, 1, length(?2)) <> ?2 ORDER BY a.id LIMIT 1", v.cursor, catalog.TrashPrefix)
 			defer rows.Close()
 			if rows.Next() {

@@ -33,10 +33,12 @@ export function paintMarks(node, a) {
 }
 
 export function badgesNode() {
+  const vc = el("span.lib-vc-badge", {hidden: true}, "VC");
   const tier = el("span.lib-tier");
   const sync = el("span.lib-sync");
   const edited = el("span.lib-edited", {dataset: {tip: "Edited in Develop"}}, icon("develop"));
-  const node = el("span.lib-badges", sync, edited, tier);
+  const node = el("span.lib-badges", vc, sync, edited, tier);
+  node._vc = vc;
   node._tier = tier;
   node._sync = sync;
   node._edited = edited;
@@ -46,16 +48,20 @@ export function badgesNode() {
 
 export function paintBadges(node, a) {
   const p = a?.pending;
-  const key = a ? `${a.tier}|${p ? `${p.kind}:${p.state}` : ""}|${a.edited}|${a.damaged}` : "";
+  const key = a ? `${a.tier}|${p ? `${p.kind}:${p.state}` : ""}|${a.edited}|${a.damaged}|${a.copy_of || ""}|${a.copy_name || ""}` : "";
   if (node._key === key) return;
   node._key = key;
   if (!a) {
+    node._vc.hidden = true;
     node._tier.textContent = "";
     node._tier.dataset.state = "";
     node._sync.hidden = true;
     node._edited.hidden = true;
     return;
   }
+  const isVC = !!a.copy_of;
+  node._vc.hidden = !isVC;
+  if (isVC) node._vc.dataset.tip = `Virtual copy (${a.copy_name || "Copy"}) · shares underlying original file`;
   const t = tierBadge(a);
   node._tier.textContent = t.text;
   node._tier.dataset.state = t.state;

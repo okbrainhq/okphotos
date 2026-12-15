@@ -48,7 +48,7 @@ func (e *Engine) Recover(ctx context.Context) (Recovery, error) {
 		}
 		rec.Interrupted = int(n)
 
-		rows := conn.Query(`SELECT a.id FROM assets a WHERE a.tier = '' AND a.live_ops = 0 AND a.import_id IS NOT NULL
+		rows := conn.Query(`SELECT a.id FROM assets a WHERE a.copy_of IS NULL AND a.tier = '' AND a.live_ops = 0 AND a.import_id IS NOT NULL
 			AND NOT EXISTS (SELECT 1 FROM ops o WHERE o.asset_id = a.id AND o.kind = 'store' AND o.state = 'failed') ORDER BY a.id`)
 		var need []int64
 		for rows.Next() {

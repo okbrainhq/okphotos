@@ -272,7 +272,7 @@ func (a *API) getEmbedded(w http.ResponseWriter, r *http.Request, p server.Param
 		server.WriteError(w, herr)
 		return
 	}
-	sha, sum, herr := shaParam(p)
+	_, sum, herr := shaParam(p)
 	if herr != nil {
 		server.WriteError(w, herr)
 		return
@@ -285,7 +285,8 @@ func (a *API) getEmbedded(w http.ResponseWriter, r *http.Request, p server.Param
 		server.WriteError(w, server.NewError(http.StatusNotFound, "no_preview", "this file has no embedded JPEG"))
 		return
 	}
-	tag := etag(cache.Embedded, sha, 0)
+	fileSHA := asset.FileSHA()
+	tag := etag(cache.Embedded, fileSHA, 0)
 	if notModified(r, tag) {
 		hd := w.Header()
 		hd.Set("Cache-Control", cacheImmutable)
@@ -293,7 +294,7 @@ func (a *API) getEmbedded(w http.ResponseWriter, r *http.Request, p server.Param
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	h := a.cached(cache.Embedded, cache.Key{SHA: sha})
+	h := a.cached(cache.Embedded, cache.Key{SHA: fileSHA})
 	if h == nil {
 		gen := a.getRenditions()
 		if gen == nil {

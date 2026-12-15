@@ -64,12 +64,19 @@ func (e *Engine) EmptyTrash(ctx context.Context, confirm bool, t *jobs.Task) (Tr
 			clear(protected)
 			keys = keys[:0]
 			var ids []int64
-			rows := conn.Query("SELECT "+assetRowCols+` FROM assets a WHERE a.tier = ? AND a.trashed_at IS NOT NULL
+			var candidates []struct {
+				sha [32]byte
+				key cache.Key
+			}
+			rows := conn.Query("SELECT "+assetRowCols+` FROM assets a WHERE a.copy_of IS NULL AND a.tier = ? AND a.trashed_at IS NOT NULL
 				AND a.live_ops = 0 AND substr(a.stored_path, 1, ?) = ?`, role, len(prefix), prefix)
 			for rows.Next() {
 				a := scanAssetRow(rows)
 				ids = append(ids, a.ID)
-				keys = append(keys, originalKey(&a))
+				candidates = append(candidates, struct {
+					sha [32]byte
+					key cache.Key
+				}{sha: a.SHA, key: originalKey(&a)})
 				folders[a.FolderID] = true
 			}
 			if err := rows.Err(); err != nil {
@@ -78,6 +85,16 @@ func (e *Engine) EmptyTrash(ctx context.Context, confirm bool, t *jobs.Task) (Tr
 			for _, id := range ids {
 				if err := conn.Exec("DELETE FROM assets WHERE id = ?", id); err != nil {
 					return err
+				}
+			}
+			// Only drop cached originals that no remaining asset (such as a physical duplicate) still uses.
+			for _, c := range candidates {
+				still, err := conn.QueryInt64("SELECT count(*) FROM assets WHERE copy_of IS NULL AND (sha256 = ? OR file_sha256 = ?)", c.sha[:], c.sha[:])
+				if err != nil {
+					return err
+				}
+				if still == 0 {
+					keys = append(keys, c.key)
 				}
 			}
 			// What must stay: the files of assets that are still in the catalog with a path in
@@ -180,7 +197,7 @@ func (e *Engine) TrashCount(ctx context.Context) (int64, error) {
 	prefix := fsx.TrashDir + "/"
 	err := e.cat.View(ctx, func(conn *sqlite.Conn) error {
 		var err error
-		n, err = conn.QueryInt64("SELECT count(*) FROM assets WHERE trashed_at IS NOT NULL AND substr(stored_path, 1, ?) = ?", len(prefix), prefix)
+		n, err = conn.QueryInt64("SELECT count(*) FROM assets WHERE copy_of IS NULL AND trashed_at IS NOT NULL AND substr(stored_path, 1, ?) = ?", len(prefix), prefix)
 		return err
 	})
 	return n, err

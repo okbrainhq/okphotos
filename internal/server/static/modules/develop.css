@@ -90,6 +90,14 @@ section.module[data-module=develop] > .page { overflow: auto; flex: 1; }
 .filmstrip-cell.no-develop { opacity: .5; }
 .filmstrip-cell.noimg { display: inline-grid; place-items: center; }
 .filmstrip-cell.noimg::after { content: attr(data-kind); font-size: 10.5px; letter-spacing: .08em; color: var(--muted); }
+.filmstrip-vc {
+  position: absolute; top: 2px; left: 2px; z-index: 2; padding: 0 3px; height: 13px;
+  display: inline-grid; place-items: center; font-size: 8.5px; font-weight: 700; letter-spacing: .04em;
+  color: var(--blue); background: color-mix(in srgb, var(--field) 88%, transparent);
+  border: 1px solid color-mix(in srgb, var(--blue) 60%, var(--border));
+  pointer-events: none;
+}
+.filmstrip-vc[hidden] { display: none; }
 
 /* right panel */
 .dev-right { display: flex; flex-direction: column; min-height: 100%; }
