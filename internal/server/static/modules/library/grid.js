@@ -14,6 +14,8 @@ const SETTLE_MS = 90;    // after the last fast scroll event
 
 export function createGrid({
   source, selection, thumbURL, onClick, onOpen, onAct, onContext, onRange,
+  onDragStart = null,
+  onDragEnd = null,
   inQuick = () => false,
   api = null,
   canWarm = () => false,
@@ -35,6 +37,7 @@ export function createGrid({
   let lastT = 0;
   let fast = false;
   let settleTimer = 0;
+  let draggingIds = null;
   const stats = {maxCells: 0};
 
   function newCell() {
@@ -45,7 +48,7 @@ export function createGrid({
     const qc = el("span.lib-qc-dot", {hidden: true, dataset: {tip: "In Quick Collection (B)"}});
     const badges = badgesNode();
     const marks = marksNode();
-    const cell = el("div.lib-cell", {role: "gridcell"},
+    const cell = el("div.lib-cell", {role: "gridcell", draggable: onDragStart ? "true" : "false"},
       el("div.lib-cell-head", num, qc, badges),
       el("div.lib-cell-img", img, kindNote),
       el("div.lib-cell-foot", marks));
@@ -160,6 +163,8 @@ export function createGrid({
     if (cell._act !== act) { cell._act = act; cell.classList.toggle("active", act); }
     const q = id != null && inQuick(id);
     if (cell._inQuick !== q) { cell._inQuick = q; cell.classList.toggle("in-quick", q); cell._qc.hidden = !q; }
+    const drag = id != null && !!draggingIds?.has(id);
+    if (cell._drag !== drag) { cell._drag = drag; cell.classList.toggle("is-dragging", drag); }
   }
 
   function visibleWarmIds(v) {
@@ -274,6 +279,16 @@ export function createGrid({
     e.preventDefault();
     onContext?.(cell._id, e);
   });
+  scroller.addEventListener("dragstart", (e) => {
+    if (!onDragStart) return;
+    if (e.target.closest("[data-act]")) { e.preventDefault(); return; }
+    const cell = e.target.closest(".lib-cell");
+    if (!cell || cell._id == null) { e.preventDefault(); return; }
+    onDragStart(cell._id, e, cell);
+  });
+  scroller.addEventListener("dragend", (e) => {
+    onDragEnd?.(e);
+  });
 
   function layout({keep = null} = {}) {
     const width = scroller.clientWidth || 800;
@@ -383,6 +398,7 @@ export function createGrid({
     get size() { return size; },
     setSize(px) { size = Math.max(90, Math.min(420, Math.round(px))); layout(); return size; },
     setEmpty(node) { empty.replaceChildren(node); },
+    setDragging(ids) { draggingIds = ids && ids.size ? ids : null; repaintSelection(); },
     layout, reset, anchor, scrollToIndex, repaint, repaintSelection, update, suspend,
     invalidateWarm: (ids) => warmer.invalidate(ids),
     onWarmConfigChange: () => { if (!scroller.hidden) warmer.onEnabledChange(); else warmer.abort(); },

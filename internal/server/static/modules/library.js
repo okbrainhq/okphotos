@@ -20,7 +20,9 @@ import {createGrid} from "./library/grid.js";
 import {createFilmstrip, createViewer, createFullscreenViewer, previewWarmer} from "./library/views.js";
 import {isPreviewRootConfigured} from "../lib/img-scheduler.js";
 import {createLeftPanel, createRightPanel} from "./library/panels.js";
-import {createFolderController} from "./library/folders.js";
+import {
+  createFolderController, ASSET_DRAG_MIME, draggedAssetIds, canMoveAssetsToFolder,
+} from "./library/folders.js";
 import {createFilterBar} from "./library/filterbar.js";
 import {starClick, flagClick} from "./library/cells.js";
 import {exportMenuItem} from "./export/presets.js";
@@ -99,6 +101,8 @@ function createLibrary(root, ctx) {
   let collections = [];
   let keywords = [];
   let loadError = null;
+  let draggingAssets = null;
+  let dragGhost = null;
   let latestStatus = ctx.store.get().status || null;
   const canWarmPreviews = () => isPreviewRootConfigured(latestStatus);
   const metrics = {filter: [], marks: [], lastRepaint: null};
@@ -217,6 +221,8 @@ function createLibrary(root, ctx) {
     onOpen: (id) => { selection.single(id); setView("loupe"); },
     onAct: (id, act, n) => cellAct(id, act, n),
     onContext: (id, e) => cellMenu(id, e),
+    onDragStart: (id, e) => startAssetDrag(id, e, {selectUnselected: true}),
+    onDragEnd: () => endAssetDrag(),
   });
   const film = createFilmstrip({
     source, selection, thumbURL, inQuick, api, canWarm: canWarmPreviews,
@@ -224,6 +230,8 @@ function createLibrary(root, ctx) {
     onOpen: (id) => { selection.single(id); setView("loupe"); },
     onAct: (id, act, n) => cellAct(id, act, n),
     onContext: (id, e) => cellMenu(id, e, {fromFilmstrip: true}),
+    onDragStart: (id, e) => startAssetDrag(id, e, {selectUnselected: true}),
+    onDragEnd: () => endAssetDrag(),
   });
   const viewer = createViewer({
     source, selection, thumbURL, previewURL, inQuick, api, canWarm: canWarmPreviews,
@@ -244,6 +252,8 @@ function createLibrary(root, ctx) {
       if (state.view !== "survey") selection.ids.add(id);
       afterMove({reveal: false});
     },
+    onDragStart: (id, e) => startAssetDrag(id, e, {selectUnselected: state.view !== "compare"}),
+    onDragEnd: () => endAssetDrag(),
   });
   const fsViewer = createFullscreenViewer({
     source, thumbURL, previewURL, inQuick,
@@ -297,6 +307,13 @@ function createLibrary(root, ctx) {
     onRenameFolder: (f, name) => folderCtl.rename(f, name),
     onMoveFolder: (id, parentId) => folderCtl.move(id, parentId),
     onFolderMenu: (f, at) => folderCtl.menu(f, at),
+    getDraggedAssets: () => draggingAssets,
+    canDropAssets: (ids, targetFolderId) => canMoveAssetsToFolder(folders.folders, ids, targetFolderId, {
+      getFolderId: (id) => source.get(id)?.folder_id ?? null,
+      currentFolderId: state.folder,
+      recursive: state.recursive,
+    }),
+    onDropAssets: (ids, targetFolderId) => moveAssetsToFolder(ids, targetFolderId),
   });
   const right = createRightPanel({
     onAddKeyword: (name) => keywordsChange({add: [name]}),
@@ -893,6 +910,85 @@ function createLibrary(root, ctx) {
     afterMove({reveal: false});
     ctx.ui.toast({kind: "info", id: "lib-select", title: `${count(source.count)} photos selected`, timeout: 1500});
   }
+
+  // ---- drag photos to folders --------------------------------------------------------------------
+
+  function clearDragGhost() {
+    dragGhost?.remove();
+    dragGhost = null;
+  }
+
+  function startAssetDrag(id, e, {selectUnselected = true} = {}) {
+    if (selectUnselected && !selection.has(id)) {
+      selection.single(id);
+      afterMove({reveal: false});
+    }
+    const ids = draggedAssetIds(selection, id, (x) => source.indexOf(x));
+    if (!ids.length) { e.preventDefault(); return; }
+    draggingAssets = ids;
+    const dragSet = new Set(ids);
+    grid.setDragging(dragSet);
+    film.setDragging(dragSet);
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData(ASSET_DRAG_MIME, JSON.stringify(ids));
+      const label = ids.length === 1 ? (source.get(ids[0])?.name || `photo ${ids[0]}`) : plural(ids.length, "photo");
+      e.dataTransfer.setData("text/plain", label);
+      if (typeof e.dataTransfer.setDragImage === "function") {
+        clearDragGhost();
+        dragGhost = el("div.lib-drag-ghost", icon("image"), el("span", `Move ${plural(ids.length, "photo")}`));
+        document.body.append(dragGhost);
+        try { e.dataTransfer.setDragImage(dragGhost, 12, 12); } catch { /* synthetic event */ }
+        setTimeout(clearDragGhost, 0);
+      }
+    }
+  }
+
+  function endAssetDrag() {
+    draggingAssets = null;
+    clearDragGhost();
+    grid.setDragging(null);
+    film.setDragging(null);
+    left.clearDropState();
+  }
+
+  async function moveAssetsToFolder(ids, targetFolderId) {
+    endAssetDrag();
+    if (!ids.length || targetFolderId == null) return;
+    const target = folders.folders.find((f) => f.id === targetFolderId);
+    const moved = [];
+    try {
+      for (let k = 0; k < ids.length; k += MARK_CHUNK) {
+        const chunk = ids.slice(k, k + MARK_CHUNK);
+        const r = await api.post("/api/assets/move", {ids: chunk, folder_id: targetFolderId}, {quiet: true});
+        if (Array.isArray(r?.assets)) moved.push(...r.assets);
+      }
+    } catch (err) {
+      const msg = err?.message || "Could not move photos.";
+      ctx.ui.toast({kind: "error", id: "lib-move-assets", title: "Could not move photos", message: msg, timeout: 4000});
+      throw err;
+    }
+    if (disposed) return;
+    const movedIds = moved.length ? moved.map((a) => a.id) : ids;
+    if (movedIds.length <= 500) source.invalidate(movedIds);
+    else source.invalidateAll();
+    await Promise.all([loadFolders(), reload({keep: true})]);
+    if (disposed) return;
+    loadFacetsSoon();
+    loadDetailSoon(true);
+    left.reveal(targetFolderId);
+    const destLabel = target ? `“${target.path}”` : `folder ${targetFolderId}`;
+    ctx.ui.toast({
+      kind: "success",
+      id: "lib-move-assets",
+      title: `Moved ${plural(movedIds.length, "photo")} to ${destLabel}`,
+      message: "Stored files move on the roots when storage sync runs.",
+      timeout: 2600,
+    });
+  }
+
+  const onWindowDragEnd = () => { if (draggingAssets) endAssetDrag(); };
+  window.addEventListener("dragend", onWindowDragEnd);
 
   // ---- marks ----------------------------------------------------------------------------------------
 
@@ -1541,6 +1637,8 @@ function createLibrary(root, ctx) {
   function dispose() {
     disposed = true;
     document.removeEventListener("fullscreenchange", onFullscreenChange);
+    window.removeEventListener("dragend", onWindowDragEnd);
+    endAssetDrag();
     if (fsActive) exitFullscreen({restoreFocus: false});
     kept.state = M.cloneState({...state, id: selection.active});
     clearTimeout(hashTimer);

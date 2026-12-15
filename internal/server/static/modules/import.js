@@ -31,8 +31,10 @@ import {createSource, fsErrorText} from "./import/source.js";
 import {createDest} from "./import/dest.js";
 import {createGrid} from "./import/grid.js";
 import {createProgress, resultView, openDamagedReport} from "./import/progress.js";
+import {openCreateFolderDialog} from "./library/folders.js";
 
 const CSS = "./static/modules/import.css";
+const FOLDERS_CSS = "./static/modules/library/folders.css";
 const POLL_MS = 400;
 const FILTER_LABELS = {all: "All", new: "New", duplicate: "Duplicates", damaged: "Damaged", collision: "Renamed"};
 
@@ -96,7 +98,11 @@ function createImport(root, ctx) {
     // Enter in the path field: on to the destination.
     onSubmitted: () => { dest.input.focus(); dest.input.select(); },
     onLeave: () => leaveField()});
-  const dest = createDest({onChange: () => destChanged(), onLeave: () => leaveField()});
+  const dest = createDest({
+    onChange: () => destChanged(),
+    onLeave: () => leaveField(),
+    onCreateFolder: () => createDestFolder(),
+  });
   // Esc in a field: back to where the keys work (the folder list, or the scanned files).
   function leaveField() { (view === "scan" && scan ? grid.node : src.list).focus({preventScroll: true}); }
   const grid = createGrid({
@@ -162,7 +168,11 @@ function createImport(root, ctx) {
       el("button.small", {type: "button", onclick: () => ctx.navigate("#backup/restore")}, "Restore a backup")));
   let startStatus = null; // GET /api/status at start, until the store has one
   const hasNoLibrary = () => { const s = ctx.store.get().status || startStatus; return !!s && s.library == null; };
-  const paintNoLibrary = () => { noLibrary.hidden = !hasNoLibrary(); };
+  const paintNoLibrary = () => {
+    const missing = hasNoLibrary();
+    noLibrary.hidden = !missing;
+    dest.setCreateDisabled(missing);
+  };
   ctx.onCleanup(ctx.store.subscribe(paintNoLibrary));
   const node = el("div.imp", head, noLibrary, el("div.imp-body", side, main));
 
@@ -197,6 +207,33 @@ function createImport(root, ctx) {
       folders = [];
     }
     dest.setFolders(folders);
+  }
+
+  async function createDestFolder() {
+    if (phase === "importing" || phase === "scanning") return null;
+    if (hasNoLibrary()) { paintNoLibrary(); noLibrary.querySelector("button")?.focus(); return null; }
+    const defaultParentId = M.defaultNewFolderParentId(folders, dest.value);
+    const created = await openCreateFolderDialog({
+      ui: ctx.ui,
+      folders,
+      defaultParentId,
+      onSubmit: async ({parentId, name}) => {
+        const r = await api.post("/api/folders", {op: "create", parent_id: parentId, name}, {quiet: true});
+        return r.folder;
+      },
+    });
+    if (!created || disposed) return null;
+    if (!folders.some((f) => f.id === created.id)) {
+      folders = [...folders, created].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      dest.setFolders(folders);
+    }
+    dest.set(created.path, {user: true});
+    dest.closeList();
+    await loadFolders();
+    if (disposed) return created;
+    ctx.ui.toast({kind: "success", id: "imp-folder", title: `Created folder “${created.path}”`, timeout: 2200});
+    announce(`Created destination folder ${created.path}.`);
+    return created;
   }
 
   // ---- the primary action ------------------------------------------------------------------------------
@@ -1027,7 +1064,8 @@ function createImport(root, ctx) {
   // ---- lifecycle ---------------------------------------------------------------------------------------------
   async function start() {
     ctx.css(CSS);
-    await cssReady(CSS);
+    ctx.css(FOLDERS_CSS);
+    await Promise.all([cssReady(CSS), cssReady(FOLDERS_CSS)]);
     root.append(node);
     ctx.setTitle("Import");
     // The saved session counts only for the backend and library it was made against.

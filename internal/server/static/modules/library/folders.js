@@ -8,8 +8,98 @@ import {panelSection, iconButton, setTip} from "../../lib/components.js";
 import {count} from "../../lib/format.js";
 
 const EXPANDED_KEY = "okphotos.library.expanded";
+const AUTO_EXPAND_MS = 550;
+
+export const ASSET_DRAG_MIME = "application/x-okphotos-assets";
+export const FOLDER_DRAG_MIME = "application/x-okphotos-folder";
 
 // ---- pure helpers (unit-tested under Node without DOM) -----------------------------------------
+
+// Resolves which asset ids are dragged when the user drags `draggedId`: if `draggedId` is part of
+// the current selection, every selected photo is dragged (ordered by `indexOf` when provided);
+// otherwise only `[draggedId]`.
+export function draggedAssetIds(selection, draggedId, indexOf = null) {
+  if (!Number.isSafeInteger(draggedId) || draggedId <= 0) return [];
+  if (selection?.has?.(draggedId) && selection.ids?.size > 0) {
+    const out = [];
+    const seen = new Set();
+    for (const id of selection.ids) {
+      if (Number.isSafeInteger(id) && id > 0 && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    if (typeof indexOf === "function") {
+      out.sort((a, b) => {
+        const ia = indexOf(a);
+        const ib = indexOf(b);
+        return (ia < 0 ? Number.MAX_SAFE_INTEGER : ia) - (ib < 0 ? Number.MAX_SAFE_INTEGER : ib);
+      });
+    }
+    return out;
+  }
+  return [draggedId];
+}
+
+// Parses a JSON id array stored under ASSET_DRAG_MIME in a DataTransfer.
+export function parseAssetDragData(raw) {
+  if (!raw || typeof raw !== "string") return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const v of parsed) {
+      const id = Number(v);
+      if (Number.isSafeInteger(id) && id > 0 && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+// Validates dropping `assetIds` onto `targetFolderId`, returning which ids actually need moving.
+// Assets must belong to a folder (targetFolderId == null is refused). If every dragged photo is
+// already in `targetFolderId`, returns `{ok: true, noop: true, moveIds: [], error: null}`.
+export function canMoveAssetsToFolder(folders, assetIds, targetFolderId, {
+  getFolderId = null,
+  currentFolderId = null,
+  recursive = true,
+} = {}) {
+  const uniq = [];
+  const seen = new Set();
+  for (const v of assetIds || []) {
+    if (Number.isSafeInteger(v) && v > 0 && !seen.has(v)) {
+      seen.add(v);
+      uniq.push(v);
+    }
+  }
+  if (!uniq.length) return {ok: false, noop: false, moveIds: [], error: "No photos selected."};
+  if (targetFolderId == null) {
+    return {ok: false, noop: false, moveIds: [], error: "Photos must be moved into a folder."};
+  }
+  const target = (folders || []).find((f) => f.id === targetFolderId);
+  if (!target) {
+    return {ok: false, noop: false, moveIds: [], error: "Destination folder not found."};
+  }
+  const moveIds = [];
+  for (const id of uniq) {
+    const fid = typeof getFolderId === "function" ? getFolderId(id) : null;
+    if (fid != null) {
+      if (fid !== targetFolderId) moveIds.push(id);
+    } else if (!(currentFolderId === targetFolderId && !recursive)) {
+      moveIds.push(id);
+    }
+  }
+  if (!moveIds.length) {
+    return {ok: true, noop: true, moveIds: [], error: null};
+  }
+  return {ok: true, noop: false, moveIds, error: null};
+}
 
 function utf8Length(s) {
   let n = 0;
@@ -157,6 +247,9 @@ export function createFoldersSection({
   onRename = null,
   onMove = null,
   onMenu = null,
+  getDraggedAssets = null,
+  canDropAssets = null,
+  onDropAssets = null,
 }) {
   let expanded = new Set();
   try { expanded = new Set(JSON.parse(localStorage.getItem(EXPANDED_KEY) || "[]")); } catch { /* none */ }
@@ -213,6 +306,8 @@ export function createFoldersSection({
   let editingSaving = false;
   let editingInput = null;
   let dragId = null;
+  let expandTimer = 0;
+  let expandTargetId = null;
 
   function showError(message) {
     setText(errorText, message || "");
@@ -497,18 +592,70 @@ export function createFoldersSection({
     onMenu(f, e);
   });
 
-  // ---- drag-and-drop move ----------------------------------------------------------------------
+  // ---- drag-and-drop move (folders and photos) -------------------------------------------------
+
+  function cancelAutoExpand() {
+    clearTimeout(expandTimer);
+    expandTimer = 0;
+    expandTargetId = null;
+  }
+
+  function scheduleAutoExpand(row, folderId) {
+    if (row.getAttribute("aria-expanded") !== "false") {
+      cancelAutoExpand();
+      return;
+    }
+    if (expandTargetId === folderId && expandTimer) return;
+    cancelAutoExpand();
+    expandTargetId = folderId;
+    expandTimer = setTimeout(() => {
+      expandTimer = 0;
+      const target = expandTargetId;
+      expandTargetId = null;
+      if (target != null && !expanded.has(target)) {
+        expanded.add(target);
+        saveExpanded();
+        if (editingId == null) paintTree();
+      }
+    }, AUTO_EXPAND_MS);
+  }
 
   function clearDropHighlights() {
     for (const n of section.querySelectorAll(".lib-folder-drop-ok, .lib-folder-drop-bad")) {
       n.classList.remove("lib-folder-drop-ok", "lib-folder-drop-bad");
     }
   }
+  function clearDropState() {
+    cancelAutoExpand();
+    clearDropHighlights();
+  }
   function endDrag() {
     dragId = null;
     rootDrop.hidden = true;
-    clearDropHighlights();
+    clearDropState();
     for (const n of tree.querySelectorAll(".is-dragging")) n.classList.remove("is-dragging");
+  }
+
+  function hasAssetDragType(e) {
+    const types = e?.dataTransfer?.types;
+    if (!types) return false;
+    return typeof types.includes === "function" ? types.includes(ASSET_DRAG_MIME) : Array.from(types).includes(ASSET_DRAG_MIME);
+  }
+
+  function draggedAssetList(e) {
+    const live = getDraggedAssets?.();
+    if (Array.isArray(live) && live.length) return live;
+    if (e?.dataTransfer) {
+      const parsed = parseAssetDragData(e.dataTransfer.getData(ASSET_DRAG_MIME));
+      if (parsed.length) return parsed;
+    }
+    return [];
+  }
+
+  function isAssetDrag(e) {
+    if (dragId != null || !onDropAssets) return false;
+    const live = getDraggedAssets?.();
+    return (Array.isArray(live) && live.length > 0) || hasAssetDragType(e);
   }
 
   async function handleDrop(targetParentId) {
@@ -529,6 +676,25 @@ export function createFoldersSection({
     }
   }
 
+  async function handleAssetDrop(ids, targetFolderId) {
+    clearDropState();
+    if (!ids.length || !onDropAssets) return;
+    const check = canDropAssets
+      ? canDropAssets(ids, targetFolderId)
+      : canMoveAssetsToFolder(data.folders, ids, targetFolderId);
+    if (!check.ok) {
+      showError(check.error);
+      return;
+    }
+    if (check.noop) return;
+    clearError();
+    try {
+      await onDropAssets(check.moveIds, targetFolderId);
+    } catch (err) {
+      showError(err?.message || "Could not move photos.");
+    }
+  }
+
   tree.addEventListener("dragstart", (e) => {
     if (!onMove || editingId != null || e.target.closest(".lib-folder-edit")) {
       e.preventDefault();
@@ -543,6 +709,7 @@ export function createFoldersSection({
     row.classList.add("is-dragging");
     if (e.dataTransfer) {
       e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData(FOLDER_DRAG_MIME, String(id));
       e.dataTransfer.setData("text/plain", String(id));
     }
     if (f.parent_id != null) rootDrop.hidden = false;
@@ -551,19 +718,48 @@ export function createFoldersSection({
   tree.addEventListener("dragend", () => endDrag());
 
   tree.addEventListener("dragover", (e) => {
-    if (dragId == null) return;
     const row = e.target.closest(".lib-folder-row[data-folder]");
-    if (!row) return;
+    if (dragId != null) {
+      if (!row) { clearDropState(); return; }
+      const targetId = Number(row.dataset.folder);
+      scheduleAutoExpand(row, targetId);
+      const check = canMoveFolderTo(data.folders, dragId, targetId);
+      clearDropHighlights();
+      e.preventDefault();
+      if (check.ok && !check.noop) {
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        row.classList.add("lib-folder-drop-ok");
+      } else if (!check.ok) {
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+        row.classList.add("lib-folder-drop-bad");
+      }
+      return;
+    }
+    if (!isAssetDrag(e)) return;
+    if (!row) { clearDropState(); return; }
     const targetId = Number(row.dataset.folder);
-    const check = canMoveFolderTo(data.folders, dragId, targetId);
+    scheduleAutoExpand(row, targetId);
+    const ids = draggedAssetList(e);
     clearDropHighlights();
-    e.preventDefault();
+    if (!ids.length) {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      row.classList.add("lib-folder-drop-ok");
+      return;
+    }
+    const check = canDropAssets
+      ? canDropAssets(ids, targetId)
+      : canMoveAssetsToFolder(data.folders, ids, targetId);
     if (check.ok && !check.noop) {
+      e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
       row.classList.add("lib-folder-drop-ok");
     } else if (!check.ok) {
+      e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
       row.classList.add("lib-folder-drop-bad");
+    } else if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = "none";
     }
   });
 
@@ -571,15 +767,24 @@ export function createFoldersSection({
     const row = e.target.closest(".lib-folder-row[data-folder]");
     if (row && !row.contains(e.relatedTarget)) {
       row.classList.remove("lib-folder-drop-ok", "lib-folder-drop-bad");
+      if (expandTargetId === Number(row.dataset.folder)) cancelAutoExpand();
     }
   });
 
   tree.addEventListener("drop", (e) => {
-    if (dragId == null) return;
     const row = e.target.closest(".lib-folder-row[data-folder]");
-    if (!row) return;
+    if (dragId != null) {
+      if (!row) return;
+      e.preventDefault();
+      handleDrop(Number(row.dataset.folder));
+      return;
+    }
+    if (!isAssetDrag(e)) return;
+    if (!row) { clearDropState(); return; }
+    const ids = draggedAssetList(e);
+    if (!ids.length) { clearDropState(); return; }
     e.preventDefault();
-    handleDrop(Number(row.dataset.folder));
+    handleAssetDrop(ids, Number(row.dataset.folder));
   });
 
   for (const rootZone of [allRow, rootDrop]) {
@@ -666,6 +871,7 @@ export function createFoldersSection({
     startRename,
     showError,
     clearError,
+    clearDropState,
   };
 }
 

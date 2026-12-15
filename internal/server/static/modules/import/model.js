@@ -145,6 +145,21 @@ export function destInfo(folders, path) {
   return {exists: false, folder: null, top: false, existingPrefix};
 }
 
+// Default parent folder id when creating a new folder from the Import Destination section:
+// if the current destination names an existing folder, nest under it; else if a prefix folder
+// exists, nest under that prefix; otherwise default to top level (null).
+export function defaultNewFolderParentId(folders, path) {
+  const list = folders || [];
+  const d = destInfo(list, path || "");
+  if (d.exists && d.folder) return d.folder.id;
+  if (d.existingPrefix) {
+    const low = d.existingPrefix.toLowerCase();
+    const hit = list.find((f) => f.path.toLowerCase() === low);
+    if (hit) return hit.id;
+  }
+  return null;
+}
+
 // ---- scan items ----------------------------------------------------------------------------------
 
 // The badge of a scan item and why it is (not) imported.

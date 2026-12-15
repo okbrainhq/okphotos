@@ -13,6 +13,7 @@ export function createLeftPanel({
   onSource, onRecursive, onSaved, onSaveCurrent, onSavedMenu, onCollectionMenu,
   onQuickClear, onQuickMenu,
   onCreateFolder = null, onRenameFolder = null, onMoveFolder = null, onFolderMenu = null,
+  getDraggedAssets = null, canDropAssets = null, onDropAssets = null,
 }) {
   const foldersSec = createFoldersSection({
     onSource,
@@ -21,6 +22,9 @@ export function createLeftPanel({
     onRename: onRenameFolder,
     onMove: onMoveFolder,
     onMenu: onFolderMenu,
+    getDraggedAssets,
+    canDropAssets,
+    onDropAssets,
   });
   const folders = foldersSec.node;
 
@@ -113,8 +117,9 @@ export function createLeftPanel({
   function reveal(folderId) { foldersSec.reveal(folderId); }
   function expandFolder(folderId) { foldersSec.expand(folderId); }
   function startFolderRename(folderId) { return foldersSec.startRename(folderId); }
+  function clearDropState() { foldersSec.clearDropState(); }
 
-  return {node, setFolders, setCollections, setSaved, setCurrent, setQuickCount, reveal, expandFolder, startFolderRename};
+  return {node, setFolders, setCollections, setSaved, setCurrent, setQuickCount, reveal, expandFolder, startFolderRename, clearDropState};
 }
 
 // ---- right panel -----------------------------------------------------------------------------------
