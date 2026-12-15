@@ -1544,7 +1544,7 @@ void okp__k_presence(const okp__presence *p, const float tex_pos[4], const float
         /* Roll off toward the first display channel that would clip. */
         float lo, hi;
         display_bounds(cr, cg, cb, &lo, &hi);
-        if (gain < 1.0f && lo > 0.0f && lo < 0.002f) {
+        if (gain < 1.0f && lo < 0.002f) {
             gain = 1.0f + (gain - 1.0f) * smoothstepf(0.0f, 0.002f, lo);
         } else if (gain > 1.0f) {
             const float headroom = fmaxf(0.0f, 1.0f - hi);

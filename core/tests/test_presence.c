@@ -763,6 +763,68 @@ static void test_noisy_edge(void)
     okp_close(img);
 }
 
+/* Direct kernel regression for darkening safeguard across display-channel zero crossing. */
+static void test_presence_darkening_zero_crossing(void)
+{
+    const float band[4] = {-0.08f, -0.08f, -0.08f, -0.08f};
+    okp__presence pr;
+    memset(&pr, 0, sizeof pr);
+    pr.flags = OKP__PRESENCE_TEXTURE;
+    pr.texture = 1.0f;
+    pr.tex_band = band;
+    pr.tex_row = 2;
+    const float pos[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    /* Saturated ramp in linear sRGB whose minimum channel crosses 0.002 -> 0 -> -0.004. */
+    enum { N = 161 };
+    float r[N], g[N], b[N], r0[N], g0[N], b0[N];
+    const float (*m)[3] = okp__srgb_to_rec2020;
+    for (int i = 0; i < N; i++) {
+        const float sr = 0.40f, sg = 0.25f;
+        const float sb = 0.004f - (float)i * 0.00005f;
+        r[i] = r0[i] = m[0][0] * sr + m[0][1] * sg + m[0][2] * sb;
+        g[i] = g0[i] = m[1][0] * sr + m[1][1] * sg + m[1][2] * sb;
+        b[i] = b0[i] = m[2][0] * sr + m[2][1] * sg + m[2][2] * sb;
+    }
+
+    okp__k_presence(&pr, pos, pos, NULL, r, g, b, N);
+
+    /* Away from zero (lo = 0.004), darkening applies cleanly. */
+    CHECK(r[0] < 0.70f * r0[0] && g[0] < 0.70f * g0[0]);
+    /* Near-zero positive protection (lo = 0.0002, index 76) fades darkening strongly. */
+    CHECK(r[76] > 0.95f * r0[76] && g[76] > 0.95f * g0[76]);
+
+    /* Bright channels and applied gain stay continuous across lo = 0 (no contour jump). */
+    float worst_dr = 0.0f, worst_dg = 0.0f, worst_gain_step = 0.0f;
+    for (int i = 1; i < N; i++) {
+        const float dr = fabsf(r[i] - r[i - 1]);
+        const float dg = fabsf(g[i] - g[i - 1]);
+        const float dgain = fabsf(r[i] / r0[i] - r[i - 1] / r0[i - 1]);
+        if (dr > worst_dr) worst_dr = dr;
+        if (dg > worst_dg) worst_dg = dg;
+        if (dgain > worst_gain_step) worst_gain_step = dgain;
+    }
+    CHECK(worst_dr < 0.015f);
+    CHECK(worst_dg < 0.015f);
+    CHECK(worst_gain_step < 0.04f);
+
+    /* At and below zero (indices 80..N-1), darkening stays continuously faded out. */
+    CHECK(fabsf(r[80] - r0[80]) < 1e-6f && fabsf(g[80] - g0[80]) < 1e-6f);
+    CHECK(fabsf(r[N - 1] - r0[N - 1]) < 1e-6f && fabsf(g[N - 1] - g0[N - 1]) < 1e-6f);
+
+    /* Neutrals remain bit-exact R == G == B across zero, near-zero, and midtone values. */
+    static const float neutrals[] = {-0.001f, 0.0f, 1e-5f, 0.0002f, 0.001f, 0.002f, 0.01f, 0.18f};
+    enum { NN = (int)(sizeof neutrals / sizeof neutrals[0]) };
+    float nr[NN], ng[NN], nb[NN];
+    for (int i = 0; i < NN; i++) nr[i] = ng[i] = nb[i] = neutrals[i];
+    okp__k_presence(&pr, pos, pos, NULL, nr, ng, nb, NN);
+    for (int i = 0; i < NN; i++) {
+        CHECK(nr[i] == ng[i] && ng[i] == nb[i]);
+    }
+    CHECK(nr[0] == neutrals[0] && nr[1] == neutrals[1]);
+    CHECK(nr[NN - 1] < 0.70f * neutrals[NN - 1]);
+}
+
 static void test_halos(void)
 {
     static const double contrasts[] = {0.5, 1.0, 2.0, 4.0, 6.0};
@@ -1551,6 +1613,7 @@ int main(void)
     RUN(test_clarity_scale_midtone_and_sign);
     RUN(test_mixed_response);
     RUN(test_noisy_edge);
+    RUN(test_presence_darkening_zero_crossing);
     RUN(test_halos);
     RUN(test_dehaze_physical_spatial_and_sign);
     RUN(test_geometry_seams_tiles_export_and_layers);
