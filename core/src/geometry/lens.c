@@ -374,8 +374,14 @@ static void plan_cannot(okp__lens_plan *plan, int list, const okp__opcode *op, c
 
 static int planes_differ(const okp__op_warp *w)
 {
-    return w->planes == 3 && (memcmp(w->kr[0], w->kr[1], sizeof w->kr[0]) != 0 || memcmp(w->kr[2], w->kr[1], sizeof w->kr[0]) != 0 ||
-                              memcmp(w->kt[0], w->kt[1], sizeof w->kt[0]) != 0 || memcmp(w->kt[2], w->kt[1], sizeof w->kt[0]) != 0);
+    if (w->planes != 3) return 0;
+    for (int p = 0; p < 3; p += 2) {
+        for (int k = 0; k < 4; k++)
+            if (w->kr[p][k] != w->kr[1][k]) return 1;
+        for (int k = 0; k < 2; k++)
+            if (w->kt[p][k] != w->kt[1][k]) return 1;
+    }
+    return 0;
 }
 
 void okp__lens_plan_build(const okp__container *ct, okp__lens_plan *plan)
@@ -521,14 +527,26 @@ static int build_warp(okp__lens *L, const okp__container *ct, const okp__lens_pl
     for (int p = 0; p < 3; p++) L->fac[p] = lut + (size_t)p * n;
     L->lut_scale = (double)OKP__LENS_LUT_N / r_max;
 
-    /* For CA alone: how far the inverse of the green radius may look. */
+    /* For CA alone: how far the inverse of the green radius may look, while every plane stays
+     * plausible (within FACTOR_MIN..FACTOR_MAX and radially monotone). */
     double r_hi = r_max;
     if (want_c && !want_d) {
-        double prev = r_max * model_full(&m, 1, r_max);
+        double prev[3];
+        for (int p = 0; p < 3; p++) prev[p] = r_max * model_full(&m, p, r_max);
         for (int i = 1; i <= 64; i++) {
-            const double r = r_max * (1.0 + (double)i / 64.0), f = model_full(&m, 1, r), h = r * f;
-            if (!(f >= FACTOR_MIN && f <= FACTOR_MAX) || !(h > prev)) break;
-            prev = h;
+            const double r = r_max * (1.0 + (double)i / 64.0);
+            double h[3];
+            int ok = 1;
+            for (int p = 0; p < 3; p++) {
+                const double f = model_full(&m, p, r);
+                h[p] = r * f;
+                if (!(f >= FACTOR_MIN && f <= FACTOR_MAX) || !(h[p] > prev[p])) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!ok) break;
+            for (int p = 0; p < 3; p++) prev[p] = h[p];
             r_hi = r;
         }
     }
@@ -943,11 +961,12 @@ void okp__lens_row_coords(const okp__lens *L, uint32_t scale, uint32_t x0, uint3
 /* The vignetting gains of one row of destination pixels, one per channel. A gain that follows
  * the warp in the list is a function of the corrected position; one that precedes it, of the
  * position on the sensor, which is where each plane is read from (xy; NULL when the picture
- * is not warped). */
-static void lens_row_gain(const okp__lens *L, uint32_t scale, uint32_t x0, uint32_t y, uint32_t n, const float *xy,
-                          float *restrict gain)
+ * is not warped), clamped to the base so edge-repeated taps keep the edge pixel's gain. */
+static void lens_row_gain(const okp__lens *L, uint32_t scale, uint32_t bw, uint32_t bh, uint32_t x0, uint32_t y,
+                          uint32_t n, const float *xy, float *restrict gain)
 {
     const double s = (double)scale;
+    const double umax = bw > 0 ? (double)(bw - 1) : 0.0, vmax = bh > 0 ? (double)(bh - 1) : 0.0;
     const int planes = L->per_plane ? 3 : 1;
     const double py = ((double)y + 0.5) * s;
     for (uint32_t i = 0; i < n; i++) {
@@ -961,7 +980,9 @@ static void lens_row_gain(const okp__lens *L, uint32_t scale, uint32_t x0, uint3
             }
             for (int p = 0; p < planes; p++) {
                 const float *q = xy + ((size_t)i * (size_t)planes + (size_t)p) * 2;
-                before[p] *= radial_gain(g, ((double)q[0] + 0.5) * s, ((double)q[1] + 0.5) * s);
+                const double u = q[0] > 0.0f ? ((double)q[0] < umax ? (double)q[0] : umax) : 0.0;
+                const double v = q[1] > 0.0f ? ((double)q[1] < vmax ? (double)q[1] : vmax) : 0.0;
+                before[p] *= radial_gain(g, (u + 0.5) * s, (v + 0.5) * s);
             }
             if (planes == 1) before[1] = before[2] = before[0];
         }
@@ -1024,7 +1045,7 @@ void okp__lens_rows(const okp__lens *L, uint32_t scale, uint32_t bw, uint32_t bh
             if (in != out) memcpy(out, in, (size_t)w * 3 * sizeof(float));
         }
         if (L->n_radial3) {
-            lens_row_gain(L, scale, x, y + j, w, L->warp ? xy : NULL, gain);
+            lens_row_gain(L, scale, bw, bh, x, y + j, w, L->warp ? xy : NULL, gain);
             okp__k_gain_row(out, gain, w, L->white_out);
         }
     }
