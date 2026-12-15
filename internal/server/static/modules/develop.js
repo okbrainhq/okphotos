@@ -1877,11 +1877,30 @@ function createDevelop(root, ctx) {
   async function exportPhotos(ids = null) {
     const list = Array.isArray(ids) && ids.length ? [...new Set(ids)] : (S.id ? [S.id] : []);
     if (!list.length || S.mode === "empty") return;
-    if (list.includes(S.id)) await S.saver?.flush();
+    const token = S.loadToken;
+    const activeId = S.id;
+    if (activeId != null && list.includes(activeId)) {
+      if (S.tool === "crop") commitCrop();
+      const saver = S.saver;
+      if (saver && (saver.dirty || saver.state === "error")) {
+        const saveState = await saver.flush();
+        if (token !== S.loadToken || S.stopped || S.mode !== "edit" || S.saver !== saver) return;
+        if (saveState === "error" || saver.state === "error" || saver.dirty) {
+          ctx.ui.toast({
+            kind: "error",
+            id: "dev-export",
+            title: "Could not save this photo first",
+            message: saver.error?.message || "Save the active photo's edits before exporting.",
+          });
+          return;
+        }
+      }
+    }
     const name = list.length === 1
-      ? (list[0] === S.id ? (S.asset?.name || null) : (strip.items.find((a) => a.id === list[0])?.name || null))
+      ? (list[0] === activeId ? (S.asset?.name || null) : (strip.items.find((a) => a.id === list[0])?.name || null))
       : null;
     const x = await import("./export/dialog.js");
+    if (token !== S.loadToken || S.stopped || S.mode === "empty") return;
     x.openExport(ctx, {from: "develop", ids: list, name});
   }
   async function exportPhoto() {
