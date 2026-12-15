@@ -337,6 +337,142 @@ try {
     await page.waitFor("!document.querySelector('.context-menu')");
   });
 
+  await check("Loupe & Fullscreen prefetch next/prev decoded previews and switch smoothly without blur-to-sharp or blank flash", async () => {
+    state.reset();
+    state.thumbDelayMs = 20;
+    state.previewDelayMs = 25;
+    state.warmMode = "ok";
+
+    // Pick a fresh uncached region in Grid (starting around index 40) and open Loupe.
+    await page.press("g");
+    await page.waitFor("okphotosLibrary.state.view === 'grid'");
+    const baseIdx = await page.eval(`(() => {
+      const L = okphotosLibrary;
+      L.grid.scrollToIndex(40, {center: true});
+      const id = L.source.ids[40];
+      L.selection.single(id);
+      return 40;
+    })()`);
+    await page.waitFor("!!okphotosLibrary.source.get(okphotosLibrary.source.ids[40]) && !!okphotosLibrary.source.get(okphotosLibrary.source.ids[41]) && !!okphotosLibrary.source.get(okphotosLibrary.source.ids[39])", {timeout: 10000});
+
+    await page.press("e");
+    await page.waitFor(`okphotosLibrary.state.view === 'loupe' && document.querySelector('.lib-viewer .lib-photo.full')?.dataset.id == okphotosLibrary.source.ids[${baseIdx}]`, {timeout: 10000, what: "initial loupe photo full"});
+
+    // Wait for gated prefetch of next (+1) and prev (-1) to complete and decode into nearby ready cache.
+    await page.waitFor(`(() => {
+      const L = okphotosLibrary;
+      const next = L.source.get(L.source.ids[${baseIdx + 1}]);
+      const prev = L.source.get(L.source.ids[${baseIdx - 1}]);
+      return Boolean(next && prev && L.nearby.isReady('/img/preview/' + next.sha + '/' + next.edit_rev) && L.nearby.isReady('/img/preview/' + prev.sha + '/' + prev.edit_rev));
+    })()`, {timeout: 5000, what: "next and prev prefetched & decoded"});
+
+    // Step Right to already-prefetched next photo: ZERO new HTTP preview req for it, ZERO blurry thumb, instant .full!
+    const nextSha = await page.eval(`okphotosLibrary.source.get(okphotosLibrary.source.ids[${baseIdx + 1}]).sha`);
+    const curSha = await page.eval(`okphotosLibrary.source.get(okphotosLibrary.source.ids[${baseIdx}]).sha`);
+    state.previewReqs.length = 0;
+    await page.press("ArrowRight");
+    const afterNext = await page.eval(`(() => {
+      const frame = document.querySelector('.lib-viewer .lib-photo');
+      return {
+        id: Number(frame.dataset.id),
+        wantId: okphotosLibrary.source.ids[${baseIdx + 1}],
+        isFull: frame.classList.contains('full'),
+        isFade: frame.classList.contains('full-fade'),
+        hasThumb: !!frame.querySelector('.lib-photo-thumb'),
+      };
+    })()`);
+    assert.equal(afterNext.id, afterNext.wantId, "moved to next photo");
+    assert.equal(afterNext.isFull, true, "prefetched next photo is immediately full-res");
+    assert.equal(afterNext.isFade, false, "prefetched next photo skips thumb->full fade");
+    assert.equal(afterNext.hasThumb, false, "prefetched next photo skips blurry thumbnail");
+    assert.ok(!state.previewReqs.some((r) => r.sha === nextSha), "no duplicate HTTP fetch for prefetched next photo");
+
+    // Stepping back Left to previous photo (retained in LRU): also instant, zero thumb, zero HTTP fetch!
+    await page.press("ArrowLeft");
+    const afterPrev = await page.eval(`(() => {
+      const frame = document.querySelector('.lib-viewer .lib-photo');
+      return {
+        id: Number(frame.dataset.id),
+        wantId: okphotosLibrary.source.ids[${baseIdx}],
+        isFull: frame.classList.contains('full'),
+        hasThumb: !!frame.querySelector('.lib-photo-thumb'),
+      };
+    })()`);
+    assert.equal(afterPrev.id, afterPrev.wantId, "returned to previous photo");
+    assert.equal(afterPrev.isFull, true, "recently viewed photo is immediately full-res");
+    assert.equal(afterPrev.hasThumb, false, "recently viewed photo skips blurry thumbnail");
+    assert.ok(!state.previewReqs.some((r) => r.sha === curSha), "no duplicate HTTP fetch for retained photo");
+
+    // Enter Fullscreen (F) and step to prefetched prev (-1) and next (+1): shares decoded cache seamlessly!
+    const prevSha = await page.eval(`okphotosLibrary.source.get(okphotosLibrary.source.ids[${baseIdx - 1}]).sha`);
+    state.previewReqs.length = 0;
+    await page.press("f");
+    await page.waitFor("okphotosLibrary.fullscreen === true");
+    const fsEnter = await page.eval(`(() => {
+      const frame = document.querySelector('.lib-fullscreen .lib-photo');
+      return {isFull: frame.classList.contains('full'), hasThumb: !!frame.querySelector('.lib-photo-thumb')};
+    })()`);
+    assert.equal(fsEnter.isFull, true, "fullscreen inherits decoded preview immediately");
+    assert.equal(fsEnter.hasThumb, false, "fullscreen skips blurry thumbnail for cached active photo");
+
+    await page.press("ArrowLeft");
+    const fsPrev = await page.eval(`(() => {
+      const frame = document.querySelector('.lib-fullscreen .lib-photo');
+      return {
+        id: Number(frame.dataset.id),
+        wantId: okphotosLibrary.source.ids[${baseIdx - 1}],
+        isFull: frame.classList.contains('full'),
+        hasThumb: !!frame.querySelector('.lib-photo-thumb'),
+      };
+    })()`);
+    assert.equal(fsPrev.id, fsPrev.wantId, "fullscreen stepped to prev photo");
+    assert.equal(fsPrev.isFull, true, "fullscreen prefetched prev photo is immediately full-res");
+    assert.equal(fsPrev.hasThumb, false, "fullscreen prefetched prev photo skips blurry thumbnail");
+    assert.ok(!state.previewReqs.some((r) => r.sha === prevSha), "no duplicate HTTP fetch in fullscreen for prefetched prev");
+
+    // Cold uncached jump: verify previous photo remains visible as outgoing (no blank flash) and thumb->full cross-fades cleanly.
+    await page.press("Escape");
+    await page.waitFor("okphotosLibrary.fullscreen === false");
+    state.thumbDelayMs = 40;
+    state.previewDelayMs = 60;
+    await page.eval(`(() => {
+      const L = okphotosLibrary;
+      L.grid.scrollToIndex(120, {center: true});
+    })()`);
+    // Ensure metadata for 120 is loaded first, then jump to 120 in Loupe.
+    await page.eval(`okphotosLibrary.source.want([okphotosLibrary.source.ids[120]])`);
+    await page.waitFor("!!okphotosLibrary.source.get(okphotosLibrary.source.ids[120])");
+    const coldCheck = await page.eval(`(() => {
+      const L = okphotosLibrary;
+      const targetId = L.source.ids[120];
+      L.selection.single(targetId);
+      L.viewer.show('loupe', [targetId], targetId);
+      const frame = document.querySelector('.lib-viewer .lib-photo');
+      const outgoing = frame.querySelector('img.lib-photo-outgoing');
+      const outStyle = outgoing ? getComputedStyle(outgoing) : null;
+      return {
+        hasOutgoing: !!outgoing,
+        outgoingOpacity: outStyle ? outStyle.opacity : null,
+        outgoingVis: outStyle ? outStyle.visibility : null,
+      };
+    })()`);
+    assert.equal(coldCheck.hasOutgoing, true, "cold switch retains outgoing image briefly to prevent blank flash");
+    assert.equal(coldCheck.outgoingOpacity, "1", `outgoing image must stay opaque while next thumb decodes (got ${coldCheck.outgoingOpacity})`);
+    assert.equal(coldCheck.outgoingVis, "visible", `outgoing image must stay visible (got ${coldCheck.outgoingVis})`);
+    await page.waitFor("document.querySelector('.lib-viewer .lib-photo.full-settled')?.dataset.id == okphotosLibrary.source.ids[120]", {timeout: 5000, what: "cold photo promoted and settled"});
+    const settledState = await page.eval(`(() => {
+      const frame = document.querySelector('.lib-viewer .lib-photo');
+      return {
+        outgoingCount: frame.querySelectorAll('img.lib-photo-outgoing').length,
+        isFull: frame.classList.contains('full'),
+        isFade: frame.classList.contains('full-fade'),
+        isSettled: frame.classList.contains('full-settled'),
+      };
+    })()`);
+    assert.equal(settledState.outgoingCount, 0, "outgoing image cleaned up once new photo painted");
+    assert.equal(settledState.isFull && settledState.isFade && settledState.isSettled, true, `cold photo cross-fade settled: ${JSON.stringify(settledState)}`);
+  });
+
   await check("Develop filmstrip bounds concurrency <= 3, sends warm hints when configured, cancels offscreen on scroll, and preserves selection/edits", async () => {
     state.reset();
     state.thumbDelayMs = 30;
