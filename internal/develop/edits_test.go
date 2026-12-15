@@ -25,6 +25,25 @@ func TestGroupsCoverParams(t *testing.T) {
 	if err := json.Unmarshal(imaging.DefaultParams(), &full); err != nil {
 		t.Fatal(err)
 	}
+	wantOrder := []string{"profile", "wb", "tone", "curve", "presence", "color", "hsl", "crop", "lens", "sharpen"}
+	if !reflect.DeepEqual(groupOrder, wantOrder) {
+		t.Fatalf("groupOrder = %v, want %v", groupOrder, wantOrder)
+	}
+	wantFields := map[string][]string{
+		"profile":  {"profile", "look"},
+		"wb":       {"wb"},
+		"tone":     {"exposure", "contrast", "highlights", "shadows", "whites", "blacks"},
+		"curve":    {"curve"},
+		"presence": {"texture", "clarity", "dehaze"},
+		"color":    {"vibrance", "saturation"},
+		"hsl":      {"hsl"},
+		"crop":     {"crop", "rotate", "flip_h"},
+		"lens":     {"lens"},
+		"sharpen":  {"sharpen"},
+	}
+	if !reflect.DeepEqual(groupFields, wantFields) {
+		t.Fatalf("groupFields = %v, want %v", groupFields, wantFields)
+	}
 	owner := map[string]string{}
 	for g, fs := range groupFields {
 		for _, f := range fs {
@@ -325,6 +344,67 @@ func TestPresets(t *testing.T) {
 	e.ok("GET", "/api/presets", nil, 200, &list)
 	if len(list.Presets) != 2 {
 		t.Fatalf("after delete %d", len(list.Presets))
+	}
+}
+
+func TestPresenceGroup(t *testing.T) {
+	// parseGroups orders "presence" between "curve" and "color".
+	gotGroups, herr := parseGroups([]string{"color", "presence", "curve", "presence"})
+	if herr != nil || !reflect.DeepEqual(gotGroups, []string{"curve", "presence", "color"}) {
+		t.Fatalf("parseGroups = %v, %v", gotGroups, herr)
+	}
+
+	e := newEnv(t, Options{})
+	src := e.asset(800, 600, "")
+	dst := e.asset(800, 600, "")
+
+	dstLayer := `{"name":"Keep","visible":true,"adjustments":{"texture":10,"clarity":-5,"dehaze":20},"strokes":[{"erase":false,"size":0.1,"feather":0.5,"points":[[0.5,0.5]]}]}`
+	e.ok("PUT", fmt.Sprintf("/api/assets/%d/edit", src), map[string]any{"params": map[string]any{
+		"exposure": 0.5, "texture": 25, "clarity": -15, "dehaze": 40, "vibrance": 30, "saturation": -20,
+	}}, 200, nil)
+	e.ok("PUT", fmt.Sprintf("/api/assets/%d/edit", dst), map[string]any{"params": json.RawMessage(
+		`{"exposure":-0.5,"texture":-10,"clarity":50,"vibrance":12,"layers":[` + dstLayer + `]}`)}, 200, nil)
+
+	// Pasting only "presence" copies texture/clarity/dehaze whole and leaves tone, color, and target layers intact.
+	var res pasteResp
+	e.ok("POST", "/api/edits/paste", map[string]any{"from": src, "to": []int64{dst}, "groups": []string{"presence"}}, 200, &res)
+	want := `{"v":1,"exposure":-0.5,"texture":25,"clarity":-15,"dehaze":40,"vibrance":12,"layers":[` + dstLayer + `]}`
+	if r := e.editOf(dst); string(r.Params) != want {
+		t.Fatalf("paste presence:\ngot:  %s\nwant: %s", r.Params, want)
+	}
+
+	// Pasting only "color" copies vibrance/saturation without touching presence keys.
+	e.ok("POST", "/api/edits/paste", map[string]any{"from": src, "to": []int64{dst}, "groups": []string{"color"}}, 200, &res)
+	want2 := `{"v":1,"exposure":-0.5,"texture":25,"clarity":-15,"dehaze":40,"vibrance":30,"saturation":-20,"layers":[` + dstLayer + `]}`
+	if r := e.editOf(dst); string(r.Params) != want2 {
+		t.Fatalf("paste color:\ngot:  %s\nwant: %s", r.Params, want2)
+	}
+
+	// A source omitting clarity resets clarity to 0 when pasting "presence" (group copied whole).
+	e.ok("POST", "/api/edits/paste", map[string]any{
+		"params": map[string]any{"texture": 10, "dehaze": -5, "vibrance": 99},
+		"to":     []int64{dst},
+		"groups": []string{"presence"},
+	}, 200, &res)
+	want3 := `{"v":1,"exposure":-0.5,"texture":10,"dehaze":-5,"vibrance":30,"saturation":-20,"layers":[` + dstLayer + `]}`
+	if r := e.editOf(dst); string(r.Params) != want3 {
+		t.Fatalf("paste partial presence:\ngot:  %s\nwant: %s", r.Params, want3)
+	}
+
+	// Preset with groups:["color","presence"] normalises group order and stores only those fields.
+	var pr struct {
+		Preset presetResp `json:"preset"`
+	}
+	e.ok("POST", "/api/presets", map[string]any{
+		"name":   "Crisp",
+		"groups": []string{"color", "presence"},
+		"params": map[string]any{"exposure": 1, "texture": 12, "clarity": 18, "dehaze": -6, "vibrance": 8},
+	}, 200, &pr)
+	if !reflect.DeepEqual(pr.Preset.Groups, []string{"presence", "color"}) {
+		t.Fatalf("preset groups = %v", pr.Preset.Groups)
+	}
+	if string(pr.Preset.Params) != `{"v":1,"texture":12,"clarity":18,"dehaze":-6,"vibrance":8}` {
+		t.Fatalf("preset params = %s", pr.Preset.Params)
 	}
 }
 

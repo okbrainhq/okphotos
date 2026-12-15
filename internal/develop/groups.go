@@ -9,21 +9,22 @@ import (
 )
 
 // groupOrder lists the parameter groups of API.md 6.5 in their documented order.
-var groupOrder = []string{"profile", "wb", "tone", "curve", "color", "hsl", "crop", "lens", "sharpen"}
+var groupOrder = []string{"profile", "wb", "tone", "curve", "presence", "color", "hsl", "crop", "lens", "sharpen"}
 
 // groupFields maps each group to its top-level PARAMS.md keys. Every global key but "v" is in
 // exactly one group (TestGroupsCoverParams); "layers" is photo-local and belongs to no group, so
 // paste/sync/presets never copy or store it and always preserve a target's own layers.
 var groupFields = map[string][]string{
-	"profile": {"profile", "look"},
-	"wb":      {"wb"},
-	"tone":    {"exposure", "contrast", "highlights", "shadows", "whites", "blacks"},
-	"curve":   {"curve"},
-	"color":   {"vibrance", "saturation"},
-	"hsl":     {"hsl"},
-	"crop":    {"crop", "rotate", "flip_h"},
-	"lens":    {"lens"},
-	"sharpen": {"sharpen"},
+	"profile":  {"profile", "look"},
+	"wb":       {"wb"},
+	"tone":     {"exposure", "contrast", "highlights", "shadows", "whites", "blacks"},
+	"curve":    {"curve"},
+	"presence": {"texture", "clarity", "dehaze"},
+	"color":    {"vibrance", "saturation"},
+	"hsl":      {"hsl"},
+	"crop":     {"crop", "rotate", "flip_h"},
+	"lens":     {"lens"},
+	"sharpen":  {"sharpen"},
 }
 
 // parseGroups validates a groups list: non-empty names of groupOrder, or exactly ["all"]. It

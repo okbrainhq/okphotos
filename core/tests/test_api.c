@@ -7,6 +7,7 @@
 static void test_version_and_caps(void)
 {
     CHECK_STR(okp_version(), OKP_VERSION_STRING);
+    CHECK_EQ_INT(OKP_ABI_VERSION, 3);
     CHECK_EQ_INT(okp_abi_version(), OKP_ABI_VERSION);
     uint32_t caps = okp_capabilities();
     CHECK(caps & OKP_CAP_SYNTHETIC);
