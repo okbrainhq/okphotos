@@ -978,10 +978,10 @@ One flow, two choices: **where from** and **where to**.
    | Group | Rule | What happens |
    |---|---|---|
    | new | not in any group below | imported |
-   | duplicate | a file with the same SHA-256 is already in the library (any folder), or appeared earlier in this scan (files are taken in sorted path order) | skipped |
+   | duplicate | a non-trashed original with the same content SHA-256 is already in the library (any folder), or appeared earlier in this scan (files are taken in sorted path order) | skipped |
    | damaged, empty | zero length | reported, **not imported** |
    | damaged, truncated | the header parses but strip or tile data runs past the end of the file. Checked for the TIFF-based formats the container parser reads; other kinds can only be "empty". | imported with `damaged = 1` |
-   | collision | the destination folder already has a file with that name (case-folded, 5.1) and different content, or an earlier file of this scan lands there with the same case-folded name | imported under a new name |
+   | collision | the destination folder already reserves that name (case-folded, 5.1), including an entry in Trash, or an earlier file of this scan lands there with the same case-folded name | imported under a new name |
 
    **Collision names**: `-2` is inserted before the extension (`L1000123.DNG` → `L1000123-2.DNG`);
    if that is taken too, `-3`, and so on. A truncated file is checked for collisions like any other
@@ -992,11 +992,13 @@ One flow, two choices: **where from** and **where to**.
    `want_path`, `source_path`, `import_id`, `meta_rev = 0`); then the store operation (8.1).
 
 - The duplicate check of step 3 may hash the source files during the scan; the hash is computed
-  again while copying, and that second value is the asset's identity.
+  again while copying. A match only in Trash allows a fresh import without changing the trash
+  entry. Like a physical copy, it uses a distinct rendition key and stores the content hash in
+  `file_sha256` for storage, verification and subsequent duplicate checks.
 - A RAW and a JPEG with the same base name in the same folder become one stack with the RAW on
   top. Stacking uses the final names, after any collision suffix.
 - There are no rename templates, no date-based destination rules and no metadata import from other
-  tools. A second import of the same directory finds nothing new.
+  tools. A second import of the same directory finds nothing new unless files were changed or removed from the library.
 - If the source is already inside a tier root, the dialog offers "add in place" (section 11)
   instead of copying.
 - Import pauses at the inbox high-water mark (section 6) and resumes as store operations complete.

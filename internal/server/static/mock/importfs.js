@@ -274,9 +274,9 @@ export class Importer {
           let damaged = null;
           let duplicateOf = null;
           let destName = f.name;
-          const dupId = f.assetId ?? this.imported.get(f.abs);
+          const dupId = this.imported.get(f.abs) ?? f.assetId;
           if (f.size === 0) { status = "damaged"; damaged = "empty"; }
-          else if (dupId && lib?.has(dupId)) { status = "duplicate"; duplicateOf = dupId; }
+          else if (dupId && lib?.has(dupId) && !lib.trashed[dupId - 1]) { status = "duplicate"; duplicateOf = dupId; }
           else {
             if (f.tag === "truncated") { status = "damaged"; damaged = "truncated"; }
             const key = destDir.toLowerCase();

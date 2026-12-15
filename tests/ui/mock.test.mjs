@@ -386,6 +386,13 @@ describe("endpoint index (API.md section 12)", () => {
     const s2 = await api.ok("GET", `/api/import/scan/${again.scan_id}`);
     assert.equal(s2.counts.new, 0);
     assert.equal(s2.counts.duplicate, imp.imported);
+    const {items} = await api.ok("GET", `/api/import/scan/${again.scan_id}/items?status=duplicate`);
+    await api.ok("POST", "/api/assets/trash", {ids: [items[0].duplicate_of], trashed: true});
+    const retry = await api.ok("POST", "/api/import/scan", {source: "/home/mock/Pictures", dest_folder: "Home pictures"}, 202);
+    await api.waitJob(retry.job_id);
+    const s3 = await api.ok("GET", `/api/import/scan/${retry.scan_id}`);
+    assert.equal(s3.counts.duplicate, imp.imported - 1);
+    assert.equal(s3.counts.collision, 1);
   });
 });
 

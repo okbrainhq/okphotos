@@ -314,11 +314,11 @@ func (c *cataloguer) insertDescribed(ctx context.Context, f *fetched, n catalog.
 			out.status, out.assetID = statusKnown, id
 			return err
 		}
-		if id, err := conn.QueryInt64("SELECT id FROM assets WHERE copy_of IS NULL AND (sha256 = ? OR file_sha256 = ?) ORDER BY id LIMIT 1", f.sha[:], f.sha[:]); err == nil {
+		if id, err := tx.CheckImport(&n); err != nil {
+			return err
+		} else if id != 0 {
 			out.status, out.assetID = statusDuplicate, id
 			return nil
-		} else if err != sqlite.ErrNoRows {
-			return err
 		}
 		before, err := conn.QueryInt64("SELECT count(*) FROM folders")
 		if err != nil {
@@ -337,10 +337,6 @@ func (c *cataloguer) insertDescribed(ctx context.Context, f *fetched, n catalog.
 		id, err := tx.InsertAsset(n)
 		var ce *catalog.ConflictError
 		switch {
-		case errors.As(err, &ce) && ce.Code == "duplicate":
-			out.status = statusDuplicate
-			out.assetID, err = conn.QueryInt64("SELECT id FROM assets WHERE copy_of IS NULL AND (sha256 = ? OR file_sha256 = ?) ORDER BY id LIMIT 1", f.sha[:], f.sha[:])
-			return err
 		case errors.As(err, &ce):
 			out.status = statusConflict
 			out.message = fmt.Sprintf("the folder %q already has another photo named %q", dir, name)
@@ -364,6 +360,9 @@ func (c *cataloguer) insertDescribed(ctx context.Context, f *fetched, n catalog.
 		return outcome{}, err
 	}
 	if out.status == statusAdded {
+		if key := n.RenditionSHA(); key != f.sha && c.cache != nil {
+			c.cache.SeedRenditions(f.shaHex(), hex.EncodeToString(key[:]))
+		}
 		c.pub.Publish(events.Assets(events.ReasonImport, []int64{out.assetID}, []int64{out.folderID}))
 		if out.newFold {
 			c.pub.Publish(events.Folders(events.FoldersImport))
@@ -414,7 +413,7 @@ func stackPartner(tx *catalog.Tx, id int64) error {
 		return nil
 	}
 	base := catalog.Fold(strings.TrimSuffix(name, path.Ext(name)))
-	rows := conn.Query("SELECT id, name FROM assets WHERE folder_id = ? AND kind = ? AND stack_id IS NULL AND id <> ? ORDER BY id", folder, want, id)
+	rows := conn.Query("SELECT id, name FROM assets WHERE folder_id = ? AND kind = ? AND stack_id IS NULL AND trashed_at IS NULL AND copy_of IS NULL AND id <> ? ORDER BY id", folder, want, id)
 	var partner int64
 	for rows.Next() {
 		n := rows.Text(1)

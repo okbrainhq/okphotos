@@ -701,25 +701,23 @@ func withSuffix(name string, n int) string {
 	return s
 }
 
-// libraryFolder is what the catalog holds in one destination folder: names (case-folded) and
-// the hash of the asset holding each.
+// Names stay reserved even in Trash: the old file can still be on disk, and
+// restoring it later must not conflict with a re-import.
 type libraryFolder struct {
-	names map[string][32]byte
+	names map[string]bool
 }
 
 // loadFolder reads the names in the library folder at path (matched case-insensitively, as
 // EnsureFolderPath does).
 func loadFolder(conn *sqlite.Conn, folder string) (libraryFolder, error) {
-	lf := libraryFolder{names: map[string][32]byte{}}
+	lf := libraryFolder{names: map[string]bool{}}
 	if folder == "" {
 		return lf, nil
 	}
-	rows := conn.Query(`SELECT a.name_fold, coalesce(a.file_sha256, a.sha256) FROM assets a JOIN folders f ON f.id = a.folder_id
+	rows := conn.Query(`SELECT a.name_fold FROM assets a JOIN folders f ON f.id = a.folder_id
 		WHERE f.path_fold = ?`, catalog.Fold(folder))
 	for rows.Next() {
-		var sha [32]byte
-		copy(sha[:], rows.Blob(1))
-		lf.names[rows.Text(0)] = sha
+		lf.names[rows.Text(0)] = true
 	}
 	return lf, rows.Err()
 }
@@ -777,13 +775,13 @@ func (d *decider) decide(conn *sqlite.Conn, files []Item, i int, excluded bool) 
 			f.Status, f.DupIndex = StatusDuplicate, j
 			return nil
 		}
-		id, err := conn.QueryInt64("SELECT id FROM assets WHERE copy_of IS NULL AND (sha256 = ? OR file_sha256 = ?) ORDER BY id LIMIT 1", f.SHA[:], f.SHA[:])
-		if err == nil {
+		id, _, err := catalog.ImportMatch(conn, f.SHA)
+		if err != nil {
+			return err
+		}
+		if id != 0 {
 			f.Status, f.DuplicateOf = StatusDuplicate, id
 			return nil
-		}
-		if err != sqlite.ErrNoRows {
-			return err
 		}
 	} else if id, ok, err := quickDuplicate(conn, filepath.Join(d.source, filepath.FromSlash(f.Rel)), f.Size, f.MTime); err != nil {
 		return err
@@ -801,15 +799,12 @@ func (d *decider) decide(conn *sqlite.Conn, files []Item, i int, excluded bool) 
 	// 3. truncated, 4. collision, 5. new
 	taken := d.taken[f.DestFolder]
 	fold := catalog.Fold(f.DestName)
-	clash := taken[fold]
-	if sha, ok := lf.names[fold]; ok && !(f.HasSHA && sha == f.SHA) {
-		clash = true
-	}
+	clash := taken[fold] || lf.names[fold]
 	if clash {
 		for n := 2; ; n++ {
 			cand := withSuffix(f.DestName, n)
 			cf := catalog.Fold(cand)
-			if _, inLib := lf.names[cf]; !inLib && !taken[cf] {
+			if !lf.names[cf] && !taken[cf] {
 				f.DestName, fold = cand, cf
 				break
 			}
@@ -830,7 +825,11 @@ func (d *decider) decide(conn *sqlite.Conn, files []Item, i int, excluded bool) 
 // quickDuplicate finds an asset imported earlier from the same source path with the same size
 // and mtime (an unchanged file of a source imported before).
 func quickDuplicate(conn *sqlite.Conn, abs string, size int64, mtime time.Time) (int64, bool, error) {
-	id, err := conn.QueryInt64(`SELECT a.id FROM import_files f JOIN assets a ON a.id = coalesce(f.asset_id, f.dup_of)
+	id, err := conn.QueryInt64(`SELECT a.id FROM import_files f
+		JOIN assets prev ON prev.id = coalesce(f.asset_id, f.dup_of)
+		JOIN assets a ON a.copy_of IS NULL AND a.trashed_at IS NULL AND
+			((a.file_sha256 IS NULL AND a.sha256 = coalesce(prev.file_sha256, prev.sha256))
+			 OR a.file_sha256 = coalesce(prev.file_sha256, prev.sha256))
 		WHERE f.source_path = ? AND f.size = ? AND f.mtime_ns = ? AND (f.asset_id IS NOT NULL OR f.dup_of IS NOT NULL)
 		LIMIT 1`, abs, size, mtime.UnixNano())
 	if err == sqlite.ErrNoRows {

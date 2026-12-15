@@ -260,6 +260,47 @@ func TestIngestIntoEngine(t *testing.T) {
 	noViolations(t, "I1", lib.CheckI1(ctx))
 	noViolations(t, "I2", lib.CheckI2(ctx))
 	noViolations(t, "I3", lib.CheckConverged(ctx, nil))
+
+	// Re-import one deleted photo after the engine has moved it into Trash.
+	// Emptying Trash later must leave the re-imported file intact.
+	data := files["B.JPG"]
+	old, err := lib.Cat.AssetByFileSHA(ctx, sha256.Sum256(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lib.Trash(ctx, true, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.ApplyAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := in.Scan(ctx, ingest.ScanRequest{Source: src, DestFolder: scan.DestFolder}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := in.Prepare(ctx, retry, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = in.Run(ctx, id, nil)
+	if err != nil || res.Imported != 1 || res.Duplicates != len(files)-1 || len(res.Failed) != 0 {
+		t.Fatalf("re-import: %+v, %v", res, err)
+	}
+	if err := lib.Eng.WaitIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := lib.Eng.EmptyTrash(ctx, true, nil)
+	if err != nil || empty.Assets != 1 {
+		t.Fatalf("empty trash: %+v, %v", empty, err)
+	}
+	fresh, err := lib.Cat.AssetByFileSHA(ctx, old.FileSHA256())
+	if err != nil || fresh.ID == old.ID || fresh.Tier != storage.RootWorking || fresh.Name != "B-2.JPG" {
+		t.Fatalf("re-imported asset: %+v, %v", fresh, err)
+	}
+	got, err := os.ReadFile(filepath.Join(lib.RootDir(fresh.Tier), fresh.StoredPath))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("re-imported bytes after emptying Trash: %v", err)
+	}
 }
 
 func shaHex(b []byte) string {

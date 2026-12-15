@@ -153,6 +153,63 @@ func TestScanStatuses(t *testing.T) {
 	}
 }
 
+// A deleted original can still be in the inbox, awaiting a trash move, or already
+// in Trash. Only live originals should block a new import, with or without hashing.
+func TestReimportAfterTrash(t *testing.T) {
+	ctx := context.Background()
+	for name, mode := range map[string]HashMode{"hashed": HashAlways, "quick": HashNever} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			photo := jpegWithExif(t, 64, 48, 1, 1, "OKCAM", "2026:03:04 05:06:10")
+			e.write("a.jpg", photo)
+			e.write("b.jpg", jpegWithExif(t, 64, 48, 1, 2, "OKCAM", "2026:03:04 05:06:11"))
+			if r := e.importAll(e.scan("Trip", mode)); r.Imported != 2 {
+				t.Fatalf("first import: %+v", r)
+			}
+			old, err := e.cat.AssetByFileSHA(ctx, sha256Of(photo))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Record a duplicate history row too, not just the first import's asset_id.
+			if r := e.importAll(e.scan("Trip", mode)); r.Duplicates != 2 {
+				t.Fatalf("repeat before trash: %+v", r)
+			}
+			if _, err := e.cat.SetTrashed(ctx, []int64{old.ID}, true, false); err != nil {
+				t.Fatal(err)
+			}
+			if it := e.scan("Other", mode).Items()[0]; !it.Import || it.Status != StatusNew || it.DuplicateOf != 0 {
+				t.Errorf("scan into another folder: %+v", it)
+			}
+			scan := e.scan("Trip", mode)
+			items := scan.Items()
+			if !items[0].Import || items[0].Status != StatusCollision || items[0].DestName != "a-2.jpg" || items[0].DuplicateOf != 0 ||
+				items[1].Import || items[1].Status != StatusDuplicate || items[1].DuplicateOf == 0 {
+				t.Errorf("scan into original folder: %+v", items)
+			}
+			r := e.importAll(scan)
+			if r.Imported != 1 || r.Duplicates != 1 || len(r.Failed) != 0 {
+				t.Fatalf("re-import: %+v", r)
+			}
+			fresh, err := e.cat.AssetByFileSHA(ctx, old.FileSHA256())
+			if err != nil || fresh.TrashedAt != "" || fresh.ID == old.ID || fresh.SHA256 == old.SHA256 ||
+				fresh.ImportID != r.ImportID || fresh.Name != "a-2.jpg" || fresh.FileSHA256() != old.FileSHA256() {
+				t.Fatalf("re-imported asset: %+v, %v", fresh, err)
+			}
+			if !e.cache.Contains(cache.Thumbs, cache.Key{SHA: fresh.SHA()}) {
+				t.Error("missing re-imported thumbnail")
+			}
+			if a, err := e.cat.AssetBySHA(ctx, old.SHA256); err != nil || a.ID != old.ID || a.TrashedAt == "" {
+				t.Fatalf("trash entry changed: %+v, %v", a, err)
+			}
+			for _, m := range []HashMode{HashAlways, HashNever} {
+				if it := e.scan("Trip", m).Items()[0]; it.Status != StatusDuplicate || it.DuplicateOf != fresh.ID {
+					t.Errorf("rescan after re-import: %+v", it)
+				}
+			}
+		})
+	}
+}
+
 func keys[V any](m map[string]V) []string {
 	var out []string
 	for k := range m {

@@ -933,6 +933,16 @@ func (r *runner) insert(ctx context.Context, f *fileRow, meta *Meta, hasEmbedded
 	err := r.in.cat.Update(ctx, func(tx *catalog.Tx) error {
 		assetID, dupOf, name, newFolder = 0, 0, "", false
 		conn := tx.Conn()
+		// A restore or another import can race the copy. Recheck under the writer
+		// lock before allocating a folder, name or independent rendition key.
+		id, err := tx.CheckImport(&n)
+		if err != nil {
+			return err
+		}
+		if id != 0 {
+			dupOf = id
+			return conn.Exec("UPDATE import_files SET state = 'duplicate', dup_of = ? WHERE import_id = ? AND idx = ?", id, r.id, f.idx)
+		}
 		before, err := conn.QueryInt64("SELECT count(*) FROM folders")
 		if err != nil {
 			return err
@@ -957,13 +967,6 @@ func (r *runner) insert(ctx context.Context, f *fileRow, meta *Meta, hasEmbedded
 			switch {
 			case err == nil:
 				assetID, name = id, cand
-			case errors.As(err, &ce) && ce.Code == "duplicate":
-				id, err := conn.QueryInt64("SELECT id FROM assets WHERE copy_of IS NULL AND (sha256 = ? OR file_sha256 = ?) ORDER BY id LIMIT 1", f.sha[:], f.sha[:])
-				if err != nil {
-					return err
-				}
-				dupOf = id
-				return conn.Exec("UPDATE import_files SET state = 'duplicate', dup_of = ? WHERE import_id = ? AND idx = ?", id, r.id, f.idx)
 			case errors.As(err, &ce) && ce.Code == "conflict":
 				if cand = withSuffix(orig, k); catalog.Fold(cand) == catalog.Fold(f.destName) {
 					cand = withSuffix(orig, k+1)
@@ -998,6 +1001,9 @@ func (r *runner) insert(ctx context.Context, f *fileRow, meta *Meta, hasEmbedded
 	f.state, f.assetID, f.destName, f.damaged = stateInserted, assetID, name, damaged
 	f.errCode, f.message = problem, problemMsg
 	r.mu.Unlock()
+	if key := n.RenditionSHA(); key != f.sha {
+		r.in.cfg.Cache.SeedRenditions(shaHex(f.sha), shaHex(key))
+	}
 	r.noteAsset(assetID, folderID, newFolder)
 	if r.in.cfg.OnCommitted != nil {
 		r.in.cfg.OnCommitted(assetID)
@@ -1066,7 +1072,7 @@ func (r *runner) stack(ctx context.Context) error {
 		groups := map[string][]member{}
 		var keys []string
 		q := conn.Query(`SELECT id, folder_id, name, kind, stack_id IS NOT NULL, ifnull(import_id, '') = ? FROM assets
-			WHERE kind IN ('raw', 'jpeg') AND folder_id IN (SELECT DISTINCT folder_id FROM assets WHERE import_id = ?)
+			WHERE trashed_at IS NULL AND copy_of IS NULL AND kind IN ('raw', 'jpeg') AND folder_id IN (SELECT DISTINCT folder_id FROM assets WHERE import_id = ?)
 			ORDER BY folder_id, name`, r.id, r.id)
 		for q.Next() {
 			base, _ := splitExt(q.Text(2))
@@ -1122,7 +1128,9 @@ func (r *runner) finish(ctx context.Context) (finished, cancelled bool, err erro
 	err = r.in.cat.Update(ctx, func(tx *catalog.Tx) error {
 		// Duplicates of an earlier file of this import were found before that file had its asset:
 		// link them now, so a later scan recognises them without reading them.
-		if err := tx.Conn().Exec(`UPDATE import_files SET dup_of = (SELECT id FROM assets WHERE copy_of IS NULL AND (sha256 = import_files.sha OR file_sha256 = import_files.sha) ORDER BY id LIMIT 1)
+		if err := tx.Conn().Exec(`UPDATE import_files SET dup_of = (SELECT id FROM assets
+				WHERE copy_of IS NULL AND trashed_at IS NULL
+				AND ((file_sha256 IS NULL AND sha256 = import_files.sha) OR file_sha256 = import_files.sha) ORDER BY id LIMIT 1)
 			WHERE import_id = ? AND state = 'duplicate' AND dup_of IS NULL AND sha IS NOT NULL`, r.id); err != nil {
 			return err
 		}
