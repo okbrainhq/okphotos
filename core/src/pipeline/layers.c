@@ -54,8 +54,10 @@ typedef struct layer_stroke {
 typedef struct compiled_layer {
     uint32_t            stages;
     float               matrix[3][3];
+    okp__dehaze         dehaze;
     okp__tone           tone;
     okp__curve          curve;
+    okp__presence       presence;
     okp__channel_curves channel_curves;
     okp__colour         colour;
     float               min_x, max_x, min_y, max_y; /* union AABB of paint strokes */
@@ -65,6 +67,7 @@ typedef struct compiled_layer {
 struct okp__layers_plan {
     compiled_layer *layers;
     uint32_t        layer_count;
+    int             needs_ref_luma;
     layer_stroke   *strokes;
     uint32_t        stroke_count;
     layer_chunk    *chunks;
@@ -72,6 +75,11 @@ struct okp__layers_plan {
     layer_seg      *segs;
     uint32_t        seg_count;
 };
+
+int okp__layers_needs_ref_luma(const struct okp__layers_plan *lp)
+{
+    return lp ? lp->needs_ref_luma : 0;
+}
 
 void okp__layers_plan_free(struct okp__layers_plan *lp)
 {
@@ -106,6 +114,10 @@ static int validate_params_layers(const okp_params *p, okp_err *err)
                              (unsigned)li, (unsigned)l->adj.wb_mode);
         if (!isfinite(l->adj.exposure) || !isfinite(exp2((double)l->adj.exposure)))
             return okp__fail(err, OKP_E_INVALID, "render plan: layer %u exposure is not finite", (unsigned)li);
+        if (!(l->adj.texture >= -100.0f && l->adj.texture <= 100.0f) ||
+            !(l->adj.clarity >= -100.0f && l->adj.clarity <= 100.0f) ||
+            !(l->adj.dehaze >= -100.0f && l->adj.dehaze <= 100.0f))
+            return okp__fail(err, OKP_E_INVALID, "render plan: layer %u presence slider out of range", (unsigned)li);
         if (l->stroke_count > 0 &&
             (l->stroke_start > p->stroke_count || l->stroke_count > p->stroke_count - l->stroke_start))
             return okp__fail(err, OKP_E_INVALID, "render plan: layer %u stroke range out of bounds", (unsigned)li);
@@ -131,7 +143,8 @@ static int validate_params_layers(const okp_params *p, okp_err *err)
 }
 
 static int build_layer_stages(compiled_layer *cl, const okp_base *base, const okp_params *p,
-                              const okp_layer_adjustments *adj, const double global_wb[3][3])
+                              const okp__plan *global_plan, const okp_layer_adjustments *adj,
+                              const double global_wb[3][3], int *active, okp_err *err)
 {
     cl->stages = 0;
 
@@ -156,6 +169,13 @@ static int build_layer_stages(compiled_layer *cl, const okp_base *base, const ok
         for (int c = 0; c < 3; c++) cl->matrix[r][c] = (float)(wb[r][c] * gain);
     if (!wb_identity || adj->exposure != 0.0f) cl->stages |= OKP__ST_MATRIX;
 
+    /* Dehaze: shares base's cached post-global display-linear coarse grid (no per-layer copy). */
+    if (adj->dehaze != 0.0f) {
+        int rc = okp__dehaze_layer_build(&cl->dehaze, base, global_plan, p, adj->dehaze, (float)gain, err);
+        if (rc != OKP_OK) return rc;
+        cl->stages |= OKP__ST_DEHAZE;
+    }
+
     /* Stage 9: tone curve on current underlying luminance. */
     if (adj->highlights != 0.0f || adj->shadows != 0.0f || adj->whites != 0.0f || adj->blacks != 0.0f) {
         okp__tone_build(&cl->tone, adj->highlights, adj->shadows, adj->whites, adj->blacks);
@@ -165,6 +185,14 @@ static int build_layer_stages(compiled_layer *cl, const okp_base *base, const ok
     /* Stage 10: contrast + user curves (look is global, so always OKP_LOOK_LINEAR here). */
     if (!okp__curve_build_raw(&cl->curve, OKP_LOOK_LINEAR, adj->contrast, &adj->curve_rgb))
         cl->stages |= OKP__ST_CURVE;
+
+    /* Texture & Clarity: shares base's cached post-global fine/coarse grids. */
+    if (adj->texture != 0.0f || adj->clarity != 0.0f) {
+        int rc = okp__presence_build(&cl->presence, base, global_plan, p, adj->texture, adj->clarity, err);
+        if (rc != OKP_OK) return rc;
+        cl->stages |= OKP__ST_PRESENCE;
+    }
+
     if (!okp__channel_curves_build_raw(&cl->channel_curves, &adj->curve_r, &adj->curve_g, &adj->curve_b))
         cl->stages |= OKP__ST_CHANNEL_CURVES;
 
@@ -172,11 +200,12 @@ static int build_layer_stages(compiled_layer *cl, const okp_base *base, const ok
     if (!okp__colour_build_raw(&cl->colour, adj->vibrance, adj->saturation, adj->hsl_h, adj->hsl_s, adj->hsl_l))
         cl->stages |= OKP__ST_COLOUR;
 
-    return cl->stages != 0;
+    *active = cl->stages != 0;
+    return OKP_OK;
 }
 
 int okp__layers_plan_build(struct okp__layers_plan **out, const okp_base *base, const okp_params *p,
-                           const double global_wb[3][3], okp_err *err)
+                           const okp__plan *global_plan, const double global_wb[3][3], okp_err *err)
 {
     *out = NULL;
     if (p->layer_count == 0) {
@@ -192,6 +221,7 @@ int okp__layers_plan_build(struct okp__layers_plan **out, const okp_base *base, 
     uint32_t first_paint[OKP_MAX_LAYERS];
     uint8_t active_mask[OKP_MAX_LAYERS] = {0};
     uint32_t active_layers = 0, total_strokes = 0, total_chunks = 0, total_segs = 0;
+    int needs_ref_luma = 0;
 
     compiled_layer *tmp_layers = okp__aligned_alloc(OKP_MAX_LAYERS * sizeof *tmp_layers);
     if (!tmp_layers) return okp__fail(err, OKP_E_NOMEM, "out of memory");
@@ -209,8 +239,18 @@ int okp__layers_plan_build(struct okp__layers_plan **out, const okp_base *base, 
         }
         if (fp == l->stroke_count) continue; /* no paint strokes: empty mask */
 
-        if (!build_layer_stages(&tmp_layers[active_layers], base, p, &l->adj, global_wb))
-            continue; /* neutral adjustments: no-op */
+        int is_active = 0;
+        rc = build_layer_stages(&tmp_layers[active_layers], base, p, global_plan, &l->adj, global_wb, &is_active, err);
+        if (rc != OKP_OK) {
+            okp__aligned_free(tmp_layers);
+            return rc;
+        }
+        if (!is_active) continue; /* neutral adjustments: no-op */
+
+        if ((tmp_layers[active_layers].stages & OKP__ST_DEHAZE) ||
+            ((tmp_layers[active_layers].stages & OKP__ST_PRESENCE) &&
+             (tmp_layers[active_layers].presence.flags & OKP__PRESENCE_CLARITY)))
+            needs_ref_luma = 1;
 
         active_mask[li] = 1;
         first_paint[li] = fp;
@@ -345,6 +385,7 @@ int okp__layers_plan_build(struct okp__layers_plan **out, const okp_base *base, 
     }
 
     lp->layer_count = active_layers;
+    lp->needs_ref_luma = needs_ref_luma;
     lp->stroke_count = out_si;
     lp->chunk_count = out_ci;
     lp->seg_count = out_gi;
@@ -436,6 +477,12 @@ void okp__layers_apply_row(const okp__kernels *k, const struct okp__layers_plan 
     float *lb = layer_scratch + 2 * row_len;
     float *mask = layer_scratch + 3 * row_len;
     float *d2 = layer_scratch + 4 * row_len;
+    float *ref_luma = lp->needs_ref_luma ? layer_scratch + 5 * row_len : NULL;
+
+    if (ref_luma) {
+        for (uint32_t ox = img_lo; ox < img_hi; ox++)
+            ref_luma[ox] = OKP__LUMA_R * r[ox] + OKP__LUMA_G * g[ox] + OKP__LUMA_B * b[ox];
+    }
 
     for (uint32_t li = 0; li < lp->layer_count; li++) {
         const compiled_layer *cl = &lp->layers[li];
@@ -530,9 +577,20 @@ void okp__layers_apply_row(const okp__kernels *k, const struct okp__layers_plan 
         memcpy(lb, b + nz0, m * sizeof(float));
 
         if (cl->stages & OKP__ST_MATRIX) k->matrix(cl->matrix, lr, lg, lb, m);
+        if (cl->stages & OKP__ST_DEHAZE) {
+            float dpos[4];
+            okp__grid_pos(cl->dehaze.kx, cl->dehaze.ky, s, nz0, oy, dpos);
+            k->dehaze(&cl->dehaze, dpos, ref_luma ? ref_luma + nz0 : NULL, lr, lg, lb, m);
+        }
         if (cl->stages & OKP__ST_TONE) k->tone(&cl->tone, lr, lg, lb, m);
         if (cl->stages & OKP__ST_CURVE) k->curve(&cl->curve, lr, lg, lb, m);
         else k->clamp01(lr, lg, lb, m);
+        if (cl->stages & OKP__ST_PRESENCE) {
+            float tpos[4], cpos[4];
+            okp__grid_pos(cl->presence.tkx, cl->presence.tky, s, nz0, oy, tpos);
+            okp__grid_pos(cl->presence.ckx, cl->presence.cky, s, nz0, oy, cpos);
+            k->presence(&cl->presence, tpos, cpos, ref_luma ? ref_luma + nz0 : NULL, lr, lg, lb, m);
+        }
         if (cl->stages & OKP__ST_CHANNEL_CURVES) {
             k->to_display(lr, lg, lb, m);
             k->channel_curves(&cl->channel_curves, lr, lg, lb, m);

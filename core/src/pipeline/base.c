@@ -198,6 +198,7 @@ void okp_base_free(okp_base *base)
     okp_base_free(base->camera_overview);
     okp__tiles_free(base->tiles);
     okp__tone_grid_free(base->tone_grid);
+    okp__presence_cache_free(base->presence_cache);
     okp__aligned_free(base->px);
     free(base);
 }
