@@ -363,10 +363,30 @@ function canonicalLayer(raw, index = 0) {
 export const CAMERA_BW = fullParams({saturation: -100, curve: {rgb:
   [[0, 0], [0.06, 0.087], [0.25, 0.39], [0.5, 0.65], [0.75, 0.84], [1, 1]],
 }});
+// Q2 Camera Color: fit the Standard RAW curve and mixer together against
+// embedded colour JPEGs. Strong red stage light skews magenta in Standard;
+// rotate that band towards red without reversing the red-to-orange gradient.
+export const CAMERA_COLOR = fullParams({
+  curve: {rgb: [[0, 0], [0.04, 0.048], [0.1, 0.118], [0.2, 0.3], [0.35, 0.517], [0.5, 0.662], [0.75, 0.843], [1, 1]]},
+  saturation: -22,
+  hsl: {
+    h: [34, -5, -12, 34, 6, 3, -2, 76],
+    s: [6, 13, -4, 0, 0, -6, -8, -14],
+    l: [7, 0, -2, -3, 4, 16, 12, 9],
+  },
+});
 export const isOriginal = (p) => p.profile === "leica-original";
 
+// Swap the untouched camera mix in and out with the treatment. A customised
+// mixer (including a B&W mix) belongs to the user, just like the channel curves.
+function treatmentHSL(p, source) {
+  if (sameJSON(p.hsl, GENERIC_DEFAULTS.hsl) || sameJSON(p.hsl, CAMERA_COLOR.hsl)) return source.hsl;
+  return p.hsl;
+}
+
 export function sameTreatment(p, source) {
-  return p.profile === source.profile && p.look === source.look && p.saturation === source.saturation && sameJSON(p.curve.rgb, source.curve.rgb);
+  return p.profile === source.profile && p.look === source.look && p.saturation === source.saturation &&
+    sameJSON(p.curve.rgb, source.curve.rgb) && sameJSON(p.hsl, treatmentHSL(p, source));
 }
 
 export function withTreatment(p, source) {
@@ -376,7 +396,7 @@ export function withTreatment(p, source) {
     sharpen.amount = source.sharpen.amount;
   }
   const out = {...p, profile: source.profile, look: source.look, saturation: source.saturation, sharpen,
-    curve: {...p.curve, rgb: clone(source.curve.rgb)}};
+    curve: {...p.curve, rgb: clone(source.curve.rgb)}, hsl: clone(treatmentHSL(p, source))};
   if (Array.isArray(p.layers) && p.layers.length > 0) {
     delete out.layers;
     out.layers = clone(p.layers);

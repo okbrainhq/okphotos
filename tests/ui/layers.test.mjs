@@ -401,10 +401,12 @@ test("layers are photo-local: pasteGroups, pickGroups, stripLayers, Sync and Pre
   assert.equal(before.crop.angle, 5);
 
   // withTreatment preserves layers LAST.
-  const treated = S.withTreatment(src, S.CAMERA_BW);
-  assert.equal(treated.saturation, -100);
-  assert.equal(Object.keys(treated).at(-1), "layers");
-  assert.deepEqual(S.canonical(treated).layers, S.canonical(src).layers);
+  for (const treatment of [S.CAMERA_BW, S.CAMERA_COLOR]) {
+    const treated = S.withTreatment(src, treatment);
+    assert.equal(treated.saturation, treatment.saturation);
+    assert.equal(Object.keys(treated).at(-1), "layers");
+    assert.deepEqual(S.canonical(treated).layers, S.canonical(src).layers);
+  }
 
   // Mock API: PUT/GET edit roundtrip, POST /api/edits/paste (Sync), POST /api/presets.
   const mock = await createMock({assets: 30, speed: 50});

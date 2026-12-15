@@ -286,6 +286,11 @@ rectangles in render requests are fractions of the developed image.
   the camera's midtone lift, not a pixel match or a proprietary film-style decoder. The knots
   approximate median preview greys at the corresponding grey levels in desaturated Standard RAW
   renders of Q2 photos. RAW colour uses the generic Standard treatment.
+- **Camera Color** is an opt-in Q2 Standard RAW treatment, not a JPEG source. Its editable
+  master curve, saturation and eight-band HSL mix were fitted together against embedded
+  colour JPEGs, including mixed and saturated stage lighting. This is one shared starting
+  point, not a per-frame match. Switching treatments replaces a neutral or unchanged camera
+  mix, but preserves a customised mixer. Saved edits store the values, not the preset name.
 - **A photo has a stored edit or it has none.** No edit: `edit_json` is NULL in the catalog,
   `edit` is `null` in the sidecar, `params` is `null` in the API, and the photo renders with its
   image defaults. Reset removes the stored edit.
