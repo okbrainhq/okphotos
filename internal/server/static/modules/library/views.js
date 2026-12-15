@@ -50,9 +50,10 @@ export function createFilmstrip({
   function newCell() {
     all++;
     const img = el("img", {alt: "", draggable: "false", decoding: "async"});
+    const vc = el("span.lib-fcell-vc", {hidden: true}, "VC");
     const marks = marksNode();
-    const cell = el("div.lib-fcell", {draggable: onDragStart ? "true" : "false"}, el("div.lib-fcell-img", img), marks);
-    Object.assign(cell, {_img: img, _marks: marks, _index: -1, _id: null, _src: null, _want: null});
+    const cell = el("div.lib-fcell", {draggable: onDragStart ? "true" : "false"}, el("div.lib-fcell-img", img, vc), marks);
+    Object.assign(cell, {_img: img, _vc: vc, _marks: marks, _index: -1, _id: null, _src: null, _want: null});
     node.append(cell);
     return cell;
   }
@@ -104,6 +105,10 @@ export function createFilmstrip({
       clearCellImage(cell);
     }
     const a = source.get(id);
+    const isVC = !!a?.copy_of;
+    cell._vc.hidden = !isVC;
+    cell.classList.toggle("is-vcopy", isVC);
+    if (isVC) cell._vc.dataset.tip = `Virtual copy (${a.copy_name || "Copy"}) · shares underlying file`;
     paintMarks(cell._marks, a);
     const url = a ? thumbURL(a) : null;
     scheduleCellImage(cell, i, url);

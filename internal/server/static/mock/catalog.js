@@ -192,26 +192,125 @@ export class Catalog {
   }
 
   trash(body) {
-    for (const k of Object.keys(body)) if (!["ids", "trashed", "with_stack"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
+    for (const k of Object.keys(body)) if (!["ids", "trashed", "with_stack", "with_copies"].includes(k)) throw badRequest(k, `unknown field "${k}"`);
     const ids = reqIds(body, "ids", 50000);
     if (typeof body.trashed !== "boolean") throw badRequest("trashed", "trashed must be true or false");
     if (body.with_stack !== undefined && typeof body.with_stack !== "boolean") throw badRequest("with_stack", "with_stack must be true or false");
+    if (body.with_copies !== undefined && typeof body.with_copies !== "boolean") throw badRequest("with_copies", "with_copies must be true or false");
     const unknown = ids.filter((id) => !this.lib.has(id));
     if (unknown.length) throw fail(404, "asset_not_found", "unknown asset ids", {ids: unknown});
     const lib = this.lib;
     const all = this.expand(ids, body.with_stack !== false);
+    const inAll = new Set(all);
+    const masters = all.filter((id) => !lib.copyOf[id - 1]);
+    const masterSet = new Set(masters);
+    const withCopies = body.with_copies === true;
+    const folders = new Set(all.map((x) => lib.folder[x - 1]));
     const now = this.m.now();
-    for (const id of all) {
-      const i = id - 1;
-      if (body.trashed && !lib.trashed[i]) lib.trashed[i] = now;
-      if (!body.trashed) lib.trashed[i] = 0;
+
+    if (body.trashed) {
+      const surviving = [];
+      for (const mid of masters) {
+        for (const vcid of lib.virtualCopiesOf(mid)) {
+          if (!inAll.has(vcid)) surviving.push(vcid);
+        }
+      }
+      if (surviving.length && !withCopies) {
+        throw fail(409, "has_virtual_copies", "one or more photos have virtual copies sharing the same file", {ids: surviving});
+      }
+      const out = [];
+      const eventIds = [];
+      for (const id of all) {
+        const i = id - 1;
+        const m = lib.copyOf[i];
+        if (m && !masterSet.has(m)) {
+          lib.gone[i] = 1;
+          for (const c of lib.collections.values()) c.members.delete(id);
+          lib.assetKeywords.delete(id);
+          lib.edits.delete(id);
+          eventIds.push(id);
+          out.push({id, trashed_at: null, meta_rev: 0, pending: null, deleted: true});
+          continue;
+        }
+        if (!lib.trashed[i]) lib.trashed[i] = now;
+        eventIds.push(id);
+        out.push({id, trashed_at: ts(lib.trashed[i]), meta_rev: lib.metaRev[i], pending: lib.pending(i)});
+      }
+      for (const vcid of surviving) {
+        const vi = vcid - 1;
+        if (!lib.trashed[vi]) lib.trashed[vi] = now;
+        eventIds.push(vcid);
+        folders.add(lib.folder[vi]);
+        out.push({id: vcid, trashed_at: ts(lib.trashed[vi]), meta_rev: lib.metaRev[vi], pending: lib.pending(vi)});
+      }
+      lib.touched();
+      this.m.bus.emit("assets", {reason: "trash", ids: eventIds.length <= 500 ? eventIds : null, folder_ids: [...folders]});
+      this.m.bus.emit("folders", {reason: "counts"});
+      this.m.storage.planChanged();
+      return {assets: out};
     }
+
+    // Restore: block restoring a virtual copy whose master stays trashed.
+    for (const id of all) {
+      const m = lib.copyOf[id - 1];
+      if (m && !masterSet.has(m) && lib.trashed[m - 1]) {
+        throw fail(409, "conflict", "restore the original photo before restoring its virtual copy", {ids: [id]});
+      }
+    }
+    const restoreList = [...all];
+    for (const mid of masters) {
+      for (const vcid of lib.virtualCopiesOf(mid, {includeTrashed: true})) {
+        if (!inAll.has(vcid) && lib.trashed[vcid - 1]) restoreList.push(vcid);
+      }
+    }
+    for (const id of restoreList) lib.trashed[id - 1] = 0;
     lib.touched();
-    this.m.bus.emit("assets", {reason: "trash", ids: all.length <= 500 ? all : null, folder_ids: [...new Set(all.map((x) => lib.folder[x - 1]))]});
+    this.m.bus.emit("assets", {reason: "trash", ids: restoreList.length <= 500 ? restoreList : null, folder_ids: [...folders]});
     this.m.bus.emit("folders", {reason: "counts"});
     this.m.storage.planChanged();
-    return {assets: all.map((id) => ({id, trashed_at: lib.trashed[id - 1] ? ts(lib.trashed[id - 1]) : null,
-      meta_rev: lib.metaRev[id - 1], pending: lib.pending(id - 1)}))};
+    return {assets: restoreList.map((id) => ({id, trashed_at: null, meta_rev: lib.metaRev[id - 1], pending: lib.pending(id - 1)}))};
+  }
+
+  virtualCopy(body) {
+    for (const k of Object.keys(body)) if (k !== "ids") throw badRequest(k, `unknown field "${k}"`);
+    const ids = reqIds(body, "ids", 100);
+    const unknown = ids.filter((id) => !this.lib.has(id));
+    if (unknown.length) throw fail(404, "asset_not_found", "unknown asset ids", {ids: unknown});
+    const lib = this.lib;
+    for (const id of ids) {
+      if (lib.trashed[id - 1]) throw fail(409, "trashed", "cannot create a virtual copy of a trashed photo", {ids: [id]});
+    }
+    const now = this.m.now();
+    const created = ids.map((id) => lib.createCopyRow(id, {virtual: true, now}));
+    const folders = [...new Set(created.map((id) => lib.folder[id - 1]))];
+    const eventIds = [...created, ...ids];
+    this.m.bus.emit("assets", {reason: "copy", ids: eventIds.length <= 500 ? eventIds : null, folder_ids: folders});
+    this.m.bus.emit("folders", {reason: "counts"});
+    return {assets: created.map((id) => lib.summary(id))};
+  }
+
+  duplicate(body) {
+    for (const k of Object.keys(body)) if (k !== "ids") throw badRequest(k, `unknown field "${k}"`);
+    const ids = reqIds(body, "ids", 100);
+    const unknown = ids.filter((id) => !this.lib.has(id));
+    if (unknown.length) throw fail(404, "asset_not_found", "unknown asset ids", {ids: unknown});
+    const lib = this.lib;
+    for (const id of ids) {
+      const i = id - 1;
+      if (lib.trashed[i]) throw fail(409, "trashed", "cannot duplicate a trashed photo", {ids: [id]});
+      const mi = (lib.copyOf[i] || id) - 1;
+      const role = lib.tier[mi] === 1 ? "picked" : "working";
+      if (lib.local[mi] === 0 && lib.tier[mi] !== 2 && !this.m.storage.online(role)) {
+        throw fail(503, "root_offline", `cannot duplicate ${lib.names[i]}: the ${role} root is offline`, {root: role});
+      }
+    }
+    const now = this.m.now();
+    const created = ids.map((id) => lib.createCopyRow(id, {virtual: false, now}));
+    const folders = [...new Set(created.map((id) => lib.folder[id - 1]))];
+    this.m.bus.emit("assets", {reason: "duplicate", ids: created.length <= 500 ? created : null, folder_ids: folders});
+    this.m.bus.emit("folders", {reason: "counts"});
+    this.m.storage.planChanged();
+    return {assets: created.map((id) => lib.summary(id))};
   }
 
   move(body) {
@@ -224,18 +323,26 @@ export class Catalog {
     if (unknown.length) throw fail(404, "asset_not_found", "unknown asset ids", {ids: unknown});
     const lib = this.lib;
     const all = this.expand(ids, body.with_stack !== false);
-    const moving = new Set(all);
+    const masters = all.filter((id) => !lib.copyOf[id - 1]);
+    const masterSet = new Set(masters);
+    const vcOnly = all.filter((id) => lib.copyOf[id - 1] && !masterSet.has(lib.copyOf[id - 1]));
+    if (vcOnly.length) throw fail(409, "virtual_copy", "virtual copies stay in their original photo's folder", {ids: vcOnly});
+    const followVCs = [];
+    for (const mid of masters) {
+      for (const vcid of lib.virtualCopiesOf(mid, {includeTrashed: true})) followVCs.push(vcid);
+    }
+    const moving = new Set([...masters, ...followVCs]);
     const names = new Map();
     for (const i of lib.live()) if (lib.folder[i] === target.id && !moving.has(i + 1)) names.set(lib.nameLower[i], i + 1);
     const clash = [];
-    for (const id of all) {
+    for (const id of masters) {
       const n = lib.nameLower[id - 1];
       if (names.has(n) && names.get(n) !== id) clash.push(id);
       else names.set(n, id);
     }
     if (clash.length) throw fail(409, "conflict", "a file of the same name is already in the target folder", {ids: clash});
     const from = new Set();
-    for (const id of all) {
+    for (const id of masters) {
       const i = id - 1;
       if (lib.folder[i] === target.id) continue;
       from.add(lib.folder[i]);
@@ -245,11 +352,33 @@ export class Catalog {
       lib.folder[i] = target.id;
       if (lib.movedFrom.get(id) === lib.wantPath(i)) lib.movedFrom.delete(id);
     }
+    for (const id of followVCs) {
+      const i = id - 1;
+      if (lib.folder[i] !== target.id) from.add(lib.folder[i]);
+      lib.folder[i] = target.id;
+      let nm = lib.names[i];
+      if (names.has(nm.toLowerCase()) && names.get(nm.toLowerCase()) !== id) {
+        const [stem, ext] = lib.splitStemExt(lib.names[lib.copyOf[i] - 1]);
+        for (let n = 1; ; n++) {
+          const cn = `Copy ${n}`;
+          const cand = `${stem} (${cn})${ext}`;
+          if (!names.has(cand.toLowerCase())) {
+            nm = cand;
+            lib.names[i] = cand;
+            lib.nameLower[i] = cand.toLowerCase();
+            lib.copyName[i] = cn;
+            break;
+          }
+        }
+      }
+      names.set(nm.toLowerCase(), id);
+    }
+    const movedAll = [...masters, ...followVCs];
     lib.touched();
-    this.m.bus.emit("assets", {reason: "move", ids: all.length <= 500 ? all : null, folder_ids: [...from, target.id]});
+    this.m.bus.emit("assets", {reason: "move", ids: movedAll.length <= 500 ? movedAll : null, folder_ids: [...from, target.id]});
     this.m.bus.emit("folders", {reason: "counts"});
     this.m.storage.planChanged();
-    return {assets: all.map((id) => ({id, folder_id: lib.folder[id - 1], name: lib.names[id - 1], want_path: lib.wantPath(id - 1), pending: lib.pending(id - 1)}))};
+    return {assets: movedAll.map((id) => ({id, folder_id: lib.folder[id - 1], name: lib.names[id - 1], want_path: lib.wantPath(id - 1), pending: lib.pending(id - 1)}))};
   }
 
   // ---- saved filters (4.7) -----------------------------------------------------------------

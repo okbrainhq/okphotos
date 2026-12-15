@@ -387,10 +387,13 @@ export function buildFilmstrip({
         // No thumbnail (404 no_preview, 503 while the root is offline): the file's kind instead
         // of the browser's broken-image glyph. The viewport scheduler assigns `src` boundedly.
         const img = el("img", {alt: "", decoding: "async", draggable: "false"});
-        const cell = el("button.filmstrip-cell", {type: "button", role: "option", dataset: {id: String(a.id), kind: String(a.kind || "").toUpperCase()}, class: a.develop && !a.develop.ok ? "no-develop" : null}, img);
+        const isVC = !!a.copy_of;
+        const vc = el("span.filmstrip-vc", {hidden: !isVC}, "VC");
+        const cell = el("button.filmstrip-cell", {type: "button", role: "option", dataset: {id: String(a.id), kind: String(a.kind || "").toUpperCase()}, class: [a.develop && !a.develop.ok ? "no-develop" : null, isVC ? "is-vcopy" : null].filter(Boolean).join(" ") || null}, img, vc);
         cell._img = img;
+        cell._vc = vc;
         cell._want = null;
-        setTip(cell, `${a.name}${a.develop && !a.develop.ok ? ` · cannot be developed (${a.develop.reason})` : ""}`);
+        setTip(cell, `${a.name}${isVC ? ` · virtual copy (${a.copy_name || "Copy"})` : ""}${a.develop && !a.develop.ok ? ` · cannot be developed (${a.develop.reason})` : ""}`);
         cell.addEventListener("mousedown", (e) => {
           if (e.shiftKey) e.preventDefault();
         });
@@ -567,5 +570,10 @@ export function createStripLoader(api, strip, {onOrder = null} = {}) {
       if (!opts.signal.aborted && paintedScope !== key) strip.set([], id);
     }
   }
-  return {load, cancel, painted() { ready = true; schedule(); }, get order() { return order.slice(); }};
+  function invalidate() {
+    scope = null;
+    paintedScope = null;
+    warmed = [];
+  }
+  return {load, cancel, invalidate, painted() { ready = true; schedule(); }, get order() { return order.slice(); }};
 }

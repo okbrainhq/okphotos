@@ -174,7 +174,7 @@ func (s *Service) onCacheEvict(kind cache.Kind, key cache.Key) {
 	}
 	_ = s.lib.Use(func(c *catalog.Catalog) error {
 		return c.Update(s.ctx, func(tx *catalog.Tx) error {
-			return tx.Conn().Exec("UPDATE assets SET local_state = 'none' WHERE sha256 = ? AND local_state = 'cached'", sha)
+			return tx.Conn().Exec("UPDATE assets SET local_state = 'none' WHERE (sha256 = ? OR file_sha256 = ?) AND local_state = 'cached'", sha, sha)
 		})
 	})
 }

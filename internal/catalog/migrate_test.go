@@ -18,6 +18,7 @@ var pinnedMigrations = map[int]string{
 	1: "473a57f498e1e901c01c6f37903c84c3b705690c6288442005edec117c7448c2",
 	2: "9af01b5438423d1adc7b96e62291607f86821493e166cabe535e74fd4a28f94f",
 	3: "fbbb4c050e96cac0a0c6c7add7b4ee50bd41b2bbcbce095ffaffd843c94d28ff",
+	4: "e46580d4e558fe5a38d2ff37934da155072350f0e933dd69502a9763b46f7742",
 }
 
 func TestMigrationsArePinned(t *testing.T) {
@@ -311,5 +312,211 @@ func TestLiveOpsTriggers(t *testing.T) {
 	exec("INSERT INTO ops(kind, asset_id, step, state, created_at, updated_at) VALUES('move', ?, 'rename', 'failed', '', '')", id)
 	if a := asset(t, c, id); a.Pending == nil || a.Pending.Kind != "move" || a.Pending.State != "failed" {
 		t.Fatalf("failed op: %+v", a.Pending)
+	}
+}
+
+// TestMigrateV3ToV4Populated builds a real schema-v3 database populated with rows across every
+// table referencing assets (keywords, collections, edit_history, ops, import_files, verify_findings),
+// runs catalog.Migrate to upgrade to v4, and checks integrity, foreign keys, data preservation,
+// generated columns, and recreated triggers.
+func TestMigrateV3ToV4Populated(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v3.db")
+	db, err := sqlite.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ms, err := catalog.Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WriteMigration(ctx, func(conn *sqlite.Conn) error {
+		if err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			sha256 TEXT NOT NULL,
+			applied_at TEXT NOT NULL
+		)`); err != nil {
+			return err
+		}
+		for _, m := range ms {
+			if m.Version > 3 {
+				continue
+			}
+			if err := conn.Exec(m.SQL); err != nil {
+				return err
+			}
+			if err := conn.Exec(
+				"INSERT INTO schema_migrations(version, name, sha256, applied_at) VALUES(?, ?, ?, ?)",
+				m.Version, m.Name, m.SHA256, "2026-01-01T00:00:00Z",
+			); err != nil {
+				return err
+			}
+		}
+		// Populate representative v3 rows across all child tables.
+		if err := conn.Exec(`INSERT INTO folders(id, parent_id, name, name_fold, path, path_fold, created_at)
+			VALUES(1, NULL, 'Trips', 'trips', 'Trips', 'trips', '2026-01-01T00:00:00Z')`); err != nil {
+			return err
+		}
+		sha1 := make([]byte, 32)
+		sha1[0] = 1
+		sha2 := make([]byte, 32)
+		sha2[0] = 2
+		if err := conn.Exec(`INSERT INTO assets(
+			id, sha256, size, kind, folder_id, name, name_fold, imported_at,
+			flag, edit_rev, edit_json, meta_rev, tier, stored_path, sidecar_rev_stored,
+			local_state, want_tier, want_path, trashed_at
+		) VALUES(10, ?, 4096, 'raw', 1, 'IMG_0001.DNG', 'img_0001.dng', '2026-01-02T00:00:00Z',
+			'pick', 2, '{"exposure":0.5}', 3, 'working', 'Trips/IMG_0001.DNG', 3,
+			'none', 'picked', 'Trips/IMG_0001.DNG', NULL)`, sha1); err != nil {
+			return err
+		}
+		if err := conn.Exec(`INSERT INTO assets(
+			id, sha256, size, kind, folder_id, name, name_fold, imported_at,
+			edit_rev, edit_json, meta_rev, tier, stored_path, sidecar_rev_stored,
+			local_state, want_tier, want_path, trashed_at
+		) VALUES(11, ?, 2048, 'jpeg', 1, 'IMG_0002.JPG', 'img_0002.jpg', '2026-01-02T00:00:00Z',
+			0, NULL, 0, 'working', 'Trips/IMG_0002.JPG', 0,
+			'none', 'working', 'Trips/IMG_0002.JPG', NULL)`, sha2); err != nil {
+			return err
+		}
+		if err := conn.Exec(`INSERT INTO keywords(id, name, name_fold, created_at)
+			VALUES(1, 'mountain', 'mountain', '2026-01-01T00:00:00Z')`); err != nil {
+			return err
+		}
+		if err := conn.Exec("INSERT INTO asset_keywords(asset_id, keyword_id) VALUES(10, 1)"); err != nil {
+			return err
+		}
+		if err := conn.Exec(`INSERT INTO collections(id, name, name_fold, created_at, updated_at)
+			VALUES(1, 'Best', 'best', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+			return err
+		}
+		if err := conn.Exec(`INSERT INTO collection_assets(collection_id, asset_id, added_at)
+			VALUES(1, 10, '2026-01-02T00:00:00Z')`); err != nil {
+			return err
+		}
+		if err := conn.Exec(`INSERT INTO edit_history(asset_id, rev, at, label, params)
+			VALUES(10, 2, '2026-01-02T01:00:00Z', 'Exposure', '{"exposure":0.5}')`); err != nil {
+			return err
+		}
+		if err := conn.Exec(`INSERT INTO ops(kind, asset_id, step, state, created_at, updated_at)
+			VALUES('promote', 10, 'copy', 'queued', '2026-01-02T02:00:00Z', '2026-01-02T02:00:00Z')`); err != nil {
+			return err
+		}
+		if err := conn.Exec(`INSERT INTO imports(import_id, source, dest_folder, state, created_at)
+			VALUES('i_00001', '/tmp/src', 'Trips', 'done', '2026-01-02T00:00:00Z')`); err != nil {
+			return err
+		}
+		if err := conn.Exec(`INSERT INTO import_files(
+			import_id, idx, rel, source_path, size, mtime_ns, format, folder, dest_name, status, state, asset_id
+		) VALUES('i_00001', 0, 'IMG_0001.DNG', '/tmp/src/IMG_0001.DNG', 4096, 1000, 'raw', 'Trips', 'IMG_0001.DNG', 'new', 'stored', 10)`); err != nil {
+			return err
+		}
+		if err := conn.Exec(`INSERT INTO verify_runs(id, depth, roles, state, created_at, updated_at)
+			VALUES(1, 'quick', 'working', 'done', '2026-01-02T03:00:00Z', '2026-01-02T03:00:00Z')`); err != nil {
+			return err
+		}
+		if err := conn.Exec(`INSERT INTO verify_findings(run_id, seq, phase, finding, asset_id, name, src_root, src)
+			VALUES(1, 1, 'walk', 'sidecar_stale', 10, 'IMG_0001.DNG', 'working', 'Trips/IMG_0001.DNG')`); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upgrade v3 -> latest via catalog.Migrate.
+	if err := catalog.Migrate(ctx, db); err != nil {
+		t.Fatalf("migrate v3->v4: %v", err)
+	}
+	if err := db.IntegrityCheck(ctx); err != nil {
+		t.Fatalf("integrity check: %v", err)
+	}
+	if err := db.Read(ctx, func(conn *sqlite.Conn) error {
+		rows := conn.Query("PRAGMA foreign_key_check")
+		for rows.Next() {
+			t.Fatalf("foreign_key_check violation in table %s row %d", rows.Text(0), rows.Int64(1))
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		var sync10, pending10, live10, sync11, pending11 int64
+		if err := conn.QueryRow("SELECT sync_pending, pending, live_ops FROM assets WHERE id = 10").Scan(&sync10, &pending10, &live10); err != nil {
+			return err
+		}
+		if sync10 != 1 || pending10 != 1 || live10 != 1 {
+			t.Fatalf("asset 10 after migrate: sync_pending=%d pending=%d live_ops=%d", sync10, pending10, live10)
+		}
+		if err := conn.QueryRow("SELECT sync_pending, pending FROM assets WHERE id = 11").Scan(&sync11, &pending11); err != nil {
+			return err
+		}
+		if sync11 != 0 || pending11 != 0 {
+			t.Fatalf("asset 11 after migrate: sync_pending=%d pending=%d", sync11, pending11)
+		}
+		for _, q := range []struct {
+			name, sql string
+			want      int64
+		}{
+			{"asset_keywords", "SELECT count(*) FROM asset_keywords WHERE asset_id = 10", 1},
+			{"collection_assets", "SELECT count(*) FROM collection_assets WHERE asset_id = 10", 1},
+			{"edit_history", "SELECT count(*) FROM edit_history WHERE asset_id = 10", 1},
+			{"ops", "SELECT count(*) FROM ops WHERE asset_id = 10", 1},
+			{"import_files", "SELECT count(*) FROM import_files WHERE asset_id = 10", 1},
+			{"verify_findings", "SELECT count(*) FROM verify_findings WHERE asset_id = 10", 1},
+		} {
+			got, err := conn.QueryInt64(q.sql)
+			if err != nil || got != q.want {
+				t.Fatalf("%s preserved count=%d err=%v, want %d", q.name, got, err, q.want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify recreated ops_live_* triggers still maintain live_ops after migration.
+	if err := db.Write(ctx, func(conn *sqlite.Conn) error {
+		return conn.Exec("UPDATE ops SET state = 'done' WHERE asset_id = 10")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Read(ctx, func(conn *sqlite.Conn) error {
+		live, err := conn.QueryInt64("SELECT live_ops FROM assets WHERE id = 10")
+		if err != nil || live != 0 {
+			t.Fatalf("live_ops after op done = %d (%v), want 0", live, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open through catalog.Open and create a virtual copy on top of the migrated asset.
+	db.Close()
+	c, err := catalog.Open(path, nil)
+	if err != nil {
+		t.Fatalf("catalog.Open after migrate: %v", err)
+	}
+	defer c.Close()
+	vcs, err := c.CreateVirtualCopies(ctx, []int64{10})
+	if err != nil {
+		t.Fatalf("CreateVirtualCopies on migrated asset: %v", err)
+	}
+	if len(vcs) != 1 || vcs[0].CopyOf != 10 {
+		t.Fatalf("unexpected virtual copy: %+v", vcs)
+	}
+	// Virtual copy must always have sync_pending = 0 and pending = 0 even when want_tier != tier.
+	if err := c.View(ctx, func(conn *sqlite.Conn) error {
+		var sp, pd int64
+		if err := conn.QueryRow("SELECT sync_pending, pending FROM assets WHERE id = ?", vcs[0].ID).Scan(&sp, &pd); err != nil {
+			return err
+		}
+		if sp != 0 || pd != 0 {
+			t.Fatalf("virtual copy sync_pending=%d pending=%d, want 0, 0", sp, pd)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

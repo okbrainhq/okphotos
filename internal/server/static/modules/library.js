@@ -26,6 +26,7 @@ import {
 import {createFilterBar} from "./library/filterbar.js";
 import {starClick, flagClick} from "./library/cells.js";
 import {exportMenuItem} from "./export/presets.js";
+import {confirmAndDeleteAssets, createVirtualCopies, duplicateAssets} from "../lib/fileops.js";
 import {
   createMarksEntry, createKeywordsEntry, createCollectionEntry, createQuickCollectionEntry, marksActionLabel,
 } from "../lib/history.js";
@@ -310,6 +311,8 @@ function createLibrary(root, ctx) {
     getDraggedAssets: () => draggingAssets,
     canDropAssets: (ids, targetFolderId) => canMoveAssetsToFolder(folders.folders, ids, targetFolderId, {
       getFolderId: (id) => source.get(id)?.folder_id ?? null,
+      getCopyOf: (id) => source.get(id)?.copy_of ?? null,
+      getStack: (id) => { const a = source.get(id); return a ? (a.stack || null) : undefined; },
       currentFolderId: state.folder,
       recursive: state.recursive,
     }),
@@ -955,11 +958,19 @@ function createLibrary(root, ctx) {
   async function moveAssetsToFolder(ids, targetFolderId) {
     endAssetDrag();
     if (!ids.length || targetFolderId == null) return;
+    // Omit virtual copies whose master is also in `ids`: MoveAssets automatically moves a master's
+    // virtual copies with it, so chunking cannot split a master and its virtual copy across requests.
+    const idSet = new Set(ids);
+    const payloadIds = ids.filter((id) => {
+      const masterId = source.get(id)?.copy_of;
+      return !(masterId && idSet.has(masterId));
+    });
+    if (!payloadIds.length) return;
     const target = folders.folders.find((f) => f.id === targetFolderId);
     const moved = [];
     try {
-      for (let k = 0; k < ids.length; k += MARK_CHUNK) {
-        const chunk = ids.slice(k, k + MARK_CHUNK);
+      for (let k = 0; k < payloadIds.length; k += MARK_CHUNK) {
+        const chunk = payloadIds.slice(k, k + MARK_CHUNK);
         const r = await api.post("/api/assets/move", {ids: chunk, folder_id: targetFolderId}, {quiet: true});
         if (Array.isArray(r?.assets)) moved.push(...r.assets);
       }
@@ -1362,6 +1373,75 @@ function createLibrary(root, ctx) {
     }
   }
 
+  async function deletePhotos(ids = markTargets()) {
+    const unique = [...new Set((ids || []).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    if (!unique.length) return;
+    try {
+      const res = await confirmAndDeleteAssets({api, ui: ctx.ui, ids: unique});
+      if (res.cancelled || disposed) return;
+      const gone = new Set(res.ids);
+      if (quick.size) {
+        const inQ = [...gone].filter((id) => quick.has(id));
+        if (inQ.length) {
+          quick.remove(inQ);
+          paintQuickUI();
+        }
+      }
+      source.invalidateAll();
+      await Promise.all([reload({keep: true}), loadFolders()]);
+      loadFacetsSoon();
+      loadDetailSoon(true);
+    } catch {
+      /* api.js already reported the error toast */
+    }
+  }
+
+  async function virtualCopyPhotos(ids = markTargets()) {
+    const unique = [...new Set((ids || []).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    if (!unique.length) return;
+    try {
+      const created = await createVirtualCopies({api, ui: ctx.ui, ids: unique});
+      if (!created?.length || disposed) return;
+      if (state.quick) {
+        quick.add(created.map((a) => a.id));
+        paintQuickUI();
+      }
+      source.invalidateAll();
+      await Promise.all([reload({keep: true}), loadFolders()]);
+      if (created.length === 1 && source.has(created[0].id)) {
+        selection.single(created[0].id);
+        afterMove({reveal: true});
+      }
+      loadFacetsSoon();
+      loadDetailSoon(true);
+    } catch {
+      /* api.js already reported the error toast */
+    }
+  }
+
+  async function duplicatePhotos(ids = markTargets()) {
+    const unique = [...new Set((ids || []).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    if (!unique.length) return;
+    try {
+      const created = await duplicateAssets({api, ui: ctx.ui, ids: unique});
+      if (!created?.length || disposed) return;
+      if (state.quick) {
+        quick.add(created.map((a) => a.id));
+        paintQuickUI();
+      }
+      source.invalidateAll();
+      await Promise.all([reload({keep: true}), loadFolders()]);
+      if (created.length === 1 && source.has(created[0].id)) {
+        selection.single(created[0].id);
+        afterMove({reveal: true});
+      }
+      loadFacetsSoon();
+      loadDetailSoon(true);
+    } catch {
+      /* api.js already reported the error toast */
+    }
+  }
+
   function cellMenu(id, e, {fromFilmstrip = false} = {}) {
     if (!selection.has(id)) {
       selection.single(id);
@@ -1384,12 +1464,17 @@ function createLibrary(root, ctx) {
       "-",
       exportMenuItem(ctx, {ids, openDialog: () => openExport(ids)}),
       "-",
+      {label: "Create virtual copy", glyph: "layers", keys: fmt("Mod+'"), run: () => virtualCopyPhotos(ids)},
+      {label: "Duplicate", glyph: "copy", run: () => duplicatePhotos(ids)},
+      "-",
       {label: "Flag as pick", glyph: "flag", keys: "P", run: () => mark({flag: "pick"}, {ids})},
       {label: "Flag as reject", glyph: "reject", keys: "X", run: () => mark({flag: "reject"}, {ids})},
       {label: "Remove flag", glyph: "dot", keys: "U", run: () => mark({flag: "none"}, {ids})},
       "-",
       ...collections.slice(0, 8).map((c) => ({label: `Add to ${c.name}`, glyph: "collection", run: () => collectionAssets(c, {add: ids})})),
       {label: "Show its folder", glyph: "folder", disabled: !a, run: () => setSource({folder: a.folder_id})},
+      "-",
+      {label: "Delete…", glyph: "trash", danger: true, keys: "Backspace", run: () => deletePhotos(ids)},
     ], {label: "Photo"});
   }
 
@@ -1458,6 +1543,8 @@ function createLibrary(root, ctx) {
   reg("F7", "Show or hide the left panel", "View", () => togglePanel("left"));
   reg("F8", "Show or hide the right panel", "View", () => togglePanel("right"));
   reg("Mod+Shift+E", "Export the selection (or the view)…", "Export", () => openExport());
+  reg("Mod+'", "Create virtual copy", "Photos", () => virtualCopyPhotos());
+  reg(["Backspace", "Delete"], "Delete selected photo(s)… (asks first)", "Photos", () => deletePhotos(), {repeat: false});
 
   // ---- events ----------------------------------------------------------------------------------------
 
@@ -1512,7 +1599,7 @@ function createLibrary(root, ctx) {
     }
     if (d.reason === "keywords") loadKeywords();
     if (d.reason === "collections") loadCollections();
-    refreshSoon({foldersToo: ["import", "trash", "move", "restore"].includes(d.reason)});
+    refreshSoon({foldersToo: ["import", "trash", "move", "restore", "copy", "duplicate"].includes(d.reason)});
   });
   let foldersTimer = 0;
   ctx.events.on("folders", () => { clearTimeout(foldersTimer); foldersTimer = setTimeout(loadFolders, 300); });

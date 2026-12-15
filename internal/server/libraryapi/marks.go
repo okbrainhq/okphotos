@@ -212,9 +212,10 @@ func (a *API) postTrash(w http.ResponseWriter, r *http.Request, _ server.Params)
 		return
 	}
 	var b struct {
-		IDs       *[]int64 `json:"ids"`
-		Trashed   *bool    `json:"trashed"`
-		WithStack *bool    `json:"with_stack"`
+		IDs        *[]int64 `json:"ids"`
+		Trashed    *bool    `json:"trashed"`
+		WithStack  *bool    `json:"with_stack"`
+		WithCopies *bool    `json:"with_copies"`
 	}
 	if herr := server.DecodeJSONBody(r, &b, false); herr != nil {
 		server.WriteError(w, herr)
@@ -233,17 +234,20 @@ func (a *API) postTrash(w http.ResponseWriter, r *http.Request, _ server.Params)
 		return
 	}
 	withStack := b.WithStack == nil || *b.WithStack
+	withCopies := b.WithCopies != nil && *b.WithCopies
 	var res []catalog.TrashResult
 	if !a.use(w, r, func(c *catalog.Catalog) error {
+		// Capture folder IDs before SetTrashedWithCopies so deleted virtual copies still report their folders.
+		beforeFolders, _ := folderIDsOf(r.Context(), c, *b.IDs)
 		var err error
-		if res, err = c.SetTrashed(r.Context(), *b.IDs, *b.Trashed, withStack); err != nil {
+		if res, err = c.SetTrashedWithCopies(r.Context(), *b.IDs, *b.Trashed, withStack, withCopies); err != nil {
 			return err
 		}
 		ids := make([]int64, len(res))
 		for i, t := range res {
 			ids[i] = t.ID
 		}
-		a.publishAssets(r.Context(), c, events.ReasonTrash, ids)
+		a.publishAssets(r.Context(), c, events.ReasonTrash, ids, beforeFolders...)
 		return nil
 	}) {
 		return
@@ -255,10 +259,11 @@ func (a *API) postTrash(w http.ResponseWriter, r *http.Request, _ server.Params)
 		TrashedAt *string      `json:"trashed_at"`
 		MetaRev   int64        `json:"meta_rev"`
 		Pending   *PendingJSON `json:"pending"`
+		Deleted   bool         `json:"deleted,omitempty"`
 	}
 	out := make([]item, len(res))
 	for i, t := range res {
-		out[i] = item{t.ID, strOrNull(t.TrashedAt), t.MetaRev, pendingJSON(t.Pending)}
+		out[i] = item{t.ID, strOrNull(t.TrashedAt), t.MetaRev, pendingJSON(t.Pending), t.Deleted}
 	}
 	server.WriteJSON(w, http.StatusOK, map[string]any{"assets": out})
 }

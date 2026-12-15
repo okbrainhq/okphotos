@@ -41,6 +41,7 @@ import {isPreviewRootConfigured} from "../lib/img-scheduler.js";
 import {chooseGroups, presetDialog, DEFAULT_COPY_GROUPS} from "./develop/dialogs.js";
 import {chartCard} from "./develop/chart.js";
 import {exportMenuItem} from "./export/presets.js";
+import {confirmAndDeleteAssets, createVirtualCopies, duplicateAssets} from "../lib/fileops.js";
 import {
   createDevelopEditEntry, executeDevelopPaste, sameEditDoc,
 } from "../lib/history.js";
@@ -1242,10 +1243,136 @@ function createDevelop(root, ctx) {
   }
 
   // ---- photos ---------------------------------------------------------------------------------------
-  function routeSearch(route, id) {
+  function routeSearch(route, id, {idsOverride = undefined} = {}) {
     const p = new URLSearchParams(route.params);
-    p.set("id", String(id));
+    if (id != null) p.set("id", String(id));
+    else p.delete("id");
+    if (idsOverride !== undefined) {
+      if (idsOverride.length) p.set("ids", idsOverride.join(","));
+      else p.delete("ids");
+    }
     return p.toString();
+  }
+  async function flushActiveBeforeClone(targetIds) {
+    if (!targetIds.includes(S.id)) return true;
+    if (S.tool === "crop") commitCrop();
+    if (S.saver && (S.saver.dirty || S.saver.state === "error")) {
+      const saveState = await S.saver.flush();
+      if (saveState === "error") {
+        ctx.ui.toast({kind: "error", id: "dev-clone-save", title: "Could not save this photo first", message: S.saver.error?.message || "Save edits before copying."});
+        return false;
+      }
+    }
+    return true;
+  }
+  function updateStripRouteAfterInsert(targetIds, created) {
+    const newIds = created.map((a) => a.id);
+    const rawIds = S.route.params.get("ids");
+    const hasExplicitIds = Boolean(rawIds && rawIds.trim());
+    let nextIds;
+    if (hasExplicitIds) {
+      const cur = [...new Set(rawIds.split(",").map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+      nextIds = cur.slice();
+      for (let k = 0; k < created.length; k++) {
+        const srcId = targetIds[k] ?? S.id;
+        const pos = nextIds.indexOf(srcId);
+        if (pos >= 0) nextIds.splice(pos + 1, 0, created[k].id);
+        else nextIds.push(created[k].id);
+      }
+    }
+    stripLoader.invalidate();
+    if (created.length === 1) {
+      const openId = created[0].id;
+      stripSel.syncRoute(openId, {scope: null, routeIds: hasExplicitIds ? nextIds : []});
+      ctx.navigate(`#develop?${routeSearch(S.route, openId, hasExplicitIds ? {idsOverride: nextIds} : {})}`);
+    } else if (hasExplicitIds) {
+      ctx.navigate(`#develop?${routeSearch(S.route, S.id, {idsOverride: nextIds})}`, {replace: true});
+    } else {
+      loadStrip(S.asset);
+    }
+  }
+  async function stripVirtualCopy(targetIds) {
+    try {
+      const created = await createVirtualCopies({
+        api, ui: ctx.ui, ids: targetIds,
+        beforeRun: () => flushActiveBeforeClone(targetIds),
+      });
+      if (!created?.length || S.stopped) return;
+      updateStripRouteAfterInsert(targetIds, created);
+    } catch {
+      /* api.js already reported the error toast */
+    }
+  }
+  async function stripDuplicate(targetIds) {
+    try {
+      const created = await duplicateAssets({
+        api, ui: ctx.ui, ids: targetIds,
+        beforeRun: () => flushActiveBeforeClone(targetIds),
+      });
+      if (!created?.length || S.stopped) return;
+      updateStripRouteAfterInsert(targetIds, created);
+    } catch {
+      /* api.js already reported the error toast */
+    }
+  }
+  async function stripDelete(targetIds) {
+    try {
+      const res = await confirmAndDeleteAssets({
+        api, ui: ctx.ui, ids: targetIds,
+        beforeDelete: async (plan) => {
+          // Preserve unsaved edits on any recoverable photo (an original, a paired stack member,
+          // or a virtual copy being trashed alongside its master) so restoring from Trash keeps them.
+          // Standalone virtual copies (mastersCount === 0) are hard-deleted, so flushing is skipped.
+          if (plan.mastersCount <= 0 || !S.id) return true;
+          const activeAffected = targetIds.includes(S.id)
+            || plan.affectedMasterIds.includes(S.id)
+            || (S.asset?.copy_of && plan.affectedMasterIds.includes(S.asset.copy_of));
+          if (!activeAffected) return true;
+          return flushActiveBeforeClone([S.id]);
+        },
+      });
+      if (res.cancelled || S.stopped) return;
+      const gone = new Set(res.ids);
+      const order = stripLoader.order.length ? stripLoader.order : strip.items.map((a) => a.id);
+      const curIdx = order.indexOf(S.id);
+      const surviving = order.filter((id) => !gone.has(id));
+      const rawIds = S.route.params.get("ids");
+      const hasExplicitIds = Boolean(rawIds && rawIds.trim());
+      const nextExplicitIds = hasExplicitIds
+        ? [...new Set(rawIds.split(",").map(Number).filter((n) => Number.isSafeInteger(n) && n > 0 && !gone.has(n)))]
+        : undefined;
+
+      // Close saver after delete (recoverable edits were already flushed above; standalone VC edits are discarded).
+      if (gone.has(S.id)) {
+        if (S.saver) { S.saver.close(); S.saver = null; }
+        lastPhoto = null;
+      }
+      stripLoader.invalidate();
+
+      if (gone.has(S.id)) {
+        const nextId = surviving[Math.min(Math.max(0, curIdx), surviving.length - 1)] ?? null;
+        if (nextId != null) {
+          stripSel.syncRoute(nextId, {scope: null, routeIds: hasExplicitIds ? nextExplicitIds : []});
+          ctx.navigate(`#develop?${routeSearch(S.route, nextId, hasExplicitIds ? {idsOverride: nextExplicitIds} : {})}`, {replace: true});
+        } else {
+          stripSel.clear();
+          ctx.navigate("#develop", {replace: true});
+        }
+      } else {
+        const keptSel = S.selection.filter((id) => !gone.has(id));
+        if (keptSel.length !== S.selection.length) {
+          stripSel.syncRoute(S.id, {scope: null, routeIds: keptSel.length > 1 ? keptSel : []});
+          paintSelection();
+        }
+        if (hasExplicitIds) {
+          ctx.navigate(`#develop?${routeSearch(S.route, S.id, {idsOverride: nextExplicitIds})}`, {replace: true});
+        } else {
+          loadStrip(S.asset);
+        }
+      }
+    } catch {
+      /* api.js already reported the error toast */
+    }
   }
   function paintSelection() {
     S.selection = stripSel.ids;
@@ -1321,6 +1448,25 @@ function createDevelop(root, ctx) {
         run: () => resetAll(),
       });
     }
+    items.push("-");
+    items.push({
+      label: "Create virtual copy",
+      glyph: "layers",
+      keys: ctx.keys.format("Mod+'"),
+      run: () => stripVirtualCopy(targetIds),
+    });
+    items.push({
+      label: "Duplicate",
+      glyph: "copy",
+      run: () => stripDuplicate(targetIds),
+    });
+    items.push("-");
+    items.push({
+      label: "Delete…",
+      glyph: "trash",
+      danger: true,
+      run: () => stripDelete(targetIds),
+    });
     contextMenu(e, items, {label: item?.name ? `Photo ${item.name}` : "Photo"});
   }
   function onStripSelect(id, mods) {
@@ -1558,13 +1704,15 @@ function createDevelop(root, ctx) {
     S.asset = a;
     setText(title, a.name || `Photo ${a.id}`);
     const exp = [a.iso ? `ISO ${a.iso}` : null, a.shutter ? (a.shutter >= 1 ? `${a.shutter} s` : `1/${Math.round(1 / a.shutter)} s`) : null, a.aperture ? `f/${a.aperture}` : null, a.focal ? `${a.focal} mm` : null].filter(Boolean).join("  ");
-    setText(sub, [a.model, exp].filter(Boolean).join(" · "));
+    setText(sub, [a.copy_of ? `Virtual copy (${a.copy_name || "Copy"})` : null, a.model, exp].filter(Boolean).join(" · "));
     hist.setInfo(exp);
     ctx.setTitle(`${a.name} · Develop`);
     left.setInfo([
-      ["File", a.name], ["Folder", a.folder || null], ["Camera", a.model || "–"], ["Lens", a.lens || "–"], ["Exposure", exp || "–"],
+      ["File", a.name],
+      a.copy_of ? ["Virtual copy", `${a.copy_name || "Copy"}${a.copy_master_name ? ` (shares ${a.copy_master_name})` : ""}`] : null,
+      ["Folder", a.folder || null], ["Camera", a.model || "–"], ["Lens", a.lens || "–"], ["Exposure", exp || "–"],
       ["Captured", a.captured_at ? a.captured_at.replace("T", " ") : "–"], ["Size", a.width ? `${a.width} × ${a.height}` : "–"],
-    ]);
+    ].filter(Boolean));
   }
 
   // The filmstrip and the selection for Sync, from the route (see the header).
@@ -1714,6 +1862,7 @@ function createDevelop(root, ctx) {
     {keys: isMac ? ["Mod+Shift+Z", "Ctrl+Y", "Mod+Y"] : ["Mod+Shift+Z", "Ctrl+Y"], label: "Redo", group: "Settings", run: () => { redo(); }},
     {keys: "Left", label: "Previous photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop" && S.tool !== "brush", () => step(-1))},
     {keys: "Right", label: "Next photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop" && S.tool !== "brush", () => step(1))},
+    {keys: "Mod+'", label: "Create virtual copy", group: "Photos", run: only(() => !!S.id && S.mode !== "empty", () => stripVirtualCopy([S.id]))},
   ];
   for (const k of keys) ctx.keys.register(k);
   // Export (WP-D6): the open photo (or chosen filmstrip target(s)), after any open edit is saved

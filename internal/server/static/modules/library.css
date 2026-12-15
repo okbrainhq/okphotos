@@ -97,6 +97,12 @@
 .lib-sync[data-tone=error] { color: var(--red); border-color: color-mix(in srgb, var(--red) 55%, var(--border)); background: var(--red-wash); }
 .lib-edited { display: inline-grid; place-items: center; color: var(--muted); }
 .lib-edited svg { width: 11px; height: 11px; }
+.lib-vc-badge {
+  display: inline-grid; place-items: center; min-width: 20px; height: 15px; padding: 0 3px;
+  font-size: 9.5px; font-weight: 700; letter-spacing: .04em;
+  color: var(--blue); border: 1px solid color-mix(in srgb, var(--blue) 55%, var(--border));
+  background: color-mix(in srgb, var(--blue) 14%, var(--field));
+}
 
 /* ---- filmstrip ------------------------------------------------------------------------------------ */
 .lib-film { flex: none; height: 118px; position: relative; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; background: var(--field); border-top: 1px solid var(--border); contain: strict; }
@@ -105,8 +111,16 @@
 .lib-fcell.selected { background: #323232; border-color: var(--border-hi); }
 .lib-fcell.active { outline: 2px solid var(--bright); outline-offset: -2px; }
 .lib-fcell.is-dragging { opacity: .45; }
-.lib-fcell-img { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 4px; }
+.lib-fcell-img { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 4px; }
 .lib-fcell-img img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.lib-fcell-vc {
+  position: absolute; top: 3px; left: 3px; z-index: 2; padding: 0 3px; height: 14px;
+  display: inline-grid; place-items: center; font-size: 9px; font-weight: 700; letter-spacing: .04em;
+  color: var(--blue); background: color-mix(in srgb, var(--field) 88%, transparent);
+  border: 1px solid color-mix(in srgb, var(--blue) 60%, var(--border));
+  pointer-events: none;
+}
+.lib-fcell-vc[hidden] { display: none; }
 .lib-fcell .lib-marks { height: 18px; padding: 0 3px; gap: 2px; }
 .lib-fcell .lib-star { width: 10px; }
 .lib-fcell .lib-star svg { width: 8px; height: 8px; }

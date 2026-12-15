@@ -37,7 +37,7 @@ const COLUMNS = {
   rating: Uint8Array, flag: Uint8Array, label: Uint8Array, damaged: Uint8Array, tier: Uint8Array, local: Uint8Array,
   edited: Uint8Array, editRev: Uint32Array, metaRev: Uint32Array, sidecarRev: Uint32Array, stack: Int32Array,
   stackTop: Uint8Array, trashed: Float64Array, trashDone: Uint8Array, gone: Uint8Array, unsupported: Uint8Array,
-  embedded: Uint8Array, importNo: Uint32Array, verified: Float64Array,
+  embedded: Uint8Array, importNo: Uint32Array, verified: Float64Array, copyOf: Uint32Array,
 };
 
 export function shaOf(id) {
@@ -62,6 +62,7 @@ export class Library {
     this.grow(Math.max(16, assets + 1024));
     this.names = [];
     this.nameLower = [];
+    this.copyName = [];
     this.sourcePath = [];
     this.models = [""];
     this.makes = [""];
@@ -111,6 +112,7 @@ export class Library {
     this.lens[i] = this.stringIndex(this.lenses, a.lensName || "");
     this.names[i] = a.name;
     this.nameLower[i] = a.name.toLowerCase();
+    this.copyName[i] = a.copyName || "";
     this.sourcePath[i] = a.source || null;
     this.version++;
     return i + 1;
@@ -336,7 +338,7 @@ export class Library {
     return this.plannedKind(i);
   }
   plannedKind(i) {
-    if (this.gone[i]) return null;
+    if (this.gone[i] || this.copyOf[i]) return null;
     if (this.tier[i] === 2) return {kind: "store", state: "planned", op_id: null};
     if (this.trashed[i] && !this.trashDone[i]) return {kind: "trash", state: "planned", op_id: null};
     if (this.trashed[i]) return null;
@@ -374,10 +376,115 @@ export class Library {
     return out;
   }
 
+  virtualCopiesOf(masterId, {includeTrashed = false} = {}) {
+    const out = [];
+    for (let i = 0; i < this.n; i++) {
+      if (this.gone[i] || this.copyOf[i] !== masterId) continue;
+      if (!includeTrashed && this.trashed[i]) continue;
+      out.push(i + 1);
+    }
+    return out;
+  }
+
+  splitStemExt(name) {
+    const dot = name.lastIndexOf(".");
+    if (dot <= 0) return [name, ""];
+    return [name.slice(0, dot), name.slice(dot)];
+  }
+
+  folderNameSet(folderId) {
+    const set = new Set();
+    for (let i = 0; i < this.n; i++) {
+      if (!this.gone[i] && this.folder[i] === folderId) set.add(this.nameLower[i]);
+    }
+    return set;
+  }
+
+  createCopyRow(srcId, {virtual, now}) {
+    const si = srcId - 1;
+    const masterId = this.copyOf[si] || srcId;
+    const mi = masterId - 1;
+    const folderId = this.folder[mi];
+    const [stem, ext] = this.splitStemExt(this.names[mi]);
+    const usedNames = this.folderNameSet(folderId);
+    let name = "";
+    let copyName = "";
+    if (virtual) {
+      const usedCN = new Set();
+      for (let i = 0; i < this.n; i++) {
+        if (!this.gone[i] && this.copyOf[i] === masterId && this.copyName[i]) usedCN.add(this.copyName[i].toLowerCase());
+      }
+      for (let n = 1; ; n++) {
+        const cn = `Copy ${n}`;
+        const cand = `${stem} (${cn})${ext}`;
+        if (!usedCN.has(cn.toLowerCase()) && !usedNames.has(cand.toLowerCase())) {
+          copyName = cn;
+          name = cand;
+          break;
+        }
+      }
+    } else {
+      for (let n = 1; ; n++) {
+        const cand = n === 1 ? `${stem} copy${ext}` : `${stem} copy ${n}${ext}`;
+        if (!usedNames.has(cand.toLowerCase())) {
+          name = cand;
+          break;
+        }
+      }
+    }
+    const srcEdit = this.edits.get(srcId);
+    const hasEdit = !!(srcEdit ? srcEdit.params : this.edited[si]);
+    const editRev = hasEdit ? 1 : 0;
+    const hasKW = (this.assetKeywords.get(srcId)?.size || 0) > 0;
+    const metaRev = virtual ? 0 : (this.rating[si] || this.flag[si] || this.label[si] || hasEdit || hasKW ? 1 : 0);
+    const row = {};
+    for (const col of Object.keys(COLUMNS)) row[col] = this[col][mi];
+    row.rating = this.rating[si];
+    row.flag = this.flag[si];
+    row.label = this.label[si];
+    row.imported = now;
+    row.stack = 0;
+    row.stackTop = 0;
+    row.trashed = 0;
+    row.trashDone = 0;
+    row.gone = 0;
+    row.edited = hasEdit ? 1 : 0;
+    row.editRev = editRev;
+    row.metaRev = metaRev;
+    row.sidecarRev = virtual ? 0 : 0;
+    row.copyOf = virtual ? masterId : 0;
+    row.tier = virtual ? this.tier[mi] : this.tier[mi] === 2 ? 2 : 0;
+    row.local = virtual ? this.local[mi] : 1;
+    row.verified = virtual ? 0 : now;
+    row.model = this.models[this.cam[mi]];
+    row.make = this.makes[this.cam[mi]] || "";
+    row.lensName = this.lenses[this.lens[mi]];
+    row.name = name;
+    row.copyName = copyName;
+    row.source = null;
+    const newId = this.addRow(row);
+    if (hasEdit) {
+      const clonedParams = srcEdit?.params ? JSON.parse(JSON.stringify(srcEdit.params)) : null;
+      if (clonedParams) {
+        this.edits.set(newId, {
+          params: clonedParams,
+          updated_at: now,
+          history: [{rev: editRev, at: ts(now), label: virtual ? "Virtual copy" : "Duplicate", params: JSON.parse(JSON.stringify(clonedParams))}],
+        });
+      }
+    }
+    const kws = this.assetKeywords.get(srcId);
+    if (kws?.size) this.assetKeywords.set(newId, new Set(kws));
+    this.touched();
+    return newId;
+  }
+
   summary(id) {
     const i = id - 1;
     const cap = this.captured[i];
-    return {
+    const masterId = this.copyOf[i];
+    const tierIdx = masterId ? this.tier[masterId - 1] : this.tier[i];
+    const out = {
       id, sha: shaOf(id), kind: KINDS[this.kind[i]], name: this.names[i], folder_id: this.folder[i], size: this.size[i],
       captured_at: Number.isNaN(cap) ? null : wallClock(cap), imported_at: ts(this.imported[i]),
       model: this.models[this.cam[i]], lens: this.lenses[this.lens[i]],
@@ -385,11 +492,19 @@ export class Library {
       width: this.width[i], height: this.height[i], orientation: this.orient[i],
       rating: this.rating[i], flag: FLAGS[this.flag[i]], label: LABELS[this.label[i]],
       damaged: this.damaged[i] ? "truncated" : null,
-      tier: TIERS[this.tier[i]], want_tier: TIERS[this.wantTier(i)], local: LOCALS[this.local[i]],
+      tier: TIERS[tierIdx], want_tier: TIERS[this.wantTier(i)], local: LOCALS[this.local[i]],
       pending: this.pending(i), edited: this.edited[i] === 1, edit_rev: this.editRev[i], meta_rev: this.metaRev[i],
       stack: this.stackOf(i), embedded: this.embedded[i] ? {width: this.width[i], height: this.height[i]} : null,
       develop: this.developOf(i), trashed_at: this.trashed[i] ? ts(this.trashed[i]) : null,
     };
+    if (masterId) {
+      out.copy_of = masterId;
+      out.copy_name = this.copyName[i];
+    } else {
+      const vc = this.virtualCopiesOf(id).length;
+      if (vc > 0) out.virtual_copy_count = vc;
+    }
+    return out;
   }
 
   detail(id) {
@@ -398,16 +513,24 @@ export class Library {
     const kw = [...(this.assetKeywords.get(id) || [])].map((k) => this.keywords.get(k)).filter(Boolean)
       .sort((a, b) => a.name.localeCompare(b.name)).map(({id: kid, name}) => ({id: kid, name}));
     const cols = [...this.collections.values()].filter((c) => c.members.has(id)).map((c) => ({id: c.id, name: c.name}));
-    return {
+    const masterId = this.copyOf[i];
+    const out = {
       ...this.summary(id),
       folder: this.folderPath(this.folder[i]), make: this.makes[this.cam[i]] || "",
       captured_offset: Number.isNaN(this.captured[i]) ? null : cam?.offset ?? null,
-      stored_path: this.storedPath(i), want_path: this.wantPath(i),
+      stored_path: masterId ? this.storedPath(masterId - 1) : this.storedPath(i), want_path: this.wantPath(i),
       stored_verified_at: this.verified[i] ? ts(this.verified[i]) : null,
       sidecar_rev_stored: this.tier[i] === 2 ? null : this.sidecarRev[i],
       source_path: this.sourcePath[i], import_id: this.importNo[i] ? this.importIds[this.importNo[i] - 1] ?? null : null,
       keywords: kw, collections: cols, stack_members: this.stackMembers(i),
     };
+    if (masterId) {
+      out.copy_master_name = this.names[masterId - 1];
+    } else {
+      const vcs = this.virtualCopiesOf(id);
+      if (vcs.length) out.virtual_copies = vcs;
+    }
+    return out;
   }
 
   // Asset rows that count: not removed by Empty trash or forget.

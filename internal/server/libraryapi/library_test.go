@@ -30,8 +30,10 @@ var endpointTests = map[string][]string{
 	"POST /api/assets/batch":              {"TestAssetBatch"},
 	"GET /api/assets/facets":              {"TestFacets", "TestFilterParams"},
 	"POST /api/assets/marks":              {"TestMarksTable", "TestMarksForms", "TestMarksErrors", "TestMarksEvents"},
-	"POST /api/assets/trash":              {"TestTrash"},
-	"POST /api/assets/move":               {"TestMove"},
+	"POST /api/assets/trash":              {"TestTrash", "TestVirtualCopyAPI"},
+	"POST /api/assets/move":               {"TestMove", "TestVirtualCopyAPI"},
+	"POST /api/assets/virtual-copy":       {"TestVirtualCopyAPI"},
+	"POST /api/assets/duplicate":          {"TestDuplicateAPI"},
 	"GET /api/filters":                    {"TestSavedFilters"},
 	"POST /api/filters":                   {"TestSavedFilters"},
 	"DELETE /api/filters/{id}":            {"TestSavedFilters"},
@@ -79,8 +81,8 @@ func c2Endpoints(t testing.TB) []string {
 
 func TestEndpointIndex(t *testing.T) {
 	eps := c2Endpoints(t)
-	if len(eps) != 22 {
-		t.Errorf("docs/API.md section 12 lists %d C2 endpoints, this test knows 22: %v", len(eps), eps)
+	if len(eps) != 24 {
+		t.Errorf("docs/API.md section 12 lists %d C2 endpoints, this test knows 24: %v", len(eps), eps)
 	}
 	e := newEnv(t, envOpt{blank: true})
 	for _, ep := range eps {

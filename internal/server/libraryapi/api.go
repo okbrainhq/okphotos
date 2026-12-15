@@ -64,6 +64,7 @@ type API struct {
 	mu         sync.Mutex
 	renditions Renditions
 	planSource PlanSource
+	duplicator Duplicator
 
 	planKick chan struct{}
 	stop     chan struct{}
@@ -119,6 +120,8 @@ func (a *API) routes() []routeDef {
 		{"POST", "/api/assets/marks", a.postMarks},
 		{"POST", "/api/assets/trash", a.postTrash},
 		{"POST", "/api/assets/move", a.postMove},
+		{"POST", "/api/assets/virtual-copy", a.postVirtualCopy},
+		{"POST", "/api/assets/duplicate", a.postDuplicate},
 		{"GET", "/api/filters", a.getFilters},
 		{"POST", "/api/filters", a.postFilters},
 		{"DELETE", "/api/filters/{id}", a.deleteFilter},
@@ -148,6 +151,24 @@ func (a *API) getRenditions() Renditions {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.renditions
+}
+
+// Duplicator copies one or more assets' underlying files to create standalone physical duplicates.
+type Duplicator interface {
+	DuplicateAssets(ctx context.Context, ids []int64) ([]catalog.Asset, error)
+}
+
+// SetDuplicator installs the physical-file duplicator (nil removes it).
+func (a *API) SetDuplicator(d Duplicator) {
+	a.mu.Lock()
+	a.duplicator = d
+	a.mu.Unlock()
+}
+
+func (a *API) getDuplicator() Duplicator {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.duplicator
 }
 
 // ---- errors ------------------------------------------------------------------------------

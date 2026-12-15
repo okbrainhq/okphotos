@@ -714,7 +714,7 @@ func loadFolder(conn *sqlite.Conn, folder string) (libraryFolder, error) {
 	if folder == "" {
 		return lf, nil
 	}
-	rows := conn.Query(`SELECT a.name_fold, a.sha256 FROM assets a JOIN folders f ON f.id = a.folder_id
+	rows := conn.Query(`SELECT a.name_fold, coalesce(a.file_sha256, a.sha256) FROM assets a JOIN folders f ON f.id = a.folder_id
 		WHERE f.path_fold = ?`, catalog.Fold(folder))
 	for rows.Next() {
 		var sha [32]byte
@@ -777,7 +777,7 @@ func (d *decider) decide(conn *sqlite.Conn, files []Item, i int, excluded bool) 
 			f.Status, f.DupIndex = StatusDuplicate, j
 			return nil
 		}
-		id, err := conn.QueryInt64("SELECT id FROM assets WHERE sha256 = ?", f.SHA[:])
+		id, err := conn.QueryInt64("SELECT id FROM assets WHERE copy_of IS NULL AND (sha256 = ? OR file_sha256 = ?) ORDER BY id LIMIT 1", f.SHA[:], f.SHA[:])
 		if err == nil {
 			f.Status, f.DuplicateOf = StatusDuplicate, id
 			return nil

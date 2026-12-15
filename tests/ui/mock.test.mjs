@@ -79,6 +79,8 @@ const SHAPES = {
   "POST /api/assets/marks": K("changed,assets"),
   "POST /api/assets/trash": K("assets"),
   "POST /api/assets/move": K("assets"),
+  "POST /api/assets/virtual-copy": K("assets"),
+  "POST /api/assets/duplicate": K("assets"),
   "GET /api/filters": K("filters"),
   "POST /api/filters": K("filter"),
   "DELETE /api/filters/{id}": K("deleted"),
@@ -212,6 +214,8 @@ describe("endpoint index (API.md section 12)", () => {
       case "POST /api/assets/marks": return ["POST", "/api/assets/marks", {ids: [a.id], label: "red"}];
       case "POST /api/assets/trash": return ["POST", "/api/assets/trash", {ids: [2], trashed: true}];
       case "POST /api/assets/move": return ["POST", "/api/assets/move", {ids: [3], folder_id: ctx.folder.id}];
+      case "POST /api/assets/virtual-copy": return ["POST", "/api/assets/virtual-copy", {ids: [a.id]}];
+      case "POST /api/assets/duplicate": return ["POST", "/api/assets/duplicate", {ids: [a.id]}];
       case "POST /api/filters": return ["POST", "/api/filters", {name: "Index test", query: "rating=ge:4&sort=name"}];
       case "DELETE /api/filters/{id}": return ["DELETE", `/api/filters/${ctx.filterDel}`];
       case "POST /api/assets/keywords": return ["POST", "/api/assets/keywords", {ids: [a.id], add: ["index-test"]}];

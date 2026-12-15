@@ -313,7 +313,7 @@ type asset struct {
 	HasKeywords      bool
 }
 
-const assetRowCols = `a.id, a.sha256, a.size, a.name, a.folder_id, ifnull(a.import_id, ''), a.captured_at,
+const assetRowCols = `a.id, coalesce(a.file_sha256, a.sha256), a.size, a.name, a.folder_id, ifnull(a.import_id, ''), a.captured_at,
  ifnull(a.captured_offset, ''), a.imported_at, a.rating, a.flag, a.label, a.damaged, a.edit_rev,
  ifnull(a.edit_json, ''), a.meta_rev, a.tier, a.stored_path, a.sidecar_rev_stored, a.local_state, a.want_tier,
  a.want_path, ifnull(a.trashed_at, ''), a.live_ops,

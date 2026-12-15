@@ -159,7 +159,7 @@ func (m *Module) openProxy(ctx context.Context, a *catalog.Asset, lens uint32, u
 	if _, synthetic := m.opts.Source.(SyntheticSource); synthetic {
 		return nil
 	}
-	sha := a.SHA()
+	sha := a.FileSHA()
 	if len(sha) != 64 {
 		return nil
 	}

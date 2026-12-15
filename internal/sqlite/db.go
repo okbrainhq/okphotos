@@ -270,6 +270,74 @@ func (db *DB) Write(ctx context.Context, fn func(c *Conn) error) (err error) {
 	})
 }
 
+// WriteMigration runs fn inside BEGIN IMMEDIATE … COMMIT on the write connection with foreign-key
+// enforcement temporarily suspended (and legacy_alter_table enabled) so SQLite table-rebuild
+// migrations can rename and recreate referenced tables safely. Before COMMIT it runs
+// PRAGMA foreign_key_check and rolls back if any violation exists; PRAGMA foreign_keys=ON is
+// always restored before returning.
+func (db *DB) WriteMigration(ctx context.Context, fn func(c *Conn) error) (err error) {
+	if err := db.enter(); err != nil {
+		return err
+	}
+	defer db.active.Done()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case db.wsem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-db.wsem }()
+	c := db.writer
+	if c.db == nil {
+		return ErrClosed
+	}
+	return withInterrupt(ctx, c, func() (err error) {
+		if err := c.Exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;"); err != nil {
+			return err
+		}
+		defer func() {
+			if rerr := c.Exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;"); rerr != nil && err == nil {
+				err = rerr
+			}
+		}()
+		if err := c.Exec("BEGIN IMMEDIATE"); err != nil {
+			return err
+		}
+		committed := false
+		defer func() {
+			if !committed && c.InTx() {
+				_ = c.Exec("ROLLBACK")
+			}
+		}()
+		if err := fn(c); err != nil {
+			return err
+		}
+		rows := c.Query("PRAGMA foreign_key_check")
+		if rows.Next() {
+			tbl := rows.Text(0)
+			rowid := rows.Int64(1)
+			parent := rows.Text(2)
+			_ = rows.Close()
+			return fmt.Errorf("sqlite: foreign key check failed on %s row %d -> %s", tbl, rowid, parent)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		db.commit.Lock()
+		db.seq.Add(1)
+		err = c.Exec("COMMIT")
+		db.seq.Add(1)
+		db.commit.Unlock()
+		if err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+}
+
 // tryReaders takes n read connections without waiting (opening new ones within MaxReaders).
 // It returns nil when that is not possible right now, so callers never deadlock on the pool.
 func (db *DB) tryReaders(n int) []*Conn {

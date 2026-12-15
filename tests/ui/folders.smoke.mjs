@@ -363,6 +363,57 @@ try {
     assert(finalFolders.find((f) => f.id === importNewId)?.count === 1, "Trips/Import New now has 1 photo");
   });
 
+  await check("virtual copy drag-and-drop rejects standalone copy and moves master+copy together", async () => {
+    const importNewId = Number(await page.eval("document.querySelector('.lib-folder-row[data-path=\"Trips/Import New\"]')?.dataset.folder"));
+    const masterId = await page.eval("okphotosLibrary.source.ids[0]");
+    assert(masterId > 0, "Archive has remaining master photo");
+
+    // Create a virtual copy of the remaining photo in Archive via Mod+'.
+    await page.press("'", {mods: [MOD]});
+    await page.waitFor(`okphotosLibrary.source.matched === 2 && !!document.querySelector('.lib-fcell.is-vcopy .lib-fcell-vc:not([hidden])')`, {timeout: 15000, what: "virtual copy created with VC badge in filmstrip"});
+    const vcId = await page.eval(`okphotosLibrary.source.ids.find((id) => id !== ${masterId})`);
+    assert(vcId > 0, "virtual copy id found");
+
+    // Dragging the standalone virtual copy onto Trips/Import New is rejected (drop-bad, no move).
+    const vcDrag = await page.eval(`(() => {
+      const src = document.querySelector('.lib-fcell[data-id="${vcId}"]');
+      const dst = document.querySelector('.lib-folder-row[data-folder="${importNewId}"]');
+      const dt = new DataTransfer();
+      src.dispatchEvent(new DragEvent('dragstart', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      dst.dispatchEvent(new DragEvent('dragover', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      const bad = dst.classList.contains('lib-folder-drop-bad');
+      const ok = dst.classList.contains('lib-folder-drop-ok');
+      dst.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      src.dispatchEvent(new DragEvent('dragend', {bubbles: true, dataTransfer: dt}));
+      return {bad, ok};
+    })()`);
+    assert(vcDrag.bad && !vcDrag.ok, `standalone VC dragover state: ${JSON.stringify(vcDrag)}`);
+    await page.waitFor(`document.querySelector('.lib-folder-error:not([hidden])')?.textContent.toLowerCase().includes('virtual copies')`, {timeout: 5000, what: "virtual copy drop error shown"});
+
+    const afterRejected = (await api("GET", "/api/folders")).folders;
+    assert(afterRejected.find((f) => f.id === archiveId)?.count === 2, "Archive still has master + VC");
+    assert(afterRejected.find((f) => f.id === importNewId)?.count === 1, "Trips/Import New unchanged after rejected VC drop");
+
+    // Dragging the master from the filmstrip onto Trips/Import New moves both master and VC together.
+    const masterDrag = await page.eval(`(() => {
+      const src = document.querySelector('.lib-fcell[data-id="${masterId}"]');
+      const dst = document.querySelector('.lib-folder-row[data-folder="${importNewId}"]');
+      const dt = new DataTransfer();
+      src.dispatchEvent(new DragEvent('dragstart', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      dst.dispatchEvent(new DragEvent('dragover', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      const ok = dst.classList.contains('lib-folder-drop-ok');
+      dst.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      src.dispatchEvent(new DragEvent('dragend', {bubbles: true, dataTransfer: dt}));
+      return {ok};
+    })()`);
+    assert(masterDrag.ok, "master dragover shows drop-ok");
+    await page.waitFor(`okphotosLibrary.source.matched === 0 && document.querySelector('.lib-folder-row[data-folder="${importNewId}"] .lib-tree-count')?.textContent === '3'`, {timeout: 15000, what: "master and virtual copy moved together into Trips/Import New"});
+
+    const afterMoved = (await api("GET", "/api/folders")).folders;
+    assert(afterMoved.find((f) => f.id === archiveId)?.count === 0, "Archive is now empty");
+    assert(afterMoved.find((f) => f.id === importNewId)?.count === 3, "Trips/Import New now has 3 items (2 originals + 1 VC)");
+  });
+
   await check("no exceptions, console errors or CSP violations", async () => {
     const p = await problemsOf(page);
     assert(!p.length, p.join("\n"));

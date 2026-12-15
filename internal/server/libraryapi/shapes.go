@@ -50,38 +50,41 @@ type DevelopJSON struct {
 
 // AssetJSON is the summary form of an asset (4.1).
 type AssetJSON struct {
-	ID          int64        `json:"id"`
-	SHA         string       `json:"sha"`
-	Kind        string       `json:"kind"`
-	Name        string       `json:"name"`
-	FolderID    int64        `json:"folder_id"`
-	Size        int64        `json:"size"`
-	CapturedAt  *string      `json:"captured_at"`
-	ImportedAt  string       `json:"imported_at"`
-	Model       string       `json:"model"`
-	Lens        string       `json:"lens"`
-	ISO         int          `json:"iso"`
-	Shutter     float64      `json:"shutter"`
-	Aperture    float64      `json:"aperture"`
-	Focal       float64      `json:"focal"`
-	Width       int          `json:"width"`
-	Height      int          `json:"height"`
-	Orientation int          `json:"orientation"`
-	Rating      int          `json:"rating"`
-	Flag        string       `json:"flag"`
-	Label       string       `json:"label"`
-	Damaged     *string      `json:"damaged"`
-	Tier        string       `json:"tier"`
-	WantTier    string       `json:"want_tier"`
-	Local       string       `json:"local"`
-	Pending     *PendingJSON `json:"pending"`
-	Edited      bool         `json:"edited"`
-	EditRev     int64        `json:"edit_rev"`
-	MetaRev     int64        `json:"meta_rev"`
-	Stack       *StackJSON   `json:"stack"`
-	Embedded    *SizeJSON    `json:"embedded"`
-	Develop     DevelopJSON  `json:"develop"`
-	TrashedAt   *string      `json:"trashed_at"`
+	ID               int64        `json:"id"`
+	SHA              string       `json:"sha"`
+	Kind             string       `json:"kind"`
+	Name             string       `json:"name"`
+	FolderID         int64        `json:"folder_id"`
+	Size             int64        `json:"size"`
+	CapturedAt       *string      `json:"captured_at"`
+	ImportedAt       string       `json:"imported_at"`
+	Model            string       `json:"model"`
+	Lens             string       `json:"lens"`
+	ISO              int          `json:"iso"`
+	Shutter          float64      `json:"shutter"`
+	Aperture         float64      `json:"aperture"`
+	Focal            float64      `json:"focal"`
+	Width            int          `json:"width"`
+	Height           int          `json:"height"`
+	Orientation      int          `json:"orientation"`
+	Rating           int          `json:"rating"`
+	Flag             string       `json:"flag"`
+	Label            string       `json:"label"`
+	Damaged          *string      `json:"damaged"`
+	Tier             string       `json:"tier"`
+	WantTier         string       `json:"want_tier"`
+	Local            string       `json:"local"`
+	Pending          *PendingJSON `json:"pending"`
+	Edited           bool         `json:"edited"`
+	EditRev          int64        `json:"edit_rev"`
+	MetaRev          int64        `json:"meta_rev"`
+	Stack            *StackJSON   `json:"stack"`
+	Embedded         *SizeJSON    `json:"embedded"`
+	Develop          DevelopJSON  `json:"develop"`
+	TrashedAt        *string      `json:"trashed_at"`
+	CopyOf           *int64       `json:"copy_of,omitempty"`
+	CopyName         string       `json:"copy_name,omitempty"`
+	VirtualCopyCount int          `json:"virtual_copy_count,omitempty"`
 }
 
 // IDName is a keyword or collection inside an asset detail.
@@ -105,6 +108,8 @@ type AssetDetailJSON struct {
 	Keywords         []IDName `json:"keywords"`
 	Collections      []IDName `json:"collections"`
 	StackMembers     []int64  `json:"stack_members"`
+	CopyMasterName   string   `json:"copy_master_name,omitempty"`
+	VirtualCopies    []int64  `json:"virtual_copies,omitempty"`
 }
 
 func strOrNull(s string) *string {
@@ -141,8 +146,14 @@ func assetJSON(a *catalog.Asset) AssetJSON {
 		Rating: a.Rating, Flag: a.Flag, Label: a.Label, Damaged: damagedJSON(a.Damaged),
 		Tier: tierName(a.Tier), WantTier: a.WantTier, Local: a.LocalState, Pending: pendingJSON(a.Pending),
 		Edited: a.Edited, EditRev: a.EditRev, MetaRev: a.MetaRev,
-		Develop:   DevelopJSON{OK: a.DevelopReason == "", Reason: strOrNull(a.DevelopReason)},
-		TrashedAt: strOrNull(a.TrashedAt),
+		Develop:          DevelopJSON{OK: a.DevelopReason == "", Reason: strOrNull(a.DevelopReason)},
+		TrashedAt:        strOrNull(a.TrashedAt),
+		CopyName:         a.CopyName,
+		VirtualCopyCount: a.VirtualCopyCount,
+	}
+	if a.CopyOf != 0 {
+		m := a.CopyOf
+		out.CopyOf = &m
 	}
 	if out.Orientation == 0 {
 		out.Orientation = 1
@@ -171,6 +182,7 @@ func assetDetailJSON(d *catalog.AssetDetail) AssetDetailJSON {
 		StoredVerifiedAt: strOrNull(d.StoredVerifiedAt), SidecarRevStored: d.SidecarRevStored,
 		SourcePath: d.SourcePath, ImportID: strOrNull(d.ImportID),
 		Keywords: []IDName{}, Collections: []IDName{}, StackMembers: d.StackMembers,
+		CopyMasterName: d.CopyMasterName, VirtualCopies: d.VirtualCopies,
 	}
 	for _, k := range d.Keywords {
 		out.Keywords = append(out.Keywords, IDName{k.ID, k.Name})

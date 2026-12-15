@@ -662,7 +662,7 @@ func (r *runner) finishOne(ctx context.Context, c *copied) (ok bool, err error) 
 		r.mu.Lock()
 		dupOf = r.rows[j].assetID
 		r.mu.Unlock()
-	} else if a, err := r.in.cat.AssetBySHA(ctx, sha); err == nil {
+	} else if a, err := r.in.cat.AssetByFileSHA(ctx, sha); err == nil {
 		isDup, dupOf = true, a.ID
 	} else if !errors.Is(err, catalog.ErrNotFound) {
 		os.Remove(tmp)
@@ -958,7 +958,7 @@ func (r *runner) insert(ctx context.Context, f *fileRow, meta *Meta, hasEmbedded
 			case err == nil:
 				assetID, name = id, cand
 			case errors.As(err, &ce) && ce.Code == "duplicate":
-				id, err := conn.QueryInt64("SELECT id FROM assets WHERE sha256 = ?", f.sha[:])
+				id, err := conn.QueryInt64("SELECT id FROM assets WHERE copy_of IS NULL AND (sha256 = ? OR file_sha256 = ?) ORDER BY id LIMIT 1", f.sha[:], f.sha[:])
 				if err != nil {
 					return err
 				}
@@ -1122,7 +1122,7 @@ func (r *runner) finish(ctx context.Context) (finished, cancelled bool, err erro
 	err = r.in.cat.Update(ctx, func(tx *catalog.Tx) error {
 		// Duplicates of an earlier file of this import were found before that file had its asset:
 		// link them now, so a later scan recognises them without reading them.
-		if err := tx.Conn().Exec(`UPDATE import_files SET dup_of = (SELECT id FROM assets WHERE sha256 = import_files.sha)
+		if err := tx.Conn().Exec(`UPDATE import_files SET dup_of = (SELECT id FROM assets WHERE copy_of IS NULL AND (sha256 = import_files.sha OR file_sha256 = import_files.sha) ORDER BY id LIMIT 1)
 			WHERE import_id = ? AND state = 'duplicate' AND dup_of IS NULL AND sha IS NOT NULL`, r.id); err != nil {
 			return err
 		}
