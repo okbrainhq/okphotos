@@ -25,6 +25,7 @@ Every key with its **generic default**:
   "exposure": 0,
   "contrast": 0, "highlights": 0, "shadows": 0, "whites": 0, "blacks": 0,
   "curve": {"rgb": [[0,0],[1,1]], "r": null, "g": null, "b": null},
+  "texture": 0, "clarity": 0, "dehaze": 0,
   "vibrance": 0, "saturation": 0,
   "hsl": {"h": [0,0,0,0,0,0,0,0], "s": [0,0,0,0,0,0,0,0], "l": [0,0,0,0,0,0,0,0]},
   "crop": {"x": 0, "y": 0, "w": 1, "h": 1, "angle": 0},
@@ -59,6 +60,9 @@ Numbers may be integers or decimals unless the table says "integer". Ranges are 
 | `blacks` | −100 to 100 | 0 | Moves the black point (stage 9). |
 | `curve.rgb` | curve (below) | identity | Tone curve on all channels, after the base curve and contrast (stage 10). |
 | `curve.r`, `curve.g`, `curve.b` | curve or `null` | `null` | Per-channel curves, applied after `curve.rgb`. |
+| `texture` | −100 to 100 | 0 | Fine-detail local contrast enhancement (+) or smoothing (−). |
+| `clarity` | −100 to 100 | 0 | Midtone local contrast enhancement (+) or softening (−). |
+| `dehaze` | −100 to 100 | 0 | Atmospheric haze removal (+) or addition (−). |
 | `vibrance` | −100 to 100 | 0 | Saturation change weighted towards less saturated colours (stage 11). |
 | `saturation` | −100 to 100 | 0 | Uniform saturation change; −100 is monochrome (stage 11). |
 | `hsl.h`, `hsl.s`, `hsl.l` | arrays of exactly 8 numbers, each −100 to 100 | all 0 | Hue shift, saturation and lightness per colour band (stage 11). Band order in section 4. |
@@ -95,7 +99,7 @@ Non-destructive local adjustments masked by painted brush strokes. Layers are st
 |---|---|---|---|
 | `name` | valid UTF-8 string, 1–63 bytes (no NUL) | `"Layer <i+1>"` | Display name (1-based index when omitted on input). Always written in canonical form. |
 | `visible` | boolean | `true` | `false` disables the layer completely (bit-exact no-op). Always written. |
-| `adjustments` | sparse object of local keys below | `{}` | Subset of v1 keys (no `v`, `profile`, `look`, `crop`, `rotate`, `flip_h`, `lens`, `sharpen`, `layers`): `wb`, `exposure`, `contrast`, `highlights`, `shadows`, `whites`, `blacks`, `curve`, `vibrance`, `saturation`, `hsl` — same ranges, key order, normalisation and defaults as section 2. Neutral defaults (including `wb.mode: "as_shot"` = inherit) do nothing. Always written (`{}` when empty in canonical form). |
+| `adjustments` | sparse object of local keys below | `{}` | Subset of v1 keys (no `v`, `profile`, `look`, `crop`, `rotate`, `flip_h`, `lens`, `sharpen`, `layers`): `wb`, `exposure`, `contrast`, `highlights`, `shadows`, `whites`, `blacks`, `curve`, `texture`, `clarity`, `dehaze`, `vibrance`, `saturation`, `hsl` — same ranges, key order, normalisation and defaults as section 2. Neutral defaults (including `wb.mode: "as_shot"` = inherit) do nothing. Always written (`{}` when empty in canonical form). |
 | `strokes` | array of stroke objects | `[]` | Ordered paint and erase strokes defining the layer's mask. Always written. |
 | `strokes[].erase` | boolean | `false` | `false` paints (`mask = max(mask, alpha)`); `true` erases (`mask *= 1 - alpha`). Always written. |
 | `strokes[].size` | 0.001 to 1 | `0.1` | Brush diameter as a fraction of the **shorter uncropped upright side** (true circles regardless of aspect ratio). Always written. |

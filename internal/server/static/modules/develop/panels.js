@@ -49,6 +49,12 @@ export function buildPanels(h) {
           const baseWB = wbValues(getBaseParams().wb, lastAsShot);
           return row.key === "wb.temp" ? baseWB.temp : baseWB.tint;
         }
+        if (!activeLayerRef && (row.key === "wb.temp" || row.key === "wb.tint")) {
+          const defWB = getBaseDefaults().wb;
+          if (getBaseParams().wb.mode === defWB.mode && defWB.mode !== "custom") return null;
+          const baseDefWB = wbValues(defWB, lastAsShot);
+          return row.key === "wb.temp" ? baseDefWB.temp : baseDefWB.tint;
+        }
         const v = getPath(local ? h.defaults() : getBaseDefaults(), row.key);
         return index === null ? v : v[index];
       },
@@ -101,14 +107,15 @@ export function buildPanels(h) {
         return [t.node];
       }
       case "lens": return rows.map((r) => {
-        const cb = checkbox(r.label, {checked: r.def, onChange: (v) => h.onParam(r.key, v, {final: true, label: r.label})});
+        const cb = checkbox(r.label, {checked: false, onChange: (v) => h.onParam(r.key, v, {final: true, label: r.label})});
         cb.dataset.param = r.key;
         const note = el("small.lens-note.muted", {hidden: true}, LENS_NOTE[r.key]);
         updaters.push(({baseParams, caps, isLayer}) => {
-          cb.input.checked = !!getPath(baseParams, r.key);
           const name = r.key.split(".")[1];
-          const has = !isOriginal(baseParams) && !!caps?.lens?.[name];
-          setText(note, isOriginal(baseParams) ? "Already applied by the camera." : LENS_NOTE[r.key]);
+          const original = isOriginal(baseParams);
+          const has = !original && !!caps?.lens?.[name];
+          cb.input.checked = has && !!getPath(baseParams, r.key);
+          setText(note, original ? "Already applied by the camera." : LENS_NOTE[r.key]);
           const locked = globalDisabled || isLayer || !has;
           cb.input.disabled = locked;
           cb.classList.toggle("disabled", locked);

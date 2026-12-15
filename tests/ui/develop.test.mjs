@@ -34,6 +34,8 @@ function rng(seed = 1) {
 
 // ---- the table against PARAMS.md --------------------------------------------------------------
 
+const PRESENCE_KEYS = ["texture", "clarity", "dehaze"];
+
 test("GENERIC_DEFAULTS is the document of PARAMS.md section 1, key order included", () => {
   const m = /## 1\. The document[\s\S]*?```json\n([\s\S]*?)```/.exec(paramsDoc);
   assert.ok(m, "PARAMS.md section 1 JSON not found");
@@ -41,6 +43,10 @@ test("GENERIC_DEFAULTS is the document of PARAMS.md section 1, key order include
   assert.deepEqual(S.GENERIC_DEFAULTS, doc);
   assert.deepEqual(Object.keys(S.GENERIC_DEFAULTS), Object.keys(doc));
   assert.deepEqual(S.GENERIC_DEFAULTS, MP.DEFAULTS, "mock defaults differ");
+  assert.deepEqual(Object.keys(S.GENERIC_DEFAULTS), Object.keys(MP.DEFAULTS), "mock defaults key order differs");
+  const keys = Object.keys(S.GENERIC_DEFAULTS);
+  const curveIdx = keys.indexOf("curve");
+  assert.deepEqual(keys.slice(curveIdx + 1, curveIdx + 5), ["texture", "clarity", "dehaze", "vibrance"]);
 });
 
 // Parses markdown table rows from a section: [keys…], type-and-range text, default text, meaning.
@@ -197,9 +203,112 @@ test("parameter groups are those of API.md 6.5 and cover every top-level key onc
   const groups = {};
   for (const m of sec.matchAll(/\| `(\w+)` \| ([^|]+) \|/g)) groups[m[1]] = [...m[2].matchAll(/`(\w+)`/g)].map((x) => x[1]);
   assert.deepEqual(S.GROUPS, groups);
+  assert.deepEqual(Object.keys(S.GROUPS), Object.keys(groups));
   assert.deepEqual(S.GROUPS, MP.GROUPS);
+  assert.deepEqual(Object.keys(S.GROUPS), Object.keys(MP.GROUPS));
+  assert.deepEqual(S.GROUPS.presence, ["texture", "clarity", "dehaze"]);
+  assert.deepEqual(S.GROUPS.color, ["vibrance", "saturation"]);
+  for (const g of S.GROUP_NAMES) assert.ok(typeof S.GROUP_LABELS[g] === "string" && S.GROUP_LABELS[g].length > 0, `label for ${g}`);
   const tops = Object.keys(S.GENERIC_DEFAULTS).filter((k) => k !== "v");
   assert.deepEqual(Object.values(S.GROUPS).flat().sort(), tops.sort());
+});
+
+test("Presence sliders: Texture, Clarity, Dehaze sit in order before Vibrance with -100..100 step 1 and signed formatting", () => {
+  const presenceRows = S.PARAMS.filter((p) => p.panel === "basic" && p.section === "Presence");
+  assert.deepEqual(presenceRows.map((p) => p.key), ["texture", "clarity", "dehaze", "vibrance", "saturation"]);
+  assert.deepEqual(presenceRows.map((p) => p.label), ["Texture", "Clarity", "Dehaze", "Vibrance", "Saturation"]);
+  for (const key of PRESENCE_KEYS) {
+    const row = S.PARAM[key];
+    assert.equal(row.control, "slider");
+    assert.equal(row.min, -100);
+    assert.equal(row.max, 100);
+    assert.equal(row.step, 1);
+    assert.equal(row.nudge, 1);
+    assert.equal(row.def, 0);
+    assert.equal(row.fmt(0), "0");
+    assert.equal(row.fmt(25), "+25");
+    assert.equal(row.fmt(-15), "-15");
+    assert.equal(S.isLocalParamKey(key), true);
+    assert.equal(S.groupOf(key), "presence");
+  }
+  assert.equal(S.groupOf("vibrance"), "color");
+  assert.equal(S.groupOf("saturation"), "color");
+});
+
+test("presence and color groups copy, pick, canonicalise and validate independently", () => {
+  const src = S.fullParams({texture: 35, clarity: -20, dehaze: 45, vibrance: 18, saturation: -12});
+  const dst = S.fullParams({texture: -10, clarity: 5, dehaze: -5, vibrance: -30, saturation: 40});
+  const canon = S.canonical(src);
+  assert.deepEqual(Object.keys(canon), ["v", "texture", "clarity", "dehaze", "vibrance", "saturation"]);
+  assert.deepEqual(canon, MP.normalise(canon));
+  assert.deepEqual(S.canonical(S.fullParams({texture: 0, clarity: 0, dehaze: 0})), {v: 1});
+  assert.deepEqual(MP.normalise({v: 1, texture: 0, clarity: 0, dehaze: 0}), {v: 1});
+
+  const onlyPresence = S.pasteGroups(dst, src, ["presence"]);
+  assert.equal(onlyPresence.texture, 35);
+  assert.equal(onlyPresence.clarity, -20);
+  assert.equal(onlyPresence.dehaze, 45);
+  assert.equal(onlyPresence.vibrance, -30, "presence group must not overwrite color.vibrance");
+  assert.equal(onlyPresence.saturation, 40, "presence group must not overwrite color.saturation");
+
+  const onlyColor = S.pasteGroups(dst, src, ["color"]);
+  assert.equal(onlyColor.texture, -10, "color group must not overwrite presence.texture");
+  assert.equal(onlyColor.clarity, 5, "color group must not overwrite presence.clarity");
+  assert.equal(onlyColor.dehaze, -5, "color group must not overwrite presence.dehaze");
+  assert.equal(onlyColor.vibrance, 18);
+  assert.equal(onlyColor.saturation, -12);
+
+  assert.deepEqual(Object.keys(S.pickGroups(src, ["presence"])), ["v", "texture", "clarity", "dehaze"]);
+  assert.deepEqual(Object.keys(S.pickGroups(src, ["color"])), ["v", "vibrance", "saturation"]);
+  assert.deepEqual(S.changedGroups(S.fullParams({clarity: 15}), S.genericDefaults()), ["presence"]);
+  assert.deepEqual(S.changedGroups(S.fullParams({vibrance: 15}), S.genericDefaults()), ["color"]);
+
+  for (const key of PRESENCE_KEYS) {
+    assert.equal(S.check({...S.genericDefaults(), [key]: 101}).field, key);
+    assert.equal(S.check({...S.genericDefaults(), [key]: -101}).field, key);
+    assert.throws(() => MP.parseParams({v: 1, [key]: 101}), (e) => e.code === "bad_params" && e.extra?.field === key);
+    assert.throws(() => MP.parseParams({v: 1, [key]: -101}), (e) => e.code === "bad_params" && e.extra?.field === key);
+  }
+});
+
+test("mock renderer: global texture, clarity, dehaze and hsl produce representative non-no-op output and exact zero identity", () => {
+  const W = 400;
+  const H = 300;
+  const base = MR.buildBase(W, H, 0);
+  const view = {x: 0, y: 0, w: 1, h: 1, out_w: 120, out_h: 90, flags: []};
+  const plain = MR.renderFrame(S.genericDefaults(), {W, H, view, base});
+  const zeros = MR.renderFrame(S.fullParams({texture: 0, clarity: 0, dehaze: 0}), {W, H, view, base});
+  assert.deepEqual(zeros, plain, "zero presence params are bit-identical to defaults");
+
+  const diffMean = (a, b) => {
+    let sum = 0;
+    for (let i = 0; i < a.length; i += 4) sum += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+    return sum / (a.length / 4 * 3);
+  };
+  const meanLuma = (buf) => {
+    let sum = 0;
+    for (let i = 0; i < buf.length; i += 4) sum += 0.2126 * buf[i] + 0.7152 * buf[i + 1] + 0.0722 * buf[i + 2];
+    return sum / (buf.length / 4);
+  };
+
+  const texPos = MR.renderFrame(S.fullParams({texture: 80}), {W, H, view, base});
+  const texNeg = MR.renderFrame(S.fullParams({texture: -80}), {W, H, view, base});
+  const clrPos = MR.renderFrame(S.fullParams({clarity: 80}), {W, H, view, base});
+  const clrNeg = MR.renderFrame(S.fullParams({clarity: -80}), {W, H, view, base});
+  const dhPos = MR.renderFrame(S.fullParams({dehaze: 80}), {W, H, view, base});
+  const dhNeg = MR.renderFrame(S.fullParams({dehaze: -80}), {W, H, view, base});
+  const hslBlue = MR.renderFrame(S.fullParams({hsl: {h: [0, 0, 0, 0, 0, 60, 0, 0], s: [0, 0, 0, 0, 0, 50, 0, 0], l: [0, 0, 0, 0, 0, -40, 0, 0]}}), {W, H, view, base});
+
+  assert.ok(diffMean(texPos, plain) > 0.3, "positive texture changes pixels");
+  assert.ok(diffMean(texNeg, plain) > 0.3, "negative texture changes pixels");
+  assert.ok(diffMean(texPos, texNeg) > 0.6, "positive and negative texture differ");
+  assert.ok(diffMean(clrPos, plain) > 1.0, "positive clarity changes pixels");
+  assert.ok(diffMean(clrNeg, plain) > 1.0, "negative clarity changes pixels");
+  assert.ok(diffMean(clrPos, texPos) > 0.5, "clarity and texture act at distinct scales");
+  assert.ok(diffMean(dhPos, plain) > 5.0, "positive dehaze changes pixels");
+  assert.ok(diffMean(dhNeg, plain) > 5.0, "negative dehaze changes pixels");
+  assert.ok(meanLuma(dhPos) < meanLuma(plain) && meanLuma(dhNeg) > meanLuma(plain), "dehaze + deepens haze, - lifts haze veil");
+  assert.ok(diffMean(hslBlue, plain) > 1.0, "global HSL changes pixels in mock render");
 });
 
 test("every numeric field with a slider has a label, step, nudge and format; panels cover every control", () => {

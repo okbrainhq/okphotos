@@ -44,6 +44,9 @@ export const PARAMS = [
   {key: "curve.r", type: "curve", nullable: true, def: null, control: "curve", panel: "curve", label: "Red"},
   {key: "curve.g", type: "curve", nullable: true, def: null, control: "curve", panel: "curve", label: "Green"},
   {key: "curve.b", type: "curve", nullable: true, def: null, control: "curve", panel: "curve", label: "Blue"},
+  {key: "texture", type: "number", min: -100, max: 100, def: 0, control: "slider", panel: "basic", section: "Presence", label: "Texture", step: 1, nudge: 1, fmt: signed(0)},
+  {key: "clarity", type: "number", min: -100, max: 100, def: 0, control: "slider", panel: "basic", section: "Presence", label: "Clarity", step: 1, nudge: 1, fmt: signed(0)},
+  {key: "dehaze", type: "number", min: -100, max: 100, def: 0, control: "slider", panel: "basic", section: "Presence", label: "Dehaze", step: 1, nudge: 1, fmt: signed(0)},
   {key: "vibrance", type: "number", min: -100, max: 100, def: 0, control: "slider", panel: "basic", section: "Presence", label: "Vibrance", step: 1, nudge: 1, fmt: signed(0)},
   {key: "saturation", type: "number", min: -100, max: 100, def: 0, control: "slider", panel: "basic", section: "Presence", label: "Saturation", step: 1, nudge: 1, fmt: signed(0)},
   {key: "hsl.h", type: "bands", length: 8, min: -100, max: 100, def: [0, 0, 0, 0, 0, 0, 0, 0], control: "bands", panel: "hsl", label: "Hue", step: 1, nudge: 1, fmt: signed(0)},
@@ -77,15 +80,23 @@ export const PANELS = [
 // API.md 6.5: every top-level key belongs to exactly one group.
 export const GROUPS = {
   profile: ["profile", "look"], wb: ["wb"], tone: ["exposure", "contrast", "highlights", "shadows", "whites", "blacks"],
-  curve: ["curve"], color: ["vibrance", "saturation"], hsl: ["hsl"], crop: ["crop", "rotate", "flip_h"],
+  curve: ["curve"], presence: ["texture", "clarity", "dehaze"], color: ["vibrance", "saturation"], hsl: ["hsl"], crop: ["crop", "rotate", "flip_h"],
   lens: ["lens"], sharpen: ["sharpen"],
 };
-export const GROUP_LABELS = {profile: "Profile", wb: "White balance", tone: "Tone", curve: "Tone curve", color: "Presence", hsl: "HSL", crop: "Crop, rotate and flip", lens: "Lens corrections", sharpen: "Sharpening"};
+export const GROUP_LABELS = {
+  profile: "Profile", wb: "White balance", tone: "Tone", curve: "Tone curve",
+  presence: "Presence", color: "Color", hsl: "HSL", crop: "Crop, rotate and flip",
+  lens: "Lens corrections", sharpen: "Sharpening",
+};
+export const GROUP_HINTS = {
+  presence: "Texture, Clarity, Dehaze",
+  color: "Vibrance, Saturation",
+};
 export const GROUP_NAMES = Object.keys(GROUPS);
 export const groupOfTop = (top) => GROUP_NAMES.find((g) => GROUPS[g].includes(top)) || null;
 export const groupOf = (key) => groupOfTop(String(key).split(".")[0]);
 
-const TOP_KEYS = ["v", "profile", "look", "wb", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "curve", "vibrance", "saturation", "hsl", "crop", "rotate", "flip_h", "lens", "sharpen"];
+const TOP_KEYS = ["v", "profile", "look", "wb", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "curve", "texture", "clarity", "dehaze", "vibrance", "saturation", "hsl", "crop", "rotate", "flip_h", "lens", "sharpen"];
 const NESTED = new Set(["wb", "curve", "hsl", "crop", "lens", "sharpen"]);
 const NESTED_SUBKEYS = {
   wb: new Set(["mode", "temp", "tint"]),
@@ -110,7 +121,7 @@ export const LAYER_LIMITS = Object.freeze({
 });
 export const LAYER_KEYS = ["name", "visible", "adjustments", "strokes"];
 export const STROKE_KEYS = ["erase", "size", "feather", "points"];
-export const LAYER_ADJ_KEYS = ["wb", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "curve", "vibrance", "saturation", "hsl"];
+export const LAYER_ADJ_KEYS = ["wb", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "curve", "texture", "clarity", "dehaze", "vibrance", "saturation", "hsl"];
 export const LAYER_ADJ_SET = new Set(LAYER_ADJ_KEYS);
 const LAYER_NESTED = new Set(["wb", "curve", "hsl"]);
 const LAYER_PARAMS = PARAMS.filter((p) => LAYER_ADJ_SET.has(p.key.split(".")[0]));

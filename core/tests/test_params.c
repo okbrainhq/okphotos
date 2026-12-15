@@ -27,6 +27,9 @@ static void test_defaults(void)
     CHECK_STR(p->profile, "auto");
     CHECK_EQ_INT(p->look, OKP_LOOK_STANDARD);
     /* Camera monochrome defaults belong to the image only, never to an omitted key. */
+    CHECK_NEAR(p->texture, 0, 0);
+    CHECK_NEAR(p->clarity, 0, 0);
+    CHECK_NEAR(p->dehaze, 0, 0);
     CHECK_NEAR(p->saturation, 0, 0);
     CHECK_EQ_INT(p->curve_rgb.n, 0);
     CHECK_EQ_INT(p->wb_mode, OKP_WB_AS_SHOT);
@@ -51,6 +54,7 @@ static void test_defaults(void)
               "\"wb\":{\"mode\":\"as_shot\",\"temp\":5500,\"tint\":0},"
               "\"exposure\":0,\"contrast\":0,\"highlights\":0,\"shadows\":0,\"whites\":0,\"blacks\":0,"
               "\"curve\":{\"rgb\":[[0,0],[1,1]],\"r\":null,\"g\":null,\"b\":null},"
+              "\"texture\":0,\"clarity\":0,\"dehaze\":0,"
               "\"vibrance\":0,\"saturation\":0,"
               "\"hsl\":{\"h\":[0,0,0,0,0,0,0,0],\"s\":[0,0,0,0,0,0,0,0],\"l\":[0,0,0,0,0,0,0,0]},"
               "\"crop\":{\"x\":0,\"y\":0,\"w\":1,\"h\":1,\"angle\":0},"
@@ -78,6 +82,7 @@ static void test_parse_values(void)
                        "\"exposure\":-1.25,\"contrast\":10,\"highlights\":-100,\"shadows\":100,"
                        "\"whites\":5,\"blacks\":-5,"
                        "\"curve\":{\"rgb\":[[0,0],[0.25,0.2],[1,1]],\"r\":null,\"b\":[[0,0.1],[1,0.9]]},"
+                       "\"texture\":35.5,\"clarity\":-42.25,\"dehaze\":18.75,"
                        "\"vibrance\":20,\"saturation\":-20,"
                        "\"hsl\":{\"s\":[1,2,3,4,5,6,7,8]},"
                        "\"crop\":{\"x\":0.1,\"y\":0.2,\"w\":0.5,\"h\":0.6,\"angle\":-3.5},"
@@ -99,6 +104,11 @@ static void test_parse_values(void)
     CHECK_EQ_INT(p->curve_r.n, 0);
     CHECK_EQ_INT(p->curve_g.n, 0);
     CHECK_EQ_INT(p->curve_b.n, 2);
+    CHECK_NEAR(p->texture, 35.5, 0);
+    CHECK_NEAR(p->clarity, -42.25, 0);
+    CHECK_NEAR(p->dehaze, 18.75, 0);
+    CHECK_NEAR(p->vibrance, 20, 0);
+    CHECK_NEAR(p->saturation, -20, 0);
     CHECK_NEAR(p->hsl_s[7], 8, 0);
     CHECK_NEAR(p->hsl_h[0], 0, 0);
     CHECK_NEAR(p->crop_angle, -3.5, 0);
@@ -128,8 +138,17 @@ static void test_parse_values(void)
     CHECK_EQ_INT(okp_params_json(p, 0, &wb, &err), OKP_OK);
     CHECK_STR((const char *)wb.data, "{\"v\":1}");
     okp_buf_free(&wb);
+    /* Boundary values -100 and 100 for texture, clarity, dehaze. */
+    CHECK_EQ_INT(parse("{\"texture\":-100,\"clarity\":100,\"dehaze\":-100}", p, &err), OKP_OK);
+    CHECK_NEAR(p->texture, -100, 0);
+    CHECK_NEAR(p->clarity, 100, 0);
+    CHECK_NEAR(p->dehaze, -100, 0);
+    CHECK_EQ_INT(parse("{\"texture\":100,\"clarity\":-100,\"dehaze\":100}", p, &err), OKP_OK);
+    CHECK_NEAR(p->texture, 100, 0);
+    CHECK_NEAR(p->clarity, -100, 0);
+    CHECK_NEAR(p->dehaze, 100, 0);
     /* Negative zero is zero: found by the fuzzer, where it broke the canonical round trip. */
-    CHECK_EQ_INT(parse("{\"saturation\":-0,\"exposure\":-0.0,\"curve\":{\"r\":[[-0,-0],[1,0.5]]}}", p, &err), OKP_OK);
+    CHECK_EQ_INT(parse("{\"texture\":-0,\"clarity\":-0.0,\"dehaze\":-2e-70,\"saturation\":-0,\"exposure\":-0.0,\"curve\":{\"r\":[[-0,-0],[1,0.5]]}}", p, &err), OKP_OK);
     CHECK_EQ_INT(parse("{\"curve\":{\"r\":[[0,0],[1,0.5]]}}", zero, &err), OKP_OK);
     CHECK(memcmp(p, zero, sizeof *p) == 0);
     /* So is a negative number too small for a float (it rounds to -0): the fuzzer again, with
@@ -179,6 +198,15 @@ static void test_parse_rejects(void)
         {"{\"shadows\":true}", "shadows"},
         {"{\"whites\":1e9}", "whites"},
         {"{\"blacks\":null}", "blacks"},
+        {"{\"texture\":100.01}", "texture"},
+        {"{\"texture\":-100.01}", "texture"},
+        {"{\"texture\":\"10\"}", "texture"},
+        {"{\"clarity\":101}", "clarity"},
+        {"{\"clarity\":-101}", "clarity"},
+        {"{\"clarity\":true}", "clarity"},
+        {"{\"dehaze\":101}", "dehaze"},
+        {"{\"dehaze\":-101}", "dehaze"},
+        {"{\"dehaze\":null}", "dehaze"},
         {"{\"vibrance\":200}", "vibrance"},
         {"{\"saturation\":-200}", "saturation"},
         {"{\"profile\":\"\"}", "profile"},
@@ -248,6 +276,7 @@ static void test_canonical_round_trip(void)
         "{\"v\":1,\"profile\":\"sony_ilce-7cm2\",\"look\":\"neutral\"}",
         "{\"v\":1,\"wb\":{\"mode\":\"custom\",\"temp\":6500,\"tint\":-3.25}}",
         "{\"v\":1,\"curve\":{\"rgb\":[[0,0],[0.5,0.6],[1,1]],\"r\":null,\"g\":[[0,0.1],[1,1]],\"b\":null}}",
+        "{\"v\":1,\"curve\":{\"rgb\":[[0,0],[0.5,0.6],[1,1]],\"r\":null,\"g\":null,\"b\":null},\"texture\":25,\"clarity\":-12.5,\"dehaze\":40,\"vibrance\":10}",
         "{\"v\":1,\"hsl\":{\"h\":[0,0,0,0,0,0,0,0],\"s\":[0,-50,0,0,0,0,0,0],\"l\":[0,0,0,0,0,0,0,12.5]}}",
         "{\"v\":1,\"crop\":{\"x\":0.1,\"y\":0.2,\"w\":0.333333,\"h\":0.5,\"angle\":-1.5},\"rotate\":90,\"flip_h\":true}",
         "{\"v\":1,\"lens\":{\"distortion\":false,\"vignette\":true,\"ca\":true},\"sharpen\":{\"amount\":80,\"radius\":1.5}}",
@@ -265,9 +294,12 @@ static void test_canonical_round_trip(void)
         CHECK(memcmp(p, q, sizeof *p) == 0);
     }
     /* Key order and whitespace are normalised; values equal to the default disappear. */
-    CHECK_EQ_INT(parse("{ \"saturation\": 0, \"exposure\": 1.0, \"v\": 1, \"wb\": {\"mode\": \"as_shot\"} }", p, &err), OKP_OK);
+    CHECK_EQ_INT(parse("{ \"saturation\": 0, \"dehaze\": 0, \"clarity\": -0, \"texture\": 0, \"exposure\": 1.0, \"v\": 1, \"wb\": {\"mode\": \"as_shot\"} }", p, &err), OKP_OK);
     CHECK_EQ_INT(okp_params_json(p, 0, &b, &err), OKP_OK);
     CHECK_STR((const char *)b.data, "{\"v\":1,\"exposure\":1}");
+    CHECK_EQ_INT(parse("{\"vibrance\":10,\"dehaze\":-15,\"clarity\":0,\"texture\":25}", p, &err), OKP_OK);
+    CHECK_EQ_INT(okp_params_json(p, 0, &b, &err), OKP_OK);
+    CHECK_STR((const char *)b.data, "{\"v\":1,\"texture\":25,\"dehaze\":-15,\"vibrance\":10}");
 
     okp_params *bad = calloc(1, sizeof *bad);
     CHECK_EQ_INT(okp_params_json(bad, 0, &b, &err), OKP_E_INVALID);
@@ -302,6 +334,9 @@ static void test_layers_parse_and_round_trip(void)
     CHECK_EQ_INT(p->layers[0].visible, 1);
     CHECK_EQ_INT(p->layers[0].adj.wb_mode, OKP_WB_AS_SHOT);
     CHECK_NEAR(p->layers[0].adj.wb_temp, 5500, 0);
+    CHECK_NEAR(p->layers[0].adj.texture, 0, 0);
+    CHECK_NEAR(p->layers[0].adj.clarity, 0, 0);
+    CHECK_NEAR(p->layers[0].adj.dehaze, 0, 0);
     CHECK_EQ_INT(p->layers[0].stroke_count, 0);
     CHECK_STR(p->layers[1].name, "Layer 2");
     CHECK_EQ_INT(okp_params_json(p, 0, &b, &err), OKP_OK);
@@ -322,6 +357,7 @@ static void test_layers_parse_and_round_trip(void)
         "\"adjustments\":{"
         "\"hsl\":{\"s\":[0,10,0,0,0,0,0,0]},"
         "\"saturation\":-25,\"vibrance\":15,"
+        "\"dehaze\":33.5,\"clarity\":-18,\"texture\":40,"
         "\"curve\":{\"rgb\":[[0,0],[0.5,0.6],[1,1]],\"b\":[[0,0.05],[1,0.95]]},"
         "\"blacks\":-5,\"whites\":5,\"shadows\":20,\"highlights\":-30,\"contrast\":12,\"exposure\":1.25,"
         "\"wb\":{\"mode\":\"daylight\",\"temp\":7000,\"tint\":30}"
@@ -349,6 +385,9 @@ static void test_layers_parse_and_round_trip(void)
     CHECK_NEAR(p->layers[0].adj.blacks, -5, 0);
     CHECK_EQ_INT(p->layers[0].adj.curve_rgb.n, 3);
     CHECK_EQ_INT(p->layers[0].adj.curve_b.n, 2);
+    CHECK_NEAR(p->layers[0].adj.texture, 40, 0);
+    CHECK_NEAR(p->layers[0].adj.clarity, -18, 0);
+    CHECK_NEAR(p->layers[0].adj.dehaze, 33.5, 0);
     CHECK_NEAR(p->layers[0].adj.vibrance, 15, 0);
     CHECK_NEAR(p->layers[0].adj.saturation, -25, 0);
     CHECK_NEAR(p->layers[0].adj.hsl_s[1], 10, 0);
@@ -370,6 +409,7 @@ static void test_layers_parse_and_round_trip(void)
         "\"wb\":{\"mode\":\"daylight\",\"temp\":5500,\"tint\":0},"
         "\"exposure\":1.25,\"contrast\":12,\"highlights\":-30,\"shadows\":20,\"whites\":5,\"blacks\":-5,"
         "\"curve\":{\"rgb\":[[0,0],[0.5,0.6],[1,1]],\"r\":null,\"g\":null,\"b\":[[0,0.05],[1,0.95]]},"
+        "\"texture\":40,\"clarity\":-18,\"dehaze\":33.5,"
         "\"vibrance\":15,\"saturation\":-25,"
         "\"hsl\":{\"h\":[0,0,0,0,0,0,0,0],\"s\":[0,10,0,0,0,0,0,0],\"l\":[0,0,0,0,0,0,0,0]}"
         "},\"strokes\":["
@@ -387,9 +427,10 @@ static void test_layers_parse_and_round_trip(void)
     CHECK_EQ_INT(okp_params_parse((const char *)b.data, b.len, q, &err), OKP_OK);
     CHECK(memcmp(p, q, sizeof *p) == 0);
 
-    /* Neutral adjustments (wb as_shot with temp, identity curve, -0) collapse to adjustments:{}. */
+    /* Neutral adjustments (wb as_shot with temp, identity curve, -0, underflow) collapse to adjustments:{}. */
     CHECK_EQ_INT(parse("{\"layers\":[{\"adjustments\":{\"wb\":{\"mode\":\"as_shot\",\"temp\":7000},"
-                       "\"exposure\":-0.0,\"curve\":{\"rgb\":[[0,0],[1,1]]},\"hsl\":{\"h\":[0,0,0,0,0,0,0,0]}}}]}",
+                       "\"exposure\":-0.0,\"texture\":-0.0,\"clarity\":0,\"dehaze\":-2e-70,"
+                       "\"curve\":{\"rgb\":[[0,0],[1,1]]},\"hsl\":{\"h\":[0,0,0,0,0,0,0,0]}}}]}",
                        p, &err),
                  OKP_OK);
     CHECK_EQ_INT(okp_params_json(p, 0, &b, &err), OKP_OK);
@@ -421,6 +462,9 @@ static void test_layers_parse_and_round_trip(void)
         p->layers[li].adj.wb_mode = OKP_WB_AS_SHOT;
         p->layers[li].adj.wb_temp = 5500.0f;
         p->layers[li].adj.exposure = (float)li * 0.25f - 1.0f;
+        p->layers[li].adj.texture = (float)li * 5.0f - 15.0f;
+        p->layers[li].adj.clarity = (float)li * -4.0f + 10.0f;
+        p->layers[li].adj.dehaze = (float)li * 3.0f - 9.0f;
         p->layers[li].stroke_start = si;
         p->layers[li].stroke_count = OKP_MAX_STROKES / OKP_MAX_LAYERS;
         for (uint32_t s = 0; s < p->layers[li].stroke_count; s++) {
@@ -476,6 +520,12 @@ static void test_layers_rejects(void)
         {"{\"layers\":[{\"adjustments\":{\"layers\":[]}}]}", "layers[0].adjustments.layers"},
         {"{\"layers\":[{\"adjustments\":{\"wb\":{\"temp\":1999}}}]}", "layers[0].adjustments.wb.temp"},
         {"{\"layers\":[{\"adjustments\":{\"exposure\":5.1}}]}", "layers[0].adjustments.exposure"},
+        {"{\"layers\":[{\"adjustments\":{\"texture\":101}}]}", "layers[0].adjustments.texture"},
+        {"{\"layers\":[{\"adjustments\":{\"texture\":-101}}]}", "layers[0].adjustments.texture"},
+        {"{\"layers\":[{\"adjustments\":{\"clarity\":\"5\"}}]}", "layers[0].adjustments.clarity"},
+        {"{\"layers\":[{\"adjustments\":{\"clarity\":-100.5}}]}", "layers[0].adjustments.clarity"},
+        {"{\"layers\":[{\"adjustments\":{\"dehaze\":100.5}}]}", "layers[0].adjustments.dehaze"},
+        {"{\"layers\":[{\"adjustments\":{\"dehaze\":false}}]}", "layers[0].adjustments.dehaze"},
         {"{\"layers\":[{\"adjustments\":{\"hsl\":{\"s\":[0,0,0,101,0,0,0,0]}}}]}",
          "layers[0].adjustments.hsl.s[3]"},
         {"{\"layers\":[{\"adjustments\":{\"curve\":{\"rgb\":[[0,0]]}}}]}", "layers[0].adjustments.curve.rgb"},

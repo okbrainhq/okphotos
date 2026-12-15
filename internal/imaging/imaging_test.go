@@ -11,8 +11,8 @@ func TestIdentity(t *testing.T) {
 	if Version() == "" {
 		t.Fatal("empty version")
 	}
-	if ABI() != HeaderABI() {
-		t.Fatalf("library ABI %d != header ABI %d", ABI(), HeaderABI())
+	if ABI() != HeaderABI() || ABI() != 3 {
+		t.Fatalf("library ABI %d, header ABI %d (want 3)", ABI(), HeaderABI())
 	}
 	caps := Capabilities()
 	if !slices.Contains(caps, CapSynthetic) || !slices.Contains(caps, CapParams) {
@@ -38,6 +38,15 @@ func TestCanonicalParams(t *testing.T) {
 	}
 	if !bytes.Equal(full, DefaultParams()) {
 		t.Fatalf("full defaults differ:\n%s\n%s", full, DefaultParams())
+	}
+	if !bytes.Contains(full, []byte(`"curve":{"rgb":[[0,0],[1,1]],"r":null,"g":null,"b":null},"texture":0,"clarity":0,"dehaze":0,"vibrance":0`)) {
+		t.Fatalf("presence defaults missing or misordered in full params: %s", full)
+	}
+	if sparse, err := CanonicalParams([]byte(`{"texture":0,"clarity":-0,"dehaze":0}`), false); err != nil || string(sparse) != `{"v":1}` {
+		t.Fatalf("default presence sparse = %s, %v", sparse, err)
+	}
+	if ordered, err := CanonicalParams([]byte(`{"vibrance":5,"dehaze":30,"clarity":-10,"texture":20}`), false); err != nil || string(ordered) != `{"v":1,"texture":20,"clarity":-10,"dehaze":30,"vibrance":5}` {
+		t.Fatalf("presence canonical order = %s, %v", ordered, err)
 	}
 
 	_, err = CanonicalParams([]byte(`{"wb":{"temp":100}}`), false)

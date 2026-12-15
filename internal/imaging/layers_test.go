@@ -27,12 +27,12 @@ func TestLayersParamsRoundTrip(t *testing.T) {
 	}
 
 	// Rich layer document round-trips with exact wire key ordering (layers last).
-	raw := `{"layers":[{"strokes":[{"points":[[0.5,0.4]]}],"adjustments":{"exposure":1.25,"wb":{"mode":"daylight","temp":7000}},"name":"Sky"}],"exposure":0.5}`
+	raw := `{"layers":[{"strokes":[{"points":[[0.5,0.4]]}],"adjustments":{"vibrance":10,"dehaze":15,"clarity":-20,"texture":30,"exposure":1.25,"wb":{"mode":"daylight","temp":7000}},"name":"Sky"}],"exposure":0.5}`
 	canon, err = CanonicalParams([]byte(raw), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"v":1,"exposure":0.5,"layers":[{"name":"Sky","visible":true,"adjustments":{"wb":{"mode":"daylight","temp":5500,"tint":0},"exposure":1.25},"strokes":[{"erase":false,"size":0.1,"feather":0.5,"points":[[0.5,0.4]]}]}]}`
+	want := `{"v":1,"exposure":0.5,"layers":[{"name":"Sky","visible":true,"adjustments":{"wb":{"mode":"daylight","temp":5500,"tint":0},"exposure":1.25,"texture":30,"clarity":-20,"dehaze":15,"vibrance":10},"strokes":[{"erase":false,"size":0.1,"feather":0.5,"points":[[0.5,0.4]]}]}]}`
 	if string(canon) != want {
 		t.Fatalf("canonical =\n%s\nwant\n%s", canon, want)
 	}
@@ -60,6 +60,9 @@ func TestLayersParamsRoundTrip(t *testing.T) {
 	}{
 		{`{"layers":[{"adjustments":{"v":1}}]}`, "layers[0].adjustments.v"},
 		{`{"layers":[{"adjustments":{"crop":{"w":0.5}}}]}`, "layers[0].adjustments.crop"},
+		{`{"layers":[{"adjustments":{"texture":101}}]}`, "layers[0].adjustments.texture"},
+		{`{"layers":[{"adjustments":{"clarity":-101}}]}`, "layers[0].adjustments.clarity"},
+		{`{"layers":[{"adjustments":{"dehaze":"5"}}]}`, "layers[0].adjustments.dehaze"},
 		{`{"layers":[{"strokes":[{"size":0,"points":[[0.5,0.5]]}]}]}`, "layers[0].strokes[0].size"},
 		{`{"layers":[{"name":""}]}`, "layers[0].name"},
 	}

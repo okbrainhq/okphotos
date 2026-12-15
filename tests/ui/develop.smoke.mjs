@@ -495,7 +495,7 @@ try {
       await page.eval("okDevelop.instance.setParam('exposure', 0.85)");
       await waitSaved(page);
       await page.press("c", {mods: [MOD, "Shift"]});
-      await page.waitFor("document.querySelectorAll('dialog.copy-dialog[open] input[data-group]').length === 9", {what: "copy dialog with 9 groups"});
+      await page.waitFor("document.querySelectorAll('dialog.copy-dialog[open] input[data-group]').length === 10", {what: "copy dialog with 10 groups"});
       await page.eval("[...document.querySelectorAll('dialog.copy-dialog button')].find((b) => b.textContent === 'None').click()");
       await page.eval("document.querySelector('dialog.copy-dialog input[data-group=tone]').click()");
       await page.press("Enter", {mods: [MOD]});

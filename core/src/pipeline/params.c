@@ -299,7 +299,7 @@ static int parse_layer_adjustments(const okp__json *obj, const char *prefix,
 {
     static const char *const ADJ_KEYS[] = {
         "wb", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "curve",
-        "vibrance", "saturation", "hsl", NULL};
+        "texture", "clarity", "dehaze", "vibrance", "saturation", "hsl", NULL};
     int rc;
     const okp__json *sub;
     char path[OKP_ERR_FIELD_MAX];
@@ -320,7 +320,8 @@ static int parse_layer_adjustments(const okp__json *obj, const char *prefix,
         float      *dst;
     } sliders[] = {
         {"contrast", &adj->contrast},     {"highlights", &adj->highlights}, {"shadows", &adj->shadows},
-        {"whites", &adj->whites},         {"blacks", &adj->blacks},         {"vibrance", &adj->vibrance},
+        {"whites", &adj->whites},         {"blacks", &adj->blacks},         {"texture", &adj->texture},
+        {"clarity", &adj->clarity},       {"dehaze", &adj->dehaze},         {"vibrance", &adj->vibrance},
         {"saturation", &adj->saturation},
     };
     for (size_t i = 0; i < sizeof sliders / sizeof sliders[0]; i++) {
@@ -457,8 +458,8 @@ static int parse_root(const okp__json *root, okp_params *p, okp_err *err)
 {
     static const char *const ROOT_KEYS[] = {
         "v", "profile", "look", "wb", "exposure", "contrast", "highlights", "shadows", "whites",
-        "blacks", "curve", "vibrance", "saturation", "hsl", "crop", "rotate", "flip_h", "lens",
-        "sharpen", "layers", NULL};
+        "blacks", "curve", "texture", "clarity", "dehaze", "vibrance", "saturation", "hsl", "crop",
+        "rotate", "flip_h", "lens", "sharpen", "layers", NULL};
     static const char *const CROP_KEYS[] = {"x", "y", "w", "h", "angle", NULL};
     static const char *const LENS_KEYS[] = {"distortion", "vignette", "ca", NULL};
     static const char *const SHARPEN_KEYS[] = {"amount", "radius", NULL};
@@ -493,8 +494,9 @@ static int parse_root(const okp__json *root, okp_params *p, okp_err *err)
     struct {
         const char *key;
         float      *dst;
-    } sliders[] = {{"contrast", &p->contrast}, {"highlights", &p->highlights}, {"shadows", &p->shadows},
-                   {"whites", &p->whites},     {"blacks", &p->blacks},         {"vibrance", &p->vibrance},
+    } sliders[] = {{"contrast", &p->contrast},     {"highlights", &p->highlights}, {"shadows", &p->shadows},
+                   {"whites", &p->whites},         {"blacks", &p->blacks},         {"texture", &p->texture},
+                   {"clarity", &p->clarity},       {"dehaze", &p->dehaze},         {"vibrance", &p->vibrance},
                    {"saturation", &p->saturation}};
     for (size_t i = 0; i < sizeof sliders / sizeof sliders[0]; i++) {
         rc = get_num(okp__json_get(root, sliders[i].key), sliders[i].key, -100.0, 100.0, sliders[i].dst, err);
@@ -666,10 +668,10 @@ static int bands_zero(const float v[OKP_HSL_BANDS])
 static void w_adjustments(writer *w, uint32_t wb_mode, float wb_temp, float wb_tint, float exposure,
                           float contrast, float highlights, float shadows, float whites, float blacks,
                           const okp_curve *curve_rgb, const okp_curve *curve_r,
-                          const okp_curve *curve_g, const okp_curve *curve_b, float vibrance,
-                          float saturation, const float hsl_h[OKP_HSL_BANDS],
-                          const float hsl_s[OKP_HSL_BANDS], const float hsl_l[OKP_HSL_BANDS],
-                          int full)
+                          const okp_curve *curve_g, const okp_curve *curve_b, float texture,
+                          float clarity, float dehaze, float vibrance, float saturation,
+                          const float hsl_h[OKP_HSL_BANDS], const float hsl_s[OKP_HSL_BANDS],
+                          const float hsl_l[OKP_HSL_BANDS], int full)
 {
     if (full || wb_mode != OKP_WB_AS_SHOT || wb_temp != 5500.0f || wb_tint != 0.0f) {
         w_open(w, "wb");
@@ -692,6 +694,9 @@ static void w_adjustments(writer *w, uint32_t wb_mode, float wb_temp, float wb_t
         w_curve(w, "b", curve_b, 0);
         w_close(w);
     }
+    if (full || texture != 0.0f) w_num(w, "texture", texture);
+    if (full || clarity != 0.0f) w_num(w, "clarity", clarity);
+    if (full || dehaze != 0.0f) w_num(w, "dehaze", dehaze);
     if (full || vibrance != 0.0f) w_num(w, "vibrance", vibrance);
     if (full || saturation != 0.0f) w_num(w, "saturation", saturation);
     if (full || !bands_zero(hsl_h) || !bands_zero(hsl_s) || !bands_zero(hsl_l)) {
@@ -753,7 +758,8 @@ int okp_params_json(const okp_params *p, uint32_t flags, okp_buf *out, okp_err *
     if (full || p->look != OKP_LOOK_STANDARD) w_str(&w, "look", LOOK_NAMES[p->look]);
     w_adjustments(&w, p->wb_mode, p->wb_temp, p->wb_tint, p->exposure, p->contrast, p->highlights,
                   p->shadows, p->whites, p->blacks, &p->curve_rgb, &p->curve_r, &p->curve_g,
-                  &p->curve_b, p->vibrance, p->saturation, p->hsl_h, p->hsl_s, p->hsl_l, full);
+                  &p->curve_b, p->texture, p->clarity, p->dehaze, p->vibrance, p->saturation,
+                  p->hsl_h, p->hsl_s, p->hsl_l, full);
     if (full || p->crop_x != 0.0f || p->crop_y != 0.0f || p->crop_w != 1.0f ||
         p->crop_h != 1.0f || p->crop_angle != 0.0f) {
         w_open(&w, "crop");
@@ -794,8 +800,9 @@ int okp_params_json(const okp_params *p, uint32_t flags, okp_buf *out, okp_err *
             w_adjustments(&w, l->adj.wb_mode, l->adj.wb_temp, l->adj.wb_tint, l->adj.exposure,
                           l->adj.contrast, l->adj.highlights, l->adj.shadows, l->adj.whites,
                           l->adj.blacks, &l->adj.curve_rgb, &l->adj.curve_r, &l->adj.curve_g,
-                          &l->adj.curve_b, l->adj.vibrance, l->adj.saturation, l->adj.hsl_h,
-                          l->adj.hsl_s, l->adj.hsl_l, full);
+                          &l->adj.curve_b, l->adj.texture, l->adj.clarity, l->adj.dehaze,
+                          l->adj.vibrance, l->adj.saturation, l->adj.hsl_h, l->adj.hsl_s,
+                          l->adj.hsl_l, full);
             w_close(&w);
             w_key(&w, "strokes");
             w_raw(&w, "[");

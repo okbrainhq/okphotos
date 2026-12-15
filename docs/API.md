@@ -1039,6 +1039,7 @@ rejected (`400 bad_request`, `param: "groups"`).
 | `wb` | `wb` |
 | `tone` | `exposure`, `contrast`, `highlights`, `shadows`, `whites`, `blacks` |
 | `curve` | `curve` |
+| `presence` | `texture`, `clarity`, `dehaze` |
 | `color` | `vibrance`, `saturation` |
 | `hsl` | `hsl` |
 | `crop` | `crop`, `rotate`, `flip_h` |

@@ -21,7 +21,7 @@ int okp__cap_render(void)
 const okp__kernels okp__kernels_scalar = {
     okp__k_resample,       okp__k_matrix, okp__k_tone,       okp__k_curve,   okp__k_clamp01,
     okp__k_channel_curves, okp__k_colour, okp__k_to_display, okp__k_encode8, okp__k_encode16,
-    okp__k_tone_local,
+    okp__k_tone_local,     okp__k_dehaze, okp__k_presence,
 };
 
 const okp__kernels *okp__render_kernels_isa(int isa)
@@ -57,7 +57,9 @@ size_t okp__render_scratch_floats(const okp__sampler *s, const okp__plan *plan)
 {
     const size_t len = row_floats(s->out_w);
     const size_t tmp = (s->tmp_floats + 15u) & ~(size_t)15u;
-    return 3 * len + tmp + (plan && plan->layers ? 5 * len : 0);
+    size_t layer_rows = 0;
+    if (plan && plan->layers) layer_rows = okp__layers_needs_ref_luma(plan->layers) ? 6u : 5u;
+    return 3 * len + tmp + layer_rows * len;
 }
 
 int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float *scratch)
@@ -77,6 +79,14 @@ int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float
         if (okp__cancelled(job->cancel)) return OKP_E_CANCELLED;
         k->resample(s, oy, r, g, b, tmp);
         if (plan->stages & OKP__ST_MATRIX) k->matrix(plan->matrix, r, g, b, n);
+        uint32_t in_lo = 0, in_hi = (uint32_t)n;
+        int have_in = 1;
+        if (plan->stages & (OKP__ST_DEHAZE | OKP__ST_PRESENCE)) have_in = okp__row_in_base(s, oy, &in_lo, &in_hi);
+        if ((plan->stages & OKP__ST_DEHAZE) && have_in) {
+            float pos[4];
+            okp__grid_pos(plan->dehaze.kx, plan->dehaze.ky, s, in_lo, oy, pos);
+            k->dehaze(&plan->dehaze, pos, NULL, r + in_lo, g + in_lo, b + in_lo, (size_t)(in_hi - in_lo));
+        }
         if (plan->stages & OKP__ST_TONE_LOCAL) {
             float pos[4];
             okp__tone_local_pos(&plan->tone_local, s, oy, pos);
@@ -85,6 +95,12 @@ int okp__render_rows(const okp__render_job *job, uint32_t y0, uint32_t y1, float
         if (plan->stages & OKP__ST_TONE) k->tone(&plan->tone, r, g, b, n);
         if (plan->stages & OKP__ST_CURVE) k->curve(&plan->curve, r, g, b, n);
         else k->clamp01(r, g, b, n);
+        if ((plan->stages & OKP__ST_PRESENCE) && have_in) {
+            float tpos[4], cpos[4];
+            okp__grid_pos(plan->presence.tkx, plan->presence.tky, s, in_lo, oy, tpos);
+            okp__grid_pos(plan->presence.ckx, plan->presence.cky, s, in_lo, oy, cpos);
+            k->presence(&plan->presence, tpos, cpos, NULL, r + in_lo, g + in_lo, b + in_lo, (size_t)(in_hi - in_lo));
+        }
         if (plan->stages & OKP__ST_CHANNEL_CURVES) {
             /* curve.r / g / b act on sRGB-primaries channels (curves.c): there and back. */
             k->to_display(r, g, b, n);
@@ -206,7 +222,7 @@ int okp_render(okp_base *base, const okp_params *params, const okp_view *view, o
     okp__sampler sampler;
     memset(&sampler, 0, sizeof sampler);
 
-    rc = okp__plan_build(plan, base, params, err);
+    rc = okp__plan_build_cancel(plan, base, params, cancel, err);
     if (rc == OKP_OK) rc = okp__sampler_init(&sampler, base, &g, view, err);
     if (rc == OKP_OK) {
         scratch = okp__aligned_alloc(okp__render_scratch_floats(&sampler, plan) * sizeof(float));

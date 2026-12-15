@@ -86,6 +86,7 @@ export function devSlider(row, {index = null, label = row.label, reset, onInput,
     else return;
     e.preventDefault();
     v = clampTo(row, Number(v.toFixed(6)));
+    if (v === value) return;
     range.value = String(toPos(v));
     // A held key repeats: those steps are interactive (like a drag), the release is final.
     if (e.repeat) { repeating = true; emit(v, false, e.timeStamp); } else emit(v, true, e.timeStamp);
@@ -118,8 +119,10 @@ export function devSlider(row, {index = null, label = row.label, reset, onInput,
       const v = Number(input.value);
       if (commit && input.value.trim() !== "" && Number.isFinite(v)) {
         const c = clampTo(row, v);
-        range.value = String(toPos(c));
-        emit(c, true);
+        if (c !== value) {
+          range.value = String(toPos(c));
+          emit(c, true);
+        }
       }
       range.focus();
     };

@@ -2,7 +2,7 @@
 // preset to the selection) and name a preset. Built on lib/dialog.js.
 import {el} from "../../lib/dom.js";
 import {openDialog} from "../../lib/dialog.js";
-import {GROUP_NAMES, GROUP_LABELS} from "./schema.js";
+import {GROUP_NAMES, GROUP_LABELS, GROUP_HINTS} from "./schema.js";
 
 // The groups Lightroom leaves out of Copy by default: the crop belongs to one photo.
 export const DEFAULT_COPY_GROUPS = GROUP_NAMES.filter((g) => g !== "crop");
@@ -13,7 +13,8 @@ function groupPicker(initial, changed = null) {
     const input = el("input", {type: "checkbox", name: g, dataset: {group: g}});
     input.checked = initial.includes(g);
     boxes.set(g, input);
-    return el("label.check", input, el("span", GROUP_LABELS[g]), changed && changed.includes(g) ? el("small.muted", " · changed") : null);
+    const hint = GROUP_HINTS[g];
+    return el("label.check", input, el("span", GROUP_LABELS[g]), hint ? el("small.muted", ` · ${hint}`) : null, changed && changed.includes(g) ? el("small.muted", " · changed") : null);
   }));
   const all = el("button.quiet.small", {type: "button"}, "All");
   const none = el("button.quiet.small", {type: "button"}, "None");

@@ -627,13 +627,15 @@ function createDevelop(root, ctx) {
     const layer = activeLayer();
     if (layer) {
       if (panel === "crop" || panel === "lens" || panel === "detail") return;
+      if (S.before) setBefore(false);
       const tops = new Set(keys.filter(isLocalParamKey).map((k) => k.split(".")[0]));
       for (const t of tops) layer.adjustments[t] = clone(LAYER_NEUTRAL_DEFAULTS[t]);
       S.reset = false;
       commit(clampEditLabel(`${layer.name}: Reset ${title}`));
       return;
     }
-    if (panel === "crop" && S.tool === "crop") { S.draft.crop = clone(S.defaults.crop); S.draft.rotate = S.defaults.rotate; S.draft.flip_h = S.defaults.flip_h; updateGeometry({reset: true}); cropTool.redraw(); requestRender(); return; }
+    if (panel === "crop" && S.tool === "crop") { resetCrop(); return; }
+    if (S.before) setBefore(false);
     const tops = new Set(keys.map((k) => k.split(".")[0]));
     for (const t of tops) S.params[t] = clone(S.defaults[t]);
     S.reset = false;
@@ -645,6 +647,7 @@ function createDevelop(root, ctx) {
     if (!S.params || S.mode !== "edit") return {status: "unchanged"};
     if (S.tool === "crop") closeCrop();
     if (S.tool === "brush") setTool(null);
+    if (S.before) setBefore(false);
     const before = desired();
     if (before === null && S.reset) return {status: "unchanged"};
     const token = S.loadToken;
@@ -672,6 +675,7 @@ function createDevelop(root, ctx) {
       if (!S.params || S.mode !== "edit") return;
       if (S.tool === "crop") closeCrop();
       if (S.tool === "brush") setTool(null);
+      if (S.before) setBefore(false);
       S.selectedLayer = -1;
       S.inspectMask = false;
       S.params = clone(S.defaults);
@@ -732,6 +736,7 @@ function createDevelop(root, ctx) {
     if (!S.params || S.mode !== "edit") return;
     if (S.tool === "crop") closeCrop();
     if (S.tool === "brush") setTool(null);
+    if (S.before) setBefore(false);
     S.selectedLayer = -1;
     S.inspectMask = false;
     S.params = clone(S.defaults);
@@ -1126,6 +1131,8 @@ function createDevelop(root, ctx) {
     if (!canSingleEdit() || activeLayer()) return;
     if (S.tool === "crop") {
       S.draft = {crop: clone(S.defaults.crop), rotate: S.defaults.rotate, flip_h: S.defaults.flip_h};
+      S.angleBase = null;
+      panels.sliders.get("crop.angle")?.set(S.defaults.crop.angle);
       updateGeometry({reset: true});
       cropTool.redraw();
       paintCropInfo();
@@ -1155,6 +1162,7 @@ function createDevelop(root, ctx) {
     }
     if (S.mode !== "edit") return;
     if (S.tool === "crop") closeCrop();
+    if (S.before) setBefore(false);
     S.params = pasteGroups(S.params, p.params, p.groups);
     S.reset = false;
     commit(clampEditLabel(`Preset: ${p.name}`));
@@ -1187,7 +1195,7 @@ function createDevelop(root, ctx) {
         }
       },
     });
-    if (res) { ctx.ui.toast({kind: "success", title: `Preset "${res.name}" saved`, message: res.groups.map((g) => GROUP_LABELS[g]).join(", ")}); loadPresets(); }
+    if (res) { ctx.ui.toast({kind: "success", title: `Preset "${res.name}" saved`, message: res.groups.map((g) => GROUP_LABELS[g] || g).join(", ")}); loadPresets(); }
   }
   async function updatePreset(p) {
     if (!canSingleEdit()) return;
@@ -1216,7 +1224,7 @@ function createDevelop(root, ctx) {
 
   // ---- copy / paste / sync ----------------------------------------------------------------------------
   function clipboardText(c) {
-    return c ? `Clipboard: ${c.groups.length === GROUP_NAMES.length ? "all settings" : c.groups.map((g) => GROUP_LABELS[g]).join(", ")}${c.name ? ` from ${c.name}` : ""}` : "";
+    return c ? `Clipboard: ${c.groups.length === GROUP_NAMES.length ? "all settings" : c.groups.map((g) => GROUP_LABELS[g] || g).join(", ")}${c.name ? ` from ${c.name}` : ""}` : "";
   }
   async function copySettings() {
     if (!canSingleEdit()) return;
@@ -1235,7 +1243,7 @@ function createDevelop(root, ctx) {
     clipboard = {params: stripLayers(S.params), groups, from: S.id, name: S.asset?.name || null};
     try { localStorage.setItem(CLIPBOARD_KEY, JSON.stringify(clipboard)); } catch { /* private mode */ }
     left.setClipboard(clipboardText(clipboard));
-    ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings copied", message: groups.map((g) => GROUP_LABELS[g]).join(", ")});
+    ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings copied", message: groups.map((g) => GROUP_LABELS[g] || g).join(", ")});
   }
   async function pasteSettings() {
     if (isMulti()) {
@@ -1245,10 +1253,11 @@ function createDevelop(root, ctx) {
     if (S.mode !== "edit") return;
     if (!clipboard) { ctx.ui.toast({kind: "info", id: "dev-clip", title: "Nothing to paste", message: `Copy settings first (${ctx.keys.format("Mod+Shift+C")}).`}); return; }
     if (S.tool === "crop") closeCrop();
+    if (S.before) setBefore(false);
     S.params = pasteGroups(S.params, clipboard.params, clipboard.groups);
     S.reset = false;
     commit("Paste settings");
-    ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings pasted", message: clipboard.groups.map((g) => GROUP_LABELS[g]).join(", ")});
+    ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings pasted", message: clipboard.groups.map((g) => GROUP_LABELS[g] || g).join(", ")});
   }
   async function syncSettings(targetOverride = null) {
     if (S.mode !== "edit") return;
@@ -1317,6 +1326,7 @@ function createDevelop(root, ctx) {
       if (S.saver && typeof doc.edit_rev === "number") S.saver.adopt(doc.edit_rev, doc.params);
       if (S.asset && typeof doc.edit_rev === "number") S.asset.edit_rev = doc.edit_rev;
       if (S.tool === "crop") closeCrop();
+      if (S.before) setBefore(false);
       S.params = doc.params ? fullParams(doc.params) : clone(S.defaults);
       S.reset = doc.params === null;
       S.history?.push(clampEditLabel(what === "Settings" ? "Paste settings" : what), clone(S.params), {reset: S.reset});
@@ -1557,10 +1567,11 @@ function createDevelop(root, ctx) {
     if (list.length === 1 && list[0] === S.id) {
       if (S.mode === "edit") {
         if (S.tool === "crop") closeCrop();
+        if (S.before) setBefore(false);
         S.params = pasteGroups(S.params, clipboard.params, clipboard.groups);
         S.reset = false;
         commit("Paste settings");
-        ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings pasted", message: clipboard.groups.map((g) => GROUP_LABELS[g]).join(", ")});
+        ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings pasted", message: clipboard.groups.map((g) => GROUP_LABELS[g] || g).join(", ")});
       }
       return;
     }
@@ -2050,11 +2061,30 @@ function createDevelop(root, ctx) {
   async function exportPhotos(ids = null) {
     const list = Array.isArray(ids) && ids.length ? [...new Set(ids)] : (S.id ? [S.id] : []);
     if (!list.length || S.mode === "empty") return;
-    if (list.includes(S.id)) await S.saver?.flush();
+    const token = S.loadToken;
+    const activeId = S.id;
+    if (activeId != null && list.includes(activeId)) {
+      if (S.tool === "crop") commitCrop();
+      const saver = S.saver;
+      if (saver && (saver.dirty || saver.state === "error")) {
+        const saveState = await saver.flush();
+        if (token !== S.loadToken || S.stopped || S.mode !== "edit" || S.saver !== saver) return;
+        if (saveState === "error" || saver.state === "error" || saver.dirty) {
+          ctx.ui.toast({
+            kind: "error",
+            id: "dev-export",
+            title: "Could not save this photo first",
+            message: saver.error?.message || "Save the active photo's edits before exporting.",
+          });
+          return;
+        }
+      }
+    }
     const name = list.length === 1
-      ? (list[0] === S.id ? (S.asset?.name || null) : (strip.get(list[0])?.name || null))
+      ? (list[0] === activeId ? (S.asset?.name || null) : (strip.get(list[0])?.name || null))
       : null;
     const x = await import("./export/dialog.js");
+    if (token !== S.loadToken || S.stopped || S.mode === "empty") return;
     x.openExport(ctx, {from: "develop", ids: list, name});
   }
   async function exportPhoto() {

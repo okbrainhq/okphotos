@@ -14,7 +14,8 @@ Contents: 1 camera support (1.1 the formats of WP-A2b) · 2 camera profiles · 3
 chart · 10 `okphotoctl` · 11 source layout and build · 12 C rules · 13 performance targets ·
 14 what is a stub today · 15 decisions beyond PLAN.md · 16 stages 7–13 in detail
 (16.10 the white-balance picker) · 17 stages 1–6 in detail · 18 lens corrections · 19 export,
-stage 14 and the TIFF reader · 20 proxies · 21 the full-resolution demosaic (RCD)
+stage 14 and the TIFF reader · 20 proxies · 21 the full-resolution demosaic (RCD) ·
+22 develop brush layers · 23 presence: texture, clarity and dehaze
 
 ---
 
@@ -140,9 +141,11 @@ Float32, linear, scene-referred until the output transform. Working space: linea
  ───────────────────────────────────────────── base image (section 5)
  7 white balance delta (user temp/tint relative to as-shot)
  8 exposure
+   (8b) dehaze (scene-linear atmospheric scattering / dark channel, section 23)
  9 tone: highlights, shadows, whites, blacks (luminance based; highlights and shadows locally adaptive, section 16.3)
-10 base curve (profile look) + contrast + user curve
-11 colour: vibrance, saturation, HSL bands, in Oklab
+10 base curve (profile look) + contrast + user curve (then display-linear clamp)
+   (10b) presence: texture (band-pass) and clarity (midtone local contrast), luminance only (section 23)
+11 colour: channel curves, vibrance, saturation, HSL bands, in Oklab
 12 crop, rotate, flip, resample
 13 output: gamut map → sRGB (Display P3 later) → transfer curve → dither → 8 bit (or 16)
 14 (export) output sharpening, JPEG/TIFF encode with ICC and EXIF
@@ -2043,7 +2046,8 @@ Each stroke is compiled into segments grouped in 16-segment chunks with bounding
 
 Active layers execute in bottom-to-top stack order on the current underlying **display-linear
 Rec.2020** row between global stage 11 (`colour`) and stage 13 (`to_display`), using `5 * row_len`
-floats of per-thread scratch (3 layer RGB planes + `mask` + `d2`) allocated only when
+floats of per-thread scratch (3 layer RGB planes + `mask` + `d2`, plus `1 * row_len` for
+pre-layer `ref_luma` when any active layer uses `clarity` or `dehaze`) allocated only when
 `plan->layers != NULL`. For each active layer's tight non-zero mask span `[nz0, nz1)`:
 
 1. Copy underlying `(r, g, b)` into the layer scratch span.
@@ -2051,10 +2055,16 @@ floats of per-thread scratch (3 layer RGB planes + `mask` + `d2`) allocated only
    - **Matrix (WB + exposure):** if `wb_mode != as_shot`, relative WB matrix
      `M_wb(layer) * inv(M_wb(global))` (snapped to identity within `1e-6`), scaled by
      `2^exposure`. `wb_mode: "as_shot"` inherits the global WB without changing it.
+   - **Dehaze (`dehaze`):** shares the base cache's post-global display-linear transmission grid
+     with `airlight` scaled by the layer's exposure gain and guided by pre-layer `ref_luma`
+     (section 23.4).
    - **Tone (`highlights`, `shadows`, `whites`, `blacks`):** global luminance table (`okp__tone_build`)
      on the current underlying Rec.2020 luminance.
    - **Curve (`contrast`, `curve.rgb`):** `okp__curve_build_raw` with `OKP_LOOK_LINEAR` (look stays
      global), or hue-preserving `clamp01` when neutral.
+   - **Presence (`texture`, `clarity`):** shares the base cache's post-global texture band-pass
+     and clarity guided-filter grids with pre-layer `ref_luma` (zero per-layer grid copies,
+     section 23.4).
    - **Channel curves (`curve.r/g/b`):** in sRGB primaries, matching global stage 10.
    - **Colour (`hsl`, `vibrance`, `saturation`):** in Oklab, matching global stage 11.
 3. Blend strictly where `mask > 0`: `cur + mask * (adj - cur)` (exact copy when `mask >= 1`).
@@ -2066,6 +2076,187 @@ offloads stage 5 (base lens warp) and stays independent and compatible with brus
 
 **Known trade-offs:** because layers run after global stage 10 (`curve`/`clamp01`) so that
 overlapping layers compose strictly in stack order over the global look, scene headroom above 1.0
-is already rolled off/clamped before local exposure or highlights run; and local `highlights` /
+is already rolled off/clamped before local exposure, dehaze or highlights run; local `highlights` /
 `shadows` use `okp__tone_build`'s luminance curve rather than the pre-global `tone_grid` guided
-filter.
+filter; and local `texture` / `clarity` / `dehaze` share the base's post-global spatial grids
+anchored by pre-layer `ref_luma` rather than rebuilding per-layer pyramids.
+
+## 23. Presence: Texture, Clarity and Dehaze (`core/src/pipeline/presence.c`)
+
+Three distinct, signed spatial controls (`texture`, `clarity`, `dehaze` in `-100..100`, `0` neutral;
+wire contract in `core/include/okphoto.h` and `docs/PARAMS.md`; signal and integration tests in
+`core/tests/test_presence.c`). Implemented from scratch in C11 without copying code or claiming
+to reproduce any proprietary algorithm.
+
+### 23.1 Research notes and references
+
+- **Texture (medium-frequency luminance band-pass):** Adobe ACR's Max Wendt describes Texture as
+  boosting or smoothing medium-frequency surface detail while leaving finest pixel-level detail
+  and noise, coarse shapes/edges, global tonality and colour untouched
+  ([From the ACR Team: Introducing the Texture Control](https://blog.adobe.com/en/publish/2019/05/14/from-the-acr-team-introducing-the-texture-control)).
+- **Clarity vs Texture vs Dehaze (behavioural separation):** Clarity targets broader midtone
+  local contrast without haloing hard edges, whereas Texture targets finer surface micro-texture
+  and Dehaze targets atmospheric veil and depth
+  ([Lightroom Classic tone & colour](https://helpx.adobe.com/lightroom-classic/desktop/process-and-develop-photos/image-tone-color.html);
+  [Julieanne Kost on Texture, Clarity and Dehaze](https://jkost.com/blog/2024/08/enhancing-texture-clarity-and-dehaze-in-lightroom-classic.html)).
+- **Atmospheric scattering & dark channel prior:** physical haze model
+  `I(x) = J(x) * t(x) + A * (1 - t(x))` with neighborhood minimum dark channel and neutral
+  airlight estimation (K. He, J. Sun, X. Tang, *Single Image Haze Removal Using Dark Channel
+  Prior*, IEEE TPAMI 33(12), 2011,
+  [pami10dehaze.pdf](https://people.csail.mit.edu/kaiming/publications/pami10dehaze.pdf)).
+- **Edge-preserving guided filtering:** linear O(N) edge-aware local linear model `q = A * I + B`
+  whose coefficients upsample cleanly without halos (K. He, J. Sun, X. Tang, *Guided Image
+  Filtering*, IEEE TPAMI 35(6), 2013,
+  [pami12guidedfilter.pdf](https://people.csail.mit.edu/kaiming/publications/pami12guidedfilter.pdf)).
+
+### 23.2 Stage placement, shared uncropped grids and geometry
+
+- **Zero-overhead neutral fast path:** when `dehaze == 0` (including `-0.0f`), `OKP__ST_DEHAZE` is
+  not set; when `texture == 0 && clarity == 0`, `OKP__ST_PRESENCE` is not set. When all three
+  are zero globally and on every active layer, `okp_base.presence_cache` is never allocated and
+  output is bit-identical to the pre-presence pipeline.
+- **Stage order:**
+  - **Dehaze (`OKP__ST_DEHAZE`)** runs in **scene-linear Rec.2020** immediately after stage 7+8
+    (`matrix`, white balance + exposure) and before stage 9 (`tone_local` / `tone`). Physical
+    atmospheric scattering is additive in linear scene light after white balance.
+  - **Texture & Clarity (`OKP__ST_PRESENCE`)** run in **display-linear Rec.2020** `[0, 1]`
+    immediately after stage 10 (`curve` / `clamp01`) and before channel curves and stage 11
+    (`colour`). Evaluating on display-referred luminance aligns midtone/highlight protection with
+    the active look and tone curve and guarantees flat fields remain exact zero under any
+    combination of upstream sliders.
+- **Shared uncropped base cache (`okp_base.presence_cache`):** owned by
+  `src = okp__base_overview(base)` (the base itself for preview scales, `base->camera_overview`
+  for scale-1 camera JPEGs, or the scale-8 overview `tiles->proxy` for scale-1 tiled RAW bases)
+  and freed in `okp_base_free`.
+  - **Coarse grid (`<= 256` cells along long edge, `OKP__PRESENCE_COARSE`):** area-downsampled
+    linear RGB directly from the canonical `src->px` overview (never chained from `fine_rgb`, so
+    identical settings produce byte-identical output regardless of control activation order),
+    shared by Dehaze and Clarity.
+  - **Fine grid (`<= 1024` cells along long edge, `OKP__PRESENCE_FINE`):** area-downsampled from
+    `src->px` for Texture's prefilter and medium surround (256 is too coarse for medium surface
+    texture). When `src` already has long edge `<= 1024` (including scale-8 overviews of <= 50 MP
+    RAW files), the fine grid reads `src->px` directly with zero extra RGB storage.
+  - **Cache invalidation keys & cancellation:** global Dehaze caches `(A_t, B_t)` and neutral
+    airlight keyed only on `matrix[3][3]`; Clarity, Texture and layer Dehaze transform their grids
+    row by row through the exact upstream scalar kernels (`matrix -> dehaze -> tone_local -> tone
+    -> curve/clamp01`) and cache keyed on `matrix[3][3]` + `dehaze` + tone/look/contrast/RGB
+    curve. Dragging `texture`, `clarity`, `dehaze`, colour/HSL, or geometry sliders never
+    reallocates or rebuilds unrelated grids. Grid downsampling, upstream grid transforms,
+    dark-channel minimum filtering and guided-filter passes check `okp_cancel` cooperatively (both
+    between worker-pool pieces and within loops) and return `OKP_E_CANCELLED` without publishing
+    partial or stale cache entries.
+- **Geometry, seams and black borders:** all filter radii are fixed fractions of the uncropped
+  grid long edge (never output pixels). Per-row kernels sample cached fields via `okp__grid_pos`
+  using the sampler's affine base map, matching `tone_local.c`. Previews, zoomed sub-views,
+  scale-1 tiles, crops, 90/180/270 rotations, flips and export strips read the exact same
+  uncropped spatial field without seams. `okp__row_in_base` clips the affine row span to base
+  image bounds `[0, base->width] x [0, base->height]` so pixels outside a straightened frame
+  (`crop.angle != 0`) stay strictly `(0, 0, 0)` even under negative Dehaze.
+
+### 23.3 Signal processing
+
+All perceptual lightness transforms use the Rec.2020 luminance weights `OKP__LUMA_R/G/B` and the
+sRGB OETF/EOTF lookup tables (`4096` entries), keeping neutral pixels (`R == G == B`) bit-exact
+neutral with zero colour tint.
+
+- **Dehaze:**
+  1. Per-cell dark channel `min(R, G, B)` on the coarse grid (clamped to `[0, 4]` with NaN/Inf
+     sanitization), eroded by an exact O(N) separable monotonic-deque 2D sliding minimum
+     (`r_patch ~ 1.2%` of long edge).
+  2. Robust neutral scalar airlight `A`: brightest quarter of capped luminance among the top 1%
+     dark-channel cells (falling back to the 98th percentile luminance when dark channel is near
+     zero), clamped to `[0.15, 1.0]` for positive Dehaze and `[0.78, 0.92]` (`A_veil`) for
+     negative Dehaze. Scalar `A` ensures strictly zero chromatic tint.
+  3. Estimate local depth from 35% wide minimum and 65% 3×3 minimum. Divide by `A` and
+     clamp to get `nd`. Use `nd² / (nd + knee)` with the knee falling smoothly from `0.15`
+     to `0.015` over `nd = 0.12…0.32`. Where minima approach zero, retain a fraction of
+     the differences between the cell and the two patch scales. A dark branch no longer
+     erases the depth of the whole patch. Subtract `0.94` times the bounded estimate from
+     unity to get raw transmission.
+  4. Guided refinement on perceptual lightness (radius ~3.9%, `eps = 0.002`) produces
+     bilinearly sampled coefficients for `t_est = clamp(A_t * P + B_t, 0.10, 1.0)`.
+  5. **Positive** uses bounded inverse scattering: `t_eff = max(1 - amount(s) * (1 - t_est),
+     0.22)`. Above `A`, limit the inverse boost by the airlight shoulder and remaining display
+     headroom. A smooth p=8 minimum limits the subtracted veil to the weakest linear sRGB
+     channel times `1 - floor * t_eff`. The floor rises from 10% to 50% near black to guard
+     against quantisation. Nonpositive minima bypass removal; black stays black.
+  6. **Negative** adds neutral airlight `A_veil` by forward scattering. Optical depth is
+     `0.56 * |s| * (0.7 + 0.3 * |s|) * (0.20 + 0.80 * h_norm)`. Use the exponential LUT
+     and protect highlights above `A_veil`. This keeps the maximum veil strong while
+     easing smaller negative edits.
+- **Signed response:** for Texture, Clarity and positive Dehaze, the normalised slider `s`
+  maps to `amount(s) = s * (1 + 0.9 * |s| * (1 - |s|))`. This preserves the slope at zero
+  and endpoints while lifting half travel to 61.25% of the full amount.
+- **Edge and noise protection:** both self-guided filters compare the squared net change across
+  a window (mean centred gradient times window width, squared magnitude) with its lightness
+  variance plus `0.0001`. Gradients cancel on repeating detail but reinforce across a step.
+  As this ratio rises from 2.1 to 3.7, smoothly move the filter toward identity. Also taper
+  to identity in nearly flat windows. Apply these weights **once**, before averaging the
+  guided coefficients, not again to the filtered residual. All scratch planes are part of
+  the grid builder's allocation; no new per-row storage or strength-dependent cache key.
+- **Clarity:** coarse self-guided surround (radius 12 at 256 cells, `eps = 0.032`). Fold
+  78% grid-evaluated and 22% pixel-guided residual into the same two coefficients before
+  interpolation. This favours broad forms over grain. Divide the residual by `1 + 2.8 * |d|`,
+  taper with `ss(0.035, 0.29, base_p) * (1 - ss(0.69, 0.96, base_p))`, and use positive
+  gain 1.95 or negative magnitude 0.86 times the signed amount.
+- **Texture:** prefilter perceptual lightness with `[1 2 1]/4` in both axes to reject
+  pixel alternation. Subtract its self-guided surround (radius 8 at 1024 cells, minimum 3
+  for small overviews, `eps = 0.028`). Apply `d * d² / (d² + 0.0045²)` and softly limit
+  the band toward ±0.13. Use gains 2.45 / 1.02 and the endpoint taper `ss(0.02, 0.12, P) *
+  (1 - ss(0.88, 0.99, P))`. With both controls negative, reduce Texture removal by the
+  fraction already removed by Clarity to avoid reversing contrast.
+- **Luminance-only application:** softly limit the combined lightness delta to the available
+  distance to black or white. Convert back with the EOTF and apply one common RGB gain,
+  bounded to `[0.1, 4]` and rolled off near the first display channel to clip. The sRGB
+  extrema are evaluated as differences from green so neutrals remain neutral.
+
+### 23.4 Brush layers, export, measured behaviour and trade-offs
+
+- **Brush layers:** `layers.c` compiles `OKP__ST_DEHAZE` and `OKP__ST_PRESENCE` into each active
+  layer using the exact same `okp_base.presence_cache` (zero per-layer grid copies). Layer Dehaze
+  caches one post-global display-linear transmission grid on `presence_cache` and scales its
+  airlight by the layer's exposure gain `2^exposure`. Whenever any active layer uses `clarity` or
+  `dehaze`, `okp__layers_apply_row` records the pre-layer display-linear luminance `ref_luma`
+  once per row so stacked layers (e.g. local exposure followed by local clarity) do not create
+  flat-field drift or brush-edge halos.
+- **Export & SIMD:** `okp_export` (axis-aligned streaming strips and affine `okp_render` path)
+  shares the same plan and kernels; Metal/CUDA GPU acceleration only runs on stage 5 (base lens
+  warp), so CPU and GPU exports are byte-identical. `okp__k_dehaze` and `okp__k_presence` are
+  shared scalar kernels across the scalar, AVX2 and NEON dispatch tables, guaranteeing 0-ULP
+  scalar/SIMD agreement and deterministic 1- vs N-thread output.
+- **Native checks (`core/tests/test_presence.c`):** Texture RMS ratios at +100 / −100 were
+  2.838 / 0.226 on 10-pixel detail, 1.000 / 1.000 on a two-pixel checker and 1.001 / 0.999
+  on an 80-pixel wave. Clarity gave 2.654 / 0.262 on a 72-pixel wave. The suite also checks
+  quantised mixed-contrast output at −100, −50, +10, +50 and +100, a noisy slanted edge,
+  clean 0.5–6 stop steps, split atmospheric depth, layer geometry and export parity.
+- **Photograph check:** mean absolute 8-bit RGB change from neutral, equally weighted across
+  alpine lake, misty peaks and valley haze (linear look, 1200-pixel Fit / 400×400 native crops).
+  These measure visibility, not a quality score. The subjects are landscapes, not portraits.
+
+  | Control and view | −100 | −50 | +10 | +50 | +100 |
+  |---|---:|---:|---:|---:|---:|
+  | Texture Fit | 2.35 | 1.44 | 0.61 | 3.33 | 5.23 |
+  | Texture 1:1 | 3.50 | 2.15 | 0.91 | 5.03 | 7.90 |
+  | Clarity Fit | 2.86 | 1.75 | 0.69 | 3.81 | 6.00 |
+  | Clarity 1:1 | 5.17 | 3.17 | 1.27 | 6.78 | 10.42 |
+  | Dehaze Fit | 28.93 | 15.60 | 1.20 | 8.51 | 16.97 |
+  | Dehaze 1:1 | 39.02 | 21.25 | 0.65 | 3.72 | 6.18 |
+
+  At ±50 and ±100, the largest increases over neutral in pixels with **any** channel at
+  0 / 255 were 0.326 / 0.0053 percentage points at Fit and 0.043 / 0.0038 points at 1:1.
+- **Assumptions and trade-offs:**
+  - `tone_local.c`'s luminance grid (`okp_base.tone_grid`) remains keyed solely on `matrix`
+    weights rather than being invalidated by `dehaze`; this keeps `tone_local.c` untouched and
+    zero-cost when `dehaze == 0`, with the minor trade-off that local highlights/shadows use
+    pre-dehaze coarse guide coefficients when combined with heavy Dehaze.
+  - Single-image dark-channel airlight estimation works best when at least a small patch of sky
+    or dense horizon haze is visible; on sky-less hazy crops, `A` anchors to the brightest
+    hazy patch (still selectively clearing haze with less
+    absolute mean darkening than when sky is present).
+  - Texture's fine grid caps at `1024` long edge (so scale-8 RAW overviews and preview scales
+    share the same spatial band without full-res pyramids); very fine sub-pixel/1-px grain at
+    47 MP 1:1 is intentionally outside Texture's passband.
+  - `okp__k_dehaze` and `okp__k_presence` are currently scalar C across ISAs (chosen for
+    exact scalar/SIMD bit-identity and low code complexity); warm 2048 × 1366 renders run at
+    about `6–10 ms` per single control on the tested 10-thread Mac and can be SIMD-vectorised later if single-threaded 4K interactive
+    budgets tighten.
