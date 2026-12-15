@@ -1024,6 +1024,7 @@ export async function executeDevelopPaste({
   const updated = [];
   const skipped = [];
   const records = [];
+  const afterDocs = new Map();
   let failedCount = 0;
   let error = null;
   let afterError = null;
@@ -1059,6 +1060,7 @@ export async function executeDevelopPaste({
           for (const u of chunkUpdated) {
             const before = beforeMap.get(u.id);
             const after = afterMap.get(u.id);
+            if (after) afterDocs.set(u.id, after);
             if (!before || !after) { untrackable++; continue; }
             if (typeof u.edit_rev !== "number" || after.edit_rev !== u.edit_rev) { untrackable++; continue; }
             if (typeof before.edit_rev === "number" && u.edit_rev !== before.edit_rev + 1) { untrackable++; continue; }
@@ -1077,9 +1079,121 @@ export async function executeDevelopPaste({
     } else {
       slot.cancel();
     }
-    return {updated, skipped, records, failedCount, error, afterError, untrackable};
+    return {updated, skipped, records, afterDocs, failedCount, error, afterError, untrackable};
   } catch (err) {
     slot.cancel();
-    return {updated, skipped, records, failedCount: targets.length - updated.length - skipped.length, error: err, afterError, untrackable};
+    return {updated, skipped, records, afterDocs, failedCount: targets.length - updated.length - skipped.length, error: err, afterError, untrackable};
+  }
+}
+
+// Reset stored Develop edits to null across 1..N assets and record ONE global Undo/Redo step.
+// Checks batch asset summaries first so already-unedited and unsupported assets require zero
+// per-asset GET/PUT round trips.
+export async function executeDevelopReset({
+  api,
+  history,
+  ids,
+  nameFor = (id) => `Photo ${id}`,
+  activeId = null,
+  resetActiveLive = null,
+  onAssetUpdated = null,
+  concurrency = EDIT_CONCURRENCY,
+}) {
+  const targets = [...new Set((ids || []).filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (!targets.length) {
+    return {updated: [], skipped: [], records: [], failedCount: 0, error: null};
+  }
+  const afterOp = history.currentOp();
+  const slot = history.reserve();
+  const updated = [];
+  const skipped = [];
+  const records = [];
+  let failedCount = 0;
+  let error = null;
+  try {
+    await afterOp;
+    const handleActive = activeId != null && targets.includes(activeId) && typeof resetActiveLive === "function";
+    if (handleActive) {
+      const r = await resetActiveLive();
+      if (r?.status === "updated") {
+        updated.push({id: activeId, edit_rev: r.editRev ?? null});
+        if (r.before != null) {
+          records.push({id: activeId, name: r.name || nameFor(activeId), before: normalizeEditDoc(r.before), after: null});
+        }
+      } else if (r?.status === "unchanged") {
+        skipped.push({id: activeId, reason: "unchanged"});
+      } else if (r?.status === "unsupported") {
+        skipped.push({id: activeId, reason: "unsupported_file"});
+      } else if (r?.status === "error") {
+        failedCount++;
+        error = r.error || new Error("Could not reset the active photo.");
+      }
+    }
+
+    const rest = handleActive ? targets.filter((id) => id !== activeId) : targets;
+    if (rest.length) {
+      await Promise.all(rest.map((id) => history.flushAsset(id)));
+      const summaries = await fetchAssetsBatch(api, rest);
+      const toReset = [];
+      for (const id of rest) {
+        const a = summaries.get(id);
+        if (!a || a.trashed_at) { skipped.push({id, reason: "not_found"}); continue; }
+        if (a.develop && !a.develop.ok) { skipped.push({id, reason: "unsupported_file"}); continue; }
+        if (!a.edited) { skipped.push({id, reason: "unchanged"}); continue; }
+        toReset.push({id, name: a.name || nameFor(id)});
+      }
+
+      await runPool(toReset, concurrency, async (item) => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          let cur;
+          try {
+            cur = await api.get(`/api/assets/${item.id}/edit`, {quiet: true});
+          } catch (err) {
+            if (err?.code === "unsupported_file") { skipped.push({id: item.id, reason: "unsupported_file"}); return; }
+            if (err?.code === "asset_not_found") { skipped.push({id: item.id, reason: "not_found"}); return; }
+            failedCount++;
+            if (!error) error = err;
+            return;
+          }
+          if (cur.params == null) {
+            skipped.push({id: item.id, reason: "unchanged"});
+            return;
+          }
+          const beforeDoc = normalizeEditDoc(cur.params);
+          try {
+            const putRes = await api.put(`/api/assets/${item.id}/edit`, {
+              params: null,
+              base_rev: cur.edit_rev,
+              label: "Reset",
+            }, {quiet: true, expect: ["edit_conflict"]});
+            updated.push({id: item.id, edit_rev: putRes.edit_rev});
+            records.push({id: item.id, name: item.name, before: beforeDoc, after: null});
+            onAssetUpdated?.({id: item.id, edit_rev: putRes.edit_rev, edited: false});
+            return;
+          } catch (err) {
+            if (err?.code === "edit_conflict" && attempt === 0) continue;
+            if (err?.code === "unsupported_file") { skipped.push({id: item.id, reason: "unsupported_file"}); return; }
+            if (err?.code === "asset_not_found") { skipped.push({id: item.id, reason: "not_found"}); return; }
+            failedCount++;
+            if (!error) error = err;
+            return;
+          }
+        }
+      });
+    }
+
+    if (records.length) {
+      const label = records.length === 1 ? "Reset" : `Reset settings (${records.length} photos)`;
+      slot.commit(createDevelopBatchEntry({api, history, label, targets: records}));
+    } else {
+      slot.cancel();
+    }
+    if (updated.length) {
+      history.host("library")?.onDevelopEditChanged?.(updated.map((u) => u.id));
+    }
+    return {updated, skipped, records, failedCount, error};
+  } catch (err) {
+    slot.cancel();
+    return {updated, skipped, records, failedCount: Math.max(1, failedCount), error: err};
   }
 }

@@ -43,7 +43,7 @@ import {chartCard} from "./develop/chart.js";
 import {exportMenuItem} from "./export/presets.js";
 import {confirmAndDeleteAssets, createVirtualCopies, duplicateAssets} from "../lib/fileops.js";
 import {
-  createDevelopEditEntry, executeDevelopPaste, sameEditDoc,
+  createDevelopEditEntry, executeDevelopPaste, executeDevelopReset, sameEditDoc,
 } from "../lib/history.js";
 
 const FILTER_KEYS = ["folder", "recursive", "stacks", "trashed", "rating", "flag", "label", "tier", "pending", "camera", "lens", "kind", "edited", "damaged", "from", "to", "iso", "focal", "aperture", "keyword", "collection", "q", "sort"];
@@ -161,7 +161,7 @@ function createDevelop(root, ctx) {
     onParam: (key, value, o) => onParam(key, value, o),
     onPanelReset: (panel, keys, title) => resetPanel(panel, keys, title),
     onTreatment(source, label) {
-      if (S.mode !== "edit" || activeLayer() || sameTreatment(S.params, source)) return;
+      if (!canSingleEdit() || activeLayer() || sameTreatment(S.params, source)) return;
       if (S.before) setBefore(false);
       S.params = withTreatment(S.params, source);
       S.reset = sameParams(S.params, S.defaults);
@@ -239,8 +239,12 @@ function createDevelop(root, ctx) {
   function paintFullRes() { offlineBadge.hidden = !(S.session && S.caps?.develop && S.caps.full_res === false); }
 
   const leftPanel = sidebar(left.node, {side: "left", width: 240, min: 200, max: 420, storageKey: "okphotos.develop.left", label: "Develop: presets and history"});
+  const multiBannerTitle = el("strong", "");
+  const multiBanner = el("div.dev-multi-banner", {hidden: true, role: "status"},
+    el("div.dev-multi-banner-copy", multiBannerTitle, el("span.muted", "Adjustments are disabled. Use Sync or Reset on the left, or click one photo to edit.")));
   const rightScroll = el("div.dev-right", hist.node, layersUI.node, panels.node);
-  const rightPanel = sidebar(rightScroll, {side: "right", width: 310, min: 260, max: 520, storageKey: "okphotos.develop.right", label: "Develop panels"});
+  const rightShell = el("div.dev-right-shell", multiBanner, rightScroll);
+  const rightPanel = sidebar(rightShell, {side: "right", width: 310, min: 260, max: 520, storageKey: "okphotos.develop.right", label: "Develop panels"});
   const center = el("div.dev-center", toolbar, view.node, strip.node);
   const editor = el("div.develop", leftPanel, center, rightPanel);
   const startPage = el("div.page.dev-start", {hidden: true});
@@ -427,6 +431,9 @@ function createDevelop(root, ctx) {
 
   // ---- params ---------------------------------------------------------------------------------
   const desired = () => (S.reset ? null : canonical(S.params));
+  const isMulti = () => S.selection.length > 1;
+  const canSingleEdit = () => S.mode === "edit" && !isMulti();
+  const canBatchEdit = () => S.mode === "edit" || (S.mode === "unsupported" && isMulti());
 
   function clampSelection() {
     const n = layersOf(S.params).length;
@@ -455,7 +462,7 @@ function createDevelop(root, ctx) {
 
   function onParam(key, value, {final = true, t0 = null, index = null, label = null} = {}) {
     const th = now();
-    if (!S.params || S.mode !== "edit") return;
+    if (!S.params || !canSingleEdit()) return;
     const layer = activeLayer();
     if (layer) {
       // Never accidentally edit global Base parameters while a local layer is selected.
@@ -576,7 +583,7 @@ function createDevelop(root, ctx) {
   function undo() { return ctx.history.undo(); }
   function redo() { return ctx.history.redo(); }
   function goHistory(i) {
-    if (!S.history || S.mode !== "edit") return;
+    if (!S.history || !canSingleEdit()) return;
     const prev = S.history.current();
     const prevIdx = S.history.index;
     if (i === prevIdx) return;
@@ -603,7 +610,7 @@ function createDevelop(root, ctx) {
     }
   }
   function restoreSaved(item) {
-    if (!S.params) return;
+    if (!S.params || !canSingleEdit()) return;
     if (S.tool === "crop") closeCrop();
     S.params = item.params ? fullParams(item.params) : clone(S.defaults);
     S.reset = item.params === null;
@@ -616,7 +623,7 @@ function createDevelop(root, ctx) {
   }
 
   function resetPanel(panel, keys, title) {
-    if (!S.params || S.mode !== "edit") return;
+    if (!S.params || !canSingleEdit()) return;
     const layer = activeLayer();
     if (layer) {
       if (panel === "crop" || panel === "lens" || panel === "detail") return;
@@ -633,7 +640,95 @@ function createDevelop(root, ctx) {
     commit(`Reset ${title}`);
   }
 
+  async function resetActiveLive() {
+    if (S.mode === "unsupported") return {status: "unsupported"};
+    if (!S.params || S.mode !== "edit") return {status: "unchanged"};
+    if (S.tool === "crop") closeCrop();
+    if (S.tool === "brush") setTool(null);
+    const before = desired();
+    if (before === null && S.reset) return {status: "unchanged"};
+    const token = S.loadToken;
+    S.selectedLayer = -1;
+    S.inspectMask = false;
+    S.params = clone(S.defaults);
+    S.reset = true;
+    S.history?.push("Reset", clone(S.params), {reset: true});
+    S.saver?.set(null, "Reset");
+    afterChange();
+    if (S.saver && (S.saver.dirty || S.saver.state === "error")) {
+      const saveState = await S.saver.flush();
+      if (token !== S.loadToken || S.stopped) return {status: "updated", before, editRev: S.saver?.rev ?? null, name: S.asset?.name};
+      if (saveState === "error") return {status: "error", error: S.saver.error};
+    }
+    return {status: "updated", before, editRev: S.saver?.rev ?? null, name: S.asset?.name};
+  }
+
+  let resetBusy = false;
+  async function resetPhotos(ids) {
+    if (resetBusy) return;
+    const targets = [...new Set((ids || []).filter((id) => Number.isSafeInteger(id) && id > 0))];
+    if (!targets.length) return;
+    if (targets.length === 1 && targets[0] === S.id) {
+      if (!S.params || S.mode !== "edit") return;
+      if (S.tool === "crop") closeCrop();
+      if (S.tool === "brush") setTool(null);
+      S.selectedLayer = -1;
+      S.inspectMask = false;
+      S.params = clone(S.defaults);
+      S.reset = true;
+      commit("Reset");
+      return;
+    }
+    resetBusy = true;
+    try {
+      let painted = 0;
+      const {updated, skipped, records, failedCount, error} = await executeDevelopReset({
+        api,
+        history: ctx.history,
+        ids: targets,
+        nameFor: (id) => (id === S.id ? S.asset?.name : strip.get(id)?.name) || `Photo ${id}`,
+        activeId: S.id,
+        resetActiveLive,
+        onAssetUpdated: (u) => {
+          if (painted >= 200) return;
+          strip.update({id: u.id, edit_rev: u.edit_rev, edited: false});
+          painted++;
+        },
+      });
+      const unsupported = skipped.filter((s) => s.reason === "unsupported_file").length;
+      const unchanged = skipped.filter((s) => s.reason === "unchanged").length;
+      const otherSkipped = skipped.length - unsupported - unchanged;
+      const details = [
+        unchanged ? `${unchanged} already at defaults` : null,
+        unsupported ? `${unsupported} cannot be developed` : null,
+        otherSkipped ? `${otherSkipped} skipped` : null,
+      ].filter(Boolean).join(", ");
+      if (error) {
+        if (updated.length) {
+          ctx.ui.toast({
+            kind: "warn",
+            id: "dev-reset",
+            title: `Reset settings on ${updated.length} photo${updated.length === 1 ? "" : "s"}`,
+            message: [details || null, `${failedCount} failed (${error?.message || String(error)})`, records.length ? "Applied changes can be undone." : null].filter(Boolean).join(". "),
+          });
+        } else {
+          ctx.ui.toast({kind: "error", id: "dev-reset", title: "Reset failed", message: error?.message || String(error)});
+        }
+        return;
+      }
+      ctx.ui.toast(updated.length
+        ? {kind: "success", id: "dev-reset", title: `Reset settings on ${updated.length} photo${updated.length === 1 ? "" : "s"}`, message: details}
+        : {kind: unsupported && !unchanged ? "warn" : "info", id: "dev-reset", title: unsupported && unsupported === skipped.length ? "No selected photos can be developed" : "No photos updated", message: details});
+    } finally {
+      resetBusy = false;
+    }
+  }
+
   function resetAll() {
+    if (isMulti()) {
+      if (!canBatchEdit()) return;
+      return resetPhotos(S.selection);
+    }
     if (!S.params || S.mode !== "edit") return;
     if (S.tool === "crop") closeCrop();
     if (S.tool === "brush") setTool(null);
@@ -653,12 +748,13 @@ function createDevelop(root, ctx) {
     brushTool.setState({painting: S.tool === "brush" && !!activeLayer(), showOverlay: isMaskOverlayVisible()});
   }
   function toggleBefore() {
-    if (S.mode !== "edit") return;
+    if (!canSingleEdit()) return;
     setBefore(!S.before);
     requestRender();
     requestHistogram();
   }
   function toggleClipping() {
+    if (isMulti()) return;
     S.clipping = !S.clipping;
     clipBtn.setAttribute("aria-pressed", String(S.clipping));
     hist.setClipping(S.clipping);
@@ -698,7 +794,7 @@ function createDevelop(root, ctx) {
     brushTool.setState({painting: t === "brush" && !!activeLayer(), showOverlay: isMaskOverlayVisible()});
   }
   function togglePicker() {
-    if (S.mode !== "edit") return;
+    if (!canSingleEdit()) return;
     if (S.tool === "crop") { ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop, then pick the white balance."}); return; }
     setTool(S.tool === "wb" ? null : "wb");
     syncUI();
@@ -728,7 +824,7 @@ function createDevelop(root, ctx) {
 
   // ---- selective brush layers ------------------------------------------------------------------------
   function toggleBrush() {
-    if (S.mode !== "edit") return;
+    if (!canSingleEdit()) return;
     if (S.tool === "crop") {
       ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop, then paint masks."});
       return;
@@ -739,7 +835,7 @@ function createDevelop(root, ctx) {
   }
 
   function addBrushLayer() {
-    if (S.mode !== "edit" || !S.params) return;
+    if (!canSingleEdit() || !S.params) return;
     if (S.tool === "crop") {
       ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop, then add a brush layer."});
       return;
@@ -763,7 +859,7 @@ function createDevelop(root, ctx) {
   }
 
   function selectLayer(idx) {
-    if (S.mode !== "edit" || !S.params) return;
+    if (!canSingleEdit() || !S.params) return;
     if (S.tool === "crop") {
       ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop first."});
       return;
@@ -782,7 +878,7 @@ function createDevelop(root, ctx) {
   }
 
   function startBrush(idx = S.selectedLayer) {
-    if (S.mode !== "edit" || !S.params) return;
+    if (!canSingleEdit() || !S.params) return;
     if (S.tool === "crop") {
       ctx.ui.toast({kind: "info", id: "dev-tool", title: "Finish the crop first", message: "Apply (Enter) or cancel (Esc) the crop first."});
       return;
@@ -809,7 +905,7 @@ function createDevelop(root, ctx) {
 
   function onBrushStroke(stroke) {
     const layer = activeLayer();
-    if (!layer || S.mode !== "edit") return;
+    if (!layer || !canSingleEdit()) return;
     const budget = docStrokeStats(S.params);
     if (budget.remainingStrokes <= 0) { onBrushLimit("strokes"); return; }
     if (stroke.points.length > budget.remainingPoints) { onBrushLimit("points"); return; }
@@ -833,7 +929,7 @@ function createDevelop(root, ctx) {
 
   function toggleLayerVisible(idx) {
     const layer = layersOf(S.params)[idx];
-    if (!layer || S.mode !== "edit") return;
+    if (!layer || !canSingleEdit()) return;
     if (S.before) setBefore(false);
     layer.visible = !layer.visible;
     S.reset = false;
@@ -842,7 +938,7 @@ function createDevelop(root, ctx) {
 
   async function renameLayer(idx) {
     const layer = layersOf(S.params)[idx];
-    if (!layer || S.mode !== "edit") return;
+    if (!layer || !canSingleEdit()) return;
     const token = S.loadToken;
     const res = await ctx.ui.prompt({
       title: "Rename layer",
@@ -858,7 +954,7 @@ function createDevelop(root, ctx) {
         return null;
       },
     });
-    if (res === null || token !== S.loadToken || S.stopped || S.mode !== "edit") return;
+    if (res === null || token !== S.loadToken || S.stopped || !canSingleEdit()) return;
     const trimmed = res.trim();
     const cur = layersOf(S.params)[idx];
     if (!cur || cur.name === trimmed) return;
@@ -870,7 +966,7 @@ function createDevelop(root, ctx) {
 
   function deleteLayer(idx) {
     const list = layersOf(S.params);
-    if (idx < 0 || idx >= list.length || S.mode !== "edit") return;
+    if (idx < 0 || idx >= list.length || !canSingleEdit()) return;
     if (S.before) setBefore(false);
     const [removed] = list.splice(idx, 1);
     if (!list.length) delete S.params.layers;
@@ -886,7 +982,7 @@ function createDevelop(root, ctx) {
 
   function resetLayerAdjustments(idx) {
     const layer = layersOf(S.params)[idx];
-    if (!layer || S.mode !== "edit") return;
+    if (!layer || !canSingleEdit()) return;
     if (S.before) setBefore(false);
     layer.adjustments = layerNeutralDefaults();
     S.reset = false;
@@ -907,7 +1003,7 @@ function createDevelop(root, ctx) {
   }
 
   function toggleMaskOverlay() {
-    if (S.mode !== "edit" || !activeLayer()) return;
+    if (!canSingleEdit() || !activeLayer()) return;
     if (S.tool === "brush") updateBrush({overlay: !S.brush.overlay});
     else { S.inspectMask = !S.inspectMask; syncUI({invalidateMask: true}); }
   }
@@ -925,7 +1021,7 @@ function createDevelop(root, ctx) {
     panels.setCropInfo({aspect: aspectId, portrait, text: `${D.w} × ${D.h}`});
   }
   function toggleCrop() {
-    if (S.mode !== "edit") return;
+    if (!canSingleEdit()) return;
     if (S.tool === "crop") return commitCrop();
     if (activeLayer()) {
       ctx.ui.toast({
@@ -933,7 +1029,7 @@ function createDevelop(root, ctx) {
         id: "dev-global-crop",
         title: "Crop is global (Base only)",
         message: "Switch to Base to crop, straighten, rotate, or flip the photo.",
-        actions: [{label: "Switch to Base & Crop", run: () => { if (S.mode !== "edit") return; selectLayer(-1); toggleCrop(); }}],
+        actions: [{label: "Switch to Base & Crop", run: () => { if (!canSingleEdit()) return; selectLayer(-1); toggleCrop(); }}],
       });
       return;
     }
@@ -980,6 +1076,7 @@ function createDevelop(root, ctx) {
     if (final) paintCropInfo();
   }
   function onAngle(value, {final}) {
+    if (!canSingleEdit()) return;
     const target = S.tool === "crop" ? S.draft : S.params;
     if (!S.angleBase) S.angleBase = G.cropToFrame(target.crop, S.W, S.H);
     const f = G.setAngle(S.angleBase, value, S.W, S.H);
@@ -996,7 +1093,7 @@ function createDevelop(root, ctx) {
     commit("Straighten", "crop.angle");
   }
   function rotateBy(dir) {
-    if (S.mode !== "edit" || activeLayer()) return;
+    if (!canSingleEdit() || activeLayer()) return;
     const t = S.tool === "crop" ? S.draft : S.params;
     t.rotate = (t.rotate + (dir > 0 ? 90 : 270)) % 360;
     if (S.tool === "crop") { updateGeometry({reset: true}); cropTool.redraw(); paintCropInfo(); requestRender(); return; }
@@ -1005,7 +1102,7 @@ function createDevelop(root, ctx) {
     commit(dir > 0 ? "Rotate right" : "Rotate left");
   }
   function flip() {
-    if (S.mode !== "edit" || activeLayer()) return;
+    if (!canSingleEdit() || activeLayer()) return;
     const t = S.tool === "crop" ? S.draft : S.params;
     t.flip_h = !t.flip_h;
     if (S.tool === "crop") { updateGeometry(); cropTool.redraw(); requestRender(); return; }
@@ -1015,7 +1112,7 @@ function createDevelop(root, ctx) {
   }
   function setAspectId(id) {
     aspectId = id;
-    if (S.mode !== "edit" || activeLayer()) return;
+    if (!canSingleEdit() || activeLayer()) return;
     if (S.tool !== "crop") toggleCrop();
     const r = cropRatio();
     if (r) {
@@ -1026,7 +1123,7 @@ function createDevelop(root, ctx) {
     paintCropInfo();
   }
   function resetCrop() {
-    if (S.mode !== "edit" || activeLayer()) return;
+    if (!canSingleEdit() || activeLayer()) return;
     if (S.tool === "crop") {
       S.draft = {crop: clone(S.defaults.crop), rotate: S.defaults.rotate, flip_h: S.defaults.flip_h};
       updateGeometry({reset: true});
@@ -1052,6 +1149,10 @@ function createDevelop(root, ctx) {
     }
   }
   function applyPreset(p) {
+    if (isMulti()) {
+      if (!canBatchEdit()) return;
+      return applyPresetToAll(p);
+    }
     if (S.mode !== "edit") return;
     if (S.tool === "crop") closeCrop();
     S.params = pasteGroups(S.params, p.params, p.groups);
@@ -1060,17 +1161,19 @@ function createDevelop(root, ctx) {
   }
   const others = () => S.selection.filter((id) => id !== S.id);
   function presetMenu(p, at) {
-    const n = others().length;
+    const multi = isMulti();
+    const selN = S.selection.length;
     contextMenu(at, [
-      {label: "Apply to this photo", glyph: "check", run: () => applyPreset(p)},
-      {label: n ? `Apply to the ${n} other selected` : "Apply to the selection (none)", glyph: "copy", disabled: !n, run: () => applyPresetToSelection(p)},
-      {label: "Update with current settings", glyph: "refresh", disabled: S.mode !== "edit", run: () => updatePreset(p)},
+      multi
+        ? {label: `Apply to all ${selN.toLocaleString("en-US")} selected photos`, glyph: "check", disabled: !canBatchEdit(), run: () => applyPresetToAll(p)}
+        : {label: "Apply to this photo", glyph: "check", disabled: S.mode !== "edit", run: () => applyPreset(p)},
+      {label: "Update with current settings", glyph: "refresh", disabled: !canSingleEdit(), run: () => updatePreset(p)},
       "-",
       {label: "Delete preset", glyph: "trash", danger: true, run: () => deletePreset(p)},
     ], {label: `Preset ${p.name}`});
   }
   async function savePreset() {
-    if (S.mode !== "edit") return;
+    if (!canSingleEdit()) return;
     const changed = changedGroups(S.params, S.defaults);
     const hasLayers = layersOf(S.params).length > 0;
     const res = await presetDialog({
@@ -1087,6 +1190,7 @@ function createDevelop(root, ctx) {
     if (res) { ctx.ui.toast({kind: "success", title: `Preset "${res.name}" saved`, message: res.groups.map((g) => GROUP_LABELS[g]).join(", ")}); loadPresets(); }
   }
   async function updatePreset(p) {
+    if (!canSingleEdit()) return;
     try {
       await api.post("/api/presets", {id: p.id, name: p.name, groups: p.groups, params: stripLayers(S.params)}, {quiet: true});
       ctx.ui.toast({kind: "success", title: `Preset "${p.name}" updated`});
@@ -1106,8 +1210,8 @@ function createDevelop(root, ctx) {
     }
     loadPresets();
   }
-  async function applyPresetToSelection(p) {
-    await pasteTo(others(), {params: p.params, groups: p.groups}, `Preset "${p.name}"`);
+  async function applyPresetToAll(p) {
+    await pasteTo(S.selection, {params: p.params, groups: p.groups}, `Preset "${p.name}"`);
   }
 
   // ---- copy / paste / sync ----------------------------------------------------------------------------
@@ -1115,7 +1219,7 @@ function createDevelop(root, ctx) {
     return c ? `Clipboard: ${c.groups.length === GROUP_NAMES.length ? "all settings" : c.groups.map((g) => GROUP_LABELS[g]).join(", ")}${c.name ? ` from ${c.name}` : ""}` : "";
   }
   async function copySettings() {
-    if (S.mode !== "edit") return;
+    if (!canSingleEdit()) return;
     const changed = changedGroups(S.params, S.defaults);
     const hasLayers = layersOf(S.params).length > 0;
     const groups = await chooseGroups({
@@ -1133,7 +1237,11 @@ function createDevelop(root, ctx) {
     left.setClipboard(clipboardText(clipboard));
     ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings copied", message: groups.map((g) => GROUP_LABELS[g]).join(", ")});
   }
-  function pasteSettings() {
+  async function pasteSettings() {
+    if (isMulti()) {
+      if (!canBatchEdit()) return;
+      return pasteToTargets(S.selection);
+    }
     if (S.mode !== "edit") return;
     if (!clipboard) { ctx.ui.toast({kind: "info", id: "dev-clip", title: "Nothing to paste", message: `Copy settings first (${ctx.keys.format("Mod+Shift+C")}).`}); return; }
     if (S.tool === "crop") closeCrop();
@@ -1175,15 +1283,27 @@ function createDevelop(root, ctx) {
   async function pasteTo(ids, {params, groups}, what) {
     const targets = [...new Set((ids || []).filter((id) => Number.isSafeInteger(id) && id > 0))];
     if (!targets.length) return;
+    const token = S.loadToken;
+    if (targets.includes(S.id) && S.mode === "edit") {
+      if (S.tool === "crop") commitCrop();
+      if (S.saver && (S.saver.dirty || S.saver.state === "error")) {
+        const saveState = await S.saver.flush();
+        if (token !== S.loadToken || S.stopped) return;
+        if (saveState === "error") {
+          ctx.ui.toast({kind: "error", id: "dev-sync", title: "Could not save this photo first", message: S.saver.error?.message || "Save the active photo's edits before applying settings."});
+          return;
+        }
+      }
+    }
     let painted = 0;
-    const {updated, skipped, records, failedCount, error, afterError} = await executeDevelopPaste({
+    const {updated, skipped, records, afterDocs, failedCount, error, afterError} = await executeDevelopPaste({
       api,
       history: ctx.history,
       ids: targets,
       params,
       groups,
       what,
-      nameFor: (id) => strip.items.find((a) => a.id === id)?.name || `Photo ${id}`,
+      nameFor: (id) => (id === S.id ? S.asset?.name : strip.get(id)?.name) || `Photo ${id}`,
       onChunkUpdated: (chunkUpdated) => {
         for (const u of chunkUpdated) {
           if (painted >= 200) break;
@@ -1192,6 +1312,17 @@ function createDevelop(root, ctx) {
         }
       },
     });
+    if (token === S.loadToken && !S.stopped && S.mode === "edit" && S.id != null && afterDocs?.has(S.id)) {
+      const doc = afterDocs.get(S.id);
+      if (S.saver && typeof doc.edit_rev === "number") S.saver.adopt(doc.edit_rev, doc.params);
+      if (S.asset && typeof doc.edit_rev === "number") S.asset.edit_rev = doc.edit_rev;
+      if (S.tool === "crop") closeCrop();
+      S.params = doc.params ? fullParams(doc.params) : clone(S.defaults);
+      S.reset = doc.params === null;
+      S.history?.push(clampEditLabel(what === "Settings" ? "Paste settings" : what), clone(S.params), {reset: S.reset});
+      afterChange();
+      paintSave("saved");
+    }
     const unsupported = skipped.filter((s) => s.reason === "unsupported_file").length;
     const unchanged = skipped.filter((s) => s.reason === "unchanged").length;
     const otherSkipped = skipped.length - unsupported - unchanged;
@@ -1333,7 +1464,7 @@ function createDevelop(root, ctx) {
       });
       if (res.cancelled || S.stopped) return;
       const gone = new Set(res.ids);
-      const order = stripLoader.order.length ? stripLoader.order : strip.items.map((a) => a.id);
+      const order = stripLoader.order.length ? stripLoader.order : strip.order;
       const curIdx = order.indexOf(S.id);
       const surviving = order.filter((id) => !gone.has(id));
       const rawIds = S.route.params.get("ids");
@@ -1374,10 +1505,47 @@ function createDevelop(root, ctx) {
       /* api.js already reported the error toast */
     }
   }
+  function syncInteractionState() {
+    const multi = isMulti();
+    if (multi) {
+      if (S.tool === "crop" && S.mode === "edit" && S.draft) commitCrop();
+      if (S.tool === "brush" || S.tool === "wb") {
+        S.inspectMask = false;
+        setTool(null);
+      }
+      if (S.before && S.mode === "edit") {
+        setBefore(false);
+        requestRender();
+        requestHistogram();
+      }
+    }
+    const singleEditable = canSingleEdit();
+    const multiLock = multi && (S.mode === "edit" || S.mode === "unsupported");
+    const rightDisabled = !singleEditable;
+
+    panels.setDisabled(rightDisabled);
+    layersUI.setDisabled(rightDisabled);
+    hist.setDisabled(rightDisabled);
+    rightScroll.classList.toggle("is-multi-disabled", multiLock);
+    rightScroll.setAttribute("aria-disabled", String(rightDisabled));
+    rightScroll.inert = multiLock;
+    multiBanner.hidden = !multiLock;
+    if (multiLock) setText(multiBannerTitle, `${S.selection.length.toLocaleString("en-US")} photos selected`);
+
+    left.setDisabled(S.mode !== "edit", {allowBatch: canBatchEdit()});
+    left.setSync(others().length, S.selection.length);
+
+    for (const b of [beforeBtn, cropBtn, pickBtn, brushBtn]) b.disabled = !singleEditable;
+    clipBtn.disabled = multiLock;
+    setTip(exportBtn, multi ? `Export ${S.selection.length.toLocaleString("en-US")} selected photos` : "Export this photo", "Mod+Shift+E");
+
+    if (S.mode === "edit") syncUI({invalidateMask: true});
+    else brushTool.setState({painting: false, showOverlay: false});
+  }
   function paintSelection() {
     S.selection = stripSel.ids;
     strip.setSelection(S.selection, stripSel.active ?? S.id);
-    left.setSync(others().length);
+    syncInteractionState();
   }
   async function pasteToTargets(ids) {
     if (!clipboard) {
@@ -1386,23 +1554,34 @@ function createDevelop(root, ctx) {
     }
     const list = [...new Set((ids || []).filter((n) => Number.isSafeInteger(n) && n > 0))];
     if (!list.length) return;
-    const includesActive = list.includes(S.id);
-    const rest = list.filter((n) => n !== S.id);
-    if (includesActive && S.mode === "edit") pasteSettings();
-    if (rest.length) await pasteTo(rest, {params: clipboard.params, groups: clipboard.groups}, "Settings");
+    if (list.length === 1 && list[0] === S.id) {
+      if (S.mode === "edit") {
+        if (S.tool === "crop") closeCrop();
+        S.params = pasteGroups(S.params, clipboard.params, clipboard.groups);
+        S.reset = false;
+        commit("Paste settings");
+        ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings pasted", message: clipboard.groups.map((g) => GROUP_LABELS[g]).join(", ")});
+      }
+      return;
+    }
+    await pasteTo(list, {params: clipboard.params, groups: clipboard.groups}, "Settings");
   }
   function stripMenu(id, e) {
-    const item = strip.items.find((a) => a.id === id) || (id === S.id ? S.asset : null);
+    const item = strip.get(id) || (id === S.id ? S.asset : null);
     const isActive = id === S.id;
     const inSelection = stripSel.has(id);
     const targetIds = inSelection ? (S.selection.length ? S.selection.slice() : [id]) : [id];
+    const targetMulti = targetIds.length > 1;
     const canEdit = S.mode === "edit";
     const canDevelop = !(item?.develop && !item.develop.ok);
     const syncTargets = inSelection ? others() : (id !== S.id ? [id] : []);
     const canSync = canEdit && syncTargets.length > 0 && (inSelection || canDevelop);
     const canPaste = !!clipboard && (inSelection
-      ? (canEdit || targetIds.some((tid) => tid !== S.id && strip.items.find((a) => a.id === tid)?.develop?.ok !== false))
+      ? (canEdit || targetIds.some((tid) => tid !== S.id && strip.get(tid)?.develop?.ok !== false))
       : (isActive ? canEdit : canDevelop));
+    const canReset = inSelection
+      ? (targetMulti ? canBatchEdit() : canEdit)
+      : (isActive ? canEdit : canDevelop);
     const flushIfActive = targetIds.includes(S.id) ? () => S.saver?.flush() : null;
 
     const items = [];
@@ -1421,7 +1600,7 @@ function createDevelop(root, ctx) {
       label: "Copy settings…",
       glyph: "copy",
       keys: ctx.keys.format("Mod+Shift+C"),
-      disabled: !isActive || !canEdit,
+      disabled: !isActive || !canSingleEdit(),
       run: () => copySettings(),
     });
     items.push({
@@ -1438,14 +1617,14 @@ function createDevelop(root, ctx) {
       disabled: !canSync,
       run: () => syncSettings(inSelection ? null : syncTargets),
     });
-    if (isActive) {
+    if (isActive || targetMulti || canDevelop) {
       items.push("-");
       items.push({
-        label: "Reset settings",
+        label: targetMulti ? "Reset settings on all selected" : "Reset settings",
         glyph: "undo",
         danger: true,
-        disabled: !canEdit,
-        run: () => resetAll(),
+        disabled: !canReset,
+        run: () => resetPhotos(targetIds),
       });
     }
     items.push("-");
@@ -1470,9 +1649,15 @@ function createDevelop(root, ctx) {
     contextMenu(e, items, {label: item?.name ? `Photo ${item.name}` : "Photo"});
   }
   function onStripSelect(id, mods) {
-    const res = stripSel.click(id, mods, stripLoader.order.length ? stripLoader.order : strip.items.map((a) => a.id));
+    const res = stripSel.click(id, mods, stripLoader.order.length ? stripLoader.order : strip.order);
     paintSelection();
     if (res.active != null && res.active !== S.id) goTo(res.active);
+  }
+  function selectAllStrip() {
+    const order = stripLoader.order.length ? stripLoader.order : strip.order;
+    if (order.length <= 1) return;
+    stripSel.selectAll(order);
+    paintSelection();
   }
   function goTo(id) {
     if (id === S.id) return;
@@ -1521,13 +1706,7 @@ function createDevelop(root, ctx) {
     S.mode = mode;
     editor.hidden = mode === "empty";
     startPage.hidden = mode !== "empty";
-    const editable = mode === "edit";
-    panels.setDisabled(!editable);
-    layersUI.setDisabled(!editable);
-    left.setDisabled(!editable);
-    for (const b of [beforeBtn, cropBtn, pickBtn, brushBtn]) b.disabled = !editable;
-    if (editable) syncUI({invalidateMask: true});
-    else brushTool.setState({painting: false, showOverlay: false});
+    syncInteractionState();
     root.dataset.state = mode;
   }
 
@@ -1837,7 +2016,7 @@ function createDevelop(root, ctx) {
     },
   }));
 
-  const editing = () => S.mode === "edit";
+  const editing = () => canSingleEdit();
   const only = (cond, fn) => () => (cond() ? (fn(), true) : false);
   const keys = [
     {keys: "\\", label: "Before and after", group: "View", run: only(editing, () => toggleBefore())},
@@ -1850,19 +2029,20 @@ function createDevelop(root, ctx) {
     {keys: "]", label: "Larger brush", group: "Tools", run: () => updateBrush({size: S.brush.size * 1.25}), when: () => S.tool === "brush"},
     {keys: "{", label: "Less brush feather", group: "Tools", run: () => updateBrush({feather: Math.round((S.brush.feather - 0.1) * 100) / 100}), when: () => S.tool === "brush"},
     {keys: "}", label: "More brush feather", group: "Tools", run: () => updateBrush({feather: Math.round((S.brush.feather + 0.1) * 100) / 100}), when: () => S.tool === "brush"},
-    {keys: "J", label: "Show clipping", group: "View", run: () => toggleClipping()},
-    {keys: "Z", label: "Zoom: fit or 1:1", group: "View", run: only(() => editing() && S.tool !== "crop", () => view.toggleZoom())},
+    {keys: "J", label: "Show clipping", group: "View", run: only(() => !isMulti(), () => toggleClipping())},
+    {keys: "Z", label: "Zoom: fit or 1:1", group: "View", run: only(() => S.mode === "edit" && S.tool !== "crop", () => view.toggleZoom())},
     {keys: "Enter", label: "Apply crop or finish painting", group: "Tools", run: () => (S.tool === "crop" ? commitCrop() : finishBrush()), when: () => S.tool === "crop" || S.tool === "brush"},
     {keys: "Esc", label: "Cancel crop, finish painting, or stop picker", group: "Tools", run: () => (S.tool === "crop" ? cancelCrop() : S.tool === "brush" ? finishBrush() : setTool(null)), when: () => !!S.tool},
+    {keys: "Mod+A", label: "Select all photos in filmstrip", group: "Photos", run: only(() => S.mode !== "empty" && (stripLoader.order.length > 1 || strip.order.length > 1), () => selectAllStrip())},
     {keys: "Mod+Shift+C", label: "Copy settings", group: "Settings", run: only(editing, () => copySettings())},
-    {keys: "Mod+Shift+V", label: "Paste settings", group: "Settings", run: only(editing, () => pasteSettings())},
-    {keys: "Mod+Shift+S", label: "Sync settings to the selection", group: "Settings", run: only(editing, () => syncSettings())},
+    {keys: "Mod+Shift+V", label: "Paste settings", group: "Settings", run: only(() => editing() || (isMulti() && canBatchEdit()), () => pasteSettings())},
+    {keys: "Mod+Shift+S", label: "Sync settings to the selection", group: "Settings", run: only(() => S.mode === "edit", () => syncSettings())},
     {keys: "Mod+Shift+N", label: "New preset", group: "Settings", run: only(editing, () => savePreset())},
     {keys: "Mod+Z", label: "Undo the last edit", group: "Settings", run: () => { undo(); }},
     {keys: isMac ? ["Mod+Shift+Z", "Ctrl+Y", "Mod+Y"] : ["Mod+Shift+Z", "Ctrl+Y"], label: "Redo", group: "Settings", run: () => { redo(); }},
     {keys: "Left", label: "Previous photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop" && S.tool !== "brush", () => step(-1))},
     {keys: "Right", label: "Next photo", group: "Photos", run: only(() => S.mode !== "empty" && S.tool !== "crop" && S.tool !== "brush", () => step(1))},
-    {keys: "Mod+'", label: "Create virtual copy", group: "Photos", run: only(() => !!S.id && S.mode !== "empty", () => stripVirtualCopy([S.id]))},
+    {keys: "Mod+'", label: "Create virtual copy", group: "Photos", run: only(() => !!S.id && S.mode !== "empty", () => stripVirtualCopy(isMulti() ? S.selection : [S.id]))},
   ];
   for (const k of keys) ctx.keys.register(k);
   // Export (WP-D6): the open photo (or chosen filmstrip target(s)), after any open edit is saved
@@ -1872,23 +2052,23 @@ function createDevelop(root, ctx) {
     if (!list.length || S.mode === "empty") return;
     if (list.includes(S.id)) await S.saver?.flush();
     const name = list.length === 1
-      ? (list[0] === S.id ? (S.asset?.name || null) : (strip.items.find((a) => a.id === list[0])?.name || null))
+      ? (list[0] === S.id ? (S.asset?.name || null) : (strip.get(list[0])?.name || null))
       : null;
     const x = await import("./export/dialog.js");
     x.openExport(ctx, {from: "develop", ids: list, name});
   }
   async function exportPhoto() {
     if (!S.id || S.mode === "empty") return;
-    return exportPhotos([S.id]);
+    return exportPhotos(isMulti() ? S.selection : [S.id]);
   }
-  ctx.keys.register({keys: "Mod+Shift+E", label: "Export this photo…", group: "Photos", run: only(() => !!S.id && S.mode !== "empty", () => exportPhoto())});
+  ctx.keys.register({keys: "Mod+Shift+E", label: "Export selected photos…", group: "Photos", run: only(() => !!S.id && S.mode !== "empty", () => exportPhoto())});
 
   // ---- events -------------------------------------------------------------------------------------
   let assetsTimer = 0;
   ctx.events.on("assets", (data) => {
     if (data.reason !== "edit" || !S.id) return;
     if (data.ids && !data.ids.includes(S.id)) {
-      const mine = data.ids.filter((id) => strip.items.some((a) => a.id === id)).slice(0, 1000);
+      const mine = data.ids.filter((id) => strip.hasId(id)).slice(0, 1000);
       if (mine.length) api.post("/api/assets/batch", {ids: mine}, {quiet: true}).then((r) => r.items.forEach((a) => strip.update(a))).catch(() => {});
       return;
     }
@@ -1976,11 +2156,13 @@ function createDevelop(root, ctx) {
       selectedLayer: S.selectedLayer, brush: {...S.brush}, inspectMask: S.inspectMask, maskOverlayVisible: isMaskOverlayVisible(),
       strokeStats: S.params ? docStrokeStats(S.params) : null, cursor: brushTool.cursorState(),
       saveState: S.saver?.state ?? null, rev: S.saver?.rev ?? null, history: S.history ? {index: S.history.index, labels: S.history.list().map((e) => e.label)} : null,
-      view: {...view.view, C: view.C, D: view.D}, paintedSeq: S.paintedSeq, selection: S.selection.slice(), W: S.W, H: S.H,
+      view: {...view.view, C: view.C, D: view.D}, paintedSeq: S.paintedSeq, selection: S.selection.slice(), stripCount: strip.order.length,
+      multiDisabled: rightScroll.classList.contains("is-multi-disabled"), W: S.W, H: S.H,
       render: renderLW.stats(), histogram: histLW.stats(), renderBusy: !renderLW.idle,
       frameCurrent: !!view.frame && view.frame.geomKey === view.geomKey, clipboard: clipboard && clone(clipboard), aspect: aspectId,
     }),
     setParam: (key, value, opts) => onParam(key, value, {final: true, ...opts}),
+    revealStrip: (id) => strip.reveal(id),
     flush: () => S.saver?.flush(),
     stripStats: () => strip.stats(),
   };

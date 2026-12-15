@@ -12,7 +12,7 @@ const STATIC = join(here, "..", "..", "internal", "server", "static");
 const {
   createGlobalHistory, catalogKey, normalizeEditDoc, sameEditDoc, marksActionLabel,
   createMarksEntry, createKeywordsEntry, createCollectionEntry, createQuickCollectionEntry,
-  createDevelopEditEntry, createDevelopBatchEntry, executeDevelopPaste,
+  createDevelopEditEntry, createDevelopBatchEntry, executeDevelopPaste, executeDevelopReset,
 } = await import(join(STATIC, "lib", "history.js"));
 const {createKeyboard, isTyping} = await import(join(STATIC, "lib", "keys.js"));
 const {QuickCollection} = await import(join(STATIC, "modules", "library", "model.js"));
@@ -553,6 +553,71 @@ test("executeDevelopPaste only tracks targets matching returned edit_rev and kee
     assert.equal(r2.status, "applied");
     assert.equal((await baseApi.get(`/api/assets/${p4}/edit`)).params.exposure, 1.8);
     assert.equal((await baseApi.get(`/api/assets/${p5}/edit`)).params.exposure, 1.8);
+  } finally {
+    mock.control.dispose();
+  }
+});
+
+test("executeDevelopReset resets edited active and background photos as ONE undo/redo step, skipping unedited and unsupported", async () => {
+  const mock = await createMock({assets: 300, seed: 11, speed: 50});
+  try {
+    const baseApi = mockApi(mock);
+    const list = await baseApi.get("/api/assets?limit=200");
+    const raws = list.items.filter((a) => a.develop?.ok).map((a) => a.id);
+    const unsup = list.items.find((a) => a.develop && !a.develop.ok)?.id;
+    assert.ok(raws.length >= 4 && unsup, "need >=4 RAWs and 1 unsupported");
+    const [p1, p2, p3, p4] = raws;
+
+    await baseApi.put(`/api/assets/${p1}/edit`, {params: {v: 1, exposure: 1.25}});
+    await baseApi.put(`/api/assets/${p2}/edit`, {params: {v: 1, contrast: 20, saturation: -15}});
+    await baseApi.put(`/api/assets/${p3}/edit`, {params: null});
+    await baseApi.put(`/api/assets/${p4}/edit`, {params: {v: 1, highlights: -30}});
+
+    const h = createGlobalHistory();
+    let liveParams = {v: 1, exposure: 1.25};
+    h.registerHost("develop", {
+      applyLiveEdit({assetId, fromDoc, toDoc}) {
+        if (assetId !== p1) return null;
+        if (!sameEditDoc(liveParams, fromDoc)) return {status: "skipped", reason: "conflict"};
+        liveParams = toDoc;
+        return {status: "applied", silent: true};
+      },
+    });
+
+    baseApi.calls.length = 0;
+    const res = await executeDevelopReset({
+      api: baseApi,
+      history: h,
+      ids: [p1, p2, p3, unsup],
+      activeId: p1,
+      resetActiveLive: async () => {
+        const before = liveParams;
+        liveParams = null;
+        const putRes = await baseApi.put(`/api/assets/${p1}/edit`, {params: null, label: "Reset"});
+        return {status: "updated", before, editRev: putRes.edit_rev, name: `Photo ${p1}`};
+      },
+    });
+    assert.equal(res.error, null);
+    assert.deepEqual(res.updated.map((u) => u.id).sort((a, b) => a - b), [p1, p2].sort((a, b) => a - b));
+    assert.equal(res.skipped.find((s) => s.id === p3)?.reason, "unchanged");
+    assert.equal(res.skipped.find((s) => s.id === unsup)?.reason, "unsupported_file");
+    assert.equal(baseApi.calls.some((c) => c.path === `/api/assets/${p3}/edit`), false, "already-unedited photo skipped without GET/PUT");
+    assert.equal(h.undoCount, 1, "batch reset recorded as ONE global step");
+    assert.equal(liveParams, null);
+    assert.equal((await baseApi.get(`/api/assets/${p2}/edit`)).params, null);
+    assert.deepEqual((await baseApi.get(`/api/assets/${p4}/edit`)).params, {v: 1, highlights: -30}, "unselected photo untouched");
+
+    // ONE Undo restores BOTH active p1 (live) and background p2!
+    const u = await h.undo();
+    assert.equal(u.status, "applied");
+    assert.deepEqual(liveParams, {v: 1, exposure: 1.25});
+    assert.deepEqual((await baseApi.get(`/api/assets/${p2}/edit`)).params, {v: 1, contrast: 20, saturation: -15});
+
+    // ONE Redo resets BOTH p1 and p2 back to null!
+    const r = await h.redo();
+    assert.equal(r.status, "applied");
+    assert.equal(liveParams, null);
+    assert.equal((await baseApi.get(`/api/assets/${p2}/edit`)).params, null);
   } finally {
     mock.control.dispose();
   }

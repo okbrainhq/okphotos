@@ -367,13 +367,19 @@ try {
     await d.api("PUT", `/api/assets/${p2}/edit`, {params: {v: 1, contrast: 15}});
     await d.api("PUT", `/api/assets/${p3}/edit`, {params: null});
 
-    // Open Develop on p1 with strip selection [p1, p2, p3].
+    // Open Develop on p1 with strip selection [p1, p2, p3], collapse to edit p1, then Mod+A to sync.
     await page.eval(`location.hash = '#develop?id=${p1}&ids=${p1},${p2},${p3}'`);
     await page.waitFor(`okDevelop.state?.mode === 'edit' && okDevelop.state.id === ${p1} && okDevelop.state.selection.length === 3`, {timeout: 25000, what: "Develop opened with 3-photo selection"});
+    await page.waitFor(`!!document.querySelector('.filmstrip-cell[data-id="${p1}"]')`, {timeout: 10000});
+    await page.eval(`document.querySelector('.filmstrip-cell[data-id="${p1}"]').click()`);
+    await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled");
     await devIdle();
 
     await page.eval("okDevelop.instance.setParam('exposure', 1.6)");
     await devSaved();
+    await page.eval("document.activeElement?.blur?.()");
+    await mod(page, "a");
+    await page.waitFor("okDevelop.state.selection.length === 3 && okDevelop.state.multiDisabled === true");
     const countBeforeSync = await page.eval("okphotos.history.undoCount");
 
     // Sync Tone to p2 and p3 via Mod+Shift+S dialog.
@@ -450,6 +456,9 @@ try {
     await page.waitFor(`!!document.querySelector('.filmstrip-cell[data-id="${p6}"]')`, {timeout: 15000, what: "all 6 filmstrip cells rendered"});
     assert(await page.eval(`JSON.stringify(okDevelop.state.selection) === JSON.stringify([${p1}]) && document.querySelector('[data-action=sync]').disabled === true`), "starts with single selection and disabled Sync");
 
+    // Edit single photo p1 FIRST (pending/unsaved), then Shift+click p3 & Mod+click p5 and Sync…
+    await page.eval("okDevelop.instance.setParam('exposure', 1.75)");
+
     // Shift+click p3 -> selects range [p1, p2, p3], keeping first-selected p1 as active source.
     await clickStripCell(p3, ["Shift"]);
     await page.waitFor(`okDevelop.state.selection.length === 3`, {what: "Shift+click range selected"});
@@ -459,10 +468,8 @@ try {
     await clickStripCell(p5, [MOD]);
     await page.waitFor(`okDevelop.state.selection.length === 4`, {what: "Mod+click added p5"});
     assert(await page.eval(`okDevelop.state.id === ${p1} && JSON.stringify(okDevelop.state.selection) === JSON.stringify([${p1}, ${p2}, ${p3}, ${p5}])`), "Mod+click keeps p1 first-active");
-    assert(await page.eval("document.querySelector('.filmstrip-selected').textContent === '4 selected' && document.querySelector('[data-action=sync]').disabled === false"), "filmstrip shows 4 selected and Sync enabled");
+    assert(await page.eval("document.querySelector('.filmstrip-selected').textContent === '4 selected' && document.querySelector('[data-action=sync]').disabled === false && okDevelop.state.multiDisabled === true"), "filmstrip shows 4 selected, Sync enabled, and right sidebar disabled");
 
-    // Edit active source p1 (pending/unsaved) and immediately click Sync… to test flush + sync with first.
-    await page.eval("okDevelop.instance.setParam('exposure', 1.75)");
     const countBeforeSync = await page.eval("okphotos.history.undoCount");
     await page.click("[data-action=sync]");
     await page.waitFor("!!document.querySelector('dialog.sync-dialog[open]')", {what: "sync dialog open"});
