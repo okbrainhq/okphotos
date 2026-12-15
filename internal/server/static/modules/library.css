@@ -43,6 +43,7 @@
 .lib-cell:hover { border-color: var(--border); }
 .lib-cell.selected { background: #323232; border-color: var(--border-hi); }
 .lib-cell.active { outline: 2px solid var(--bright); outline-offset: -2px; }
+.lib-cell.is-dragging { opacity: .45; }
 .lib-cell[data-label=red] { box-shadow: inset 0 -3px 0 var(--label-red); }
 .lib-cell[data-label=yellow] { box-shadow: inset 0 -3px 0 var(--label-yellow); }
 .lib-cell[data-label=green] { box-shadow: inset 0 -3px 0 var(--label-green); }
@@ -103,6 +104,7 @@
 .lib-fcell { position: absolute; top: 4px; left: 0; width: 100px; height: 100px; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--soft-line); }
 .lib-fcell.selected { background: #323232; border-color: var(--border-hi); }
 .lib-fcell.active { outline: 2px solid var(--bright); outline-offset: -2px; }
+.lib-fcell.is-dragging { opacity: .45; }
 .lib-fcell-img { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 4px; }
 .lib-fcell-img img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .lib-fcell .lib-marks { height: 18px; padding: 0 3px; gap: 2px; }
@@ -265,3 +267,12 @@
 }
 .lib-fs-exit:hover:not(:disabled) { background: var(--hover); border-color: var(--bright); color: var(--bright); }
 .lib-fs-photo { margin: 14px 16px; }
+
+/* ---- Photo drag badge ------------------------------------------------------------------------------ */
+.lib-drag-ghost {
+  position: fixed; top: -1000px; left: -1000px; pointer-events: none;
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+  background: var(--panel); color: var(--bright); border: 1px solid var(--amber);
+  font-size: 12px; font-weight: 600; white-space: nowrap; box-shadow: 0 4px 14px #000a;
+}
+.lib-drag-ghost svg { width: 14px; height: 14px; color: var(--amber); flex: none; }

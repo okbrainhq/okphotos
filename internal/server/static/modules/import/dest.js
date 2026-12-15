@@ -8,18 +8,24 @@ import {icon} from "../../lib/icons.js";
 import {count} from "../../lib/format.js";
 import {parseDest, matchFolders, destInfo, landsInHint} from "./model.js";
 
-export function createDest({onChange, onLeave = null}) {
+export function createDest({onChange, onLeave = null, onCreateFolder = null}) {
   const listId = uid("imp-dest-list");
   const input = el("input.imp-dest", {type: "text", spellcheck: "false", autocomplete: "off", role: "combobox",
     "aria-autocomplete": "list", "aria-expanded": "false", "aria-controls": listId, placeholder: "2026/2026-12 Kyoto", "aria-label": "Destination folder in the library"});
   input.id = uid("imp-dest");
   const toggleBtn = el("button.icon-button.small.imp-dest-toggle", {type: "button", tabindex: "-1", "aria-label": "Show existing library folders", "aria-expanded": "false", "aria-controls": listId}, icon("chevron-down"));
+  const newFolderBtn = onCreateFolder
+    ? el("button.small.imp-dest-new", {type: "button", dataset: {destAction: "create-folder"}, title: "Create a new folder in the library"}, icon("folder-plus"), el("span", "New folder…"))
+    : null;
   const list = el("div.imp-dest-list", {role: "listbox", id: listId, "aria-label": "Existing folders", hidden: true});
   const error = el("p.imp-field-error.error", {role: "alert", hidden: true});
   const info = el("div.imp-dest-info");
   const lands = el("p.imp-lands");
-  const field = el("div.imp-field",
+  const headRow = el("div.imp-dest-head",
     el("label.field-label", {for: input.id}, "Destination folder"),
+    newFolderBtn);
+  const field = el("div.imp-field",
+    headRow,
     el("div.imp-combo", el("div.imp-combo-row", input, toggleBtn), list),
     error, info, lands);
 
@@ -154,12 +160,20 @@ export function createDest({onChange, onLeave = null}) {
     if (opt) take(Number(opt.dataset.index));
   });
 
+  if (newFolderBtn) {
+    newFolderBtn.addEventListener("click", () => {
+      closeList();
+      onCreateFolder();
+    });
+  }
+
   return {
-    field, input,
+    field, input, newFolderBtn,
     get value() { return value; },
     get problem() { return problem; },
     get touched() { return touched; },
     set, setFolders, closeList,
+    setCreateDisabled(disabled) { if (newFolderBtn) newFolderBtn.disabled = !!disabled; },
     // A suggestion for a new source, unless the owner already chose.
     suggest(v) { if (!touched) { input.value = v; commit(); } },
     setSource(path) { source = path; paint(); },

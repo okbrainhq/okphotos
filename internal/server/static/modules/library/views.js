@@ -23,6 +23,8 @@ const FILM_SETTLE_MS = 90;
 
 export function createFilmstrip({
   source, selection, thumbURL, onClick, onOpen, onAct, onContext,
+  onDragStart = null,
+  onDragEnd = null,
   inQuick = () => false,
   api = null,
   canWarm = () => false,
@@ -43,12 +45,13 @@ export function createFilmstrip({
   let inViewFirst = 0;
   let inViewLast = -1;
   let visibleOrder = new Map();
+  let draggingIds = null;
 
   function newCell() {
     all++;
     const img = el("img", {alt: "", draggable: "false", decoding: "async"});
     const marks = marksNode();
-    const cell = el("div.lib-fcell", el("div.lib-fcell-img", img), marks);
+    const cell = el("div.lib-fcell", {draggable: onDragStart ? "true" : "false"}, el("div.lib-fcell-img", img), marks);
     Object.assign(cell, {_img: img, _marks: marks, _index: -1, _id: null, _src: null, _want: null});
     node.append(cell);
     return cell;
@@ -112,6 +115,7 @@ export function createFilmstrip({
     cell.classList.toggle("selected", selection.has(id));
     cell.classList.toggle("active", selection.active === id);
     cell.classList.toggle("in-quick", id != null && inQuick(id));
+    cell.classList.toggle("is-dragging", id != null && !!draggingIds?.has(id));
   }
 
   function update({immediateWarm = false, settled = false} = {}) {
@@ -218,6 +222,16 @@ export function createFilmstrip({
     if (!c || c.hidden || c._id == null) { closeContextMenu(); return; }
     onContext?.(c._id, e);
   });
+  node.addEventListener("dragstart", (e) => {
+    if (!onDragStart) return;
+    if (e.target.closest("[data-act]")) { e.preventDefault(); return; }
+    const c = e.target.closest(".lib-fcell");
+    if (!c || c._id == null) { e.preventDefault(); return; }
+    onDragStart(c._id, e, c);
+  });
+  node.addEventListener("dragend", (e) => {
+    onDragEnd?.(e);
+  });
 
   const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => { if (!node.hidden) schedule(); }) : null;
   ro?.observe(node);
@@ -246,6 +260,7 @@ export function createFilmstrip({
       free.length = 0;
     },
     repaintSelection() { for (const c of active.values()) paintSel(c); },
+    setDragging(ids) { draggingIds = ids && ids.size ? ids : null; for (const c of active.values()) paintSel(c); },
     reset(i) {
       clearTimeout(settleTimer);
       settleTimer = 0;
@@ -577,6 +592,8 @@ export function shutterText(s) {
 // when the view or the photos change and repaints marks in place otherwise.
 export function createViewer({
   source, selection, thumbURL, previewURL, onAct, onPick,
+  onDragStart = null,
+  onDragEnd = null,
   inQuick = () => false,
   api = null,
   canWarm = () => false,
@@ -594,6 +611,7 @@ export function createViewer({
 
   function pane(role) {
     const frame = photoFrame("", {previewDelayMs, previewCache});
+    if (onDragStart) frame.setAttribute("draggable", "true");
     const info = infoBar();
     const tag = role ? el("span.lib-pane-role", role === "select" ? "Select" : role === "candidate" ? "Candidate" : "") : null;
     const p = el("div.lib-pane", {dataset: {role: role || "single"}}, tag, frame, info);
@@ -639,6 +657,17 @@ export function createViewer({
     const act = e.target.closest("[data-act]");
     if (act) { onAct?.(id, act.dataset.act, act.dataset.star ? Number(act.dataset.star) : null); return; }
     onPick?.(id, p.dataset.role);
+  });
+  node.addEventListener("dragstart", (e) => {
+    if (!onDragStart) return;
+    if (e.target.closest("[data-act], .lib-info")) { e.preventDefault(); return; }
+    const photo = e.target.closest(".lib-photo");
+    const id = Number(photo?.dataset.id);
+    if (!id) { e.preventDefault(); return; }
+    onDragStart(id, e, photo);
+  });
+  node.addEventListener("dragend", (e) => {
+    onDragEnd?.(e);
   });
 
   function frameOpts(kind, k, id, focus) {

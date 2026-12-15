@@ -127,7 +127,69 @@ test("mock: create empty nested folder, rename, move, and import into it without
     assert.equal(mvRoot.body.folder.path, "Imported Target");
     assert.equal(mvRoot.body.folder.parent_id, null);
     assert.equal(mvRoot.body.folder.count_recursive, 48);
+
+    // Move selected assets from Imported Target into Projects.
+    const idsRes = await call(mock, "GET", `/api/assets/ids?folder=${child.body.folder.id}`);
+    assert.equal(idsRes.status, 200);
+    const toMove = idsRes.body.ids.slice(0, 3);
+    const mvAssets = await call(mock, "POST", "/api/assets/move", {ids: toMove, folder_id: parent.body.folder.id});
+    assert.equal(mvAssets.status, 200);
+    assert.ok(mvAssets.body.assets.length >= 3);
+    assert.ok(mvAssets.body.assets.every((a) => a.folder_id === parent.body.folder.id));
+    const list3 = (await call(mock, "GET", "/api/folders")).body.folders;
+    assert.equal(list3.find((f) => f.id === parent.body.folder.id).count, mvAssets.body.assets.length);
   } finally {
     mock.control.dispose();
   }
+});
+
+test("photo drag helpers: draggedAssetIds, parseAssetDragData, and canMoveAssetsToFolder", () => {
+  const order = [10, 20, 30, 40];
+  const indexOf = (id) => order.indexOf(id);
+  const sel = {ids: new Set([30, 10]), has(id) { return this.ids.has(id); }};
+
+  // Dragging a selected photo drags the entire selection ordered by view order.
+  assert.deepEqual(F.draggedAssetIds(sel, 30, indexOf), [10, 30]);
+  // Dragging an unselected photo drags only that photo.
+  assert.deepEqual(F.draggedAssetIds(sel, 20, indexOf), [20]);
+  assert.deepEqual(F.draggedAssetIds(sel, 0, indexOf), []);
+  assert.deepEqual(F.draggedAssetIds(sel, null, indexOf), []);
+
+  assert.deepEqual(F.parseAssetDragData("[30, 10, 30, -1, \"bad\", 20]"), [30, 10, 20]);
+  assert.deepEqual(F.parseAssetDragData("not-json"), []);
+  assert.deepEqual(F.parseAssetDragData(""), []);
+
+  const folders = [
+    {id: 1, parent_id: null, name: "Trips", path: "Trips"},
+    {id: 2, parent_id: 1, name: "Kyoto", path: "Trips/Kyoto"},
+    {id: 3, parent_id: null, name: "Archive", path: "Archive"},
+  ];
+  const folderByAsset = new Map([[10, 2], [20, 2], [30, 1]]);
+  const getFolderId = (id) => folderByAsset.get(id) ?? null;
+
+  assert.equal(F.canMoveAssetsToFolder(folders, [], 3, {getFolderId}).ok, false);
+  assert.equal(F.canMoveAssetsToFolder(folders, [10], null, {getFolderId}).ok, false);
+  assert.equal(F.canMoveAssetsToFolder(folders, [10], 999, {getFolderId}).ok, false);
+
+  // All selected photos already in target folder -> noop.
+  assert.deepEqual(F.canMoveAssetsToFolder(folders, [10, 20], 2, {getFolderId}), {ok: true, noop: true, moveIds: [], error: null});
+
+  // Mixed folders -> only photos not yet in target are included in moveIds.
+  assert.deepEqual(F.canMoveAssetsToFolder(folders, [10, 30], 1, {getFolderId}), {ok: true, noop: false, moveIds: [10], error: null});
+
+  // Uncached asset ids in non-recursive current folder -> noop; recursive -> allowed.
+  assert.deepEqual(F.canMoveAssetsToFolder(folders, [99], 2, {getFolderId, currentFolderId: 2, recursive: false}), {ok: true, noop: true, moveIds: [], error: null});
+  assert.deepEqual(F.canMoveAssetsToFolder(folders, [99], 2, {getFolderId, currentFolderId: 2, recursive: true}), {ok: true, noop: false, moveIds: [99], error: null});
+});
+
+test("defaultNewFolderParentId picks the right parent folder in Import Destination", () => {
+  const folders = [
+    {id: 1, parent_id: null, name: "Trips", path: "Trips"},
+    {id: 2, parent_id: 1, name: "Kyoto", path: "Trips/Kyoto"},
+  ];
+  assert.equal(IM.defaultNewFolderParentId(folders, ""), null);
+  assert.equal(IM.defaultNewFolderParentId(folders, "trips"), 1);
+  assert.equal(IM.defaultNewFolderParentId(folders, "Trips/Kyoto"), 2);
+  assert.equal(IM.defaultNewFolderParentId(folders, "Trips/New Sub"), 1);
+  assert.equal(IM.defaultNewFolderParentId(folders, "Brand New"), null);
 });

@@ -250,6 +250,23 @@ try {
     await page.click('.imp-dest-opt[data-path="Trips/Kyoto Autumn"]');
     await page.waitFor("okphotosImport.dest.value === 'Trips/Kyoto Autumn' && /Existing folder Trips\\/Kyoto Autumn.*empty/i.test(document.querySelector('.imp-dest-info').textContent)", {what: "empty nested folder selected"});
 
+    // Create a new folder directly from Import -> Destination section (defaults parent to selected folder).
+    await page.click('[data-dest-action="create-folder"]');
+    await page.waitFor(`document.querySelector('dialog.lib-folder-create-dialog[open] select.lib-folder-parent')?.value === '${kyotoId}'`, {what: "import destination new-folder dialog defaults parent"});
+    // Switch parent to Trips and create a new folder Trips/Import New.
+    await page.eval(`(() => { const s = document.querySelector('dialog[open] select.lib-folder-parent'); s.value = '${tripsId}'; s.dispatchEvent(new Event('change')); })()`);
+    await page.type("Import New");
+    await page.press("Enter");
+    await page.waitFor("!document.querySelector('dialog[open]') && okphotosImport.dest.value === 'Trips/Import New' && /Existing folder Trips\\/Import New.*empty/i.test(document.querySelector('.imp-dest-info').textContent)", {what: "created folder selected as destination"});
+    const importNewFolder = (await api("GET", "/api/folders")).folders.find((f) => f.path === "Trips/Import New");
+    assert(!!importNewFolder, "Trips/Import New persisted on daemon");
+
+    // Re-select Trips/Kyoto Autumn for the actual import check below.
+    await page.click(".imp-dest-toggle");
+    await page.waitFor("!!document.querySelector('.imp-dest-opt[data-path=\"Trips/Kyoto Autumn\"]')");
+    await page.click('.imp-dest-opt[data-path="Trips/Kyoto Autumn"]');
+    await page.waitFor("okphotosImport.dest.value === 'Trips/Kyoto Autumn'", {what: "re-selected Trips/Kyoto Autumn"});
+
     // Scan and import.
     await page.press("Enter", {mods: [MOD]});
     await page.waitFor("okphotosImport.phase === 'review' && okphotosImport.items.complete", {timeout: 20000, what: "scan done"});
@@ -274,6 +291,76 @@ try {
     const childDay = serverFolders.find((f) => f.path === "Trips/Kyoto Imported/day1");
     assert(renamed && renamed.count === 2 && renamed.count_recursive === 3, `renamed counts ${JSON.stringify(renamed)}`);
     assert(childDay && childDay.count === 1, `child day1 updated path ${JSON.stringify(childDay)}`);
+  });
+
+  await check("drag selected photos from Library grid and filmstrip into folders", async () => {
+    // Select first two photos in the grid (inside Trips/Kyoto Imported) and drag onto Archive.
+    await page.waitFor("document.querySelectorAll('.lib-cell:not([hidden])').length === 3", {what: "3 grid cells visible"});
+    const movedIds = await page.eval(`(() => {
+      const L = okphotosLibrary;
+      const ids = L.source.ids.slice(0, 2);
+      const c0 = L.grid.cellFor(ids[0]);
+      const c1 = L.grid.cellFor(ids[1]);
+      c0.querySelector('.lib-cell-img').dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+      c1.querySelector('.lib-cell-img').dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, shiftKey: true}));
+      return ids;
+    })()`);
+    await page.waitFor("okphotosLibrary.selection.size === 2", {what: "2 photos selected"});
+
+    const dragCheck = await page.eval(`(() => {
+      const src = okphotosLibrary.grid.cellFor(${movedIds[0]});
+      const dst = document.querySelector('.lib-folder-row[data-folder="${archiveId}"]');
+      const dt = new DataTransfer();
+      src.dispatchEvent(new DragEvent('dragstart', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      dst.dispatchEvent(new DragEvent('dragover', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      const highlighted = dst.classList.contains('lib-folder-drop-ok');
+      const mime = dt.getData('application/x-okphotos-assets');
+      dst.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      src.dispatchEvent(new DragEvent('dragend', {bubbles: true, dataTransfer: dt}));
+      return {highlighted, mime};
+    })()`);
+    assert(dragCheck.highlighted, "target folder highlighted on photo dragover");
+    assert(JSON.parse(dragCheck.mime).length === 2, `drag MIME payload: ${dragCheck.mime}`);
+
+    await page.waitFor(`okphotosLibrary.source.matched === 1 && document.querySelector('.lib-folder-row[data-folder="${archiveId}"] .lib-tree-count')?.textContent === '2'`, {timeout: 15000, what: "2 selected photos moved to Archive"});
+
+    // Switch to Archive, open Loupe view, and verify dragging a photo onto its own folder is a no-op,
+    // while dragging from the filmstrip into Trips/Import New moves it cleanly.
+    await page.click(`.lib-folder-row[data-folder="${archiveId}"]`);
+    await page.waitFor(`okphotosLibrary.state.folder === ${archiveId} && okphotosLibrary.source.matched === 2`, {what: "Archive opened with 2 photos"});
+    await page.press("e");
+    await page.waitFor("okphotosLibrary.state.view === 'loupe' && !document.querySelector('.lib-film').hidden && document.querySelectorAll('.lib-fcell:not([hidden])').length === 2", {what: "loupe and filmstrip visible"});
+
+    const importNewId = Number(await page.eval("document.querySelector('.lib-folder-row[data-path=\"Trips/Import New\"]')?.dataset.folder"));
+    assert(importNewId > 0, "Trips/Import New visible in folder tree");
+
+    const sameFolderHighlight = await page.eval(`(() => {
+      const src = document.querySelector('.lib-fcell:not([hidden])');
+      const same = document.querySelector('.lib-folder-row[data-folder="${archiveId}"]');
+      const dt = new DataTransfer();
+      src.dispatchEvent(new DragEvent('dragstart', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      same.dispatchEvent(new DragEvent('dragover', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      const ok = same.classList.contains('lib-folder-drop-ok');
+      src.dispatchEvent(new DragEvent('dragend', {bubbles: true, dataTransfer: dt}));
+      return ok;
+    })()`);
+    assert(!sameFolderHighlight, "dragging onto same folder does not show drop-ok highlight");
+
+    await page.eval(`(() => {
+      const src = document.querySelector('.lib-fcell:not([hidden])');
+      const dst = document.querySelector('.lib-folder-row[data-folder="${importNewId}"]');
+      const dt = new DataTransfer();
+      src.dispatchEvent(new DragEvent('dragstart', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      dst.dispatchEvent(new DragEvent('dragover', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      dst.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: dt}));
+      src.dispatchEvent(new DragEvent('dragend', {bubbles: true, dataTransfer: dt}));
+      return true;
+    })()`);
+    await page.waitFor(`okphotosLibrary.source.matched === 1 && document.querySelector('.lib-folder-row[data-folder="${importNewId}"] .lib-tree-count')?.textContent === '1'`, {timeout: 15000, what: "photo dragged from filmstrip moved into Trips/Import New"});
+
+    const finalFolders = (await api("GET", "/api/folders")).folders;
+    assert(finalFolders.find((f) => f.id === archiveId)?.count === 1, "Archive now has 1 photo");
+    assert(finalFolders.find((f) => f.id === importNewId)?.count === 1, "Trips/Import New now has 1 photo");
   });
 
   await check("no exceptions, console errors or CSP violations", async () => {
