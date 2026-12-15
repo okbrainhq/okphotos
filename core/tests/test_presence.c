@@ -23,6 +23,7 @@
 #include "simd/okp_simd.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -1186,7 +1187,200 @@ static void test_geometry_seams_tiles_export_and_layers(void)
     free(p);
 }
 
-/* ---- 7. Rough runtime check on a 2048 px preview of a 47 MP scale-4 base ---- */
+/* ---- 7. Edit-order invariance (canonical coarse grid) & cooperative cancellation ---- */
+
+static void test_edit_order_invariance(void)
+{
+    /* Fresh large odd-sized bases (> 1024 long edge so fine_rgb != NULL): Texture first vs
+     * Clarity first vs Dehaze first vs combined must produce byte-identical output. */
+    const uint32_t W = 1535u, H = 1025u;
+    const uint32_t VW = 384u, VH = 256u;
+    const okp_view v = {0, 0, 1, 1, VW, VH, 0, OKP_CS_SRGB};
+    const size_t nbytes = (size_t)VW * VH * 6u;
+
+    okp_params *p_tex = new_linear_params();
+    okp_params *p_clar = new_linear_params();
+    okp_params *p_dh = new_linear_params();
+    okp_params *p_all = new_linear_params();
+    p_tex->texture = 70.0f;
+    p_clar->clarity = 65.0f;
+    p_dh->dehaze = 55.0f;
+    p_all->texture = 70.0f, p_all->clarity = 65.0f, p_all->dehaze = 55.0f;
+
+    /* Baseline: fresh base rendered directly with all three active. */
+    okp_image *img0 = NULL;
+    okp_base *b0 = scene_base(W, H, scene_rich, &img0);
+    uint16_t *ref_all = render16(b0, p_all, &v);
+    okp_base_free(b0), okp_close(img0);
+
+    /* Permutations: prime each fresh base with one control first, then render p_all. */
+    const okp_params *primers[3] = {p_tex, p_clar, p_dh};
+    for (int k = 0; k < 3; k++) {
+        okp_image *img = NULL;
+        okp_base *b = scene_base(W, H, scene_rich, &img);
+        uint16_t *pre = render16(b, primers[k], &v);
+        uint16_t *got = render16(b, p_all, &v);
+        CHECK(memcmp(ref_all, got, nbytes) == 0);
+        okp_pixels_free((uint8_t *)pre);
+        okp_pixels_free((uint8_t *)got);
+        okp_base_free(b), okp_close(img);
+    }
+
+    /* Direct Clarity-only / Dehaze-only vs Texture-first then Clarity-only / Dehaze-only. */
+    const okp_params *targets[2] = {p_clar, p_dh};
+    for (int k = 0; k < 2; k++) {
+        okp_image *ia = NULL, *ib = NULL;
+        okp_base *ba = scene_base(W, H, scene_rich, &ia);
+        okp_base *bb = scene_base(W, H, scene_rich, &ib);
+        uint16_t *direct = render16(ba, targets[k], &v);
+        uint16_t *pre_t = render16(bb, p_tex, &v);
+        uint16_t *after_t = render16(bb, targets[k], &v);
+        CHECK(memcmp(direct, after_t, nbytes) == 0);
+        okp_pixels_free((uint8_t *)direct);
+        okp_pixels_free((uint8_t *)pre_t);
+        okp_pixels_free((uint8_t *)after_t);
+        okp_base_free(ba), okp_close(ia);
+        okp_base_free(bb), okp_close(ib);
+    }
+
+    okp_pixels_free((uint8_t *)ref_all);
+    free(p_tex), free(p_clar), free(p_dh), free(p_all);
+}
+
+typedef struct cancel_timer {
+    okp_cancel *c;
+    long        delay_ns;
+} cancel_timer;
+
+static void *cancel_after_ns(void *arg)
+{
+    const cancel_timer *ct = arg;
+    struct timespec ts = {0, ct->delay_ns};
+    nanosleep(&ts, NULL);
+    okp_cancel_request(ct->c);
+    return NULL;
+}
+
+static void test_presence_cancel(void)
+{
+    okp_err err;
+    /* Single-threaded context on a > 1024 base keeps cold and warm Presence prep long enough
+     * for a 1 ms canceller thread to interrupt grid/filter passes reliably. */
+    okp_ctx_opts o1 = {1, 0, 0, 0, 0};
+    okp_ctx *c1 = okp_ctx_new(&o1);
+    CHECK(c1 != NULL);
+
+    const uint32_t W = 2048u, H = 1366u;
+    const uint32_t VW = 256u, VH = 171u;
+    const okp_view v = {0, 0, 1, 1, VW, VH, 0, OKP_CS_SRGB};
+    const size_t nbytes = (size_t)VW * VH * 6u;
+
+    okp_params *p_old = parse_json(
+        "{\"look\":\"linear\",\"exposure\":-0.6,\"texture\":70,\"clarity\":65,\"dehaze\":55,"
+        "\"layers\":[{\"adjustments\":{\"texture\":-35,\"clarity\":40,\"dehaze\":-45},"
+        "\"strokes\":[{\"size\":0.4,\"feather\":0.3,\"points\":[[0.3,0.4],[0.7,0.6]]}]}]}");
+    okp_params *p_new = parse_json(
+        "{\"look\":\"linear\",\"exposure\":0.7,\"texture\":70,\"clarity\":65,\"dehaze\":55,"
+        "\"layers\":[{\"adjustments\":{\"texture\":-35,\"clarity\":40,\"dehaze\":-45},"
+        "\"strokes\":[{\"size\":0.4,\"feather\":0.3,\"points\":[[0.3,0.4],[0.7,0.6]]}]}]}");
+
+    /* Build clean references on uncancelled bases. */
+    okp_image *img_ref = NULL;
+    okp_base *b_ref = NULL;
+    CHECK_EQ_INT(okp_open_synthetic(c1, W, H, &img_ref, &err), OKP_OK);
+    CHECK_EQ_INT(okp_base_build(img_ref, 1, 0, NULL, &b_ref, &err), OKP_OK);
+    uint16_t *ref_old = render16(b_ref, p_old, &v);
+    uint16_t *ref_new = render16(b_ref, p_new, &v);
+    okp_base_free(b_ref), okp_close(img_ref);
+
+    okp_image *img = NULL;
+    okp_base *b = NULL;
+    CHECK_EQ_INT(okp_open_synthetic(c1, W, H, &img, &err), OKP_OK);
+    CHECK_EQ_INT(okp_base_build(img, 1, 0, NULL, &b, &err), OKP_OK);
+
+    okp__plan *plan = okp__aligned_alloc(sizeof *plan);
+    okp_cancel *cancel = okp_cancel_new();
+    CHECK(plan != NULL && cancel != NULL);
+
+    /* A) Pre-raised cancel returns OKP_E_CANCELLED without allocating presence_cache. */
+    okp_cancel_request(cancel);
+    CHECK_EQ_INT(okp__plan_build_cancel(plan, b, p_old, cancel, &err), OKP_E_CANCELLED);
+    CHECK_EQ_INT(err.status, OKP_E_CANCELLED);
+    CHECK(b->presence_cache == NULL);
+    okp__plan_free(plan);
+
+    /* B) Cold mid-preparation cancellation during okp__plan_build_cancel (grid + filter passes),
+     * followed by a successful render that matches the clean reference byte for byte. */
+    okp_cancel_reset(cancel);
+    cancel_timer ct = {cancel, 1 * 1000 * 1000};
+    pthread_t th;
+    double t0 = now_ms();
+    CHECK_EQ_INT(pthread_create(&th, NULL, cancel_after_ns, &ct), 0);
+    int rc = okp__plan_build_cancel(plan, b, p_old, cancel, &err);
+    double dt_cold = now_ms() - t0;
+    pthread_join(th, NULL);
+    okp__plan_free(plan);
+    CHECK_EQ_INT(rc, OKP_E_CANCELLED);
+    CHECK_EQ_INT(err.status, OKP_E_CANCELLED);
+    CHECK(dt_cold < 250.0);
+
+    /* Next render on the same base succeeds cleanly (no partial cache published). */
+    uint16_t *got_old = render16(b, p_old, &v);
+    CHECK(memcmp(got_old, ref_old, nbytes) == 0);
+    okp_pixels_free((uint8_t *)got_old);
+
+    /* C) Warm-cache rebuild cancellation: upstream change (exposure) forces derived-field rebuild;
+     * cancelling midway must not publish stale or partial cache for either p_new or p_old. */
+    okp_cancel_reset(cancel);
+    t0 = now_ms();
+    CHECK_EQ_INT(pthread_create(&th, NULL, cancel_after_ns, &ct), 0);
+    rc = okp__plan_build_cancel(plan, b, p_new, cancel, &err);
+    double dt_warm = now_ms() - t0;
+    pthread_join(th, NULL);
+    okp__plan_free(plan);
+    CHECK_EQ_INT(rc, OKP_E_CANCELLED);
+    CHECK_EQ_INT(err.status, OKP_E_CANCELLED);
+    CHECK(dt_warm < 250.0);
+    printf("     presence cancel honoured: cold %.1f ms, warm rebuild %.1f ms (flag at 1 ms)\n", dt_cold, dt_warm);
+
+    /* Subsequent renders for both p_new and p_old match clean references byte for byte. */
+    uint16_t *got_new = render16(b, p_new, &v);
+    CHECK(memcmp(got_new, ref_new, nbytes) == 0);
+    okp_pixels_free((uint8_t *)got_new);
+
+    got_old = render16(b, p_old, &v);
+    CHECK(memcmp(got_old, ref_old, nbytes) == 0);
+    okp_pixels_free((uint8_t *)got_old);
+
+    /* D) Same recovery check through public okp_render with a cancelled cold presence prep. */
+    okp_image *img2 = NULL;
+    okp_base *b2 = NULL;
+    CHECK_EQ_INT(okp_open_synthetic(c1, W, H, &img2, &err), OKP_OK);
+    CHECK_EQ_INT(okp_base_build(img2, 1, 0, NULL, &b2, &err), OKP_OK);
+    uint16_t *out2 = (uint16_t *)okp_pixels_alloc(nbytes);
+    CHECK(out2 != NULL);
+    okp_cancel_reset(cancel);
+    CHECK_EQ_INT(pthread_create(&th, NULL, cancel_after_ns, &ct), 0);
+    rc = okp_render(b2, p_new, &v, OKP_PIX_RGB16, (uint8_t *)out2, (size_t)VW * 6u, cancel, &err);
+    pthread_join(th, NULL);
+    CHECK_EQ_INT(rc, OKP_E_CANCELLED);
+    CHECK_EQ_INT(err.status, OKP_E_CANCELLED);
+
+    okp_cancel_reset(cancel);
+    CHECK_EQ_INT(okp_render(b2, p_new, &v, OKP_PIX_RGB16, (uint8_t *)out2, (size_t)VW * 6u, cancel, &err), OKP_OK);
+    CHECK(memcmp(out2, ref_new, nbytes) == 0);
+
+    okp_pixels_free((uint8_t *)out2);
+    okp_base_free(b2), okp_close(img2);
+    okp_cancel_free(cancel);
+    okp__aligned_free(plan);
+    okp_base_free(b), okp_close(img);
+    okp_pixels_free((uint8_t *)ref_old), okp_pixels_free((uint8_t *)ref_new);
+    free(p_old), free(p_new);
+    okp_ctx_free(c1);
+}
+
+/* ---- 8. Rough runtime check on a 2048 px preview of a 47 MP scale-4 base ---- */
 
 static void test_runtime_preview(void)
 {
@@ -1252,6 +1446,8 @@ int main(void)
     RUN(test_halos);
     RUN(test_dehaze_physical_spatial_and_sign);
     RUN(test_geometry_seams_tiles_export_and_layers);
+    RUN(test_edit_order_invariance);
+    RUN(test_presence_cancel);
     RUN(test_runtime_preview);
     okp_ctx_free(g_ctx);
     return okp_test_finish();

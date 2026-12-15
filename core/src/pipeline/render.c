@@ -222,7 +222,7 @@ int okp_render(okp_base *base, const okp_params *params, const okp_view *view, o
     okp__sampler sampler;
     memset(&sampler, 0, sizeof sampler);
 
-    rc = okp__plan_build(plan, base, params, err);
+    rc = okp__plan_build_cancel(plan, base, params, cancel, err);
     if (rc == OKP_OK) rc = okp__sampler_init(&sampler, base, &g, view, err);
     if (rc == OKP_OK) {
         scratch = okp__aligned_alloc(okp__render_scratch_floats(&sampler, plan) * sizeof(float));

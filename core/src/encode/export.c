@@ -831,7 +831,7 @@ static int setup_render(exporter *x, const okp_params *params, okp_err *err)
         return rc;
     x->plan = okp__aligned_alloc(sizeof *x->plan);
     if (!x->plan) return okp__fail(err, OKP_E_NOMEM, "out of memory");
-    if ((rc = okp__plan_build(x->plan, x->base, &x->rparams, err)) != OKP_OK) return rc;
+    if ((rc = okp__plan_build_cancel(x->plan, x->base, &x->rparams, x->cancel, err)) != OKP_OK) return rc;
     x->strip = okp__aligned_alloc((size_t)x->W0 * BATCH * 6);
     if (!x->strip) return okp__fail(err, OKP_E_NOMEM, "out of memory");
     x->strip_n = 0;

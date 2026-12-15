@@ -337,6 +337,7 @@ typedef struct downsample_job {
     float             *dst_rgb;
     uint32_t           gw, gh;
     const cell_span_t *cols;
+    const okp_cancel  *cancel;
 } downsample_job;
 
 static int downsample_rows(void *arg, uint32_t j0, uint32_t j1)
@@ -347,6 +348,10 @@ static int downsample_rows(void *arg, uint32_t j0, uint32_t j1)
     double *acc = malloc((size_t)gw * 3 * sizeof *acc);
     if (!acc) return OKP_E_NOMEM;
     for (uint32_t j = j0; j < j1; j++) {
+        if (okp__cancelled(job->cancel)) {
+            free(acc);
+            return OKP_E_CANCELLED;
+        }
         cell_span_t rs;
         make_span(j, gh, job->src_h, &rs);
         memset(acc, 0, (size_t)gw * 3 * sizeof *acc);
@@ -385,27 +390,29 @@ static int downsample_rows(void *arg, uint32_t j0, uint32_t j1)
 }
 
 static int build_area_grid(const float *src_px, uint32_t src_w, uint32_t src_h, size_t src_stride,
-                           uint32_t gw, uint32_t gh, const okp_ctx *ctx, float **out_rgb)
+                           uint32_t gw, uint32_t gh, const okp_ctx *ctx, const okp_cancel *cancel,
+                           float **out_rgb)
 {
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
     float *rgb = malloc((size_t)gw * gh * 3 * sizeof(float));
     cell_span_t *cols = malloc((size_t)gw * sizeof *cols);
     if (!rgb || !cols) {
         free(rgb);
         free(cols);
-        return 0;
+        return OKP_E_NOMEM;
     }
     for (uint32_t i = 0; i < gw; i++) make_span(i, gw, src_w, &cols[i]);
-    downsample_job job = {src_px, src_w, src_h, src_stride, rgb, gw, gh, cols};
+    downsample_job job = {src_px, src_w, src_h, src_stride, rgb, gw, gh, cols, cancel};
     const uint32_t threads = (uint64_t)src_w * src_h >= GRID_MT_MIN_CELLS ? okp__ctx_threads(ctx) : 1u;
     const uint32_t grain = gh >= 64 ? 8u : 4u;
-    int rc = okp__pool_ranges(okp__ctx_pool(ctx), gh, grain, threads, downsample_rows, &job, NULL);
+    int rc = okp__pool_ranges(okp__ctx_pool(ctx), gh, grain, threads, downsample_rows, &job, cancel);
     free(cols);
     if (rc != OKP_OK) {
         free(rgb);
-        return 0;
+        return rc;
     }
     *out_rgb = rgb;
-    return 1;
+    return OKP_OK;
 }
 
 static struct okp__presence_cache *ensure_cache(okp_base *src)
@@ -414,39 +421,57 @@ static struct okp__presence_cache *ensure_cache(okp_base *src)
     return src->presence_cache;
 }
 
-static int ensure_coarse_grid(okp_base *src, struct okp__presence_cache *c)
+static int ensure_coarse_grid(okp_base *src, struct okp__presence_cache *c, const okp_cancel *cancel)
 {
-    if (c->coarse_rgb) return 1;
-    grid_dims(src->width, src->height, OKP__PRESENCE_COARSE, &c->cw, &c->ch);
+    if (c->coarse_rgb) return OKP_OK;
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
+    uint32_t cw = 0, ch = 0;
+    grid_dims(src->width, src->height, OKP__PRESENCE_COARSE, &cw, &ch);
     const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
-    if (c->fine_rgb)
-        return build_area_grid(c->fine_rgb, c->fw, c->fh, (size_t)c->fw * 3, c->cw, c->ch, ctx, &c->coarse_rgb);
-    return build_area_grid(src->px, src->width, src->height, src->stride, c->cw, c->ch, ctx, &c->coarse_rgb);
+    float *rgb = NULL;
+    /* Always downsample canonically from src->px so coarse-grid results never depend on whether
+     * fine_rgb was already materialized by an earlier Texture render. */
+    int rc = build_area_grid(src->px, src->width, src->height, src->stride, cw, ch, ctx, cancel, &rgb);
+    if (rc != OKP_OK) return rc;
+    c->cw = cw;
+    c->ch = ch;
+    c->coarse_rgb = rgb;
+    return OKP_OK;
 }
 
-static int ensure_fine_grid(okp_base *src, struct okp__presence_cache *c)
+static int ensure_fine_grid(okp_base *src, struct okp__presence_cache *c, const okp_cancel *cancel)
 {
-    if (c->have_fine_grid) return 1;
-    grid_dims(src->width, src->height, OKP__PRESENCE_FINE, &c->fw, &c->fh);
-    if (c->fw == src->width && c->fh == src->height) {
+    if (c->have_fine_grid) return OKP_OK;
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
+    uint32_t fw = 0, fh = 0;
+    grid_dims(src->width, src->height, OKP__PRESENCE_FINE, &fw, &fh);
+    if (fw == src->width && fh == src->height) {
         /* Read src->px directly: zero extra RGB memory for bases/overviews <= 1024 long edge. */
+        c->fw = fw;
+        c->fh = fh;
         c->fine_rgb = NULL;
         c->have_fine_grid = 1;
-        return 1;
+        return OKP_OK;
     }
     const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
-    if (!build_area_grid(src->px, src->width, src->height, src->stride, c->fw, c->fh, ctx, &c->fine_rgb)) return 0;
+    float *rgb = NULL;
+    int rc = build_area_grid(src->px, src->width, src->height, src->stride, fw, fh, ctx, cancel, &rgb);
+    if (rc != OKP_OK) return rc;
+    c->fw = fw;
+    c->fh = fh;
+    c->fine_rgb = rgb;
     c->have_fine_grid = 1;
-    return 1;
+    return OKP_OK;
 }
 
 /* ---- fast O(N) box mean (parallelized, double running sum on float buffers) ---- */
 
 typedef struct box2_job {
-    const float *s0, *s1; /* s1 may be NULL (single-channel mode) */
-    float       *t0, *t1;
-    float       *d0, *d1;
-    uint32_t     w, h, r;
+    const float      *s0, *s1; /* s1 may be NULL (single-channel mode) */
+    float            *t0, *t1;
+    float            *d0, *d1;
+    uint32_t          w, h, r;
+    const okp_cancel *cancel;
 } box2_job;
 
 static int box2_horiz(void *arg, uint32_t y0, uint32_t y1)
@@ -455,6 +480,7 @@ static int box2_horiz(void *arg, uint32_t y0, uint32_t y1)
     const uint32_t w = j->w, r = j->r;
     const int pair = j->s1 != NULL;
     for (uint32_t y = y0; y < y1; y++) {
+        if (((y - y0) & 31u) == 0 && okp__cancelled(j->cancel)) return OKP_E_CANCELLED;
         const float *a = j->s0 + (size_t)y * w;
         float *oa = j->t0 + (size_t)y * w;
         if (!pair) {
@@ -519,6 +545,7 @@ static int box2_vert(void *arg, uint32_t x0, uint32_t x1)
     double sa[BOX_VTILE], sb[BOX_VTILE], inv_wx[BOX_VTILE];
 
     for (uint32_t xb = x0; xb < x1; xb += BOX_VTILE) {
+        if (okp__cancelled(j->cancel)) return OKP_E_CANCELLED;
         const uint32_t cnt = x1 - xb < BOX_VTILE ? x1 - xb : BOX_VTILE;
         for (uint32_t k = 0; k < cnt; k++) {
             const uint32_t x = xb + k;
@@ -591,35 +618,38 @@ static int box2_vert(void *arg, uint32_t x0, uint32_t x1)
     return OKP_OK;
 }
 
-static void box_mean_pair(const float *s0, const float *s1, float *d0, float *d1, float *t0, float *t1,
-                          uint32_t w, uint32_t h, uint32_t r, const okp_ctx *ctx)
+static int box_mean_pair(const float *s0, const float *s1, float *d0, float *d1, float *t0, float *t1,
+                         uint32_t w, uint32_t h, uint32_t r, const okp_ctx *ctx, const okp_cancel *cancel)
 {
-    box2_job job = {s0, s1, t0, t1, d0, d1, w, h, r};
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
+    box2_job job = {s0, s1, t0, t1, d0, d1, w, h, r, cancel};
     const uint32_t threads = (uint64_t)w * h >= GRID_MT_MIN_CELLS ? okp__ctx_threads(ctx) : 1u;
     if (threads <= 1u) {
-        box2_horiz(&job, 0, h);
-        box2_vert(&job, 0, w);
-        return;
+        int rc = box2_horiz(&job, 0, h);
+        if (rc == OKP_OK) rc = box2_vert(&job, 0, w);
+        return rc;
     }
     okp__pool *pool = okp__ctx_pool(ctx);
     const uint32_t gh = h >= 64 ? 16u : 4u;
     const uint32_t gw = w >= 64 ? BOX_VTILE : 16u;
-    okp__pool_ranges(pool, h, gh, threads, box2_horiz, &job, NULL);
-    okp__pool_ranges(pool, w, gw, threads, box2_vert, &job, NULL);
+    int rc = okp__pool_ranges(pool, h, gh, threads, box2_horiz, &job, cancel);
+    if (rc == OKP_OK) rc = okp__pool_ranges(pool, w, gw, threads, box2_vert, &job, cancel);
+    return rc;
 }
 
 /* ---- guided filters (He, Sun & Tang TPAMI 2013) ---- */
 
 /* General guided filter of `src` guided by `guide` (src == guide is self-guided).
- * Writes (h + 1) rows of 2 * (w + 1) interleaved (A, B) floats into `ab`. Returns 1 on success. */
+ * Writes (h + 1) rows of 2 * (w + 1) interleaved (A, B) floats into `ab`. Returns OKP_OK on success. */
 static int guided_filter_ab(const float *guide, const float *src, uint32_t w, uint32_t h, uint32_t radius,
-                            double eps, float *ab, const okp_ctx *ctx)
+                            double eps, float *ab, const okp_ctx *ctx, const okp_cancel *cancel)
 {
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
     const size_t n = (size_t)w * h;
     const int self = src == guide;
     const size_t planes = self ? 6u : 8u;
     float *buf = malloc(n * planes * sizeof(float));
-    if (!buf) return 0;
+    if (!buf) return OKP_E_NOMEM;
 
     float *ii = buf;
     float *mi = buf + n;
@@ -629,7 +659,11 @@ static int guided_filter_ab(const float *guide, const float *src, uint32_t w, ui
     float *b_arr = buf + 5 * n;
 
     for (size_t i = 0; i < n; i++) ii[i] = guide[i] * guide[i];
-    box_mean_pair(guide, ii, mi, mii, t0, t1, w, h, radius, ctx);
+    int rc = box_mean_pair(guide, ii, mi, mii, t0, t1, w, h, radius, ctx, cancel);
+    if (rc != OKP_OK) {
+        free(buf);
+        return rc;
+    }
 
     if (self) {
         for (size_t i = 0; i < n; i++) {
@@ -644,7 +678,11 @@ static int guided_filter_ab(const float *guide, const float *src, uint32_t w, ui
         float *mp = buf + 7 * n;
         for (size_t i = 0; i < n; i++) ip[i] = guide[i] * src[i];
         /* Re-use t0/t1 as scratch; output mean_p -> mp, mean_ip -> b_arr. */
-        box_mean_pair(src, ip, mp, b_arr, t0, t1, w, h, radius, ctx);
+        rc = box_mean_pair(src, ip, mp, b_arr, t0, t1, w, h, radius, ctx, cancel);
+        if (rc != OKP_OK) {
+            free(buf);
+            return rc;
+        }
         for (size_t i = 0; i < n; i++) {
             double var = (double)mii[i] - (double)mi[i] * (double)mi[i];
             if (!(var > 0.0)) var = 0.0;
@@ -656,7 +694,15 @@ static int guided_filter_ab(const float *guide, const float *src, uint32_t w, ui
     }
 
     /* Second pass: average a and b -> mi, mii. */
-    box_mean_pair(ii, b_arr, mi, mii, t0, t1, w, h, radius, ctx);
+    rc = box_mean_pair(ii, b_arr, mi, mii, t0, t1, w, h, radius, ctx, cancel);
+    if (rc != OKP_OK) {
+        free(buf);
+        return rc;
+    }
+    if (okp__cancelled(cancel)) {
+        free(buf);
+        return OKP_E_CANCELLED;
+    }
 
     /* Interleave with 1-cell border replication for branch-free bilinear sampling. */
     const size_t row = 2u * ((size_t)w + 1u);
@@ -672,15 +718,17 @@ static int guided_filter_ab(const float *guide, const float *src, uint32_t w, ui
         }
     }
     free(buf);
-    return 1;
+    return OKP_OK;
 }
 
 /* Self-guided filter evaluated on the grid itself: out[i] = A[i] * guide[i] + B[i].
  * Optionally writes the averaged edge slope A[i] into `out_a` (if non-NULL).
  * `scratch` holds 6 * w * h floats provided by caller so two scales share one allocation. */
-static void guided_self_eval(const float *guide, uint32_t w, uint32_t h, uint32_t radius, double eps,
-                             float *out, float *out_a, float *scratch, const okp_ctx *ctx)
+static int guided_self_eval(const float *guide, uint32_t w, uint32_t h, uint32_t radius, double eps,
+                            float *out, float *out_a, float *scratch, const okp_ctx *ctx,
+                            const okp_cancel *cancel)
 {
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
     const size_t n = (size_t)w * h;
     float *ii = scratch;
     float *mi = scratch + n;
@@ -690,7 +738,8 @@ static void guided_self_eval(const float *guide, uint32_t w, uint32_t h, uint32_
     float *b_arr = scratch + 5 * n;
 
     for (size_t i = 0; i < n; i++) ii[i] = guide[i] * guide[i];
-    box_mean_pair(guide, ii, mi, mii, t0, t1, w, h, radius, ctx);
+    int rc = box_mean_pair(guide, ii, mi, mii, t0, t1, w, h, radius, ctx, cancel);
+    if (rc != OKP_OK) return rc;
     for (size_t i = 0; i < n; i++) {
         double var = (double)mii[i] - (double)mi[i] * (double)mi[i];
         if (!(var > 0.0)) var = 0.0;
@@ -698,7 +747,9 @@ static void guided_self_eval(const float *guide, uint32_t w, uint32_t h, uint32_
         ii[i] = (float)a;
         b_arr[i] = (float)((double)mi[i] * (1.0 - a));
     }
-    box_mean_pair(ii, b_arr, mi, mii, t0, t1, w, h, radius, ctx);
+    rc = box_mean_pair(ii, b_arr, mi, mii, t0, t1, w, h, radius, ctx, cancel);
+    if (rc != OKP_OK) return rc;
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
     if (out_a) {
         for (size_t i = 0; i < n; i++) {
             out_a[i] = mi[i];
@@ -707,6 +758,7 @@ static void guided_self_eval(const float *guide, uint32_t w, uint32_t h, uint32_
     } else {
         for (size_t i = 0; i < n; i++) out[i] = mi[i] * guide[i] + mii[i];
     }
+    return OKP_OK;
 }
 
 /* ---- O(N) separable 2D sliding-window minimum for the dark channel ---- */
@@ -733,8 +785,10 @@ static void min_1d_deque(const float *src, ptrdiff_t sstep, float *dst, ptrdiff_
     }
 }
 
-static int min_filter_2d(const float *src, float *dst, uint32_t w, uint32_t h, uint32_t r)
+static int min_filter_2d(const float *src, float *dst, uint32_t w, uint32_t h, uint32_t r,
+                         const okp_cancel *cancel)
 {
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
     const size_t n = (size_t)w * h;
     const uint32_t maxd = w > h ? w : h;
     float *tmp = malloc(n * sizeof(float));
@@ -742,15 +796,28 @@ static int min_filter_2d(const float *src, float *dst, uint32_t w, uint32_t h, u
     if (!tmp || !dq) {
         free(tmp);
         free(dq);
-        return 0;
+        return OKP_E_NOMEM;
     }
-    for (uint32_t y = 0; y < h; y++)
+    int rc = OKP_OK;
+    for (uint32_t y = 0; y < h; y++) {
+        if ((y & 31u) == 0 && okp__cancelled(cancel)) {
+            rc = OKP_E_CANCELLED;
+            break;
+        }
         min_1d_deque(src + (size_t)y * w, 1, tmp + (size_t)y * w, 1, w, r, dq);
-    for (uint32_t x = 0; x < w; x++)
-        min_1d_deque(tmp + x, (ptrdiff_t)w, dst + x, (ptrdiff_t)w, h, r, dq);
+    }
+    if (rc == OKP_OK) {
+        for (uint32_t x = 0; x < w; x++) {
+            if ((x & 31u) == 0 && okp__cancelled(cancel)) {
+                rc = OKP_E_CANCELLED;
+                break;
+            }
+            min_1d_deque(tmp + x, (ptrdiff_t)w, dst + x, (ptrdiff_t)w, h, r, dq);
+        }
+    }
     free(tmp);
     free(dq);
-    return 1;
+    return rc;
 }
 
 /* ---- Dehaze grid builder (scene-linear for global, display-linear for brush layers) ---- */
@@ -758,13 +825,14 @@ static int min_filter_2d(const float *src, float *dst, uint32_t w, uint32_t h, u
 /* Computes neutral airlight A, A_veil and guided transmission coefficients `ab` from a coarse
  * linear RGB buffer `rgb` (cw * ch * 3, already transformed to the working light of the stage). */
 static int dehaze_from_coarse_rgb(const float *rgb, uint32_t cw, uint32_t ch, const okp_ctx *ctx,
-                                  float *ab, float *out_A, float *out_A_veil)
+                                  const okp_cancel *cancel, float *ab, float *out_A, float *out_A_veil)
 {
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
     ensure_luts();
     const float *oetf = okp__cs()->oetf;
     const size_t n = (size_t)cw * ch;
     float *buf = malloc(n * 4 * sizeof(float));
-    if (!buf) return 0;
+    if (!buf) return OKP_E_NOMEM;
     float *d0 = buf;
     float *dark = buf + n;
     float *lum = buf + 2 * n;
@@ -787,9 +855,10 @@ static int dehaze_from_coarse_rgb(const float *rgb, uint32_t cw, uint32_t ch, co
     const uint32_t r_patch = scaled_radius(cl, DEHAZE_PATCH_REF, OKP__PRESENCE_COARSE, 1u);
     const uint32_t r_guide = scaled_radius(cl, DEHAZE_GUIDE_REF, OKP__PRESENCE_COARSE, 2u);
 
-    if (!min_filter_2d(d0, dark, cw, ch, r_patch)) {
+    int rc = min_filter_2d(d0, dark, cw, ch, r_patch, cancel);
+    if (rc != OKP_OK) {
         free(buf);
-        return 0;
+        return rc;
     }
 
     /* Robust neutral airlight A: mean capped luminance over the top 1% brightest dark-channel
@@ -883,12 +952,18 @@ static int dehaze_from_coarse_rgb(const float *rgb, uint32_t cw, uint32_t ch, co
         d0[i] = 1.0f - DEHAZE_OMEGA * nd_eff;
     }
 
-    const int ok = guided_filter_ab(guide, d0, cw, ch, r_guide, DEHAZE_GUIDE_EPS, ab, ctx);
+    rc = guided_filter_ab(guide, d0, cw, ch, r_guide, DEHAZE_GUIDE_EPS, ab, ctx, cancel);
     free(buf);
-    if (!ok) return 0;
+    if (rc != OKP_OK) return rc;
     *out_A = A;
     *out_A_veil = A_veil;
-    return 1;
+    return OKP_OK;
+}
+
+static int fail_presence(okp_err *err, int rc, const char *nomem_msg)
+{
+    if (rc == OKP_E_CANCELLED) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
+    return okp__fail(err, rc, "%s", nomem_msg);
 }
 
 static const float g_dehaze_fallback[8] = {0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f};
@@ -907,7 +982,8 @@ static void dehaze_fallback(okp__dehaze *d, float strength)
     d->airlight_veil = 0.75f;
 }
 
-int okp__dehaze_build(okp__dehaze *d, const okp_base *base, const float matrix[3][3], float dehaze, okp_err *err)
+int okp__dehaze_build(okp__dehaze *d, const okp_base *base, const float matrix[3][3], float dehaze,
+                      const okp_cancel *cancel, okp_err *err)
 {
     ensure_luts();
     const float strength = dehaze / 100.0f;
@@ -916,9 +992,11 @@ int okp__dehaze_build(okp__dehaze *d, const okp_base *base, const float matrix[3
         dehaze_fallback(d, strength);
         return OKP_OK;
     }
+    if (okp__cancelled(cancel)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
     struct okp__presence_cache *c = ensure_cache(src);
-    if (!c || !ensure_coarse_grid(src, c))
-        return okp__fail(err, OKP_E_NOMEM, "out of memory for the dehaze grid");
+    if (!c) return okp__fail(err, OKP_E_NOMEM, "out of memory for the dehaze grid");
+    int rc = ensure_coarse_grid(src, c, cancel);
+    if (rc != OKP_OK) return fail_presence(err, rc, "out of memory for the dehaze grid");
 
     float mkey[3][3];
     for (int i = 0; i < 3; i++)
@@ -941,10 +1019,12 @@ int okp__dehaze_build(okp__dehaze *d, const okp_base *base, const float matrix[3
             tr[i * 3 + 2] = matrix[2][0] * x + matrix[2][1] * y + matrix[2][2] * z;
         }
         const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
-        const int ok = dehaze_from_coarse_rgb(tr, c->cw, c->ch, ctx, c->dehaze_ab, &c->dehaze_airlight,
-                                              &c->dehaze_airlight_veil);
+        float airlight = 0.0f, airlight_veil = 0.0f;
+        rc = dehaze_from_coarse_rgb(tr, c->cw, c->ch, ctx, cancel, c->dehaze_ab, &airlight, &airlight_veil);
         free(tr);
-        if (!ok) return okp__fail(err, OKP_E_NOMEM, "out of memory for the dehaze grid");
+        if (rc != OKP_OK) return fail_presence(err, rc, "out of memory for the dehaze grid");
+        c->dehaze_airlight = airlight;
+        c->dehaze_airlight_veil = airlight_veil;
         memcpy(c->dehaze_mkey, mkey, sizeof mkey);
         c->have_dehaze = 1;
     }
@@ -964,13 +1044,14 @@ int okp__dehaze_build(okp__dehaze *d, const okp_base *base, const float matrix[3
 /* ---- upstream transform of a grid to display-linear RGB / perceptual lightness ---- */
 
 typedef struct grid_xform_job {
-    const float     *src_rgb;
-    size_t           src_stride; /* floats per row of src_rgb */
-    uint32_t         gw, gh;
-    const okp__plan *plan;
-    const float     *oetf;
-    float           *out_p;   /* optional: gw * gh perceptual lightness P */
-    float           *out_rgb; /* optional: gw * gh * 3 display-linear RGB */
+    const float      *src_rgb;
+    size_t            src_stride; /* floats per row of src_rgb */
+    uint32_t          gw, gh;
+    const okp__plan  *plan;
+    const float      *oetf;
+    float            *out_p;   /* optional: gw * gh perceptual lightness P */
+    float            *out_rgb; /* optional: gw * gh * 3 display-linear RGB */
+    const okp_cancel *cancel;
 } grid_xform_job;
 
 static int grid_xform_rows(void *arg, uint32_t j0, uint32_t j1)
@@ -991,6 +1072,10 @@ static int grid_xform_rows(void *arg, uint32_t j0, uint32_t j1)
     const double t_ky = (plan->stages & OKP__ST_TONE_LOCAL) ? ((double)(plan->tone_local.gy_max + 1.0f) / (double)gh) : 0.0;
 
     for (uint32_t j = j0; j < j1; j++) {
+        if (((j - j0) & 7u) == 0 && okp__cancelled(job->cancel)) {
+            okp__aligned_free(scratch);
+            return OKP_E_CANCELLED;
+        }
         const float *src = job->src_rgb + (size_t)j * job->src_stride;
         for (uint32_t i = 0; i < gw; i++) {
             r[i] = sanitize_rgb(src[3 * i]);
@@ -1031,12 +1116,14 @@ static int grid_xform_rows(void *arg, uint32_t j0, uint32_t j1)
 }
 
 static int transform_grid(const float *src_rgb, size_t src_stride, uint32_t gw, uint32_t gh,
-                          const okp__plan *plan, const okp_ctx *ctx, float *out_p, float *out_rgb)
+                          const okp__plan *plan, const okp_ctx *ctx, const okp_cancel *cancel,
+                          float *out_p, float *out_rgb)
 {
-    grid_xform_job job = {src_rgb, src_stride, gw, gh, plan, okp__cs()->oetf, out_p, out_rgb};
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
+    grid_xform_job job = {src_rgb, src_stride, gw, gh, plan, okp__cs()->oetf, out_p, out_rgb, cancel};
     const uint32_t threads = (uint64_t)gw * gh >= GRID_MT_MIN_CELLS ? okp__ctx_threads(ctx) : 1u;
     const uint32_t grain = gh >= 64 ? 16u : 4u;
-    return okp__pool_ranges(okp__ctx_pool(ctx), gh, grain, threads, grid_xform_rows, &job, NULL) == OKP_OK;
+    return okp__pool_ranges(okp__ctx_pool(ctx), gh, grain, threads, grid_xform_rows, &job, cancel);
 }
 
 /* ---- Texture & Clarity plan builder ---- */
@@ -1057,46 +1144,50 @@ static void presence_fallback(okp__presence *pr, uint32_t flags, float texture, 
 }
 
 static int build_clarity_cache(okp_base *src, struct okp__presence_cache *c, const okp__plan *plan,
-                               const upstream_key *key)
+                               const upstream_key *key, const okp_cancel *cancel)
 {
-    if (!ensure_coarse_grid(src, c)) return 0;
-    if (c->have_clar && memcmp(&c->clar_key, key, sizeof *key) == 0) return 1;
+    int rc = ensure_coarse_grid(src, c, cancel);
+    if (rc != OKP_OK) return rc;
+    if (c->have_clar && memcmp(&c->clar_key, key, sizeof *key) == 0) return OKP_OK;
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
     c->have_clar = 0;
     if (!c->clar_ab) {
         c->clar_ab = okp__aligned_alloc((size_t)(c->ch + 1u) * 2u * (c->cw + 1u) * sizeof(float));
-        if (!c->clar_ab) return 0;
+        if (!c->clar_ab) return OKP_E_NOMEM;
     }
     const size_t n = (size_t)c->cw * c->ch;
     float *p = malloc(n * sizeof(float));
-    if (!p) return 0;
+    if (!p) return OKP_E_NOMEM;
     const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
-    int ok = transform_grid(c->coarse_rgb, (size_t)c->cw * 3u, c->cw, c->ch, plan, ctx, p, NULL);
-    if (ok) {
+    rc = transform_grid(c->coarse_rgb, (size_t)c->cw * 3u, c->cw, c->ch, plan, ctx, cancel, p, NULL);
+    if (rc == OKP_OK) {
         const uint32_t cl = c->cw > c->ch ? c->cw : c->ch;
         const uint32_t r_clar = scaled_radius(cl, CLARITY_RADIUS_REF, OKP__PRESENCE_COARSE, 2u);
-        ok = guided_filter_ab(p, p, c->cw, c->ch, r_clar, CLARITY_EPS, c->clar_ab, ctx);
+        rc = guided_filter_ab(p, p, c->cw, c->ch, r_clar, CLARITY_EPS, c->clar_ab, ctx, cancel);
     }
     free(p);
-    if (!ok) return 0;
+    if (rc != OKP_OK) return rc;
     c->clar_key = *key;
     c->have_clar = 1;
-    return 1;
+    return OKP_OK;
 }
 
 static int build_texture_cache(okp_base *src, struct okp__presence_cache *c, const okp__plan *plan,
-                               const upstream_key *key)
+                               const upstream_key *key, const okp_cancel *cancel)
 {
-    if (!ensure_fine_grid(src, c)) return 0;
-    if (c->have_tex && memcmp(&c->tex_key, key, sizeof *key) == 0) return 1;
+    int rc = ensure_fine_grid(src, c, cancel);
+    if (rc != OKP_OK) return rc;
+    if (c->have_tex && memcmp(&c->tex_key, key, sizeof *key) == 0) return OKP_OK;
+    if (okp__cancelled(cancel)) return OKP_E_CANCELLED;
     c->have_tex = 0;
     if (!c->tex_band) {
         c->tex_band = okp__aligned_alloc((size_t)(c->fh + 1u) * (size_t)(c->fw + 1u) * sizeof(float));
-        if (!c->tex_band) return 0;
+        if (!c->tex_band) return OKP_E_NOMEM;
     }
     const size_t n = (size_t)c->fw * c->fh;
     /* p (1) + q1 (1) + q2 (1) + a2 (1) + guided scratch (6) = 10 planes of float. */
     float *buf = malloc(n * 10u * sizeof(float));
-    if (!buf) return 0;
+    if (!buf) return OKP_E_NOMEM;
     float *p = buf;
     float *q1 = buf + n;
     float *q2 = buf + 2u * n;
@@ -1107,49 +1198,55 @@ static int build_texture_cache(okp_base *src, struct okp__presence_cache *c, con
     const size_t src_stride = c->fine_rgb ? (size_t)c->fw * 3u : src->stride;
     const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
 
-    int ok = transform_grid(src_rgb, src_stride, c->fw, c->fh, plan, ctx, p, NULL);
-    if (ok) {
+    rc = transform_grid(src_rgb, src_stride, c->fw, c->fh, plan, ctx, cancel, p, NULL);
+    if (rc == OKP_OK) {
         const uint32_t fl = c->fw > c->fh ? c->fw : c->fh;
         const uint32_t r1 = scaled_radius(fl, TEX_R1_REF, OKP__PRESENCE_FINE, 1u);
         uint32_t r2 = scaled_radius(fl, TEX_R2_REF, OKP__PRESENCE_FINE, 2u);
         if (r2 <= r1) r2 = r1 + 1u;
 
-        guided_self_eval(p, c->fw, c->fh, r1, TEX_EPS, q1, NULL, gscratch, ctx);
-        guided_self_eval(p, c->fw, c->fh, r2, TEX_EPS, q2, a2, gscratch, ctx);
+        rc = guided_self_eval(p, c->fw, c->fh, r1, TEX_EPS, q1, NULL, gscratch, ctx, cancel);
+        if (rc == OKP_OK) rc = guided_self_eval(p, c->fw, c->fh, r2, TEX_EPS, q2, a2, gscratch, ctx, cancel);
 
         /* Band-pass = (q1 - q2) * (1 - A_med)^2: the squared edge-protection factor suppresses
          * residual guided-filter boundary halo on hard step edges from O(eps/Delta) to
          * O(eps^3/Delta^5) while preserving medium-frequency surface texture. Smooth quadratic
          * coring then suppresses residual fine noise. */
-        const float thr2 = TEX_CORE_THR * TEX_CORE_THR;
-        const float inv_lim = 1.0f / TEX_SOFT_LIMIT;
-        const size_t row = (size_t)c->fw + 1u;
-        for (uint32_t y = 0; y <= c->fh; y++) {
-            const uint32_t sy = y < c->fh ? y : c->fh - 1u;
-            float *o = c->tex_band + (size_t)y * row;
-            const float *p1 = q1 + (size_t)sy * c->fw;
-            const float *p2 = q2 + (size_t)sy * c->fw;
-            const float *pa = a2 + (size_t)sy * c->fw;
-            for (uint32_t x = 0; x <= c->fw; x++) {
-                const uint32_t sx = x < c->fw ? x : c->fw - 1u;
-                const float ea = clamp01f(1.0f - pa[sx]);
-                const float d = (p1[sx] - p2[sx]) * (ea * ea);
-                const float d2 = d * d;
-                const float cored = d * (d2 / (d2 + thr2));
-                const float ad = cored < 0.0f ? -cored : cored;
-                o[x] = cored / (1.0f + ad * inv_lim);
+        if (rc == OKP_OK) {
+            const float thr2 = TEX_CORE_THR * TEX_CORE_THR;
+            const float inv_lim = 1.0f / TEX_SOFT_LIMIT;
+            const size_t row = (size_t)c->fw + 1u;
+            for (uint32_t y = 0; y <= c->fh; y++) {
+                if ((y & 31u) == 0 && okp__cancelled(cancel)) {
+                    rc = OKP_E_CANCELLED;
+                    break;
+                }
+                const uint32_t sy = y < c->fh ? y : c->fh - 1u;
+                float *o = c->tex_band + (size_t)y * row;
+                const float *p1 = q1 + (size_t)sy * c->fw;
+                const float *p2 = q2 + (size_t)sy * c->fw;
+                const float *pa = a2 + (size_t)sy * c->fw;
+                for (uint32_t x = 0; x <= c->fw; x++) {
+                    const uint32_t sx = x < c->fw ? x : c->fw - 1u;
+                    const float ea = clamp01f(1.0f - pa[sx]);
+                    const float d = (p1[sx] - p2[sx]) * (ea * ea);
+                    const float d2 = d * d;
+                    const float cored = d * (d2 / (d2 + thr2));
+                    const float ad = cored < 0.0f ? -cored : cored;
+                    o[x] = cored / (1.0f + ad * inv_lim);
+                }
             }
         }
     }
     free(buf);
-    if (!ok) return 0;
+    if (rc != OKP_OK) return rc;
     c->tex_key = *key;
     c->have_tex = 1;
-    return 1;
+    return OKP_OK;
 }
 
 int okp__presence_build(okp__presence *pr, const okp_base *base, const okp__plan *plan, const okp_params *params,
-                        float texture, float clarity, okp_err *err)
+                        float texture, float clarity, const okp_cancel *cancel, okp_err *err)
 {
     ensure_luts();
     uint32_t flags = 0;
@@ -1162,6 +1259,7 @@ int okp__presence_build(okp__presence *pr, const okp_base *base, const okp__plan
 
     okp_base *src = (okp_base *)(uintptr_t)okp__base_overview(base);
     if (!src || !src->px || !src->width || !src->height || !base->width || !base->height) return OKP_OK;
+    if (okp__cancelled(cancel)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
 
     struct okp__presence_cache *c = ensure_cache(src);
     if (!c) return okp__fail(err, OKP_E_NOMEM, "out of memory for the presence cache");
@@ -1170,8 +1268,8 @@ int okp__presence_build(okp__presence *pr, const okp_base *base, const okp__plan
     make_upstream_key(&key, plan->matrix, params);
 
     if (flags & OKP__PRESENCE_TEXTURE) {
-        if (!build_texture_cache(src, c, plan, &key))
-            return okp__fail(err, OKP_E_NOMEM, "out of memory for the texture grid");
+        int rc = build_texture_cache(src, c, plan, &key, cancel);
+        if (rc != OKP_OK) return fail_presence(err, rc, "out of memory for the texture grid");
         pr->tex_band = c->tex_band;
         pr->tex_row = (size_t)c->fw + 1u;
         pr->tx_max = (float)(c->fw - 1u);
@@ -1180,8 +1278,8 @@ int okp__presence_build(okp__presence *pr, const okp_base *base, const okp__plan
         pr->tky = (double)c->fh / (double)base->height;
     }
     if (flags & OKP__PRESENCE_CLARITY) {
-        if (!build_clarity_cache(src, c, plan, &key))
-            return okp__fail(err, OKP_E_NOMEM, "out of memory for the clarity grid");
+        int rc = build_clarity_cache(src, c, plan, &key, cancel);
+        if (rc != OKP_OK) return fail_presence(err, rc, "out of memory for the clarity grid");
         pr->clar_ab = c->clar_ab;
         pr->clar_row = 2u * ((size_t)c->cw + 1u);
         pr->cx_max = (float)(c->cw - 1u);
@@ -1193,7 +1291,8 @@ int okp__presence_build(okp__presence *pr, const okp_base *base, const okp__plan
 }
 
 int okp__dehaze_layer_build(okp__dehaze *d, const okp_base *base, const okp__plan *global_plan,
-                            const okp_params *params, float dehaze, float layer_exp_gain, okp_err *err)
+                            const okp_params *params, float dehaze, float layer_exp_gain,
+                            const okp_cancel *cancel, okp_err *err)
 {
     ensure_luts();
     const float strength = dehaze / 100.0f;
@@ -1204,9 +1303,11 @@ int okp__dehaze_layer_build(okp__dehaze *d, const okp_base *base, const okp__pla
         d->airlight_veil *= layer_exp_gain;
         return OKP_OK;
     }
+    if (okp__cancelled(cancel)) return okp__fail(err, OKP_E_CANCELLED, "cancelled");
     struct okp__presence_cache *c = ensure_cache(src);
-    if (!c || !ensure_coarse_grid(src, c))
-        return okp__fail(err, OKP_E_NOMEM, "out of memory for the layer dehaze grid");
+    if (!c) return okp__fail(err, OKP_E_NOMEM, "out of memory for the layer dehaze grid");
+    int rc = ensure_coarse_grid(src, c, cancel);
+    if (rc != OKP_OK) return fail_presence(err, rc, "out of memory for the layer dehaze grid");
 
     upstream_key key;
     make_upstream_key(&key, global_plan->matrix, params);
@@ -1221,12 +1322,15 @@ int okp__dehaze_layer_build(okp__dehaze *d, const okp_base *base, const okp__pla
         float *disp_rgb = malloc(n * 3u * sizeof(float));
         if (!disp_rgb) return okp__fail(err, OKP_E_NOMEM, "out of memory for the layer dehaze grid");
         const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
-        int ok = transform_grid(c->coarse_rgb, (size_t)c->cw * 3u, c->cw, c->ch, global_plan, ctx, NULL, disp_rgb);
-        if (ok)
-            ok = dehaze_from_coarse_rgb(disp_rgb, c->cw, c->ch, ctx, c->layer_dehaze_ab, &c->layer_dehaze_airlight,
-                                        &c->layer_dehaze_airlight_veil);
+        float airlight = 0.0f, airlight_veil = 0.0f;
+        rc = transform_grid(c->coarse_rgb, (size_t)c->cw * 3u, c->cw, c->ch, global_plan, ctx, cancel, NULL, disp_rgb);
+        if (rc == OKP_OK)
+            rc = dehaze_from_coarse_rgb(disp_rgb, c->cw, c->ch, ctx, cancel, c->layer_dehaze_ab, &airlight,
+                                        &airlight_veil);
         free(disp_rgb);
-        if (!ok) return okp__fail(err, OKP_E_NOMEM, "out of memory for the layer dehaze grid");
+        if (rc != OKP_OK) return fail_presence(err, rc, "out of memory for the layer dehaze grid");
+        c->layer_dehaze_airlight = airlight;
+        c->layer_dehaze_airlight_veil = airlight_veil;
         c->layer_dehaze_key = key;
         c->have_layer_dehaze = 1;
     }

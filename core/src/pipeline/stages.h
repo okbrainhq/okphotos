@@ -400,21 +400,26 @@ typedef struct okp__plan {
 } okp__plan;
 
 /* Presence plan builders (presence.c). All point into base's shared okp__presence_cache. */
-int okp__dehaze_build(okp__dehaze *d, const okp_base *base, const float matrix[3][3], float dehaze, okp_err *err);
+int okp__dehaze_build(okp__dehaze *d, const okp_base *base, const float matrix[3][3], float dehaze,
+                      const okp_cancel *cancel, okp_err *err);
 int okp__presence_build(okp__presence *pr, const okp_base *base, const okp__plan *plan, const okp_params *params,
-                        float texture, float clarity, okp_err *err);
+                        float texture, float clarity, const okp_cancel *cancel, okp_err *err);
 int okp__dehaze_layer_build(okp__dehaze *d, const okp_base *base, const okp__plan *global_plan,
-                            const okp_params *params, float dehaze, float layer_exp_gain, okp_err *err);
+                            const okp_params *params, float dehaze, float layer_exp_gain,
+                            const okp_cancel *cancel, okp_err *err);
 
 /* Fills a plan (about 95 KB: allocate it, do not put it on the stack of a small thread). `base`
  * supplies the as-shot white balance and the pixels for wb.mode "auto". Call okp__plan_free to
  * release any compiled brush layers before freeing the plan itself. */
+int  okp__plan_build_cancel(okp__plan *plan, const okp_base *base, const okp_params *params,
+                            const okp_cancel *cancel, okp_err *err);
 int  okp__plan_build(okp__plan *plan, const okp_base *base, const okp_params *params, okp_err *err);
 void okp__plan_free(okp__plan *plan);
 
 /* Builds compiled brush layers for `params` (layers.c). Sets *out = NULL when no active layers. */
 int  okp__layers_plan_build(struct okp__layers_plan **out, const okp_base *base, const okp_params *params,
-                            const okp__plan *global_plan, const double global_wb[3][3], okp_err *err);
+                            const okp__plan *global_plan, const double global_wb[3][3],
+                            const okp_cancel *cancel, okp_err *err);
 void okp__layers_plan_free(struct okp__layers_plan *lp);
 int  okp__layers_needs_ref_luma(const struct okp__layers_plan *lp);
 

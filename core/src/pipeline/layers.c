@@ -144,7 +144,7 @@ static int validate_params_layers(const okp_params *p, okp_err *err)
 
 static int build_layer_stages(compiled_layer *cl, const okp_base *base, const okp_params *p,
                               const okp__plan *global_plan, const okp_layer_adjustments *adj,
-                              const double global_wb[3][3], int *active, okp_err *err)
+                              const double global_wb[3][3], int *active, const okp_cancel *cancel, okp_err *err)
 {
     cl->stages = 0;
 
@@ -171,7 +171,7 @@ static int build_layer_stages(compiled_layer *cl, const okp_base *base, const ok
 
     /* Dehaze: shares base's cached post-global display-linear coarse grid (no per-layer copy). */
     if (adj->dehaze != 0.0f) {
-        int rc = okp__dehaze_layer_build(&cl->dehaze, base, global_plan, p, adj->dehaze, (float)gain, err);
+        int rc = okp__dehaze_layer_build(&cl->dehaze, base, global_plan, p, adj->dehaze, (float)gain, cancel, err);
         if (rc != OKP_OK) return rc;
         cl->stages |= OKP__ST_DEHAZE;
     }
@@ -188,7 +188,7 @@ static int build_layer_stages(compiled_layer *cl, const okp_base *base, const ok
 
     /* Texture & Clarity: shares base's cached post-global fine/coarse grids. */
     if (adj->texture != 0.0f || adj->clarity != 0.0f) {
-        int rc = okp__presence_build(&cl->presence, base, global_plan, p, adj->texture, adj->clarity, err);
+        int rc = okp__presence_build(&cl->presence, base, global_plan, p, adj->texture, adj->clarity, cancel, err);
         if (rc != OKP_OK) return rc;
         cl->stages |= OKP__ST_PRESENCE;
     }
@@ -205,7 +205,8 @@ static int build_layer_stages(compiled_layer *cl, const okp_base *base, const ok
 }
 
 int okp__layers_plan_build(struct okp__layers_plan **out, const okp_base *base, const okp_params *p,
-                           const okp__plan *global_plan, const double global_wb[3][3], okp_err *err)
+                           const okp__plan *global_plan, const double global_wb[3][3],
+                           const okp_cancel *cancel, okp_err *err)
 {
     *out = NULL;
     if (p->layer_count == 0) {
@@ -240,7 +241,8 @@ int okp__layers_plan_build(struct okp__layers_plan **out, const okp_base *base, 
         if (fp == l->stroke_count) continue; /* no paint strokes: empty mask */
 
         int is_active = 0;
-        rc = build_layer_stages(&tmp_layers[active_layers], base, p, global_plan, &l->adj, global_wb, &is_active, err);
+        rc = build_layer_stages(&tmp_layers[active_layers], base, p, global_plan, &l->adj, global_wb, &is_active,
+                                cancel, err);
         if (rc != OKP_OK) {
             okp__aligned_free(tmp_layers);
             return rc;
