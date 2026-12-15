@@ -172,6 +172,10 @@ try {
   await page.setViewport(1280, 800);
   await page.goto(url);
   await waitIdle(page, "first frame");
+  await page.waitFor("!!document.querySelector('.filmstrip-cell[data-id=\"175\"]')", {timeout: 10000});
+  // Collapse initial Library multi-selection to single photo 175 for single-photo editing checks.
+  await page.eval("document.querySelector('.filmstrip-cell[data-id=\"175\"]').click()");
+  await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled", {what: "single selection for editing"});
 
   await check("Basic > Presence renders Texture, Clarity, Dehaze in order before Vibrance and Saturation (-100..100, step 1, default 0)", async () => {
     const info = await page.eval(`(() => {
@@ -247,6 +251,9 @@ try {
     assert(JSON.stringify(keysBefore) === JSON.stringify(["v", "texture", "clarity", "dehaze"]), `canonical key order: ${JSON.stringify(keysBefore)}`);
     await reload(page);
     await waitIdle(page, "reloaded frame");
+    await page.waitFor("!!document.querySelector('.filmstrip-cell[data-id=\"175\"]')", {timeout: 10000});
+    await page.eval("document.querySelector('.filmstrip-cell[data-id=\"175\"]').click()");
+    await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled", {what: "single selection after reload"});
     const afterReload = await st(page);
     assert(afterReload.params.texture === 85 && afterReload.params.clarity === 80 && afterReload.params.dehaze === 65, `reloaded presence: ${JSON.stringify(afterReload.canonical)}`);
 
@@ -304,6 +311,9 @@ try {
     // Reload restores local layer presence controls when layer is re-selected.
     await reload(page);
     await waitIdle(page);
+    await page.waitFor("!!document.querySelector('.filmstrip-cell[data-id=\"175\"]')", {timeout: 10000});
+    await page.eval("document.querySelector('.filmstrip-cell[data-id=\"175\"]').click()");
+    await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled", {what: "single selection after layer reload"});
     await page.click('[data-layer-select="0"]');
     await page.waitFor("okDevelop.state.selectedLayer === 0", {what: "layer 0 selected after reload"});
     assert(await page.eval("document.querySelector('.dev-slider[data-param=texture]').get() === 45"), "reloaded layer texture");
@@ -363,7 +373,10 @@ try {
     const pr = presets.presets.find((x) => x.name === "Presence test");
     assert(pr && JSON.stringify(pr.groups) === JSON.stringify(["presence"]) && pr.params.texture === 30 && pr.params.vibrance === undefined, `saved presence preset: ${JSON.stringify(pr)}`);
 
-    // Sync presence group to photo 1595.
+    // Sync presence group to photo 1595 (select all 3 photos via Mod+A first).
+    await page.eval("document.activeElement?.blur()");
+    await page.press("a", {mods: [MOD]});
+    await page.waitFor("okDevelop.state.selection.length === 3 && okDevelop.state.multiDisabled === true", {what: "all 3 selected for sync"});
     await page.press("s", {mods: [MOD, "Shift"]});
     await page.waitFor("!!document.querySelector('dialog.sync-dialog[open]')");
     await page.eval("[...document.querySelectorAll('dialog.sync-dialog button')].find((b) => b.textContent === 'None').click()");
@@ -372,6 +385,9 @@ try {
     await page.waitFor("[...document.querySelectorAll('.toast')].some((t) => /Settings applied/.test(t.textContent))", {what: "sync presence toast"});
     const e1595 = await page.eval("okphotosMock.fetch('/api/assets/1595/edit').then((r) => r.json())");
     assert(e1595.params?.texture === 30 && e1595.params?.clarity === 20 && e1595.params?.dehaze === -15 && e1595.params?.vibrance === undefined, `synced 1595: ${JSON.stringify(e1595.params)}`);
+    // Collapse back to single photo 638 for single-photo UX bug-fix checks.
+    await page.eval("document.querySelector('.filmstrip-cell[data-id=\"638\"]').click()");
+    await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled", {what: "single selection 638"});
   });
 
   await check("concrete editing UX bug fixes: WB reset/blur, Crop draft reset angle sync, Before exit on preset/reset", async () => {

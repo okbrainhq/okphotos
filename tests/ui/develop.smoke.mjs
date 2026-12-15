@@ -129,7 +129,11 @@ try {
       const s = await st(page);
       assert(s.id === 175 && s.session, `state ${JSON.stringify({id: s.id, session: s.session})}`);
       assert(JSON.stringify(s.selection) === JSON.stringify(SEL), `selection ${s.selection}`);
+      assert(s.multiDisabled === true, "multi-selection disables right sidebar");
       await page.waitFor(`document.querySelectorAll('.filmstrip-cell').length === ${SEL.length}`, {what: "filmstrip of the selection"});
+      // Click active photo 175 to collapse to single selection before single-photo slider checks.
+      await page.eval("document.querySelector('.filmstrip-cell[data-id=\"175\"]').click()");
+      await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled", {what: "single selection for editing"});
       await page.waitFor("document.querySelector('.histogram')?.dataset.state === 'ready'", {what: "histogram"});
       const req = await lastRequest(page);
       assert(req.fmt === "rgba8" && req.view.out_w > 100 && req.view.x === 0 && req.view.w === 1, `request ${JSON.stringify(req.view)}`);
@@ -507,6 +511,9 @@ try {
       assert(JSON.stringify(after.params.wb) === JSON.stringify(before.params.wb), "paste changed a group that was not copied");
       assert(after.history.labels.at(-1) === "Paste settings", after.history.labels.at(-1));
       await waitSaved(page);
+      // Select all 5 photos in the filmstrip (Mod+A) to sync tone from 638 to the other 4.
+      await page.press("a", {mods: [MOD]});
+      await page.waitFor(`okDevelop.state.selection.length === ${SEL.length} && okDevelop.state.multiDisabled === true`, {what: "all 5 selected for sync"});
       await page.press("s", {mods: [MOD, "Shift"]});
       await page.waitFor("!!document.querySelector('dialog.sync-dialog[open]')", {what: "sync dialog"});
       await page.eval("[...document.querySelectorAll('dialog.sync-dialog button')].find((b) => b.textContent === 'None').click()");
@@ -519,6 +526,9 @@ try {
       }
       await page.press("ArrowLeft");
       await page.waitFor("okDevelop.state.id === 175 && okDevelop.state.mode === 'edit'", {what: "previous photo (Left)"});
+      // Collapse back to single photo 175 for single-photo persistence checks.
+      await page.eval("document.querySelector('.filmstrip-cell[data-id=\"175\"]').click()");
+      await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled");
     });
 
     await check("the edit is saved: module switch and page reload bring it back", async () => {
@@ -533,10 +543,15 @@ try {
       // #develop without an id returns to the photo developed last.
       await page.press("2", {mods: [MOD, "Alt"]});
       await page.waitFor("okDevelop.state?.id === 175 && okDevelop.state.mode === 'edit' && okDevelop.state.params.shadows === 33", {what: "Develop returns to the photo with the edit"});
+      await page.waitFor("!!document.querySelector('.filmstrip-cell[data-id=\"175\"]')", {timeout: 10000});
+      await page.eval("document.querySelector('.filmstrip-cell[data-id=\"175\"]').click()");
+      await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled");
       await page.eval("okDevelop.instance.setParam('highlights', -44)");
       await waitSaved(page);
       await reload(page);
       await page.waitFor("okDevelop.state?.id === 175 && okDevelop.state.mode === 'edit'", {timeout: 20000, what: "reloaded"});
+      await page.eval("document.querySelector('.filmstrip-cell[data-id=\"175\"]')?.click()");
+      await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled");
       const s = await st(page);
       assert(s.params.highlights === -44 && s.params.shadows === 33 && s.params.exposure === 0.85, `after reload ${JSON.stringify(s.canonical)}`);
       await page.waitFor("document.querySelectorAll('.history-saved .dev-item').length >= 3", {what: "saved history listed"});

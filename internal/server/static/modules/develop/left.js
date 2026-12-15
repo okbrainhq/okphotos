@@ -35,10 +35,40 @@ export function buildLeft(h) {
     panelSection("Settings", el("div.dev-actions", el("div.dev-row.wrap", copyBtn, pasteBtn, syncBtn, resetBtn), clip), {id: "dev-left-settings"}));
 
   let disabled = false;
+  let canBatch = false;
   let syncCount = 0;
-  function paintSyncBtn() {
+  let selectedCount = 0;
+
+  function paintControls() {
+    const multi = selectedCount > 1;
+    const singleEditable = !disabled && !multi;
+    const batchAllowed = multi ? canBatch : !disabled;
+
+    copyBtn.disabled = !singleEditable;
+    setTip(copyBtn, multi ? "Select a single photo to copy its settings" : "Copy settings", "Mod+Shift+C");
+
+    pasteBtn.disabled = !batchAllowed;
+    setTip(pasteBtn, multi ? `Paste settings to all ${selectedCount.toLocaleString("en-US")} selected photos` : "Paste settings", "Mod+Shift+V");
+
     syncBtn.disabled = disabled || syncCount < 1;
-    setTip(syncBtn, syncCount ? `Sync settings to the ${syncCount} other selected photo${syncCount === 1 ? "" : "s"}` : "Select multiple photos in the filmstrip or Library to sync", "Mod+Shift+S");
+    setTip(syncBtn, syncCount ? `Sync settings to the ${syncCount.toLocaleString("en-US")} other selected photo${syncCount === 1 ? "" : "s"}` : "Select multiple photos in the filmstrip or Library to sync", "Mod+Shift+S");
+
+    resetBtn.disabled = !batchAllowed;
+    setText(resetBtn, multi ? "Reset all" : "Reset");
+    setTip(resetBtn, multi ? `Reset all ${selectedCount.toLocaleString("en-US")} selected photos to their initial defaults` : "Reset all settings to the image defaults");
+
+    addPreset.disabled = !singleEditable;
+    setTip(addPreset, multi ? "Select a single photo to save a preset" : "Save the current settings as a preset", "Mod+Shift+N");
+
+    for (const b of presetList.querySelectorAll("button")) {
+      b.disabled = !batchAllowed;
+    }
+    for (const b of historyList.querySelectorAll("button")) {
+      b.disabled = !singleEditable;
+    }
+    for (const b of savedList.querySelectorAll("button")) {
+      b.disabled = !singleEditable;
+    }
   }
 
   return {
@@ -59,6 +89,7 @@ export function buildLeft(h) {
         const more = iconButton("more", `More for ${p.name}`, (e) => h.onPresetMenu(p, e.currentTarget), {cls: "small dev-item-more"});
         presetList.append(el("li", b, more));
       }
+      paintControls();
     },
     // entries: history entries (oldest first), index: the current one; saved: server items.
     setHistory(entries, index, saved = []) {
@@ -82,6 +113,7 @@ export function buildLeft(h) {
         undoBtn.disabled = index <= 0;
         redoBtn.disabled = index >= entries.length - 1;
       }
+      paintControls();
     },
     setGlobalUndoRedo(hs, {undoKey = "Mod+Z", redoKeys = "Mod+Shift+Z"} = {}) {
       globalHistoryBound = true;
@@ -95,14 +127,15 @@ export function buildLeft(h) {
       setTip(redoBtn, redoTip, redoKeys);
     },
     setClipboard(text) { setText(clip, text || "Clipboard empty"); },
-    setSync(n) { syncCount = n; paintSyncBtn(); },
-    setDisabled(on) {
+    setSync(n, totalSelected = n + 1) {
+      syncCount = n;
+      selectedCount = totalSelected;
+      paintControls();
+    },
+    setDisabled(on, {allowBatch = false} = {}) {
       disabled = !!on;
-      for (const b of node.querySelectorAll("button")) {
-        if (globalHistoryBound && (b === undoBtn || b === redoBtn)) continue;
-        b.disabled = disabled;
-      }
-      if (!disabled) paintSyncBtn();
+      canBatch = !!allowBatch;
+      paintControls();
     },
   };
 }

@@ -86,6 +86,12 @@ export function histogramView({onToggleClipping}) {
       shadowBtn.setAttribute("aria-pressed", String(!!on));
       highBtn.setAttribute("aria-pressed", String(!!on));
     },
+    setDisabled(on) {
+      const off = !!on;
+      node.classList.toggle("disabled", off);
+      shadowBtn.disabled = off;
+      highBtn.disabled = off;
+    },
     setInfo(text) { setText(info, text || ""); },
     get data() { return data; },
     destroy() { ro.disconnect(); },

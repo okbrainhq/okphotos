@@ -208,6 +208,10 @@ try {
 
   await check("default open selects global Base with 0 layers and old unlayered docs work", async () => {
     await page.waitFor("okDevelop.state?.mode === 'edit' && Number(document.querySelector('.dev-canvas')?.dataset.frames) >= 1", {timeout: 20000, what: "first frame"});
+    await page.waitFor("!!document.querySelector('.filmstrip-cell[data-id=\"175\"]')", {timeout: 10000});
+    // Collapse initial Library multi-selection to single photo 175 for single-photo layer editing.
+    await page.eval("document.querySelector('.filmstrip-cell[data-id=\"175\"]').click()");
+    await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled");
     await waitIdle(page);
     const s = await st(page);
     assert(s.selectedLayer === -1, `expected Base (-1), got ${s.selectedLayer}`);
@@ -526,6 +530,9 @@ try {
 
     await reload(page);
     await page.waitFor("okDevelop.state?.id === 175 && okDevelop.state.mode === 'edit'", {timeout: 20000, what: "reloaded photo 175"});
+    await page.waitFor("!!document.querySelector('.filmstrip-cell[data-id=\"175\"]')", {timeout: 10000});
+    await page.eval("document.querySelector('.filmstrip-cell[data-id=\"175\"]').click()");
+    await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled");
     await waitIdle(page);
     const afterReload = await st(page);
     assert(afterReload.selectedLayer === -1, "Base selected by default after reload");
@@ -535,8 +542,10 @@ try {
     await page.waitFor("okDevelop.state.selectedLayer === 0");
     assert(await page.eval("document.querySelector('.dev-slider[data-param=exposure]').get() === 2.2"), "reloaded layer exposure restored");
 
-    // Sync from 175 (which has "Sky glow ☀") to [638, 1595]: 638 keeps its own "Layer 1", 1595 gets no layers!
+    // Select all 3 photos (Mod+A) and Sync from 175 (which has "Sky glow ☀") to [638, 1595]: 638 keeps its own "Layer 1", 1595 gets no layers!
     await page.eval("document.activeElement?.blur()");
+    await page.press("a", {mods: [MOD]});
+    await page.waitFor("okDevelop.state.selection.length === 3 && okDevelop.state.multiDisabled === true");
     await page.press("s", {mods: [MOD, "Shift"]});
     await page.waitFor("!!document.querySelector('dialog.sync-dialog[open]')");
     assert(await page.eval("document.querySelector('dialog.sync-dialog .dialog-note')?.textContent.includes('photo-local')"), "sync dialog notes photo-local layers");
@@ -548,6 +557,9 @@ try {
     const e1595 = await page.eval("okphotosMock.fetch('/api/assets/1595/edit').then((r) => r.json())");
     assert(e638.params?.layers?.length === 1 && e638.params.layers[0].name === "Layer 1", `sync preserved 638 layer: ${JSON.stringify(e638.params)}`);
     assert(!("layers" in (e1595.params || {})), `sync did not copy layers to 1595: ${JSON.stringify(e1595.params)}`);
+    // Collapse back to single photo 175 for the 8-layer limit test.
+    await page.eval("document.querySelector('.filmstrip-cell[data-id=\"175\"]').click()");
+    await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled");
   });
 
   await check("graceful 8-layer max limit in UI and cheat sheet lists new brush shortcuts", async () => {

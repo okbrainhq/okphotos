@@ -68,6 +68,8 @@ try {
   assert.deepEqual(await page.eval("okDevelop.instance.state().selection"), selected);
   assert.deepEqual(await page.eval("warm[0].ids"), selected.slice(1, 4));
   assert.ok(await page.eval("warm[0].seq >= 0 && !document.querySelector('.dev-opening img')"));
+  await page.eval(`document.querySelector('.filmstrip-cell[data-id="${selected[0]}"]').click()`);
+  await page.waitFor("okDevelop.instance.state().selection.length === 1 && !okDevelop.instance.state().multiDisabled");
   await page.eval("okDevelop.instance.setParam('exposure', 1.11)");
   await page.press("ArrowRight");
   await page.waitFor("warm[0].signal.aborted && warm.length === 2");

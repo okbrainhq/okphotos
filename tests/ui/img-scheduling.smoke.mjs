@@ -482,29 +482,28 @@ try {
       const folders = (await okphotosMock.fetch('/api/folders').then((r) => r.json())).folders;
       for (const f of folders) {
         const ids = (await okphotosMock.fetch('/api/assets/ids?folder=' + f.id).then((r) => r.json())).ids;
-        if (ids.length >= 25) return {id: f.id, first: ids[0], count: ids.length};
+        if (ids.length >= 25) return {id: f.id, first: ids[0], last: ids[ids.length - 1], count: ids.length};
       }
       return null;
     })()`);
     assert.ok(folder, "folder with >= 25 photos");
 
     await page.eval(`location.hash = '#develop?id=${folder.first}&folder=${folder.id}'`);
-    await page.waitFor(`okDevelop.state?.id === ${folder.first} && document.querySelectorAll('.filmstrip-cell').length >= 25`, {timeout: 15000, what: "Develop filmstrip rendered"});
+    await page.waitFor(`okDevelop.state?.id === ${folder.first} && okDevelop.state?.stripCount === ${folder.count} && document.querySelectorAll('.filmstrip-cell').length > 0`, {timeout: 15000, what: "Develop filmstrip rendered"});
     await sleep(250);
 
     const ds = await page.eval("okDevelop.instance.stripStats()");
     assert.ok(ds.maxConcurrent <= 3 && ds.maxInFlight <= 3, `Develop strip concurrency: ${JSON.stringify(ds)}`);
     assert.ok(state.maxInFlightThumbs <= 3, `Develop HTTP peak thumbs=${state.maxInFlightThumbs}`);
     assert.ok(ds.warmSent >= 1, `Develop strip sent warm hint: ${JSON.stringify(ds)}`);
-    // Offscreen far-right cells must NOT have src assigned eagerly.
-    const farHasSrc = await page.eval("document.querySelectorAll('.filmstrip-cell')[24]?.querySelector('img')?.hasAttribute('src')");
-    assert.equal(farHasSrc, false, "offscreen Develop filmstrip cell does not eagerly load src");
+    assert.ok(ds.cells < folder.count, `virtualized Develop strip keeps DOM bounded (${ds.cells} cells for ${folder.count} items)`);
+    // Offscreen far-right photo must NOT even be mounted/loaded eagerly.
+    const farPresent = await page.eval(`!!document.querySelector('.filmstrip-cell[data-id="${folder.last}"]')`);
+    assert.equal(farPresent, false, "offscreen Develop filmstrip cell is not eagerly mounted/loaded");
 
-    // Scrolling Develop filmstrip cancels far-left cells and loads newly visible cells.
+    // Scrolling Develop filmstrip to the end recycles far-left cells and loads the true last photo's thumbnail.
     await page.eval("(() => { const l = document.querySelector('.filmstrip-list'); l.scrollLeft = l.scrollWidth; })()");
-    await sleep(260);
-    const farLoaded = await page.eval("document.querySelectorAll('.filmstrip-cell')[24]?.querySelector('img')?.hasAttribute('src')");
-    assert.equal(farLoaded, true, "newly visible Develop filmstrip cell loads after scroll");
+    await page.waitFor(`document.querySelector('.filmstrip-cell[data-id="${folder.last}"] img')?.hasAttribute('src') === true`, {timeout: 10000, what: "far-right Develop filmstrip cell loads after scroll"});
     assert.ok(state.maxInFlightThumbs <= 3, `Develop HTTP peak thumbs after scroll=${state.maxInFlightThumbs}`);
 
     // Develop editing still works cleanly.
