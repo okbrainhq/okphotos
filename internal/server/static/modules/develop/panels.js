@@ -228,6 +228,7 @@ export function buildPanels(h) {
     const globalPill = isGlobalPanel ? el("span.global-pill", {hidden: true}, "Global") : null;
     const details = panelSection(panel.title, content, {open: panel.id !== "detail", actions: [globalPill, resetBtn].filter(Boolean), id: `dev-panel-${panel.id}`});
     details.dataset.panel = panel.id;
+    if (panel.id === "crop") details.tabIndex = -1;
     if (isGlobalPanel) details.dataset.globalOnly = "true";
     sections.set(panel.id, details);
     panelMeta.set(panel.id, {resetBtn, globalPill, lockBar, switchBtn, content, title: panel.title, isGlobalPanel});

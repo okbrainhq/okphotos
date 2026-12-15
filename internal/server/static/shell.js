@@ -71,10 +71,10 @@ export function startShell({mode = "real"} = {}) {
   MODULES.forEach((m, i) => {
     const a = el("a.module-tab", {href: `#${m.id}`, dataset: {module: m.id}}, icon(m.glyph), el("span", m.title));
     setTip(a, m.summary, `${keyboard.format(`Mod+Alt+${i + 1}`)}`);
-    if (m.id === "develop") a.addEventListener("click", (e) => {
+    if (m.id === "develop" || m.id === "library") a.addEventListener("click", (e) => {
       if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.defaultPrevented) return;
       e.preventDefault();
-      navigate("#develop");
+      navigate(`#${m.id}`);
     });
     tabButtons.set(m.id, a);
     tabs.append(a);
@@ -281,10 +281,30 @@ export function startShell({mode = "real"} = {}) {
   const host = $("#main");
   let current = null; // {id, def, root, cleanups, controller, route}
   let generation = 0;
+  let pendingHandoff = null; // one-shot handoff across modules (e.g. Develop → Library active photo)
 
   function navigate(to, {replace = false} = {}) {
     let hash = typeof to === "string" ? (to.startsWith("#") ? to : `#${to}`) : formatHash(to);
+    pendingHandoff = null;
     if (hash === "#develop" && current?.id === "library") hash = current.def?.developHash?.() || hash;
+    else if (current?.id === "develop") {
+      const target = parseHash(hash);
+      if (target.module === "library") {
+        const keys = [...target.params.keys()];
+        if (!keys.length && (target.path === "" || target.path === "grid" || target.path === "loupe")) {
+          const next = current.def?.libraryHash?.(hash);
+          if (next) {
+            const np = parseHash(next);
+            const id = Number(np.params.get("id"));
+            if (Number.isInteger(id) && id > 0) pendingHandoff = {module: "library", hash: next, id, from: "develop"};
+            hash = next;
+          }
+        } else if (keys.length === 1 && keys[0] === "id") {
+          const id = Number(target.params.get("id"));
+          if (Number.isInteger(id) && id > 0) pendingHandoff = {module: "library", hash, id, from: "develop"};
+        }
+      }
+    }
     if (hash === location.hash) return route();
     if (replace) { globalThis.history.replaceState(null, "", hash); route(); } else location.hash = hash;
   }
@@ -342,7 +362,10 @@ export function startShell({mode = "real"} = {}) {
     if (r.module === "system") return navigate("#settings/system", {replace: true});
     const meta = moduleById(r.module);
     if (!meta) return navigate(`#${DEFAULT_MODULE}`, {replace: true});
-    const routeInfo = {...r, hash: location.hash};
+    const handoff = pendingHandoff && pendingHandoff.module === meta.id && pendingHandoff.hash === location.hash
+      ? pendingHandoff : null;
+    pendingHandoff = null;
+    const routeInfo = {...r, hash: location.hash, handoff};
     if (current && current.id === meta.id) {
       current.route = routeInfo;
       current.ctx.route = routeInfo;

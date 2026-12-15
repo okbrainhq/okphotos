@@ -80,7 +80,10 @@ function createLibrary(root, ctx) {
   const fmt = (k) => ctx.keys.format(k);
 
   // ---- state -------------------------------------------------------------------------------------
-  let state = initialState(ctx.route);
+  const handoffId = ctx.route?.handoff?.from === "develop" && Number.isInteger(ctx.route.handoff.id) && ctx.route.handoff.id > 0
+    ? ctx.route.handoff.id : null;
+  let pendingHandoffId = handoffId;
+  let state = initialState(ctx.route, {handoffId});
   const selection = kept.selection || new M.Selection();
   kept.selection = selection;
   const quick = ctx.quick || kept.quick || new M.QuickCollection(safeSessionStorage());
@@ -108,12 +111,13 @@ function createLibrary(root, ctx) {
   const canWarmPreviews = () => isPreviewRootConfigured(latestStatus);
   const metrics = {filter: [], marks: [], lastRepaint: null};
 
-  function initialState(route) {
+  function initialState(route, {handoffId: hId = null} = {}) {
     const hasParams = route?.params && [...route.params.keys()].length > 0;
-    if (!hasParams && kept.state) {
+    if ((!hasParams || hId != null) && kept.state) {
       const s = M.cloneState(kept.state);
       const v = String(route?.path || "").split("/")[0];
       if (M.VIEWS.includes(v)) s.view = v;
+      if (hId != null) s.id = hId;
       return s;
     }
     return M.stateFromRoute(route);
@@ -386,6 +390,7 @@ function createLibrary(root, ctx) {
 
   // Moves to a new state: reloads the list when the query changed, switches the view, writes the URL.
   function apply(next, {fromRoute = false, push = false, t0 = performance.now(), keepActive = true} = {}) {
+    pendingHandoffId = null;
     const prev = state;
     state = next;
     const queryChanged = M.apiQuery(prev) !== M.apiQuery(next) || !!prev.quick !== !!next.quick || source.query == null;
@@ -411,6 +416,7 @@ function createLibrary(root, ctx) {
     // (latest wins), but must not turn it into a refresh: the new list still starts at the top
     // (or at the active photo) and counts as the filter change's repaint.
     if (keep && loading && !loading.keep) ({keep, t0, keepActive} = loading);
+    const wantHandoff = pendingHandoffId;
     const me = loading = {keep, t0, keepActive};
     const query = M.apiQuery(state);
     let r;
@@ -437,6 +443,7 @@ function createLibrary(root, ctx) {
     } catch (err) {
       if (loading !== me) return;
       loading = null;
+      if (wantHandoff != null) pendingHandoffId = null;
       if (err?.name === "AbortError" || disposed) return;
       facetsAfterReady = false;
       showError(err);
@@ -444,6 +451,17 @@ function createLibrary(root, ctx) {
     }
     if (disposed || loading !== me) return;
     loading = null;
+    if (wantHandoff != null) {
+      pendingHandoffId = null;
+      const restricted = state.folder != null || state.collection != null || state.quick || (M.filterActive(state.filter) && !state.off);
+      if (restricted && !r.ids.includes(wantHandoff)) {
+        state = {...M.defaultState(), view: state.view, sort: state.sort, id: wantHandoff};
+        selection.single(wantHandoff);
+        paintChrome();
+        writeHash();
+        return reload({keep: false, t0, keepActive: true});
+      }
+    }
     // Where the view is now (the user may have scrolled while the list was loading).
     const anchor = keep ? grid.anchor() : null;
     source.commit(r);
