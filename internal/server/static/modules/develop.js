@@ -620,13 +620,15 @@ function createDevelop(root, ctx) {
     const layer = activeLayer();
     if (layer) {
       if (panel === "crop" || panel === "lens" || panel === "detail") return;
+      if (S.before) setBefore(false);
       const tops = new Set(keys.filter(isLocalParamKey).map((k) => k.split(".")[0]));
       for (const t of tops) layer.adjustments[t] = clone(LAYER_NEUTRAL_DEFAULTS[t]);
       S.reset = false;
       commit(clampEditLabel(`${layer.name}: Reset ${title}`));
       return;
     }
-    if (panel === "crop" && S.tool === "crop") { S.draft.crop = clone(S.defaults.crop); S.draft.rotate = S.defaults.rotate; S.draft.flip_h = S.defaults.flip_h; updateGeometry({reset: true}); cropTool.redraw(); requestRender(); return; }
+    if (panel === "crop" && S.tool === "crop") { resetCrop(); return; }
+    if (S.before) setBefore(false);
     const tops = new Set(keys.map((k) => k.split(".")[0]));
     for (const t of tops) S.params[t] = clone(S.defaults[t]);
     S.reset = false;
@@ -637,6 +639,7 @@ function createDevelop(root, ctx) {
     if (!S.params || S.mode !== "edit") return;
     if (S.tool === "crop") closeCrop();
     if (S.tool === "brush") setTool(null);
+    if (S.before) setBefore(false);
     S.selectedLayer = -1;
     S.inspectMask = false;
     S.params = clone(S.defaults);
@@ -1029,6 +1032,8 @@ function createDevelop(root, ctx) {
     if (S.mode !== "edit" || activeLayer()) return;
     if (S.tool === "crop") {
       S.draft = {crop: clone(S.defaults.crop), rotate: S.defaults.rotate, flip_h: S.defaults.flip_h};
+      S.angleBase = null;
+      panels.sliders.get("crop.angle")?.set(S.defaults.crop.angle);
       updateGeometry({reset: true});
       cropTool.redraw();
       paintCropInfo();
@@ -1054,6 +1059,7 @@ function createDevelop(root, ctx) {
   function applyPreset(p) {
     if (S.mode !== "edit") return;
     if (S.tool === "crop") closeCrop();
+    if (S.before) setBefore(false);
     S.params = pasteGroups(S.params, p.params, p.groups);
     S.reset = false;
     commit(clampEditLabel(`Preset: ${p.name}`));
@@ -1084,7 +1090,7 @@ function createDevelop(root, ctx) {
         }
       },
     });
-    if (res) { ctx.ui.toast({kind: "success", title: `Preset "${res.name}" saved`, message: res.groups.map((g) => GROUP_LABELS[g]).join(", ")}); loadPresets(); }
+    if (res) { ctx.ui.toast({kind: "success", title: `Preset "${res.name}" saved`, message: res.groups.map((g) => GROUP_LABELS[g] || g).join(", ")}); loadPresets(); }
   }
   async function updatePreset(p) {
     try {
@@ -1112,7 +1118,7 @@ function createDevelop(root, ctx) {
 
   // ---- copy / paste / sync ----------------------------------------------------------------------------
   function clipboardText(c) {
-    return c ? `Clipboard: ${c.groups.length === GROUP_NAMES.length ? "all settings" : c.groups.map((g) => GROUP_LABELS[g]).join(", ")}${c.name ? ` from ${c.name}` : ""}` : "";
+    return c ? `Clipboard: ${c.groups.length === GROUP_NAMES.length ? "all settings" : c.groups.map((g) => GROUP_LABELS[g] || g).join(", ")}${c.name ? ` from ${c.name}` : ""}` : "";
   }
   async function copySettings() {
     if (S.mode !== "edit") return;
@@ -1131,16 +1137,17 @@ function createDevelop(root, ctx) {
     clipboard = {params: stripLayers(S.params), groups, from: S.id, name: S.asset?.name || null};
     try { localStorage.setItem(CLIPBOARD_KEY, JSON.stringify(clipboard)); } catch { /* private mode */ }
     left.setClipboard(clipboardText(clipboard));
-    ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings copied", message: groups.map((g) => GROUP_LABELS[g]).join(", ")});
+    ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings copied", message: groups.map((g) => GROUP_LABELS[g] || g).join(", ")});
   }
   function pasteSettings() {
     if (S.mode !== "edit") return;
     if (!clipboard) { ctx.ui.toast({kind: "info", id: "dev-clip", title: "Nothing to paste", message: `Copy settings first (${ctx.keys.format("Mod+Shift+C")}).`}); return; }
     if (S.tool === "crop") closeCrop();
+    if (S.before) setBefore(false);
     S.params = pasteGroups(S.params, clipboard.params, clipboard.groups);
     S.reset = false;
     commit("Paste settings");
-    ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings pasted", message: clipboard.groups.map((g) => GROUP_LABELS[g]).join(", ")});
+    ctx.ui.toast({kind: "success", id: "dev-clip", title: "Settings pasted", message: clipboard.groups.map((g) => GROUP_LABELS[g] || g).join(", ")});
   }
   async function syncSettings(targetOverride = null) {
     if (S.mode !== "edit") return;

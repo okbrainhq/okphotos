@@ -4,6 +4,7 @@
 import {el, setText} from "../../lib/dom.js";
 import {panelSection, button, iconButton, setTip} from "../../lib/components.js";
 import {icon} from "../../lib/icons.js";
+import {GROUP_LABELS} from "./schema.js";
 
 export function buildLeft(h) {
   const info = el("dl.kv.dev-info");
@@ -52,7 +53,7 @@ export function buildLeft(h) {
       if (!list.length) { presetList.append(el("li.muted", "No presets yet.")); return; }
       for (const p of list) {
         const b = el("button.dev-item", {type: "button", dataset: {preset: String(p.id)}}, icon("sparkle"), el("span.dev-item-label", p.name));
-        setTip(b, `Apply ${p.name} (${p.groups.join(", ")}). Right-click for more.`);
+        setTip(b, `Apply ${p.name} (${p.groups.map((g) => GROUP_LABELS[g] || g).join(", ")}). Right-click for more.`);
         b.addEventListener("click", () => h.onPreset(p));
         b.addEventListener("contextmenu", (e) => { e.preventDefault(); h.onPresetMenu(p, e); });
         const more = iconButton("more", `More for ${p.name}`, (e) => h.onPresetMenu(p, e.currentTarget), {cls: "small dev-item-more"});

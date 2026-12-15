@@ -252,7 +252,7 @@ export function buildLayers(h) {
       "aria-current": baseSelected ? "true" : null,
       dataset: {layerSelect: "-1"},
     }, icon("layers"), el("span.dev-item-label", "Base"), el("span.dev-item-meta", "Global"));
-    setTip(baseBtn, "Global Base adjustments (Profile, WB, Tone, Curves, HSL, Crop, Lens, Detail)");
+    setTip(baseBtn, "Global Base adjustments (Profile, WB, Tone, Presence, Curves, HSL, Crop, Lens, Detail)");
     baseBtn.addEventListener("click", () => h.onSelect(-1));
     list.append(el("li.layer-row.layer-row-base", {dataset: {layerIndex: "-1"}, class: baseSelected ? "is-selected" : null}, baseBtn));
 

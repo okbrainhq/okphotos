@@ -293,6 +293,9 @@ try {
     await page.eval("okDevelop.instance.setParam('shadows', 40)");
     await page.eval("okDevelop.instance.setParam('whites', 15)");
     await page.eval("okDevelop.instance.setParam('blacks', -10)");
+    await page.eval("okDevelop.instance.setParam('texture', 30)");
+    await page.eval("okDevelop.instance.setParam('clarity', -15)");
+    await page.eval("okDevelop.instance.setParam('dehaze', 20)");
     await page.eval("okDevelop.instance.setParam('vibrance', 25)");
     await page.eval("okDevelop.instance.setParam('saturation', -20)");
     await page.eval("okDevelop.instance.setParam('curve.rgb', [[0, 0], [0.5, 0.62], [1, 1]])");
@@ -303,11 +306,12 @@ try {
     const adj = s.canonical.layers[0].adjustments;
     assert(adj.wb?.mode === "custom" && adj.wb.temp === 7400, `layer wb ${JSON.stringify(adj.wb)}`);
     assert(adj.highlights === -35 && adj.shadows === 40 && adj.whites === 15 && adj.blacks === -10, "layer tone");
-    assert(adj.vibrance === 25 && adj.saturation === -20, "layer presence");
+    assert(adj.texture === 30 && adj.clarity === -15 && adj.dehaze === 20, "layer presence texture/clarity/dehaze");
+    assert(adj.vibrance === 25 && adj.saturation === -20, "layer color vibrance/saturation");
     assert(adj.curve?.rgb?.length === 3, "layer curve");
     assert(adj.hsl?.s?.[5] === 30, "layer hsl");
     assert(!("v" in adj), "no v in layer adjustments");
-    assert(s.params.wb.mode === "as_shot" && s.params.highlights === 0 && s.params.vibrance === 0 && s.params.hsl.s[5] === 0, "Base adjustments completely untouched");
+    assert(s.params.wb.mode === "as_shot" && s.params.highlights === 0 && s.params.texture === 0 && s.params.clarity === 0 && s.params.dehaze === 0 && s.params.vibrance === 0 && s.params.hsl.s[5] === 0, "Base adjustments completely untouched");
 
     // Global-only controls (Profile, Crop, Lens, Detail) are clearly marked Global and disabled while Layer 1 is selected!
     for (const panelId of ["crop", "lens", "detail"]) {
