@@ -1,0 +1,1449 @@
+/*
+ * presence.c - Texture, Clarity and Dehaze: three distinct, edge-aware spatial signed controls
+ * (-100..100, 0 bit-exact no-op), anchored to the uncropped base image through a shared bounded
+ * cache on okp_base (okp_base.presence_cache).
+ *
+ * Research basis (original implementation from first principles; no proprietary algorithms):
+ *  - Atmospheric scattering & dark channel prior: K. He, J. Sun, X. Tang, "Single Image Haze
+ *    Removal Using Dark Channel Prior", IEEE TPAMI 33(12), 2011.
+ *  - Edge-preserving guided filtering & fast guided filter: K. He, J. Sun, X. Tang, "Guided
+ *    Image Filtering", IEEE TPAMI 35(6), 2013; K. He, J. Sun, "Fast Guided Filter", 2015.
+ *  - Frequency-selective Texture vs broader midtone Clarity design goals: Adobe ACR Texture
+ *    discussion (Max Wendt, 2019) and Lightroom Presence documentation.
+ *
+ * Shared uncropped grids (scale-consistency rule, matching tone_local.c):
+ *  - Coarse grid (<= OKP__PRESENCE_COARSE = 256 cells along long edge): serves Dehaze dark
+ *    channel + guided transmission refinement and Clarity wide self-guided local contrast.
+ *  - Fine grid (<= OKP__PRESENCE_FINE = 1024 cells along long edge): serves Texture's two
+ *    edge-protected guided scales (band-pass + smooth coring). For bases/overviews whose long
+ *    edge is already <= 1024 (including scale-8 overviews of <= 50 MP RAW files), the fine
+ *    grid reads src->px directly with zero extra RGB storage.
+ *  - All radii are fractions of the uncropped grid long edge, never output pixels. Sampling uses
+ *    the render sampler's affine base map, so previews, zoomed viewports, scale-1 tiles,
+ *    crops, rotations, flips, straighten angles, export strips and brush layers all agree
+ *    seamlessly without per-layer grid copies or full-resolution pyramids.
+ */
+#include "pipeline/stages.h"
+
+#include "base/base.h"
+#include "util/pool.h"
+
+#include <math.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- tunable signal constants ---- */
+
+/* Dehaze: patch min radius (~1.2% of long edge), guided refinement radius (~3.9%), eps in
+ * perceptual [0, 1] space, max haze weight omega, bounded inverse transmission floor, and
+ * negative forward-scattering optical depth scale. */
+#define DEHAZE_PATCH_REF   3u
+#define DEHAZE_GUIDE_REF   10u
+#define DEHAZE_GUIDE_EPS   0.002
+#define DEHAZE_OMEGA       0.90f
+#define DEHAZE_T_MIN       0.22f
+#define DEHAZE_SHADOW_FLR  0.10f
+#define DEHAZE_NEG_BETA    0.60
+#define DEHAZE_NEG_LUT_N   1024
+
+/* Clarity: broad self-guided radius (~3.5% of long edge), perceptual edge eps. */
+#define CLARITY_RADIUS_REF 9u
+#define CLARITY_EPS        0.006
+
+/* Texture: two edge-protected guided scales on the <= 1024 fine grid (~0.10% and ~0.49% of long
+ * edge), perceptual edge eps, smooth coring threshold and soft excursion bound. */
+#define TEX_R1_REF         1u
+#define TEX_R2_REF         5u
+#define TEX_EPS            0.006
+#define TEX_CORE_THR       0.006f
+#define TEX_SOFT_LIMIT     0.18f
+
+/* Minimum cell count to dispatch grid filtering across worker pool threads. */
+#define GRID_MT_MIN_CELLS  32768u
+
+/* ---- static read-only LUTs (built once via pthread_once) ---- */
+
+static float g_eotf[OKP__OETF_LUT_N + 2];
+static float g_neg_trans[DEHAZE_NEG_LUT_N + 2];
+static pthread_once_t g_presence_once = PTHREAD_ONCE_INIT;
+
+static void presence_luts_init(void)
+{
+    for (int i = 0; i <= OKP__OETF_LUT_N + 1; i++) {
+        const double p = (double)(i > OKP__OETF_LUT_N ? OKP__OETF_LUT_N : i) / (double)OKP__OETF_LUT_N;
+        g_eotf[i] = (float)okp__srgb_eotf(p);
+    }
+    for (int i = 0; i <= DEHAZE_NEG_LUT_N + 1; i++) {
+        const double x = (double)(i > DEHAZE_NEG_LUT_N ? DEHAZE_NEG_LUT_N : i) / (double)DEHAZE_NEG_LUT_N;
+        g_neg_trans[i] = (float)exp(-DEHAZE_NEG_BETA * x);
+    }
+}
+
+static inline void ensure_luts(void)
+{
+    pthread_once(&g_presence_once, presence_luts_init);
+}
+
+/* ---- small NaN-safe math helpers ---- */
+
+static inline float clamp01f(float v)
+{
+    return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
+}
+
+static inline float clampf(float v, float lo, float hi)
+{
+    return v > lo ? (v < hi ? v : hi) : lo;
+}
+
+static inline float sanitize_rgb(float v)
+{
+    return v > -1e4f ? (v < 1e4f ? v : 1e4f) : (v <= -1e4f ? -1e4f : 0.0f);
+}
+
+static inline float smoothstepf(float e0, float e1, float x)
+{
+    float t = (x - e0) / (e1 - e0);
+    t = clamp01f(t);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline float oetf_at(const float *lut, float y)
+{
+    const float u = sqrtf(clamp01f(y)) * (float)OKP__OETF_LUT_N;
+    const int k = (int)u;
+    const float f = u - (float)k;
+    return lut[k] + f * (lut[k + 1] - lut[k]);
+}
+
+static inline float eotf_at(const float *lut, float p)
+{
+    const float u = clamp01f(p) * (float)OKP__OETF_LUT_N;
+    const int k = (int)u;
+    const float f = u - (float)k;
+    return lut[k] + f * (lut[k + 1] - lut[k]);
+}
+
+static inline float neg_trans_at(const float *lut, float x)
+{
+    const float u = clamp01f(x) * (float)DEHAZE_NEG_LUT_N;
+    const int k = (int)u;
+    const float f = u - (float)k;
+    return lut[k] + f * (lut[k + 1] - lut[k]);
+}
+
+static inline float canon_f(float v)
+{
+    return v == 0.0f ? 0.0f : v;
+}
+
+/* ---- row bounds clipping (respect black outside straightened image) ---- */
+
+int okp__row_in_base(const okp__sampler *s, uint32_t oy, uint32_t *lo, uint32_t *hi)
+{
+    if (s->out_w == 0) {
+        *lo = *hi = 0;
+        return 0;
+    }
+    if (s->mode != OKP__SAMPLE_AFFINE) {
+        *lo = 0;
+        *hi = s->out_w;
+        return 1;
+    }
+    const double bx0 = s->ox0 + (double)oy * s->dyx;
+    const double by0 = s->oy0 + (double)oy * s->dyy;
+    const double dxx = s->dxx, dxy = s->dxy;
+    const double x_min = -1e-6, x_max = (double)s->base->width + 1e-6;
+    const double y_min = -1e-6, y_max = (double)s->base->height + 1e-6;
+
+    double t0 = 0.0, t1 = (double)(s->out_w - 1u);
+    if (fabs(dxx) < 1e-15) {
+        if (!(bx0 >= x_min && bx0 <= x_max)) {
+            *lo = *hi = 0;
+            return 0;
+        }
+    } else {
+        double a = (x_min - bx0) / dxx, b = (x_max - bx0) / dxx;
+        if (a > b) {
+            double sw = a;
+            a = b;
+            b = sw;
+        }
+        if (a > t0) t0 = a;
+        if (b < t1) t1 = b;
+        if (t0 > t1) {
+            *lo = *hi = 0;
+            return 0;
+        }
+    }
+    if (fabs(dxy) < 1e-15) {
+        if (!(by0 >= y_min && by0 <= y_max)) {
+            *lo = *hi = 0;
+            return 0;
+        }
+    } else {
+        double a = (y_min - by0) / dxy, b = (y_max - by0) / dxy;
+        if (a > b) {
+            double sw = a;
+            a = b;
+            b = sw;
+        }
+        if (a > t0) t0 = a;
+        if (b < t1) t1 = b;
+        if (t0 > t1) {
+            *lo = *hi = 0;
+            return 0;
+        }
+    }
+    double c0 = ceil(t0 - 1e-9);
+    double c1 = floor(t1 + 1e-9) + 1.0;
+    if (c0 < 0.0) c0 = 0.0;
+    if (c1 > (double)s->out_w) c1 = (double)s->out_w;
+    if (!(c0 < c1)) {
+        *lo = *hi = 0;
+        return 0;
+    }
+    *lo = (uint32_t)c0;
+    *hi = (uint32_t)c1;
+    return 1;
+}
+
+/* ---- shared presence cache owned by okp_base ---- */
+
+typedef struct upstream_key {
+    float    matrix[3][3];
+    float    dehaze;
+    float    highlights, shadows, whites, blacks;
+    uint32_t look;
+    float    contrast;
+    uint32_t curve_n;
+    float    curve_pt[OKP_CURVE_MAX_POINTS][2];
+} upstream_key;
+
+struct okp__presence_cache {
+    /* Coarse grid (<= 256 long edge). */
+    uint32_t cw, ch;
+    float   *coarse_rgb; /* cw * ch * 3, interleaved Rec.2020 */
+
+    /* Fine grid (<= 1024 long edge). fine_rgb is NULL when reading src->px directly. */
+    uint32_t fw, fh;
+    float   *fine_rgb;
+    int      have_fine_grid;
+
+    /* Global scene-linear Dehaze (after matrix): depends only on matrix[3][3]. */
+    float *dehaze_ab; /* (ch + 1) * 2 * (cw + 1) */
+    float  dehaze_airlight;
+    float  dehaze_airlight_veil;
+    float  dehaze_mkey[3][3];
+    int    have_dehaze;
+
+    /* Post-global display-linear Clarity (coarse grid). */
+    float       *clar_ab; /* (ch + 1) * 2 * (cw + 1) */
+    upstream_key clar_key;
+    int          have_clar;
+
+    /* Post-global display-linear Dehaze for brush layers (coarse grid). */
+    float       *layer_dehaze_ab; /* (ch + 1) * 2 * (cw + 1) */
+    float        layer_dehaze_airlight;
+    float        layer_dehaze_airlight_veil;
+    upstream_key layer_dehaze_key;
+    int          have_layer_dehaze;
+
+    /* Post-global display-linear Texture band-pass (fine grid, 1 float per cell). */
+    float       *tex_band; /* (fh + 1) * (fw + 1) */
+    upstream_key tex_key;
+    int          have_tex;
+};
+
+void okp__presence_cache_free(struct okp__presence_cache *c)
+{
+    if (!c) return;
+    free(c->coarse_rgb);
+    free(c->fine_rgb);
+    okp__aligned_free(c->dehaze_ab);
+    okp__aligned_free(c->clar_ab);
+    okp__aligned_free(c->layer_dehaze_ab);
+    okp__aligned_free(c->tex_band);
+    free(c);
+}
+
+static void make_upstream_key(upstream_key *k, const float matrix[3][3], const okp_params *p)
+{
+    memset(k, 0, sizeof *k);
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) k->matrix[i][j] = canon_f(matrix[i][j]);
+    k->dehaze = canon_f(p->dehaze);
+    k->highlights = canon_f(p->highlights);
+    k->shadows = canon_f(p->shadows);
+    k->whites = canon_f(p->whites);
+    k->blacks = canon_f(p->blacks);
+    k->look = p->look;
+    k->contrast = canon_f(p->contrast);
+    k->curve_n = p->curve_rgb.n;
+    if (k->curve_n >= 2 && k->curve_n <= OKP_CURVE_MAX_POINTS) {
+        for (uint32_t i = 0; i < k->curve_n; i++) {
+            k->curve_pt[i][0] = canon_f(p->curve_rgb.pt[i][0]);
+            k->curve_pt[i][1] = canon_f(p->curve_rgb.pt[i][1]);
+        }
+    } else {
+        k->curve_n = 0;
+    }
+}
+
+static void grid_dims(uint32_t w, uint32_t h, uint32_t max_long, uint32_t *gw, uint32_t *gh)
+{
+    const uint32_t longest = w > h ? w : h;
+    const uint32_t gl = longest < max_long ? (longest ? longest : 1u) : max_long;
+    const uint32_t a = (uint32_t)(((uint64_t)w * gl + longest / 2) / (longest ? longest : 1u));
+    const uint32_t b = (uint32_t)(((uint64_t)h * gl + longest / 2) / (longest ? longest : 1u));
+    *gw = a ? a : 1u;
+    *gh = b ? b : 1u;
+}
+
+static uint32_t scaled_radius(uint32_t gl, uint32_t ref_r, uint32_t ref_long, uint32_t min_r)
+{
+    uint32_t r = (uint32_t)(((uint64_t)gl * ref_r + ref_long / 2) / ref_long);
+    return r < min_r ? min_r : r;
+}
+
+/* ---- area-average downsampling onto a grid (matches tone_local.c) ---- */
+
+typedef struct cell_span_t {
+    uint32_t first, last;
+    float    wf, wl;
+} cell_span_t;
+
+static void make_span(uint32_t i, uint32_t n, uint32_t size, cell_span_t *sp)
+{
+    const double lo = (double)i * size / n, hi = (double)(i + 1) * size / n;
+    uint32_t first = (uint32_t)lo, last = (uint32_t)ceil(hi);
+    last = last > first ? last - 1 : first;
+    if (last >= size) last = size - 1;
+    sp->first = first;
+    sp->last = last;
+    if (first == last) {
+        sp->wf = sp->wl = (float)(hi - lo);
+    } else {
+        sp->wf = (float)((double)(first + 1) - lo);
+        sp->wl = (float)(hi - (double)last);
+    }
+}
+
+typedef struct downsample_job {
+    const float       *src_px;
+    uint32_t           src_w, src_h;
+    size_t             src_stride;
+    float             *dst_rgb;
+    uint32_t           gw, gh;
+    const cell_span_t *cols;
+} downsample_job;
+
+static int downsample_rows(void *arg, uint32_t j0, uint32_t j1)
+{
+    const downsample_job *job = arg;
+    const uint32_t gw = job->gw, gh = job->gh;
+    const double norm = ((double)gw / job->src_w) * ((double)gh / job->src_h);
+    double *acc = malloc((size_t)gw * 3 * sizeof *acc);
+    if (!acc) return OKP_E_NOMEM;
+    for (uint32_t j = j0; j < j1; j++) {
+        cell_span_t rs;
+        make_span(j, gh, job->src_h, &rs);
+        memset(acc, 0, (size_t)gw * 3 * sizeof *acc);
+        for (uint32_t y = rs.first; y <= rs.last; y++) {
+            const double wy = y == rs.first ? rs.wf : (y == rs.last ? rs.wl : 1.0);
+            const float *row = job->src_px + (size_t)y * job->src_stride;
+            for (uint32_t i = 0; i < gw; i++) {
+                const cell_span_t *c = &job->cols[i];
+                const float *p = row + (size_t)c->first * 3;
+                double r = (double)sanitize_rgb(p[0]) * c->wf;
+                double g = (double)sanitize_rgb(p[1]) * c->wf;
+                double b = (double)sanitize_rgb(p[2]) * c->wf;
+                if (c->last > c->first) {
+                    float fr = 0.0f, fg = 0.0f, fb = 0.0f;
+                    for (uint32_t x = c->first + 1; x < c->last; x++) {
+                        const float *q = row + (size_t)x * 3;
+                        fr += sanitize_rgb(q[0]);
+                        fg += sanitize_rgb(q[1]);
+                        fb += sanitize_rgb(q[2]);
+                    }
+                    const float *q = row + (size_t)c->last * 3;
+                    r += (double)fr + (double)sanitize_rgb(q[0]) * c->wl;
+                    g += (double)fg + (double)sanitize_rgb(q[1]) * c->wl;
+                    b += (double)fb + (double)sanitize_rgb(q[2]) * c->wl;
+                }
+                acc[i * 3] += r * wy;
+                acc[i * 3 + 1] += g * wy;
+                acc[i * 3 + 2] += b * wy;
+            }
+        }
+        float *out = job->dst_rgb + (size_t)j * gw * 3;
+        for (uint32_t i = 0; i < gw * 3; i++) out[i] = (float)(acc[i] * norm);
+    }
+    free(acc);
+    return OKP_OK;
+}
+
+static int build_area_grid(const float *src_px, uint32_t src_w, uint32_t src_h, size_t src_stride,
+                           uint32_t gw, uint32_t gh, const okp_ctx *ctx, float **out_rgb)
+{
+    float *rgb = malloc((size_t)gw * gh * 3 * sizeof(float));
+    cell_span_t *cols = malloc((size_t)gw * sizeof *cols);
+    if (!rgb || !cols) {
+        free(rgb);
+        free(cols);
+        return 0;
+    }
+    for (uint32_t i = 0; i < gw; i++) make_span(i, gw, src_w, &cols[i]);
+    downsample_job job = {src_px, src_w, src_h, src_stride, rgb, gw, gh, cols};
+    const uint32_t threads = (uint64_t)src_w * src_h >= GRID_MT_MIN_CELLS ? okp__ctx_threads(ctx) : 1u;
+    const uint32_t grain = gh >= 64 ? 8u : 4u;
+    int rc = okp__pool_ranges(okp__ctx_pool(ctx), gh, grain, threads, downsample_rows, &job, NULL);
+    free(cols);
+    if (rc != OKP_OK) {
+        free(rgb);
+        return 0;
+    }
+    *out_rgb = rgb;
+    return 1;
+}
+
+static struct okp__presence_cache *ensure_cache(okp_base *src)
+{
+    if (!src->presence_cache) src->presence_cache = calloc(1, sizeof *src->presence_cache);
+    return src->presence_cache;
+}
+
+static int ensure_coarse_grid(okp_base *src, struct okp__presence_cache *c)
+{
+    if (c->coarse_rgb) return 1;
+    grid_dims(src->width, src->height, OKP__PRESENCE_COARSE, &c->cw, &c->ch);
+    const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
+    if (c->fine_rgb)
+        return build_area_grid(c->fine_rgb, c->fw, c->fh, (size_t)c->fw * 3, c->cw, c->ch, ctx, &c->coarse_rgb);
+    return build_area_grid(src->px, src->width, src->height, src->stride, c->cw, c->ch, ctx, &c->coarse_rgb);
+}
+
+static int ensure_fine_grid(okp_base *src, struct okp__presence_cache *c)
+{
+    if (c->have_fine_grid) return 1;
+    grid_dims(src->width, src->height, OKP__PRESENCE_FINE, &c->fw, &c->fh);
+    if (c->fw == src->width && c->fh == src->height) {
+        /* Read src->px directly: zero extra RGB memory for bases/overviews <= 1024 long edge. */
+        c->fine_rgb = NULL;
+        c->have_fine_grid = 1;
+        return 1;
+    }
+    const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
+    if (!build_area_grid(src->px, src->width, src->height, src->stride, c->fw, c->fh, ctx, &c->fine_rgb)) return 0;
+    c->have_fine_grid = 1;
+    return 1;
+}
+
+/* ---- fast O(N) box mean (parallelized, double running sum on float buffers) ---- */
+
+typedef struct box2_job {
+    const float *s0, *s1; /* s1 may be NULL (single-channel mode) */
+    float       *t0, *t1;
+    float       *d0, *d1;
+    uint32_t     w, h, r;
+} box2_job;
+
+static int box2_horiz(void *arg, uint32_t y0, uint32_t y1)
+{
+    const box2_job *j = arg;
+    const uint32_t w = j->w, r = j->r;
+    const int pair = j->s1 != NULL;
+    for (uint32_t y = y0; y < y1; y++) {
+        const float *a = j->s0 + (size_t)y * w;
+        float *oa = j->t0 + (size_t)y * w;
+        if (!pair) {
+            if (r == 1 && w >= 3) {
+                oa[0] = (float)((double)a[0] + (double)a[1]);
+                for (uint32_t x = 1; x + 1 < w; x++) oa[x] = (float)((double)a[x - 1] + (double)a[x] + (double)a[x + 1]);
+                oa[w - 1] = (float)((double)a[w - 2] + (double)a[w - 1]);
+            } else {
+                double sum = 0.0;
+                for (uint32_t x = 0; x <= r && x < w; x++) sum += (double)a[x];
+                for (uint32_t x = 0; x < w; x++) {
+                    oa[x] = (float)sum;
+                    if (x + r + 1 < w) sum += (double)a[x + r + 1];
+                    if (x >= r) sum -= (double)a[x - r];
+                }
+            }
+        } else {
+            const float *b = j->s1 + (size_t)y * w;
+            float *ob = j->t1 + (size_t)y * w;
+            if (r == 1 && w >= 3) {
+                oa[0] = (float)((double)a[0] + (double)a[1]);
+                ob[0] = (float)((double)b[0] + (double)b[1]);
+                for (uint32_t x = 1; x + 1 < w; x++) {
+                    oa[x] = (float)((double)a[x - 1] + (double)a[x] + (double)a[x + 1]);
+                    ob[x] = (float)((double)b[x - 1] + (double)b[x] + (double)b[x + 1]);
+                }
+                oa[w - 1] = (float)((double)a[w - 2] + (double)a[w - 1]);
+                ob[w - 1] = (float)((double)b[w - 2] + (double)b[w - 1]);
+            } else {
+                double sa = 0.0, sb = 0.0;
+                for (uint32_t x = 0; x <= r && x < w; x++) {
+                    sa += (double)a[x];
+                    sb += (double)b[x];
+                }
+                for (uint32_t x = 0; x < w; x++) {
+                    oa[x] = (float)sa;
+                    ob[x] = (float)sb;
+                    if (x + r + 1 < w) {
+                        sa += (double)a[x + r + 1];
+                        sb += (double)b[x + r + 1];
+                    }
+                    if (x >= r) {
+                        sa -= (double)a[x - r];
+                        sb -= (double)b[x - r];
+                    }
+                }
+            }
+        }
+    }
+    return OKP_OK;
+}
+
+/* Cache-tiled vertical pass: sweeps 32 adjacent columns per row so every read/write is
+ * contiguous in L1 cache instead of striding across rows. */
+#define BOX_VTILE 32u
+
+static int box2_vert(void *arg, uint32_t x0, uint32_t x1)
+{
+    const box2_job *j = arg;
+    const uint32_t w = j->w, h = j->h, r = j->r;
+    const int pair = j->t1 != NULL;
+    double sa[BOX_VTILE], sb[BOX_VTILE], inv_wx[BOX_VTILE];
+
+    for (uint32_t xb = x0; xb < x1; xb += BOX_VTILE) {
+        const uint32_t cnt = x1 - xb < BOX_VTILE ? x1 - xb : BOX_VTILE;
+        for (uint32_t k = 0; k < cnt; k++) {
+            const uint32_t x = xb + k;
+            const uint32_t lo = x > r ? x - r : 0u;
+            const uint32_t hi = x + r < w ? x + r : w - 1u;
+            inv_wx[k] = 1.0 / (double)(hi - lo + 1u);
+            sa[k] = 0.0;
+            sb[k] = 0.0;
+        }
+        const uint32_t init_y = r < h ? r + 1u : h;
+        if (!pair) {
+            for (uint32_t y = 0; y < init_y; y++) {
+                const float *row = j->t0 + (size_t)y * w + xb;
+                for (uint32_t k = 0; k < cnt; k++) sa[k] += (double)row[k];
+            }
+            for (uint32_t y = 0; y < h; y++) {
+                const uint32_t ylo = y > r ? y - r : 0u;
+                const uint32_t yhi = y + r < h ? y + r : h - 1u;
+                const double inv_wy = 1.0 / (double)(yhi - ylo + 1u);
+                float *dst = j->d0 + (size_t)y * w + xb;
+                for (uint32_t k = 0; k < cnt; k++) dst[k] = (float)(sa[k] * inv_wx[k] * inv_wy);
+                if (y + r + 1u < h) {
+                    const float *add = j->t0 + (size_t)(y + r + 1u) * w + xb;
+                    for (uint32_t k = 0; k < cnt; k++) sa[k] += (double)add[k];
+                }
+                if (y >= r) {
+                    const float *sub = j->t0 + (size_t)(y - r) * w + xb;
+                    for (uint32_t k = 0; k < cnt; k++) sa[k] -= (double)sub[k];
+                }
+            }
+        } else {
+            for (uint32_t y = 0; y < init_y; y++) {
+                const float *ra = j->t0 + (size_t)y * w + xb;
+                const float *rb = j->t1 + (size_t)y * w + xb;
+                for (uint32_t k = 0; k < cnt; k++) {
+                    sa[k] += (double)ra[k];
+                    sb[k] += (double)rb[k];
+                }
+            }
+            for (uint32_t y = 0; y < h; y++) {
+                const uint32_t ylo = y > r ? y - r : 0u;
+                const uint32_t yhi = y + r < h ? y + r : h - 1u;
+                const double inv_wy = 1.0 / (double)(yhi - ylo + 1u);
+                float *da = j->d0 + (size_t)y * w + xb;
+                float *db = j->d1 + (size_t)y * w + xb;
+                for (uint32_t k = 0; k < cnt; k++) {
+                    const double inv = inv_wx[k] * inv_wy;
+                    da[k] = (float)(sa[k] * inv);
+                    db[k] = (float)(sb[k] * inv);
+                }
+                if (y + r + 1u < h) {
+                    const float *aa = j->t0 + (size_t)(y + r + 1u) * w + xb;
+                    const float *ab = j->t1 + (size_t)(y + r + 1u) * w + xb;
+                    for (uint32_t k = 0; k < cnt; k++) {
+                        sa[k] += (double)aa[k];
+                        sb[k] += (double)ab[k];
+                    }
+                }
+                if (y >= r) {
+                    const float *xa = j->t0 + (size_t)(y - r) * w + xb;
+                    const float *xb_ = j->t1 + (size_t)(y - r) * w + xb;
+                    for (uint32_t k = 0; k < cnt; k++) {
+                        sa[k] -= (double)xa[k];
+                        sb[k] -= (double)xb_[k];
+                    }
+                }
+            }
+        }
+    }
+    return OKP_OK;
+}
+
+static void box_mean_pair(const float *s0, const float *s1, float *d0, float *d1, float *t0, float *t1,
+                          uint32_t w, uint32_t h, uint32_t r, const okp_ctx *ctx)
+{
+    box2_job job = {s0, s1, t0, t1, d0, d1, w, h, r};
+    const uint32_t threads = (uint64_t)w * h >= GRID_MT_MIN_CELLS ? okp__ctx_threads(ctx) : 1u;
+    if (threads <= 1u) {
+        box2_horiz(&job, 0, h);
+        box2_vert(&job, 0, w);
+        return;
+    }
+    okp__pool *pool = okp__ctx_pool(ctx);
+    const uint32_t gh = h >= 64 ? 16u : 4u;
+    const uint32_t gw = w >= 64 ? BOX_VTILE : 16u;
+    okp__pool_ranges(pool, h, gh, threads, box2_horiz, &job, NULL);
+    okp__pool_ranges(pool, w, gw, threads, box2_vert, &job, NULL);
+}
+
+/* ---- guided filters (He, Sun & Tang TPAMI 2013) ---- */
+
+/* General guided filter of `src` guided by `guide` (src == guide is self-guided).
+ * Writes (h + 1) rows of 2 * (w + 1) interleaved (A, B) floats into `ab`. Returns 1 on success. */
+static int guided_filter_ab(const float *guide, const float *src, uint32_t w, uint32_t h, uint32_t radius,
+                            double eps, float *ab, const okp_ctx *ctx)
+{
+    const size_t n = (size_t)w * h;
+    const int self = src == guide;
+    const size_t planes = self ? 6u : 8u;
+    float *buf = malloc(n * planes * sizeof(float));
+    if (!buf) return 0;
+
+    float *ii = buf;
+    float *mi = buf + n;
+    float *mii = buf + 2 * n;
+    float *t0 = buf + 3 * n;
+    float *t1 = buf + 4 * n;
+    float *b_arr = buf + 5 * n;
+
+    for (size_t i = 0; i < n; i++) ii[i] = guide[i] * guide[i];
+    box_mean_pair(guide, ii, mi, mii, t0, t1, w, h, radius, ctx);
+
+    if (self) {
+        for (size_t i = 0; i < n; i++) {
+            double var = (double)mii[i] - (double)mi[i] * (double)mi[i];
+            if (!(var > 0.0)) var = 0.0;
+            const double a = var / (var + eps);
+            ii[i] = (float)a;
+            b_arr[i] = (float)((double)mi[i] * (1.0 - a));
+        }
+    } else {
+        float *ip = buf + 6 * n;
+        float *mp = buf + 7 * n;
+        for (size_t i = 0; i < n; i++) ip[i] = guide[i] * src[i];
+        /* Re-use t0/t1 as scratch; output mean_p -> mp, mean_ip -> b_arr. */
+        box_mean_pair(src, ip, mp, b_arr, t0, t1, w, h, radius, ctx);
+        for (size_t i = 0; i < n; i++) {
+            double var = (double)mii[i] - (double)mi[i] * (double)mi[i];
+            if (!(var > 0.0)) var = 0.0;
+            const double cov = (double)b_arr[i] - (double)mi[i] * (double)mp[i];
+            const double a = cov / (var + eps);
+            ii[i] = (float)a;
+            b_arr[i] = (float)((double)mp[i] - a * (double)mi[i]);
+        }
+    }
+
+    /* Second pass: average a and b -> mi, mii. */
+    box_mean_pair(ii, b_arr, mi, mii, t0, t1, w, h, radius, ctx);
+
+    /* Interleave with 1-cell border replication for branch-free bilinear sampling. */
+    const size_t row = 2u * ((size_t)w + 1u);
+    for (uint32_t y = 0; y <= h; y++) {
+        const uint32_t sy = y < h ? y : h - 1u;
+        float *o = ab + (size_t)y * row;
+        const float *pa = mi + (size_t)sy * w;
+        const float *pb = mii + (size_t)sy * w;
+        for (uint32_t x = 0; x <= w; x++) {
+            const uint32_t sx = x < w ? x : w - 1u;
+            o[2 * x] = pa[sx];
+            o[2 * x + 1] = pb[sx];
+        }
+    }
+    free(buf);
+    return 1;
+}
+
+/* Self-guided filter evaluated on the grid itself: out[i] = A[i] * guide[i] + B[i].
+ * Optionally writes the averaged edge slope A[i] into `out_a` (if non-NULL).
+ * `scratch` holds 6 * w * h floats provided by caller so two scales share one allocation. */
+static void guided_self_eval(const float *guide, uint32_t w, uint32_t h, uint32_t radius, double eps,
+                             float *out, float *out_a, float *scratch, const okp_ctx *ctx)
+{
+    const size_t n = (size_t)w * h;
+    float *ii = scratch;
+    float *mi = scratch + n;
+    float *mii = scratch + 2 * n;
+    float *t0 = scratch + 3 * n;
+    float *t1 = scratch + 4 * n;
+    float *b_arr = scratch + 5 * n;
+
+    for (size_t i = 0; i < n; i++) ii[i] = guide[i] * guide[i];
+    box_mean_pair(guide, ii, mi, mii, t0, t1, w, h, radius, ctx);
+    for (size_t i = 0; i < n; i++) {
+        double var = (double)mii[i] - (double)mi[i] * (double)mi[i];
+        if (!(var > 0.0)) var = 0.0;
+        const double a = var / (var + eps);
+        ii[i] = (float)a;
+        b_arr[i] = (float)((double)mi[i] * (1.0 - a));
+    }
+    box_mean_pair(ii, b_arr, mi, mii, t0, t1, w, h, radius, ctx);
+    if (out_a) {
+        for (size_t i = 0; i < n; i++) {
+            out_a[i] = mi[i];
+            out[i] = mi[i] * guide[i] + mii[i];
+        }
+    } else {
+        for (size_t i = 0; i < n; i++) out[i] = mi[i] * guide[i] + mii[i];
+    }
+}
+
+/* ---- O(N) separable 2D sliding-window minimum for the dark channel ---- */
+
+static void min_1d_deque(const float *src, ptrdiff_t sstep, float *dst, ptrdiff_t dstep,
+                         uint32_t n, uint32_t r, uint32_t *dq)
+{
+    uint32_t head = 0, tail = 0;
+    const uint32_t init_end = r < n ? r + 1u : n;
+    for (uint32_t i = 0; i < init_end; i++) {
+        const float v = src[(ptrdiff_t)i * sstep];
+        while (tail > head && src[(ptrdiff_t)dq[tail - 1u] * sstep] >= v) tail--;
+        dq[tail++] = i;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (i > r && dq[head] < i - r) head++;
+        dst[(ptrdiff_t)i * dstep] = src[(ptrdiff_t)dq[head] * sstep];
+        const uint32_t add = i + r + 1u;
+        if (add < n) {
+            const float v = src[(ptrdiff_t)add * sstep];
+            while (tail > head && src[(ptrdiff_t)dq[tail - 1u] * sstep] >= v) tail--;
+            dq[tail++] = add;
+        }
+    }
+}
+
+static int min_filter_2d(const float *src, float *dst, uint32_t w, uint32_t h, uint32_t r)
+{
+    const size_t n = (size_t)w * h;
+    const uint32_t maxd = w > h ? w : h;
+    float *tmp = malloc(n * sizeof(float));
+    uint32_t *dq = malloc((size_t)maxd * sizeof *dq);
+    if (!tmp || !dq) {
+        free(tmp);
+        free(dq);
+        return 0;
+    }
+    for (uint32_t y = 0; y < h; y++)
+        min_1d_deque(src + (size_t)y * w, 1, tmp + (size_t)y * w, 1, w, r, dq);
+    for (uint32_t x = 0; x < w; x++)
+        min_1d_deque(tmp + x, (ptrdiff_t)w, dst + x, (ptrdiff_t)w, h, r, dq);
+    free(tmp);
+    free(dq);
+    return 1;
+}
+
+/* ---- Dehaze grid builder (scene-linear for global, display-linear for brush layers) ---- */
+
+/* Computes neutral airlight A, A_veil and guided transmission coefficients `ab` from a coarse
+ * linear RGB buffer `rgb` (cw * ch * 3, already transformed to the working light of the stage). */
+static int dehaze_from_coarse_rgb(const float *rgb, uint32_t cw, uint32_t ch, const okp_ctx *ctx,
+                                  float *ab, float *out_A, float *out_A_veil)
+{
+    ensure_luts();
+    const float *oetf = okp__cs()->oetf;
+    const size_t n = (size_t)cw * ch;
+    float *buf = malloc(n * 4 * sizeof(float));
+    if (!buf) return 0;
+    float *d0 = buf;
+    float *dark = buf + n;
+    float *lum = buf + 2 * n;
+    float *guide = buf + 3 * n;
+
+    for (size_t i = 0; i < n; i++) {
+        const float *p = rgb + i * 3;
+        const float r = clampf(p[0], 0.0f, 4.0f);
+        const float g = clampf(p[1], 0.0f, 4.0f);
+        const float b = clampf(p[2], 0.0f, 4.0f);
+        float m = r < g ? r : g;
+        if (b < m) m = b;
+        d0[i] = m;
+        const float y = OKP__LUMA_R * r + OKP__LUMA_G * g + OKP__LUMA_B * b;
+        lum[i] = y;
+        guide[i] = oetf_at(oetf, y);
+    }
+
+    const uint32_t cl = cw > ch ? cw : ch;
+    const uint32_t r_patch = scaled_radius(cl, DEHAZE_PATCH_REF, OKP__PRESENCE_COARSE, 1u);
+    const uint32_t r_guide = scaled_radius(cl, DEHAZE_GUIDE_REF, OKP__PRESENCE_COARSE, 2u);
+
+    if (!min_filter_2d(d0, dark, cw, ch, r_patch)) {
+        free(buf);
+        return 0;
+    }
+
+    /* Robust neutral airlight A: mean capped luminance over the top 1% brightest dark-channel
+     * cells (falls back to 98th-percentile luminance when dark channel is everywhere ~0). */
+    float d_max = 0.0f;
+    for (size_t i = 0; i < n; i++)
+        if (dark[i] > d_max) d_max = dark[i];
+
+    double a_raw = 0.75;
+    if (d_max > 1e-4f) {
+        uint32_t hist[256] = {0};
+        const float inv = 255.0f / d_max;
+        for (size_t i = 0; i < n; i++) {
+            int bin = (int)(dark[i] * inv);
+            if (bin < 0) bin = 0;
+            if (bin > 255) bin = 255;
+            hist[bin]++;
+        }
+        const size_t want = n / 100u > 1u ? n / 100u : 1u;
+        size_t acc = 0;
+        int thr_bin = 255;
+        for (int b = 255; b >= 0; b--) {
+            acc += hist[b];
+            thr_bin = b;
+            if (acc >= want) break;
+        }
+        const float thr = ((float)thr_bin / 255.0f) * d_max * 0.999999f;
+        /* Among the haziest top-1% dark-channel cells, average the brightest quarter of capped
+         * luminance (follows He et al.'s brightest-in-top-dark-channel airlight selection while
+         * staying robust against single-pixel outliers and preserving neutral scalar A). */
+        uint32_t lhist[256] = {0};
+        size_t cnt = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (dark[i] >= thr) {
+                const float y = clamp01f(lum[i]);
+                int lb = (int)(y * 255.0f);
+                if (lb > 255) lb = 255;
+                lhist[lb]++;
+                cnt++;
+            }
+        }
+        if (cnt > 0) {
+            const size_t top_q = cnt / 4u > 1u ? cnt / 4u : 1u;
+            size_t lacc = 0;
+            int lthr_bin = 255;
+            for (int b = 255; b >= 0; b--) {
+                lacc += lhist[b];
+                lthr_bin = b;
+                if (lacc >= top_q) break;
+            }
+            const float lthr = ((float)lthr_bin / 255.0f) * 0.999999f;
+            double sum = 0.0;
+            size_t lcnt = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (dark[i] >= thr) {
+                    const float y = clamp01f(lum[i]);
+                    if (y >= lthr) {
+                        sum += (double)y;
+                        lcnt++;
+                    }
+                }
+            }
+            if (lcnt > 0) a_raw = sum / (double)lcnt;
+        }
+    } else {
+        uint32_t hist[256] = {0};
+        for (size_t i = 0; i < n; i++) {
+            int bin = (int)(clamp01f(lum[i]) * 255.0f);
+            hist[bin]++;
+        }
+        const size_t want = n / 50u > 1u ? n / 50u : 1u;
+        size_t acc = 0;
+        int thr_bin = 255;
+        for (int b = 255; b >= 0; b--) {
+            acc += hist[b];
+            thr_bin = b;
+            if (acc >= want) break;
+        }
+        a_raw = (double)thr_bin / 255.0;
+    }
+
+    const float A = clampf((float)a_raw, 0.15f, 1.0f);
+    const float A_veil = clampf((float)a_raw, 0.78f, 0.92f);
+
+    /* Raw transmission with smooth clear-albedo rolloff: keeps genuinely clear low-dark-channel
+     * regions close to t = 1 while preserving full physical haze estimation where dark/A is high. */
+    const float inv_A = 1.0f / A;
+    for (size_t i = 0; i < n; i++) {
+        const float nd = clamp01f(dark[i] * inv_A);
+        const float nd_eff = (nd * nd) / (nd + 0.08f);
+        d0[i] = 1.0f - DEHAZE_OMEGA * nd_eff;
+    }
+
+    const int ok = guided_filter_ab(guide, d0, cw, ch, r_guide, DEHAZE_GUIDE_EPS, ab, ctx);
+    free(buf);
+    if (!ok) return 0;
+    *out_A = A;
+    *out_A_veil = A_veil;
+    return 1;
+}
+
+static const float g_dehaze_fallback[8] = {0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f};
+static const float g_tex_fallback[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+static const float g_clar_fallback[8] = {1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f};
+
+static void dehaze_fallback(okp__dehaze *d, float strength)
+{
+    /* 1x1 identity transmission (a = 0, b = 1 -> t_est = 1, h = 0). */
+    d->ab = g_dehaze_fallback;
+    d->row = 4;
+    d->gx_max = d->gy_max = 0.0f;
+    d->kx = d->ky = 0.0;
+    d->strength = strength;
+    d->airlight = 0.75f;
+    d->airlight_veil = 0.75f;
+}
+
+int okp__dehaze_build(okp__dehaze *d, const okp_base *base, const float matrix[3][3], float dehaze, okp_err *err)
+{
+    ensure_luts();
+    const float strength = dehaze / 100.0f;
+    okp_base *src = (okp_base *)(uintptr_t)okp__base_overview(base);
+    if (!src || !src->px || !src->width || !src->height || !base->width || !base->height) {
+        dehaze_fallback(d, strength);
+        return OKP_OK;
+    }
+    struct okp__presence_cache *c = ensure_cache(src);
+    if (!c || !ensure_coarse_grid(src, c))
+        return okp__fail(err, OKP_E_NOMEM, "out of memory for the dehaze grid");
+
+    float mkey[3][3];
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) mkey[i][j] = canon_f(matrix[i][j]);
+
+    if (!c->have_dehaze || memcmp(c->dehaze_mkey, mkey, sizeof mkey) != 0) {
+        c->have_dehaze = 0;
+        if (!c->dehaze_ab) {
+            c->dehaze_ab = okp__aligned_alloc((size_t)(c->ch + 1u) * 2u * (c->cw + 1u) * sizeof(float));
+            if (!c->dehaze_ab) return okp__fail(err, OKP_E_NOMEM, "out of memory for the dehaze grid");
+        }
+        const size_t n = (size_t)c->cw * c->ch;
+        float *tr = malloc(n * 3 * sizeof(float));
+        if (!tr) return okp__fail(err, OKP_E_NOMEM, "out of memory for the dehaze grid");
+        for (size_t i = 0; i < n; i++) {
+            const float *p = c->coarse_rgb + i * 3;
+            const float x = p[0], y = p[1], z = p[2];
+            tr[i * 3] = matrix[0][0] * x + matrix[0][1] * y + matrix[0][2] * z;
+            tr[i * 3 + 1] = matrix[1][0] * x + matrix[1][1] * y + matrix[1][2] * z;
+            tr[i * 3 + 2] = matrix[2][0] * x + matrix[2][1] * y + matrix[2][2] * z;
+        }
+        const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
+        const int ok = dehaze_from_coarse_rgb(tr, c->cw, c->ch, ctx, c->dehaze_ab, &c->dehaze_airlight,
+                                              &c->dehaze_airlight_veil);
+        free(tr);
+        if (!ok) return okp__fail(err, OKP_E_NOMEM, "out of memory for the dehaze grid");
+        memcpy(c->dehaze_mkey, mkey, sizeof mkey);
+        c->have_dehaze = 1;
+    }
+
+    d->ab = c->dehaze_ab;
+    d->row = 2u * ((size_t)c->cw + 1u);
+    d->gx_max = (float)(c->cw - 1u);
+    d->gy_max = (float)(c->ch - 1u);
+    d->kx = (double)c->cw / (double)base->width;
+    d->ky = (double)c->ch / (double)base->height;
+    d->strength = strength;
+    d->airlight = c->dehaze_airlight;
+    d->airlight_veil = c->dehaze_airlight_veil;
+    return OKP_OK;
+}
+
+/* ---- upstream transform of a grid to display-linear RGB / perceptual lightness ---- */
+
+typedef struct grid_xform_job {
+    const float     *src_rgb;
+    size_t           src_stride; /* floats per row of src_rgb */
+    uint32_t         gw, gh;
+    const okp__plan *plan;
+    const float     *oetf;
+    float           *out_p;   /* optional: gw * gh perceptual lightness P */
+    float           *out_rgb; /* optional: gw * gh * 3 display-linear RGB */
+} grid_xform_job;
+
+static int grid_xform_rows(void *arg, uint32_t j0, uint32_t j1)
+{
+    const grid_xform_job *job = arg;
+    const uint32_t gw = job->gw, gh = job->gh;
+    const okp__plan *plan = job->plan;
+    const size_t len = ((size_t)gw + OKP__ROW_PAD + 15u) & ~(size_t)15u;
+    float *scratch = okp__aligned_alloc(3u * len * sizeof(float));
+    if (!scratch) return OKP_E_NOMEM;
+    float *r = scratch, *g = scratch + len, *b = scratch + 2u * len;
+
+    /* Cell centre i of gw maps to fractional coordinate (i + 0.5) / gw of the base.
+     * In a target grid of tw x th cells, that is (i + 0.5) * tw / gw - 0.5. */
+    const double d_kx = (plan->stages & OKP__ST_DEHAZE) ? ((double)(plan->dehaze.gx_max + 1.0f) / (double)gw) : 0.0;
+    const double d_ky = (plan->stages & OKP__ST_DEHAZE) ? ((double)(plan->dehaze.gy_max + 1.0f) / (double)gh) : 0.0;
+    const double t_kx = (plan->stages & OKP__ST_TONE_LOCAL) ? ((double)(plan->tone_local.gx_max + 1.0f) / (double)gw) : 0.0;
+    const double t_ky = (plan->stages & OKP__ST_TONE_LOCAL) ? ((double)(plan->tone_local.gy_max + 1.0f) / (double)gh) : 0.0;
+
+    for (uint32_t j = j0; j < j1; j++) {
+        const float *src = job->src_rgb + (size_t)j * job->src_stride;
+        for (uint32_t i = 0; i < gw; i++) {
+            r[i] = sanitize_rgb(src[3 * i]);
+            g[i] = sanitize_rgb(src[3 * i + 1]);
+            b[i] = sanitize_rgb(src[3 * i + 2]);
+        }
+        if (plan->stages & OKP__ST_MATRIX) okp__k_matrix(plan->matrix, r, g, b, gw);
+        if (plan->stages & OKP__ST_DEHAZE) {
+            float pos[4] = {(float)(0.5 * d_kx - 0.5), (float)d_kx, (float)(((double)j + 0.5) * d_ky - 0.5), 0.0f};
+            okp__k_dehaze(&plan->dehaze, pos, NULL, r, g, b, gw);
+        }
+        if (plan->stages & OKP__ST_TONE_LOCAL) {
+            float pos[4] = {(float)(0.5 * t_kx - 0.5), (float)t_kx, (float)(((double)j + 0.5) * t_ky - 0.5), 0.0f};
+            okp__k_tone_local(&plan->tone_local, pos, r, g, b, gw);
+        }
+        if (plan->stages & OKP__ST_TONE) okp__k_tone(&plan->tone, r, g, b, gw);
+        if (plan->stages & OKP__ST_CURVE) okp__k_curve(&plan->curve, r, g, b, gw);
+        else okp__k_clamp01(r, g, b, gw);
+
+        if (job->out_p) {
+            float *op = job->out_p + (size_t)j * gw;
+            for (uint32_t i = 0; i < gw; i++) {
+                const float lum = OKP__LUMA_R * r[i] + OKP__LUMA_G * g[i] + OKP__LUMA_B * b[i];
+                op[i] = oetf_at(job->oetf, lum);
+            }
+        }
+        if (job->out_rgb) {
+            float *or_ = job->out_rgb + (size_t)j * gw * 3u;
+            for (uint32_t i = 0; i < gw; i++) {
+                or_[3 * i] = r[i];
+                or_[3 * i + 1] = g[i];
+                or_[3 * i + 2] = b[i];
+            }
+        }
+    }
+    okp__aligned_free(scratch);
+    return OKP_OK;
+}
+
+static int transform_grid(const float *src_rgb, size_t src_stride, uint32_t gw, uint32_t gh,
+                          const okp__plan *plan, const okp_ctx *ctx, float *out_p, float *out_rgb)
+{
+    grid_xform_job job = {src_rgb, src_stride, gw, gh, plan, okp__cs()->oetf, out_p, out_rgb};
+    const uint32_t threads = (uint64_t)gw * gh >= GRID_MT_MIN_CELLS ? okp__ctx_threads(ctx) : 1u;
+    const uint32_t grain = gh >= 64 ? 16u : 4u;
+    return okp__pool_ranges(okp__ctx_pool(ctx), gh, grain, threads, grid_xform_rows, &job, NULL) == OKP_OK;
+}
+
+/* ---- Texture & Clarity plan builder ---- */
+
+static void presence_fallback(okp__presence *pr, uint32_t flags, float texture, float clarity)
+{
+    pr->flags = flags;
+    pr->texture = texture;
+    pr->clarity = clarity;
+    pr->tex_band = g_tex_fallback;
+    pr->tex_row = 2;
+    pr->tx_max = pr->ty_max = 0.0f;
+    pr->tkx = pr->tky = 0.0;
+    pr->clar_ab = g_clar_fallback;
+    pr->clar_row = 4;
+    pr->cx_max = pr->cy_max = 0.0f;
+    pr->ckx = pr->cky = 0.0;
+}
+
+static int build_clarity_cache(okp_base *src, struct okp__presence_cache *c, const okp__plan *plan,
+                               const upstream_key *key)
+{
+    if (!ensure_coarse_grid(src, c)) return 0;
+    if (c->have_clar && memcmp(&c->clar_key, key, sizeof *key) == 0) return 1;
+    c->have_clar = 0;
+    if (!c->clar_ab) {
+        c->clar_ab = okp__aligned_alloc((size_t)(c->ch + 1u) * 2u * (c->cw + 1u) * sizeof(float));
+        if (!c->clar_ab) return 0;
+    }
+    const size_t n = (size_t)c->cw * c->ch;
+    float *p = malloc(n * sizeof(float));
+    if (!p) return 0;
+    const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
+    int ok = transform_grid(c->coarse_rgb, (size_t)c->cw * 3u, c->cw, c->ch, plan, ctx, p, NULL);
+    if (ok) {
+        const uint32_t cl = c->cw > c->ch ? c->cw : c->ch;
+        const uint32_t r_clar = scaled_radius(cl, CLARITY_RADIUS_REF, OKP__PRESENCE_COARSE, 2u);
+        ok = guided_filter_ab(p, p, c->cw, c->ch, r_clar, CLARITY_EPS, c->clar_ab, ctx);
+    }
+    free(p);
+    if (!ok) return 0;
+    c->clar_key = *key;
+    c->have_clar = 1;
+    return 1;
+}
+
+static int build_texture_cache(okp_base *src, struct okp__presence_cache *c, const okp__plan *plan,
+                               const upstream_key *key)
+{
+    if (!ensure_fine_grid(src, c)) return 0;
+    if (c->have_tex && memcmp(&c->tex_key, key, sizeof *key) == 0) return 1;
+    c->have_tex = 0;
+    if (!c->tex_band) {
+        c->tex_band = okp__aligned_alloc((size_t)(c->fh + 1u) * (size_t)(c->fw + 1u) * sizeof(float));
+        if (!c->tex_band) return 0;
+    }
+    const size_t n = (size_t)c->fw * c->fh;
+    /* p (1) + q1 (1) + q2 (1) + a2 (1) + guided scratch (6) = 10 planes of float. */
+    float *buf = malloc(n * 10u * sizeof(float));
+    if (!buf) return 0;
+    float *p = buf;
+    float *q1 = buf + n;
+    float *q2 = buf + 2u * n;
+    float *a2 = buf + 3u * n;
+    float *gscratch = buf + 4u * n;
+
+    const float *src_rgb = c->fine_rgb ? c->fine_rgb : src->px;
+    const size_t src_stride = c->fine_rgb ? (size_t)c->fw * 3u : src->stride;
+    const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
+
+    int ok = transform_grid(src_rgb, src_stride, c->fw, c->fh, plan, ctx, p, NULL);
+    if (ok) {
+        const uint32_t fl = c->fw > c->fh ? c->fw : c->fh;
+        const uint32_t r1 = scaled_radius(fl, TEX_R1_REF, OKP__PRESENCE_FINE, 1u);
+        uint32_t r2 = scaled_radius(fl, TEX_R2_REF, OKP__PRESENCE_FINE, 2u);
+        if (r2 <= r1) r2 = r1 + 1u;
+
+        guided_self_eval(p, c->fw, c->fh, r1, TEX_EPS, q1, NULL, gscratch, ctx);
+        guided_self_eval(p, c->fw, c->fh, r2, TEX_EPS, q2, a2, gscratch, ctx);
+
+        /* Band-pass = (q1 - q2) * (1 - A_med)^2: the squared edge-protection factor suppresses
+         * residual guided-filter boundary halo on hard step edges from O(eps/Delta) to
+         * O(eps^3/Delta^5) while preserving medium-frequency surface texture. Smooth quadratic
+         * coring then suppresses residual fine noise. */
+        const float thr2 = TEX_CORE_THR * TEX_CORE_THR;
+        const float inv_lim = 1.0f / TEX_SOFT_LIMIT;
+        const size_t row = (size_t)c->fw + 1u;
+        for (uint32_t y = 0; y <= c->fh; y++) {
+            const uint32_t sy = y < c->fh ? y : c->fh - 1u;
+            float *o = c->tex_band + (size_t)y * row;
+            const float *p1 = q1 + (size_t)sy * c->fw;
+            const float *p2 = q2 + (size_t)sy * c->fw;
+            const float *pa = a2 + (size_t)sy * c->fw;
+            for (uint32_t x = 0; x <= c->fw; x++) {
+                const uint32_t sx = x < c->fw ? x : c->fw - 1u;
+                const float ea = clamp01f(1.0f - pa[sx]);
+                const float d = (p1[sx] - p2[sx]) * (ea * ea);
+                const float d2 = d * d;
+                const float cored = d * (d2 / (d2 + thr2));
+                const float ad = cored < 0.0f ? -cored : cored;
+                o[x] = cored / (1.0f + ad * inv_lim);
+            }
+        }
+    }
+    free(buf);
+    if (!ok) return 0;
+    c->tex_key = *key;
+    c->have_tex = 1;
+    return 1;
+}
+
+int okp__presence_build(okp__presence *pr, const okp_base *base, const okp__plan *plan, const okp_params *params,
+                        float texture, float clarity, okp_err *err)
+{
+    ensure_luts();
+    uint32_t flags = 0;
+    if (texture != 0.0f) flags |= OKP__PRESENCE_TEXTURE;
+    if (clarity != 0.0f) flags |= OKP__PRESENCE_CLARITY;
+    const float t_norm = texture / 100.0f;
+    const float c_norm = clarity / 100.0f;
+    presence_fallback(pr, flags, t_norm, c_norm);
+    if (!flags) return OKP_OK;
+
+    okp_base *src = (okp_base *)(uintptr_t)okp__base_overview(base);
+    if (!src || !src->px || !src->width || !src->height || !base->width || !base->height) return OKP_OK;
+
+    struct okp__presence_cache *c = ensure_cache(src);
+    if (!c) return okp__fail(err, OKP_E_NOMEM, "out of memory for the presence cache");
+
+    upstream_key key;
+    make_upstream_key(&key, plan->matrix, params);
+
+    if (flags & OKP__PRESENCE_TEXTURE) {
+        if (!build_texture_cache(src, c, plan, &key))
+            return okp__fail(err, OKP_E_NOMEM, "out of memory for the texture grid");
+        pr->tex_band = c->tex_band;
+        pr->tex_row = (size_t)c->fw + 1u;
+        pr->tx_max = (float)(c->fw - 1u);
+        pr->ty_max = (float)(c->fh - 1u);
+        pr->tkx = (double)c->fw / (double)base->width;
+        pr->tky = (double)c->fh / (double)base->height;
+    }
+    if (flags & OKP__PRESENCE_CLARITY) {
+        if (!build_clarity_cache(src, c, plan, &key))
+            return okp__fail(err, OKP_E_NOMEM, "out of memory for the clarity grid");
+        pr->clar_ab = c->clar_ab;
+        pr->clar_row = 2u * ((size_t)c->cw + 1u);
+        pr->cx_max = (float)(c->cw - 1u);
+        pr->cy_max = (float)(c->ch - 1u);
+        pr->ckx = (double)c->cw / (double)base->width;
+        pr->cky = (double)c->ch / (double)base->height;
+    }
+    return OKP_OK;
+}
+
+int okp__dehaze_layer_build(okp__dehaze *d, const okp_base *base, const okp__plan *global_plan,
+                            const okp_params *params, float dehaze, float layer_exp_gain, okp_err *err)
+{
+    ensure_luts();
+    const float strength = dehaze / 100.0f;
+    okp_base *src = (okp_base *)(uintptr_t)okp__base_overview(base);
+    if (!src || !src->px || !src->width || !src->height || !base->width || !base->height) {
+        dehaze_fallback(d, strength);
+        d->airlight *= layer_exp_gain;
+        d->airlight_veil *= layer_exp_gain;
+        return OKP_OK;
+    }
+    struct okp__presence_cache *c = ensure_cache(src);
+    if (!c || !ensure_coarse_grid(src, c))
+        return okp__fail(err, OKP_E_NOMEM, "out of memory for the layer dehaze grid");
+
+    upstream_key key;
+    make_upstream_key(&key, global_plan->matrix, params);
+
+    if (!c->have_layer_dehaze || memcmp(&c->layer_dehaze_key, &key, sizeof key) != 0) {
+        c->have_layer_dehaze = 0;
+        if (!c->layer_dehaze_ab) {
+            c->layer_dehaze_ab = okp__aligned_alloc((size_t)(c->ch + 1u) * 2u * (c->cw + 1u) * sizeof(float));
+            if (!c->layer_dehaze_ab) return okp__fail(err, OKP_E_NOMEM, "out of memory for the layer dehaze grid");
+        }
+        const size_t n = (size_t)c->cw * c->ch;
+        float *disp_rgb = malloc(n * 3u * sizeof(float));
+        if (!disp_rgb) return okp__fail(err, OKP_E_NOMEM, "out of memory for the layer dehaze grid");
+        const okp_ctx *ctx = src->img ? src->img->ctx : NULL;
+        int ok = transform_grid(c->coarse_rgb, (size_t)c->cw * 3u, c->cw, c->ch, global_plan, ctx, NULL, disp_rgb);
+        if (ok)
+            ok = dehaze_from_coarse_rgb(disp_rgb, c->cw, c->ch, ctx, c->layer_dehaze_ab, &c->layer_dehaze_airlight,
+                                        &c->layer_dehaze_airlight_veil);
+        free(disp_rgb);
+        if (!ok) return okp__fail(err, OKP_E_NOMEM, "out of memory for the layer dehaze grid");
+        c->layer_dehaze_key = key;
+        c->have_layer_dehaze = 1;
+    }
+
+    d->ab = c->layer_dehaze_ab;
+    d->row = 2u * ((size_t)c->cw + 1u);
+    d->gx_max = (float)(c->cw - 1u);
+    d->gy_max = (float)(c->ch - 1u);
+    d->kx = (double)c->cw / (double)base->width;
+    d->ky = (double)c->ch / (double)base->height;
+    d->strength = strength;
+    d->airlight = c->layer_dehaze_airlight * layer_exp_gain;
+    d->airlight_veil = c->layer_dehaze_airlight_veil * layer_exp_gain;
+    return OKP_OK;
+}
+
+/* ---- per-row kernels ---- */
+
+static inline void sample_ab(const float *ab, size_t row, float gx_max, float gy_max,
+                             float gx, float gy, float *out_a, float *out_b)
+{
+    gx = gx > 0.0f ? (gx < gx_max ? gx : gx_max) : 0.0f;
+    gy = gy > 0.0f ? (gy < gy_max ? gy : gy_max) : 0.0f;
+    const int ix = (int)gx, iy = (int)gy;
+    const float fx = gx - (float)ix, fy = gy - (float)iy;
+    const float *p = ab + (size_t)iy * row + (size_t)ix * 2u;
+    const float *q = p + row;
+    const float a0 = p[0] + fx * (p[2] - p[0]);
+    const float b0 = p[1] + fx * (p[3] - p[1]);
+    const float a1 = q[0] + fx * (q[2] - q[0]);
+    const float b1 = q[1] + fx * (q[3] - q[1]);
+    *out_a = a0 + fy * (a1 - a0);
+    *out_b = b0 + fy * (b1 - b0);
+}
+
+static inline float sample_1(const float *grid, size_t row, float gx_max, float gy_max, float gx, float gy)
+{
+    gx = gx > 0.0f ? (gx < gx_max ? gx : gx_max) : 0.0f;
+    gy = gy > 0.0f ? (gy < gy_max ? gy : gy_max) : 0.0f;
+    const int ix = (int)gx, iy = (int)gy;
+    const float fx = gx - (float)ix, fy = gy - (float)iy;
+    const float *p = grid + (size_t)iy * row + (size_t)ix;
+    const float *q = p + row;
+    const float v0 = p[0] + fx * (p[1] - p[0]);
+    const float v1 = q[0] + fx * (q[1] - q[0]);
+    return v0 + fy * (v1 - v0);
+}
+
+void okp__k_dehaze(const okp__dehaze *d, const float pos[4], const float *ref_luma,
+                   float *restrict r, float *restrict g, float *restrict b, size_t n)
+{
+    ensure_luts();
+    const float *oetf = okp__cs()->oetf;
+    const float *neg_lut = g_neg_trans;
+    const float *ab = d->ab;
+    const size_t row = d->row;
+    const float gxm = d->gx_max, gym = d->gy_max;
+    const float p0 = pos[0], p1 = pos[1], p2 = pos[2], p3 = pos[3];
+    const float strength = d->strength;
+
+    if (strength > 0.0f) {
+        const float A = d->airlight;
+        const float c_hl = 0.12f * A;
+        for (size_t i = 0; i < n; i++) {
+            const float cr = r[i], cg = g[i], cb = b[i];
+            const float lum_g = ref_luma ? ref_luma[i] : (OKP__LUMA_R * cr + OKP__LUMA_G * cg + OKP__LUMA_B * cb);
+            const float guide = oetf_at(oetf, lum_g);
+            float a_t, b_t;
+            sample_ab(ab, row, gxm, gym, p0 + (float)i * p1, p2 + (float)i * p3, &a_t, &b_t);
+            const float t_est = clampf(a_t * guide + b_t, 0.10f, 1.0f);
+            const float h = 1.0f - t_est;
+            float t_eff = 1.0f - strength * h;
+            if (t_eff < DEHAZE_T_MIN) t_eff = DEHAZE_T_MIN;
+
+            /* Highlight protection above airlight A: strictly monotonic C1 shoulder. */
+            float hi = cr > cg ? cr : cg;
+            if (cb > hi) hi = cb;
+            if (hi > A && c_hl > 1e-12f) {
+                const float inv_raw = 1.0f / t_eff;
+                const float inv_hl = 1.0f + (inv_raw - 1.0f) * (c_hl / (c_hl + (hi - A)));
+                t_eff = 1.0f / inv_hl;
+            }
+
+            /* Shadow protection: smooth p=8 min of veil and lo * (1 - floor * t_eff) keeps
+             * pure black at 0, wide-gamut negatives untouched, and shadows above floor. */
+            float lo = cr < cg ? cr : cg;
+            if (cb < lo) lo = cb;
+            const float veil = A * (1.0f - t_eff);
+            if (!(lo > 0.0f) || !(veil > 1e-12f)) continue;
+            const float cap = lo * (1.0f - DEHAZE_SHADOW_FLR * t_eff);
+            const float mn = veil < cap ? veil : cap;
+            const float mx = veil > cap ? veil : cap;
+            const float u = mn / mx;
+            const float u2 = u * u;
+            const float u4 = u2 * u2;
+            const float u8 = u4 * u4;
+            const float veil_eff = mn / sqrtf(sqrtf(sqrtf(1.0f + u8)));
+            const float k_sh = veil_eff / veil;
+            const float t_sh = 1.0f - k_sh * (1.0f - t_eff);
+            const float inv_sh = 1.0f / t_sh;
+            r[i] = (cr - veil_eff) * inv_sh;
+            g[i] = (cg - veil_eff) * inv_sh;
+            b[i] = (cb - veil_eff) * inv_sh;
+        }
+    } else if (strength < 0.0f) {
+        const float s = -strength;
+        const float A_veil = d->airlight_veil;
+        const float c_hl = 0.25f * A_veil;
+        const float inv_hmax = 1.0f / DEHAZE_OMEGA;
+        for (size_t i = 0; i < n; i++) {
+            const float cr = r[i], cg = g[i], cb = b[i];
+            const float lum_g = ref_luma ? ref_luma[i] : (OKP__LUMA_R * cr + OKP__LUMA_G * cg + OKP__LUMA_B * cb);
+            const float guide = oetf_at(oetf, lum_g);
+            float a_t, b_t;
+            sample_ab(ab, row, gxm, gym, p0 + (float)i * p1, p2 + (float)i * p3, &a_t, &b_t);
+            const float t_est = clampf(a_t * guide + b_t, 0.10f, 1.0f);
+            const float h_norm = clamp01f((1.0f - t_est) * inv_hmax);
+            /* Baseline depth + spatial haze/depth proxy: adds realistic atmospheric veil even
+             * on clear scenes while deepening distant/bright areas more than foregrounds. */
+            const float d_proxy = 0.20f + 0.80f * h_norm;
+            float t_add = neg_trans_at(neg_lut, s * d_proxy);
+
+            /* Highlight protection above A_veil: keeps bright speculars bright and monotonic. */
+            float hi = cr > cg ? cr : cg;
+            if (cb > hi) hi = cb;
+            if (hi > A_veil && c_hl > 1e-12f) {
+                const float w = c_hl / (c_hl + (hi - A_veil));
+                t_add = 1.0f - w * (1.0f - t_add);
+            }
+            const float veil_add = A_veil * (1.0f - t_add);
+            r[i] = cr * t_add + veil_add;
+            g[i] = cg * t_add + veil_add;
+            b[i] = cb * t_add + veil_add;
+        }
+    }
+}
+
+void okp__k_presence(const okp__presence *p, const float tex_pos[4], const float clar_pos[4],
+                     const float *ref_luma, float *restrict r, float *restrict g, float *restrict b, size_t n)
+{
+    ensure_luts();
+    const float *oetf = okp__cs()->oetf;
+    const float *eotf = g_eotf;
+    const int do_tex = (p->flags & OKP__PRESENCE_TEXTURE) != 0;
+    const int do_clar = (p->flags & OKP__PRESENCE_CLARITY) != 0;
+    if (!do_tex && !do_clar) return;
+
+    const float *tex_band = p->tex_band;
+    const size_t tex_row = p->tex_row;
+    const float txm = p->tx_max, tym = p->ty_max;
+    const float tp0 = tex_pos[0], tp1 = tex_pos[1], tp2 = tex_pos[2], tp3 = tex_pos[3];
+
+    const float *clar_ab = p->clar_ab;
+    const size_t clar_row = p->clar_row;
+    const float cxm = p->cx_max, cym = p->cy_max;
+    const float cp0 = clar_pos[0], cp1 = clar_pos[1], cp2 = clar_pos[2], cp3 = clar_pos[3];
+
+    const float c_gain = p->clarity >= 0.0f ? (1.35f * p->clarity) : (0.90f * p->clarity);
+    const float t_gain_base = p->texture >= 0.0f ? (2.10f * p->texture) : (1.48f * p->texture);
+
+    for (size_t i = 0; i < n; i++) {
+        const float cr = r[i], cg = g[i], cb = b[i];
+        const float lum = OKP__LUMA_R * cr + OKP__LUMA_G * cg + OKP__LUMA_B * cb;
+        if (!(lum > 1e-6f)) continue;
+        const float P = oetf_at(oetf, lum);
+        float dP = 0.0f;
+        float neg_clar_scale = 1.0f;
+
+        if (do_clar) {
+            const float P_ref = ref_luma ? oetf_at(oetf, ref_luma[i]) : P;
+            float ac, bc;
+            sample_ab(clar_ab, clar_row, cxm, cym, cp0 + (float)i * cp1, cp2 + (float)i * cp3, &ac, &bc);
+            const float base_p = clamp01f(ac * P_ref + bc);
+            float d_clar = P_ref - base_p;
+            const float ad = d_clar < 0.0f ? -d_clar : d_clar;
+            d_clar /= (1.0f + ad * 4.0f);
+            /* Squared edge protection (1 - A)^2 suppresses guided-filter boundary halos on hard
+             * step edges while keeping moderate midtone local contrast strong. */
+            const float ea = clamp01f(1.0f - ac);
+            const float w_edge = ea * ea;
+            const float w_mid = smoothstepf(0.06f, 0.34f, base_p) * (1.0f - smoothstepf(0.64f, 0.92f, base_p));
+            const float eff_c = c_gain * w_mid * w_edge;
+            dP += eff_c * d_clar;
+            if (eff_c < 0.0f) neg_clar_scale = 1.0f + eff_c;
+        }
+
+        if (do_tex) {
+            const float d_tex = sample_1(tex_band, tex_row, txm, tym, tp0 + (float)i * tp1, tp2 + (float)i * tp3);
+            const float w_tex = smoothstepf(0.02f, 0.12f, P) * (1.0f - smoothstepf(0.88f, 0.99f, P));
+            const float t_gain = t_gain_base < 0.0f ? (t_gain_base * neg_clar_scale) : t_gain_base;
+            dP += t_gain * w_tex * d_tex;
+        }
+
+        if (dP == 0.0f) continue;
+        const float P_out = clamp01f(P + dP);
+        const float Y_out = eotf_at(eotf, P_out);
+        float gain = Y_out / lum;
+        if (lum < 2e-4f) {
+            const float f = lum * (1.0f / 2e-4f);
+            gain = 1.0f + f * (gain - 1.0f);
+        }
+        gain = clampf(gain, 0.1f, 4.0f);
+
+        /* Keep saturated highlights strictly inside display [0, 1] without hue twist;
+         * neutrals have hi == lum and Y_out <= 1 so they keep R == G == B bit for bit. */
+        float hi = cr > cg ? cr : cg;
+        if (cb > hi) hi = cb;
+        if (gain > 1.0f && hi > 1e-6f) {
+            if (hi > 0.85f && !(hi <= lum + 1e-5f)) {
+                const float w_sat = 1.0f - smoothstepf(0.85f, 1.0f, hi);
+                gain = 1.0f + (gain - 1.0f) * w_sat;
+            }
+            const float max_g = 1.0f / hi;
+            if (gain > max_g) gain = max_g;
+        }
+        r[i] = cr * gain;
+        g[i] = cg * gain;
+        b[i] = cb * gain;
+    }
+}

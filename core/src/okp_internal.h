@@ -147,11 +147,15 @@ struct okp_base {
     struct okp__tiles *tiles; /* the scale-1 tile cache of a file-backed image, else NULL */
     struct okp__tone_grid *tone_grid; /* stage 9's luminance grid of a base held whole, built by the
                                          first render that needs it (pipeline/tone_local.c) */
+    struct okp__presence_cache *presence_cache; /* uncropped coarse/fine presence grids and cached
+                                                   Dehaze/Clarity/Texture fields (pipeline/presence.c) */
 };
 struct okp__tone_grid;
+struct okp__presence_cache;
 int okp__camera_rect(const okp_base *base, uint32_t x, uint32_t y, uint32_t w, uint32_t h, float *dst,
                      size_t stride, const okp_cancel *cancel, okp_err *err);
 void okp__tone_grid_free(struct okp__tone_grid *g); /* pipeline/tone_local.c; NULL is fine */
+void okp__presence_cache_free(struct okp__presence_cache *c); /* pipeline/presence.c; NULL is fine */
 
 /* ---- file-backed images (container/open.c, WP-A1) ---- */
 void okp__file_close(okp_image *img);

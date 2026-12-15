@@ -328,6 +328,50 @@ static inline float okp__hue_index(float a, float b)
 /* The Oklch hue (radians, 0..2 pi) that table position i (0..OKP__HUE_LUT_N) stands for. */
 double okp__hue_of_index(double i);
 
+/* ---- presence: Dehaze, Clarity and Texture (presence.c) ----
+ *
+ * docs/PIPELINE.md section 16.3a / 23. Three distinct spatial signed controls (-100..100, 0
+ * bit-exact no-op), anchored to the uncropped base image (or scale-8 overview for tile-based
+ * scale-1 bases) through a shared bounded cache on okp_base (okp_base.presence_cache):
+ *   - Dehaze: physical atmospheric scattering model with neighborhood dark channel + guided-filter
+ *     transmission refinement on the coarse grid (<= 256 long edge) and robust neutral scalar
+ *     airlight in linear RGB after WB (scene-linear globally; display-linear in brush layers).
+ *   - Clarity: wider edge-aware midtone local contrast via a self-guided filter on the coarse grid
+ *     (<= 256 long edge, ~3.5% radius) with midtone bell taper and edge/highlight protection.
+ *   - Texture: luminance-only band-pass from two edge-protected guided scales on the fine grid
+ *     (<= 1024 long edge) with smooth coring to suppress fine noise while preserving coarse edges
+ *     and colour/tonality.
+ */
+#define OKP__PRESENCE_COARSE 256u  /* coarse grid long edge: Dehaze and Clarity                  */
+#define OKP__PRESENCE_FINE   1024u /* fine grid long edge: Texture band-pass                     */
+
+#define OKP__PRESENCE_TEXTURE 0x1u
+#define OKP__PRESENCE_CLARITY 0x2u
+
+typedef struct okp__dehaze {
+    const float *ab;            /* (a, b) transmission guided coeffs, rows of `row` floats       */
+    size_t       row;           /* floats per grid row: 2 * (cw + 1)                             */
+    float        gx_max, gy_max;/* cw - 1, ch - 1                                                */
+    double       kx, ky;        /* grid cells per pixel of the render's base                     */
+    float        strength;      /* dehaze / 100.0f, in -1..1 (0 = inactive)                      */
+    float        airlight;      /* robust neutral airlight A for positive inverse scattering     */
+    float        airlight_veil; /* robust neutral airlight for negative forward scattering       */
+} okp__dehaze;
+
+typedef struct okp__presence {
+    uint32_t     flags;         /* OKP__PRESENCE_*                                               */
+    float        texture;       /* texture / 100.0f, in -1..1                                    */
+    float        clarity;       /* clarity / 100.0f, in -1..1                                    */
+    const float *tex_band;      /* cored edge-protected band-pass field, rows of `tex_row`       */
+    size_t       tex_row;       /* fw + 1                                                        */
+    float        tx_max, ty_max;/* fw - 1, fh - 1                                                */
+    double       tkx, tky;      /* fine grid cells per pixel of the render's base                */
+    const float *clar_ab;       /* (a, b) clarity self-guided coeffs, rows of `clar_row`         */
+    size_t       clar_row;      /* 2 * (cw + 1)                                                  */
+    float        cx_max, cy_max;/* cw - 1, ch - 1                                                */
+    double       ckx, cky;      /* coarse grid cells per pixel of the render's base              */
+} okp__presence;
+
 /* ---- the plan: everything a render needs that depends on params only (plan.c) ---- */
 
 #define OKP__ST_MATRIX 0x01u /* stages 7 + 8 */
@@ -337,19 +381,30 @@ double okp__hue_of_index(double i);
 #define OKP__ST_CHANNEL_CURVES 0x10u /* stage 10, curve.r / g / b */
 #define OKP__ST_TONE_LOCAL 0x20u /* stage 9, highlights and shadows (locally adaptive); runs
                                     before OKP__ST_TONE, which then holds whites and blacks only */
+#define OKP__ST_DEHAZE   0x40u /* atmospheric dehaze (after matrix, before tone_local/tone)      */
+#define OKP__ST_PRESENCE 0x80u /* Texture and Clarity (after curve/clamp01, before channel/colour) */
 
 struct okp__layers_plan;
 
 typedef struct okp__plan {
     uint32_t    stages;       /* OKP__ST_* : kernels that are not the identity */
     float       matrix[3][3]; /* stage 7 (white balance) times stage 8 (2^exposure) */
+    okp__dehaze dehaze;
     okp__tone   tone;
     okp__curve  curve;
     okp__channel_curves channel_curves;
     okp__colour colour;
     okp__tone_local tone_local;
+    okp__presence presence;
     struct okp__layers_plan *layers; /* NULL when no active brush layers; freed by okp__plan_free */
 } okp__plan;
+
+/* Presence plan builders (presence.c). All point into base's shared okp__presence_cache. */
+int okp__dehaze_build(okp__dehaze *d, const okp_base *base, const float matrix[3][3], float dehaze, okp_err *err);
+int okp__presence_build(okp__presence *pr, const okp_base *base, const okp__plan *plan, const okp_params *params,
+                        float texture, float clarity, okp_err *err);
+int okp__dehaze_layer_build(okp__dehaze *d, const okp_base *base, const okp__plan *global_plan,
+                            const okp_params *params, float dehaze, float layer_exp_gain, okp_err *err);
 
 /* Fills a plan (about 95 KB: allocate it, do not put it on the stack of a small thread). `base`
  * supplies the as-shot white balance and the pixels for wb.mode "auto". Call okp__plan_free to
@@ -359,8 +414,9 @@ void okp__plan_free(okp__plan *plan);
 
 /* Builds compiled brush layers for `params` (layers.c). Sets *out = NULL when no active layers. */
 int  okp__layers_plan_build(struct okp__layers_plan **out, const okp_base *base, const okp_params *params,
-                            const double global_wb[3][3], okp_err *err);
+                            const okp__plan *global_plan, const double global_wb[3][3], okp_err *err);
 void okp__layers_plan_free(struct okp__layers_plan *lp);
+int  okp__layers_needs_ref_luma(const struct okp__layers_plan *lp);
 
 /* Same white-balance matrix helper as okp__wb_matrix, taking explicit profile and wb fields. */
 int  okp__wb_matrix_ex(const okp_base *base, const char *profile, uint32_t wb_mode, float wb_temp,
@@ -472,6 +528,12 @@ typedef struct okp__kernels {
     /* Stage 9, highlights and shadows (runs after matrix, before tone). Pixel i of the row sits
      * at grid position (pos[0] + i * pos[1], pos[2] + i * pos[3]): okp__tone_local_pos. */
     void (*tone_local)(const okp__tone_local *t, const float pos[4], float *r, float *g, float *b, size_t n);
+    /* Presence: Dehaze (linear RGB) and Texture+Clarity (display-linear Rec.2020).
+     * ref_luma is NULL for global stages; layers pass post-global luminance when needed. */
+    void (*dehaze)(const okp__dehaze *d, const float pos[4], const float *ref_luma, float *r, float *g, float *b,
+                   size_t n);
+    void (*presence)(const okp__presence *p, const float tex_pos[4], const float clar_pos[4], const float *ref_luma,
+                     float *r, float *g, float *b, size_t n);
 } okp__kernels;
 
 extern const okp__kernels okp__kernels_scalar;
@@ -489,6 +551,10 @@ void okp__k_encode8(const float *r, const float *g, const float *b, size_t n, ui
                     int channels, uint8_t *dst);
 void okp__k_encode16(const float *r, const float *g, const float *b, size_t n, int channels, uint8_t *dst);
 void okp__k_tone_local(const okp__tone_local *t, const float pos[4], float *r, float *g, float *b, size_t n);
+void okp__k_dehaze(const okp__dehaze *d, const float pos[4], const float *ref_luma, float *r, float *g, float *b,
+                   size_t n);
+void okp__k_presence(const okp__presence *p, const float tex_pos[4], const float clar_pos[4], const float *ref_luma,
+                     float *r, float *g, float *b, size_t n);
 
 /* ---- SIMD kernel sets (WP-A6) ----
  *
@@ -558,6 +624,19 @@ static inline void okp__tone_local_pos(const okp__tone_local *t, const okp__samp
     pos[2] = (float)((s->oy0 + (double)oy * s->dyy) * t->ky - 0.5);
     pos[3] = (float)(s->dxy * t->ky);
 }
+
+/* Grid position for row oy starting at column x0, with grid scale (kx, ky) cells per base pixel. */
+static inline void okp__grid_pos(double kx, double ky, const okp__sampler *s, uint32_t x0, uint32_t oy, float pos[4])
+{
+    pos[0] = (float)((s->ox0 + (double)x0 * s->dxx + (double)oy * s->dyx) * kx - 0.5);
+    pos[1] = (float)(s->dxx * kx);
+    pos[2] = (float)((s->oy0 + (double)x0 * s->dxy + (double)oy * s->dyy) * ky - 0.5);
+    pos[3] = (float)(s->dxy * ky);
+}
+
+/* Clips output columns [*lo, *hi) of row oy to pixels whose base centre lies inside the base
+ * image (keeps straightened black corners outside the image untouched). Returns 1 if non-empty. */
+int okp__row_in_base(const okp__sampler *s, uint32_t oy, uint32_t *lo, uint32_t *hi);
 
 /* Floats of scratch one strip needs: three padded planar rows of out_w pixels plus the
  * resampler's own (s->tmp_floats), plus layer scratch when plan->layers is non-NULL. */
