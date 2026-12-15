@@ -49,7 +49,7 @@ extern "C" {
 /* ------------------------------------------------------------------------------------------ */
 
 #define OKP_VERSION_STRING "0.1.0-dev"
-#define OKP_ABI_VERSION    2
+#define OKP_ABI_VERSION    3
 
 /* Returns OKP_VERSION_STRING of the linked library. */
 const char *okp_version(void);
@@ -296,6 +296,7 @@ typedef struct okp_layer_adjustments {
     float     exposure;                   /* EV, -5..5                                           */
     float     contrast, highlights, shadows, whites, blacks; /* -100..100                        */
     okp_curve curve_rgb, curve_r, curve_g, curve_b;
+    float     texture, clarity, dehaze;   /* -100..100                                           */
     float     vibrance, saturation;       /* -100..100                                           */
     float     hsl_h[OKP_HSL_BANDS];       /* -100..100 per band                                  */
     float     hsl_s[OKP_HSL_BANDS];
@@ -336,6 +337,7 @@ typedef struct okp_params {
     float    exposure;                    /* EV                                                  */
     float    contrast, highlights, shadows, whites, blacks; /* -100..100                         */
     okp_curve curve_rgb, curve_r, curve_g, curve_b;
+    float    texture, clarity, dehaze;    /* -100..100                                           */
     float    vibrance, saturation;        /* -100..100                                           */
     float    hsl_h[OKP_HSL_BANDS];        /* -100..100 per band                                  */
     float    hsl_s[OKP_HSL_BANDS];
