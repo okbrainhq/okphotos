@@ -359,17 +359,34 @@ func (c *Catalog) AssetBySHA(ctx context.Context, sha [32]byte) (Asset, error) {
 	return a, err
 }
 
-// AssetByFileSHA returns a physical (non-virtual-copy) asset with the given underlying content
-// SHA-256 (used by ingest and reconcile for deduplication).
+// ImportMatch looks up a physical file by content, preferring a live asset over
+// any number of trashed copies. A trash-only match reserves a rendition key, but
+// is NOT a duplicate. Keep the two indexed hash lookups separate from COALESCE.
+func ImportMatch(conn *sqlite.Conn, sha [32]byte) (duplicateOf int64, trashOnly bool, err error) {
+	var id int64
+	var trashed bool
+	err = conn.QueryRow(`SELECT id, trashed FROM assets WHERE copy_of IS NULL
+		AND ((file_sha256 IS NULL AND sha256 = ?) OR file_sha256 = ?)
+		ORDER BY trashed_at IS NOT NULL, id LIMIT 1`, sha[:], sha[:]).Scan(&id, &trashed)
+	if err == sqlite.ErrNoRows {
+		return 0, false, nil
+	}
+	if err != nil || trashed {
+		return 0, trashed, err
+	}
+	return id, false, nil
+}
+
+// AssetByFileSHA returns a non-trashed physical asset with the given content SHA-256.
 func (c *Catalog) AssetByFileSHA(ctx context.Context, sha [32]byte) (Asset, error) {
 	var a Asset
 	err := c.View(ctx, func(conn *sqlite.Conn) error {
-		id, err := conn.QueryInt64("SELECT id FROM assets WHERE copy_of IS NULL AND (sha256 = ? OR file_sha256 = ?) ORDER BY id LIMIT 1", sha[:], sha[:])
-		if err == sqlite.ErrNoRows {
-			return &NotFoundError{What: "asset"}
-		}
+		id, _, err := ImportMatch(conn, sha)
 		if err != nil {
 			return err
+		}
+		if id == 0 {
+			return &NotFoundError{What: "asset"}
 		}
 		a, err = getAsset(conn, id)
 		return err
@@ -481,7 +498,8 @@ func (c *Catalog) AssetDetail(ctx context.Context, id int64) (AssetDetail, error
 // Add in place and rebuild (B7) also set the storage fields and the stored marks, which are
 // written as they are: R1 is not run (R5), only want_tier is derived from the flag (R4).
 type NewAsset struct {
-	SHA256         [32]byte
+	SHA256         [32]byte // original file content
+	renditionSHA   [32]byte // set by CheckImport if the file is also in Trash
 	Size           int64
 	Kind           string // raw | jpeg | video | other
 	FolderID       int64
@@ -520,6 +538,26 @@ type NewAsset struct {
 	SidecarRevStored int64
 	EditJSON         []byte // nil = no stored edit
 	EditRev          int64
+}
+
+// CheckImport rechecks for a duplicate in the insertion transaction, including
+// physical copies whose rendition key differs from their content hash. When only
+// Trash matches, leave it restorable and give the new import independent edits.
+func (tx *Tx) CheckImport(n *NewAsset) (int64, error) {
+	n.renditionSHA = n.SHA256
+	id, trashOnly, err := ImportMatch(tx.conn, n.SHA256)
+	if err == nil && trashOnly {
+		n.renditionSHA, err = newDerivedSHA("okphotos:reimport", n.SHA256)
+	}
+	return id, err
+}
+
+// RenditionSHA is the cache and URL identity of this asset after CheckImport.
+func (n *NewAsset) RenditionSHA() [32]byte {
+	if n.renditionSHA != ([32]byte{}) {
+		return n.renditionSHA
+	}
+	return n.SHA256
 }
 
 // InsertAsset inserts one asset in its own transaction and returns its id.
@@ -615,12 +653,17 @@ func (tx *Tx) InsertAsset(n NewAsset) (int64, error) {
 		editJSON = string(n.EditJSON)
 		editAt = FormatTime(tx.now)
 	}
-	err = tx.conn.Exec(`INSERT INTO assets(sha256, size, kind, folder_id, name, name_fold, captured_at, captured_offset,
+	rendition := n.RenditionSHA()
+	var fileSHA any
+	if rendition != n.SHA256 {
+		fileSHA = n.SHA256[:]
+	}
+	err = tx.conn.Exec(`INSERT INTO assets(sha256, file_sha256, size, kind, folder_id, name, name_fold, captured_at, captured_offset,
 		imported_at, make, model, lens, iso, shutter, aperture, focal, width, height, orientation, embedded_width,
 		embedded_height, develop_reason, rating, flag, label, damaged, source_path, import_id, edit_rev, edit_json,
 		edit_updated_at, meta_rev, tier, stored_path, stored_verified_at, sidecar_rev_stored, local_state, want_tier,
-		want_path) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		n.SHA256[:], n.Size, n.Kind, n.FolderID, n.Name, Fold(n.Name), n.CapturedAt, captOff,
+		want_path) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		rendition[:], fileSHA, n.Size, n.Kind, n.FolderID, n.Name, Fold(n.Name), n.CapturedAt, captOff,
 		FormatTime(n.ImportedAt), normaliseMeta(n.Make), normaliseMeta(n.Model), normaliseMeta(n.Lens), n.ISO, n.Shutter,
 		n.Aperture, n.Focal, n.Width, n.Height, n.Orientation, embW, embH, develop, n.Rating, n.Flag, n.Label,
 		n.Damaged, n.SourcePath, importID, n.EditRev, editJSON, editAt, n.MetaRev, n.Tier, n.StoredPath, verified,

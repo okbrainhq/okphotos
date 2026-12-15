@@ -1286,14 +1286,17 @@ are stable and a cursor stays valid, so a client can page on from where it stopp
 
 | Field | Meaning |
 |---|---|
-| `status` | `new`; `duplicate` (the same bytes are already in the library: skipped); `collision` (same destination folder and name as an existing asset, different content: imported under `dest_name` with a `-2` suffix); `damaged` |
+| `status` | `new`; `duplicate` (the same bytes are already in the active library or earlier in this scan: skipped); `collision` (destination name taken: imported under `dest_name` with a `-2` suffix); `damaged` |
 | `damaged` | `null`, `"empty"` (zero length: reported, **not** imported) or `"truncated"` (imported, flagged, never promoted) |
 | `duplicate_of` | asset id for `duplicate`, else `null` |
 | `dest_name` | file name the asset will get |
 | `import` | whether the file will be copied if not excluded: `false` for `duplicate` and for `damaged: "empty"` |
 | `preview` | whether `GET /img/scan/{scan_id}/{index}` can return a thumbnail |
 
-Status precedence when several apply: empty → `damaged`; else same bytes in the library, or in a
+Only non-trashed originals count towards duplicate detection, including independent physical copies.
+Trash still reserves names, so a re-import into the same folder can be a `collision` rather than `new`.
+
+Status precedence when several apply: empty → `damaged`; else same bytes in the active library, or in a
 file earlier in this scan (files are taken in `rel` order) → `duplicate`; else truncated →
 `damaged`; else name clash (with an asset in the destination folder, or with a file earlier in
 this scan that lands in the same folder, compared case-insensitively) → `collision`; else `new`.

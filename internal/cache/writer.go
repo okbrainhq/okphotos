@@ -215,3 +215,20 @@ func copyToDir(src, dir, pattern string) (string, error) {
 	}
 	return name, nil
 }
+
+// SeedRenditions gives a re-import its own revision-zero thumbnail and preview
+// from the first decode. Never copy edited revisions. As with other cache writes,
+// a miss or a failed put is harmless: the image can be generated on demand.
+func (c *Cache) SeedRenditions(fileSHA, renditionSHA string) {
+	for _, kind := range []Kind{Thumbs, Previews} {
+		h, err := c.Get(kind, Key{SHA: fileSHA})
+		if err != nil {
+			continue
+		}
+		if f, err := h.Open(); err == nil {
+			_, _ = c.Put(kind, Key{SHA: renditionSHA}, f)
+			f.Close()
+		}
+		h.Release()
+	}
+}

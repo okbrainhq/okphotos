@@ -176,3 +176,31 @@ func TestAddInPlaceScope(t *testing.T) {
 		t.Error("something was added while a root was refused")
 	}
 }
+
+func TestAddInPlaceAfterTrash(t *testing.T) {
+	e := openEnv(t, clone(t), envOpts{})
+	ctx := ctxT(t)
+	data := content("reimport.dng")
+	add := func(name string) *reconcile.InPlaceResult {
+		t.Helper()
+		writeFile(t, e.abs("working", "reimport/"+name), data)
+		res, err := e.R.AddInPlace(ctx, reconcile.InPlaceRequest{Folder: "reimport"}, nil)
+		must(t, err)
+		return res
+	}
+	if res := add("first.dng"); res.Added != 1 {
+		t.Fatalf("first add: %s", asJSON(res))
+	}
+	old := e.asset(t, "first.dng")
+	must(t, e.Trash(ctx, true, old.ID))
+	if res := add("second.dng"); res.Added != 1 || len(res.Failed) != 0 {
+		t.Fatalf("add after trash: %s", asJSON(res))
+	}
+	fresh := e.asset(t, "second.dng")
+	if fresh.FileSHA256() != old.FileSHA256() || fresh.SHA256 == old.SHA256 || fresh.TrashedAt != "" {
+		t.Fatalf("unexpected re-import: %+v", fresh)
+	}
+	if res := add("third.dng"); res.Added != 0 || res.Known != 3 {
+		t.Fatalf("did not recognize live copy: %s", asJSON(res))
+	}
+}
