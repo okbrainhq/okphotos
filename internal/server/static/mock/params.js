@@ -7,6 +7,7 @@ export const DEFAULTS = Object.freeze({
   wb: {mode: "as_shot", temp: 5500, tint: 0},
   exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
   curve: {rgb: [[0, 0], [1, 1]], r: null, g: null, b: null},
+  texture: 0, clarity: 0, dehaze: 0,
   vibrance: 0, saturation: 0,
   hsl: {h: [0, 0, 0, 0, 0, 0, 0, 0], s: [0, 0, 0, 0, 0, 0, 0, 0], l: [0, 0, 0, 0, 0, 0, 0, 0]},
   crop: {x: 0, y: 0, w: 1, h: 1, angle: 0},
@@ -17,19 +18,20 @@ export const DEFAULTS = Object.freeze({
 const KEYS = Object.keys(DEFAULTS);
 export const GROUPS = {
   profile: ["profile", "look"], wb: ["wb"], tone: ["exposure", "contrast", "highlights", "shadows", "whites", "blacks"],
-  curve: ["curve"], color: ["vibrance", "saturation"], hsl: ["hsl"], crop: ["crop", "rotate", "flip_h"],
+  curve: ["curve"], presence: ["texture", "clarity", "dehaze"], color: ["vibrance", "saturation"], hsl: ["hsl"], crop: ["crop", "rotate", "flip_h"],
   lens: ["lens"], sharpen: ["sharpen"],
 };
 const WB_MODES = ["as_shot", "auto", "custom", "daylight", "cloudy", "shade", "tungsten", "fluorescent", "flash"];
-const SLIDERS = ["contrast", "highlights", "shadows", "whites", "blacks", "vibrance", "saturation"];
+const SLIDERS = ["contrast", "highlights", "shadows", "whites", "blacks", "texture", "clarity", "dehaze", "vibrance", "saturation"];
 const LAYER_KEYS = ["name", "visible", "adjustments", "strokes"];
 const STROKE_KEYS = ["erase", "size", "feather", "points"];
-const LAYER_ADJ_KEYS = ["wb", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "curve", "vibrance", "saturation", "hsl"];
+const LAYER_ADJ_KEYS = ["wb", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "curve", "texture", "clarity", "dehaze", "vibrance", "saturation", "hsl"];
 const LAYER_NESTED = ["wb", "curve", "hsl"];
 const LAYER_DEFAULTS = Object.freeze({
   wb: {mode: "as_shot", temp: 5500, tint: 0},
   exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
   curve: {rgb: [[0, 0], [1, 1]], r: null, g: null, b: null},
+  texture: 0, clarity: 0, dehaze: 0,
   vibrance: 0, saturation: 0,
   hsl: {h: [0, 0, 0, 0, 0, 0, 0, 0], s: [0, 0, 0, 0, 0, 0, 0, 0], l: [0, 0, 0, 0, 0, 0, 0, 0]},
 });

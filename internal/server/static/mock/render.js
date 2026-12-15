@@ -1,8 +1,9 @@
 // mock/render.js - synthetic frames for the mock Develop endpoints (API.md 6.3, 6.4) and the
 // WP-00 test chart. A procedural scene (sky, sun, ground, colour patches, grey ramp and an
 // orientation marker) is developed with a crude pipeline that visibly honours white balance,
-// exposure, tone sliders, curves, saturation/vibrance, crop (with angle), rotate, flip_h and the
-// view rectangle. It is a stand-in for the C core, not an imitation of its maths.
+// exposure, tone sliders, curves, texture/clarity/dehaze, saturation/vibrance, HSL, crop (with
+// angle), rotate, flip_h and the view rectangle. It is a lightweight representative stand-in for
+// the C core (not visual parity with the real pixel engine).
 import {clamp} from "./util.js";
 import {computeAffineGrid, rasterizeStrokes} from "../modules/develop/mask.js";
 
@@ -193,8 +194,144 @@ function layerHasEffect(layer) {
   const a = layer.adjustments;
   if (!a) return false;
   return (a.wb && a.wb.mode !== "as_shot") || a.exposure !== 0 || a.contrast !== 0 || a.highlights !== 0
-    || a.shadows !== 0 || a.whites !== 0 || a.blacks !== 0 || a.vibrance !== 0 || a.saturation !== 0
+    || a.shadows !== 0 || a.whites !== 0 || a.blacks !== 0 || a.texture !== 0 || a.clarity !== 0 || a.dehaze !== 0
+    || a.vibrance !== 0 || a.saturation !== 0
     || !isIdCurve(a.curve?.rgb) || !!a.curve?.r || !!a.curve?.g || !!a.curve?.b || hasHsl(a.hsl);
+}
+
+// Fast 1D separable 3-tap blur [0.25, 0.5, 0.25] for lightweight mock Texture detail scale.
+function blur3Tap(src, w, h) {
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const xm = x > 0 ? x - 1 : 0;
+      const xp = x + 1 < w ? x + 1 : w - 1;
+      tmp[row + x] = 0.25 * src[row + xm] + 0.5 * src[row + x] + 0.25 * src[row + xp];
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const ym = (y > 0 ? y - 1 : 0) * w;
+    const y0 = y * w;
+    const yp = (y + 1 < h ? y + 1 : h - 1) * w;
+    for (let x = 0; x < w; x++) {
+      out[y0 + x] = 0.25 * tmp[ym + x] + 0.5 * tmp[y0 + x] + 0.25 * tmp[yp + x];
+    }
+  }
+  return out;
+}
+
+// Fast O(W*H) separable box blur for lightweight mock Clarity medium local-contrast scale.
+function blurBox(src, w, h, radius) {
+  const r = Math.max(1, radius | 0);
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  const span = 2 * r + 1;
+  const invSpan = 1 / span;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let sum = src[row] * (r + 1);
+    for (let k = 1; k <= r; k++) sum += src[row + Math.min(w - 1, k)];
+    for (let x = 0; x < w; x++) {
+      tmp[row + x] = sum * invSpan;
+      const addX = Math.min(w - 1, x + r + 1);
+      const subX = Math.max(0, x - r);
+      sum += src[row + addX] - src[row + subX];
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let sum = tmp[x] * (r + 1);
+    for (let k = 1; k <= r; k++) sum += tmp[Math.min(h - 1, k) * w + x];
+    for (let y = 0; y < h; y++) {
+      out[y * w + x] = sum * invSpan;
+      const addY = Math.min(h - 1, y + r + 1);
+      const subY = Math.max(0, y - r);
+      sum += tmp[addY * w + x] - tmp[subY * w + x];
+    }
+  }
+  return out;
+}
+
+// Lightweight representative mock Presence pass (Texture, Clarity, Dehaze) — NOT C-core parity.
+// Reads from `srcPx` and writes/blends into `dstPx` (strictly where `maskBuf[k] > 0` when masked).
+function applyPresence(dstPx, srcPx, w, h, p, maskBuf = null) {
+  const tex = (p.texture || 0) / 100;
+  const clr = (p.clarity || 0) / 100;
+  const dh = (p.dehaze || 0) / 100;
+  if (tex === 0 && clr === 0 && dh === 0) return;
+
+  const n = w * h;
+  const needSpatial = tex !== 0 || clr !== 0;
+  let luma = null;
+  let fine = null;
+  let med = null;
+  if (needSpatial) {
+    luma = new Float32Array(n);
+    for (let k = 0, o = 0; k < n; k++, o += 4) {
+      luma[k] = (0.2126 * srcPx[o] + 0.7152 * srcPx[o + 1] + 0.0722 * srcPx[o + 2]) / 255;
+    }
+    if (tex !== 0) fine = blur3Tap(luma, w, h);
+    if (clr !== 0) med = blurBox(luma, w, h, Math.max(2, Math.min(8, Math.round(Math.min(w, h) * 0.015))));
+  }
+
+  const dhGamma = dh > 0 ? 1 + 0.35 * dh : 1;
+  const dhContrast = dh > 0 ? 1 + 0.15 * dh : 1;
+  const dhSat = dh > 0 ? 1 + 0.2 * dh : 1;
+  const hazeAmt = dh < 0 ? -dh * 0.48 : 0;
+  const hazeAir = 0.84 * 255;
+
+  for (let k = 0, o = 0; k < n; k++, o += 4) {
+    const m = maskBuf ? maskBuf[k] : 1;
+    if (m <= 0) continue;
+    let r = srcPx[o];
+    let g = srcPx[o + 1];
+    let b = srcPx[o + 2];
+
+    if (dh > 0) {
+      let rn = Math.pow(r / 255, dhGamma);
+      let gn = Math.pow(g / 255, dhGamma);
+      let bn = Math.pow(b / 255, dhGamma);
+      rn = clamp(0.5 + (rn - 0.5) * dhContrast, 0, 1) * 255;
+      gn = clamp(0.5 + (gn - 0.5) * dhContrast, 0, 1) * 255;
+      bn = clamp(0.5 + (bn - 0.5) * dhContrast, 0, 1) * 255;
+      const lm = 0.2126 * rn + 0.7152 * gn + 0.0722 * bn;
+      r = lm + (rn - lm) * dhSat;
+      g = lm + (gn - lm) * dhSat;
+      b = lm + (bn - lm) * dhSat;
+    } else if (dh < 0) {
+      const keep = 1 - hazeAmt;
+      r = r * keep + hazeAir * hazeAmt;
+      g = g * keep + hazeAir * hazeAmt;
+      b = b * keep + hazeAir * hazeAmt;
+    }
+
+    if (needSpatial) {
+      const l = luma[k];
+      let delta = 0;
+      if (fine) delta += tex * 1.8 * (l - fine[k]);
+      if (med) delta += clr * 0.85 * (0.25 + 3 * l * (1 - l)) * (l - med[k]);
+      if (delta !== 0) {
+        const d255 = delta * 255;
+        r += d255;
+        g += d255;
+        b += d255;
+      }
+    }
+
+    const cr = clamp(r, 0, 255);
+    const cg = clamp(g, 0, 255);
+    const cb = clamp(b, 0, 255);
+    if (maskBuf && m < 1) {
+      dstPx[o] = dstPx[o] + (cr - dstPx[o]) * m;
+      dstPx[o + 1] = dstPx[o + 1] + (cg - dstPx[o + 1]) * m;
+      dstPx[o + 2] = dstPx[o + 2] + (cb - dstPx[o + 2]) * m;
+    } else {
+      dstPx[o] = cr;
+      dstPx[o + 1] = cg;
+      dstPx[o + 2] = cb;
+    }
+  }
 }
 
 // 8-band approximate HSL shift on sRGB 0..255 pixel for mock local rendering.
@@ -284,10 +421,18 @@ function applyLayers(px, p, {W, H, view, noCrop}) {
     const vib = (a.vibrance || 0) / 100;
     const doSat = sat !== 1 || vib !== 0;
     const doHsl = hasHsl(a.hsl);
+    const doPresence = (a.texture || 0) !== 0 || (a.clarity || 0) !== 0 || (a.dehaze || 0) !== 0;
     const chR = a.curve?.r ? curveLut(a.curve.r) : null;
     const chG = a.curve?.g ? curveLut(a.curve.g) : null;
     const chB = a.curve?.b ? curveLut(a.curve.b) : null;
+    const doPixel = doGain || doTone || doSat || doHsl || !!chR || !!chG || !!chB;
 
+    if (doPresence && !doPixel) {
+      applyPresence(px, px, ow, oh, a, maskBuf);
+      continue;
+    }
+
+    const outBuf = doPresence ? new Uint8ClampedArray(px) : px;
     for (let k = 0, o = 0; k < maskBuf.length; k++, o += 4) {
       const m = maskBuf[k];
       if (m <= 0) continue;
@@ -322,10 +467,17 @@ function applyLayers(px, p, {W, H, view, noCrop}) {
       if (chR) r = chR[clamp(r | 0, 0, 255)] * 255;
       if (chG) g = chG[clamp(g | 0, 0, 255)] * 255;
       if (chB) bb = chB[clamp(bb | 0, 0, 255)] * 255;
-      px[o] = px[o] + (clamp(r, 0, 255) - px[o]) * m;
-      px[o + 1] = px[o + 1] + (clamp(g, 0, 255) - px[o + 1]) * m;
-      px[o + 2] = px[o + 2] + (clamp(bb, 0, 255) - px[o + 2]) * m;
+      if (doPresence) {
+        outBuf[o] = clamp(r, 0, 255);
+        outBuf[o + 1] = clamp(g, 0, 255);
+        outBuf[o + 2] = clamp(bb, 0, 255);
+      } else {
+        px[o] = px[o] + (clamp(r, 0, 255) - px[o]) * m;
+        px[o + 1] = px[o + 1] + (clamp(g, 0, 255) - px[o + 1]) * m;
+        px[o + 2] = px[o + 2] + (clamp(bb, 0, 255) - px[o + 2]) * m;
+      }
     }
+    if (doPresence) applyPresence(px, outBuf, ow, oh, a, maskBuf);
   }
 }
 
@@ -355,6 +507,7 @@ export function renderFrame(p, {W, H, variant = 0, view, base}) {
   const sat = 1 + p.saturation / 100;
   const vib = p.vibrance / 100;
   const doSat = sat !== 1 || vib !== 0;
+  const doHsl = hasHsl(p.hsl);
   const chR = p.curve.r ? curveLut(p.curve.r) : null;
   const chG = p.curve.g ? curveLut(p.curve.g) : null;
   const chB = p.curve.b ? curveLut(p.curve.b) : null;
@@ -400,6 +553,7 @@ export function renderFrame(p, {W, H, variant = 0, view, base}) {
         const f = sat * (1 + vib * (1 - s0));
         r = l + (r - l) * f; g = l + (g - l) * f; bb = l + (bb - l) * f;
       }
+      if (doHsl) [r, g, bb] = applyHslPixel(clamp(r, 0, 255), clamp(g, 0, 255), clamp(bb, 0, 255), p.hsl);
       if (chR) r = chR[clamp(r | 0, 0, 255)] * 255;
       if (chG) g = chG[clamp(g | 0, 0, 255)] * 255;
       if (chB) bb = chB[clamp(bb | 0, 0, 255)] * 255;
@@ -407,6 +561,7 @@ export function renderFrame(p, {W, H, variant = 0, view, base}) {
       o += 4;
     }
   }
+  applyPresence(px, px, ow, oh, p);
   if (Array.isArray(p.layers) && p.layers.length > 0) applyLayers(px, p, {W, H, view, noCrop});
   return px;
 }

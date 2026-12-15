@@ -24,7 +24,7 @@ export function curveEditor({rows, getCurve, onChange}) {
 
   const canvas = el("canvas.curve-canvas", {tabindex: "0", role: "application", "aria-label": "Tone curve editor: click to add a point, drag to move, double-click to remove", dataset: {nativeKeys: "left right up down delete backspace tab"}});
   const seg = segmented(available.map((c) => ({value: c.value, label: c.label})), {value: channel, label: "Curve channel", onChange: (v) => { channel = v; selected = -1; draw(); }});
-  const resetBtn = iconButton("refresh", "Reset this channel", () => commit(null, true, "reset"), {cls: "small"});
+  const resetBtn = iconButton("refresh", "Reset this channel", () => { if (!disabled && !isIdentity(getCurve(channel))) commit(null, true, "reset"); }, {cls: "small"});
   const readout = el("span.curve-readout.muted", "");
   const node = el("div.curve-editor", el("div.curve-bar", seg, readout, resetBtn), el("div.curve-wrap", canvas));
 
@@ -61,15 +61,17 @@ export function curveEditor({rows, getCurve, onChange}) {
     const cur = pts();
     let i = hitPoint(cur, p.x, p.y, 0.035);
     let points = cur;
+    let added = false;
     if (i < 0) {
       const ins = insertPoint(cur, p.x, p.y);
       if (!ins) return;
       points = ins.points;
       i = ins.index;
+      added = true;
       commit(points, false, "add", e.timeStamp);
     }
     selected = i;
-    drag = {i, points, pointerId: e.pointerId, moved: false};
+    drag = {i, points, pointerId: e.pointerId, moved: false, added};
     canvas.setPointerCapture(e.pointerId);
     draw();
   });
@@ -92,7 +94,7 @@ export function curveEditor({rows, getCurve, onChange}) {
     if (!drag) return;
     const d = drag;
     drag = null;
-    commit(d.points, true, "move");
+    if (d.moved || d.added) commit(d.points, true, d.moved ? "move" : "add");
   };
   canvas.addEventListener("pointerup", end);
   canvas.addEventListener("pointercancel", end);

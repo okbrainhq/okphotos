@@ -49,6 +49,12 @@ export function buildPanels(h) {
           const baseWB = wbValues(getBaseParams().wb, lastAsShot);
           return row.key === "wb.temp" ? baseWB.temp : baseWB.tint;
         }
+        if (!activeLayerRef && (row.key === "wb.temp" || row.key === "wb.tint")) {
+          const defWB = getBaseDefaults().wb;
+          if (getBaseParams().wb.mode === defWB.mode && defWB.mode !== "custom") return null;
+          const baseDefWB = wbValues(defWB, lastAsShot);
+          return row.key === "wb.temp" ? baseDefWB.temp : baseDefWB.tint;
+        }
         const v = getPath(local ? h.defaults() : getBaseDefaults(), row.key);
         return index === null ? v : v[index];
       },

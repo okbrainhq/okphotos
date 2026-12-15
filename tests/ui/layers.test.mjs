@@ -129,6 +129,9 @@ test("wire contract: schema.js canonical() matches mock/params.js normalise() ac
         if (r() < 0.4) adj.shadows = Math.round((r() - 0.5) * 200);
         if (r() < 0.3) adj.whites = Math.round((r() - 0.5) * 200);
         if (r() < 0.3) adj.blacks = Math.round((r() - 0.5) * 200);
+        if (r() < 0.3) adj.texture = Math.round((r() - 0.5) * 200);
+        if (r() < 0.3) adj.clarity = Math.round((r() - 0.5) * 200);
+        if (r() < 0.3) adj.dehaze = Math.round((r() - 0.5) * 200);
         if (r() < 0.3) adj.vibrance = Math.round((r() - 0.5) * 200);
         if (r() < 0.3) adj.saturation = Math.round((r() - 0.5) * 200);
         if (r() < 0.3) adj.curve.rgb = [[0, r() * 0.1], [0.5, r()], [1, 0.9 + r() * 0.1]];
@@ -505,6 +508,106 @@ test("mock renderer: visible layer modifies only masked region, respects visibil
   const gp = pxAt(gPlainBuf, ti, tj, 90);
   const gl = pxAt(gLayerBuf, ti, tj, 90);
   assert.ok(gl[0] > gp[0] + 20, `mask stayed aligned after crop+angle+rotate+flip: ${gp} -> ${gl}`);
+});
+
+test("local brush layer presence (texture, clarity, dehaze): schema order, validation, masked rendering, visibility, erase & photo-local sync", async () => {
+  // Sparse canonical key ordering: curve -> texture -> clarity -> dehaze -> vibrance
+  const orderedDoc = S.fullParams({
+    layers: [{
+      name: "Detail mask",
+      visible: true,
+      adjustments: {
+        vibrance: 10,
+        dehaze: -25,
+        clarity: 40,
+        texture: 60,
+        curve: {rgb: [[0, 0], [0.5, 0.55], [1, 1]]},
+      },
+      strokes: [{erase: false, size: 0.35, feather: 0.2, points: [[0.5, 0.7]]}],
+    }],
+  });
+  const canon = S.canonical(orderedDoc);
+  assert.deepEqual(Object.keys(canon.layers[0].adjustments), ["curve", "texture", "clarity", "dehaze", "vibrance"]);
+  assert.equal(JSON.stringify(canon), JSON.stringify(MP.normalise(canon)));
+  assert.equal(S.hasLayerAdjustments(S.fullLayerAdjustments({texture: 10})), true);
+  assert.equal(S.hasLayerAdjustments(S.fullLayerAdjustments({clarity: -5})), true);
+  assert.equal(S.hasLayerAdjustments(S.fullLayerAdjustments({dehaze: 20})), true);
+  assert.equal(S.hasLayerAdjustments(S.fullLayerAdjustments({texture: 0, clarity: 0, dehaze: 0})), false);
+
+  // Validation rejects out-of-range layer presence values identically in schema.js and mock/params.js.
+  for (const key of ["texture", "clarity", "dehaze"]) {
+    const badDoc = {...S.genericDefaults(), layers: [{name: "L1", visible: true, adjustments: {[key]: 120}, strokes: []}]};
+    assert.equal(S.check(badDoc).field, `layers[0].adjustments.${key}`);
+    assert.throws(() => MP.parseParams(badDoc), (e) => e.code === "bad_params" && e.extra?.field === `layers[0].adjustments.${key}`);
+  }
+
+  // Mock rendering: each local presence control modifies masked pixels while leaving unmasked pixels bit-identical.
+  const W = 400;
+  const H = 300;
+  const base = MR.buildBase(W, H, 0);
+  const view = {x: 0, y: 0, w: 1, h: 1, out_w: 120, out_h: 90, flags: []};
+  const plain = MR.renderFrame(S.genericDefaults(), {W, H, view, base});
+  const regionDiff = (a, b, x0, y0, x1, y1) => {
+    let sum = 0;
+    let count = 0;
+    for (let j = y0; j <= y1; j++) {
+      for (let i = x0; i <= x1; i++) {
+        const o = (j * view.out_w + i) * 4;
+        sum += Math.abs(a[o] - b[o]) + Math.abs(a[o + 1] - b[o + 1]) + Math.abs(a[o + 2] - b[o + 2]);
+        count += 3;
+      }
+    }
+    return sum / count;
+  };
+  // Mask over colour patches + striped ground around (0.45, 0.72), leaving top-right sky (0.85, 0.15) unmasked.
+  for (const adj of [{texture: 90}, {clarity: 90}, {dehaze: 80}, {dehaze: -80}, {exposure: 0.5, clarity: 60, dehaze: 40}]) {
+    const doc = S.fullParams({
+      layers: [{
+        name: "Presence layer",
+        visible: true,
+        adjustments: adj,
+        strokes: [{erase: false, size: 0.35, feather: 0.25, points: [[0.45, 0.72]]}],
+      }],
+    });
+    const out = MR.renderFrame(doc, {W, H, view, base});
+    const inside = regionDiff(out, plain, 38, 56, 68, 74);
+    const outside = regionDiff(out, plain, 96, 6, 114, 22);
+    assert.ok(inside > 0.5, `layer ${JSON.stringify(adj)} modified masked region (diff=${inside})`);
+    assert.equal(outside, 0, `layer ${JSON.stringify(adj)} left unmasked pixels bit-identical`);
+
+    const hidden = S.fullParams({...doc, layers: [{...doc.layers[0], visible: false}]});
+    assert.deepEqual(MR.renderFrame(hidden, {W, H, view, base}), plain, `hidden layer ${JSON.stringify(adj)} matches Base`);
+  }
+
+  // Mock API: syncing presence group copies texture/clarity/dehaze without touching vibrance/saturation or target layers.
+  const mock = await createMock({assets: 20, speed: 50});
+  const req = async (method, path, body) => {
+    const r = await mock.fetch(path, {method, headers: {"X-OKPhotos": "1", "Content-Type": "application/json"}, body: body ? JSON.stringify(body) : undefined});
+    const data = await r.json();
+    assert.equal(r.status, 200, `${method} ${path}: ${r.status} ${JSON.stringify(data)}`);
+    return data;
+  };
+  try {
+    const [aId, bId] = (await req("GET", "/api/assets/ids?kind=raw")).ids.slice(0, 2);
+    const srcEdit = S.canonical(S.fullParams({texture: 25, clarity: 30, dehaze: 15, vibrance: 50, layers: orderedDoc.layers}));
+    const dstLayer = {name: "Keep me", visible: true, adjustments: {dehaze: -20}, strokes: [{erase: false, size: 0.2, feather: 0.5, points: [[0.3, 0.3]]}]};
+    const dstEdit = S.canonical(S.fullParams({vibrance: -40, saturation: 12, layers: [dstLayer]}));
+    await req("PUT", `/api/assets/${aId}/edit`, {params: srcEdit, label: "Presence edit"});
+    await req("PUT", `/api/assets/${bId}/edit`, {params: dstEdit, label: "Target edit"});
+    await req("POST", "/api/edits/paste", {from: aId, to: [bId], groups: ["presence"]});
+    const gotB = await req("GET", `/api/assets/${bId}/edit`);
+    assert.equal(gotB.params.texture, 25);
+    assert.equal(gotB.params.clarity, 30);
+    assert.equal(gotB.params.dehaze, 15);
+    assert.equal(gotB.params.vibrance, -40, "presence sync preserved target vibrance");
+    assert.equal(gotB.params.saturation, 12, "presence sync preserved target saturation");
+    assert.deepEqual(gotB.params.layers, dstEdit.layers, "presence sync preserved target layers");
+
+    const pr = await req("POST", "/api/presets", {name: "Crisp presence", groups: ["presence"], params: srcEdit});
+    assert.deepEqual(pr.preset.params, {v: 1, texture: 25, clarity: 30, dehaze: 15});
+  } finally {
+    mock.control.dispose();
+  }
 });
 
 test("new selective-editing modules stay CSP-clean (no eval, innerHTML, or style attribute injection)", () => {
