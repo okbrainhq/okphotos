@@ -611,7 +611,7 @@ int st_h_apply(st_state *st, const ok_request *req, ok_response *res) {
         ja->token = tok;
         ja->slot = 0;
         ja->batch_id = batch;
-        jid = ok_jobs_submit(st->a->jobs, "storage_apply", apply_fn, ja, st_jobarg_destroy);
+        jid = app_jobs_submit(st->a->jobs, "storage_apply", apply_fn, ja, st_jobarg_destroy);
     }
     if (jid <= 0) {
         free(ja);
@@ -755,6 +755,14 @@ static step_res fail(int err, const char *code, const char *msg) {
     snprintf(r.msg, sizeof r.msg, "%s", msg ? msg : st_strerror(err));
     return r;
 }
+/* A file could not be judged (an I/O or permission error, a symbolic link or another type in
+ * the way: anything but "absent"): nothing is removed, replaced, quarantined or forgotten, and
+ * the operation is retried later (retrying, io_error). */
+static step_res uncertain(int err, const char *what) {
+    step_res r = fail(-EIO, "io_error", NULL);
+    snprintf(r.msg, sizeof r.msg, "%s: %s; nothing was changed", what, st_strerror(err ? err : -EIO));
+    return r;
+}
 
 typedef struct exctx {
     st_state *st;
@@ -763,6 +771,10 @@ typedef struct exctx {
     int inboxfd, cachefd;
     st_settings set;
 } exctx;
+
+/* a->tier_mu (app.h "Tier files"): the executor holds st_state.exec, then tier_mu, then a->mu. */
+static void tier_lock(exctx *x) { pthread_mutex_lock(&x->st->a->tier_mu); }
+static void tier_unlock(exctx *x) { pthread_mutex_unlock(&x->st->a->tier_mu); }
 
 static int rootfd_of(exctx *x, const char *role) {
     int i = tier_index(role);
@@ -803,12 +815,13 @@ static step_res put_checked(exctx *x, int dstfd, const char *rel, int srcfd, con
     snprintf(tag, sizeof tag, "%lld", opid);
     uint8_t sha[32];
     int r = st_put_fd(dstfd, rel, srcfd, a->size, tag, sha, NULL, NULL, NULL);
-    (void)x;
     if (r == -EEXIST) return fail(r, "dest_exists", "the destination exists");
     if (r == ST_E_SHORT) return fail(r, "io_error", "the source is shorter or longer than recorded");
     if (r) return fail(r, r == -ENOSPC ? "no_space" : "io_error", NULL);
     if (memcmp(sha, a->sha, 32)) {
+        tier_lock(x);
         quarantine(dstfd, rel, opid);
+        tier_unlock(x);
         return fail(ST_E_HASH, "hash_mismatch", "the source bytes do not match the asset's SHA-256");
     }
     return ok_next();
@@ -817,48 +830,74 @@ static step_res put_checked(exctx *x, int dstfd, const char *rel, int srcfd, con
 static step_res verify_copy(exctx *x, int fd, const char *rel, const st_asset *a) {
     int64_t size;
     int r = st_stat(fd, rel, &size, NULL);
-    if (r) return fail(r, r == -ENOENT ? "source_missing" : "io_error", NULL);
+    if (r == -ENOENT) return fail(r, "source_missing", NULL);
+    if (r) return uncertain(r, "the copy cannot be checked");
     if (size != a->size) return fail(ST_E_HASH, "dest_exists", "a different file is at the destination");
     if (x->set.verify_size) return ok_next();
     uint8_t sha[32];
     int64_t n;
     r = st_fetch(fd, rel, sha, &n, NULL, NULL);
-    if (r) return fail(r, "read_error", NULL);
+    if (r) return uncertain(r, "the copy cannot be read");
     if (n != a->size || memcmp(sha, a->sha, 32)) return fail(ST_E_HASH, "dest_exists", "a different file is at the destination");
     return ok_next();
 }
 
-/* 1 when rel is the asset's file (size, and the hash unless verify is "size"). */
-static int intact(exctx *x, int fd, const char *rel, const st_asset *a, int force_hash) {
+/* What rel holds compared with the asset's file. Only a definite answer may lead to a repair:
+ * ST_UNKNOWN (any error but "absent") never removes, replaces, quarantines or forgets. */
+enum { ST_DIFFERENT = 0, ST_INTACT = 1, ST_UNKNOWN = -1 };
+
+/* ST_INTACT: size, and the hash unless verify is "size" (force_hash: always the hash).
+ * ST_DIFFERENT: absent (-ENOENT only; *why = -ENOENT) or present with another size or hash
+ * (*why = 0). ST_UNKNOWN: could not be examined (*why = the error). */
+static int intact(exctx *x, int fd, const char *rel, const st_asset *a, int force_hash, int *why) {
     int64_t size, n;
-    if (st_stat(fd, rel, &size, NULL) || size != a->size) return 0;
-    if (x->set.verify_size && !force_hash) return 1;
+    int r = st_stat(fd, rel, &size, NULL);
+    *why = r;
+    if (r == -ENOENT) return ST_DIFFERENT;
+    if (r) return ST_UNKNOWN;
+    if (size != a->size) return ST_DIFFERENT;
+    if (x->set.verify_size && !force_hash) return ST_INTACT;
     uint8_t sha[32];
-    return st_fetch(fd, rel, sha, &n, NULL, NULL) == 0 && n == a->size && !memcmp(sha, a->sha, 32);
+    r = st_fetch(fd, rel, sha, &n, NULL, NULL);
+    *why = r;
+    if (r == -ENOENT) return ST_DIFFERENT; /* went away since the stat */
+    if (r) return ST_UNKNOWN;
+    return n == a->size && !memcmp(sha, a->sha, 32) ? ST_INTACT : ST_DIFFERENT;
 }
 
-/* Finds an intact local copy (cache, then inbox) and opens it, or returns -1. */
+/* Finds an intact local copy (cache, then inbox) and opens it. Returns the fd, -ENOENT when
+ * there is definitely none, or another negative error when a copy could not be judged (such a
+ * copy is neither used nor dropped). Only a copy that is present and definitely another file
+ * is dropped from the cache. */
 static int open_local(exctx *x, const st_asset *a, int check_hash) {
     char ext[16], rel[256];
+    int unsure = 0, why = 0;
     st_ext_of(a->name, ext);
     if (x->cachefd >= 0) {
         st_cache_rel("originals", a->shahex, ext, rel, sizeof rel);
-        if (check_hash && !intact(x, x->cachefd, rel, a, 1)) {
-            int64_t sz;
-            if (st_stat(x->cachefd, rel, &sz, NULL) == 0) st_remove(x->cachefd, rel); /* a bad cache copy is dropped */
+        int v = check_hash ? intact(x, x->cachefd, rel, a, 1, &why) : ST_INTACT;
+        if (v == ST_DIFFERENT) {
+            if (why == 0) st_remove(x->cachefd, rel); /* a bad cache copy is dropped */
+        } else if (v == ST_UNKNOWN) {
+            unsure = why ? why : -EIO;
         } else {
             int fd = st_open_file(x->cachefd, rel);
             if (fd >= 0) return fd;
+            if (fd != -ENOENT) unsure = fd;
         }
     }
     if (x->inboxfd >= 0 && a->import_id && st_rel_ok(a->import_id, 0)) {
         snprintf(rel, sizeof rel, "%s/%s.%s", a->import_id, a->shahex, ext);
-        if (!check_hash || intact(x, x->inboxfd, rel, a, 1)) {
+        int v = check_hash ? intact(x, x->inboxfd, rel, a, 1, &why) : ST_INTACT;
+        if (v == ST_UNKNOWN) {
+            if (!unsure) unsure = why ? why : -EIO;
+        } else if (v == ST_INTACT) {
             int fd = st_open_file(x->inboxfd, rel);
             if (fd >= 0) return fd;
+            if (fd != -ENOENT && !unsure) unsure = fd;
         }
     }
-    return -1;
+    return unsure ? unsure : -ENOENT;
 }
 
 static step_res do_sidecar(exctx *x, int fd, const char *orig_rel, const st_op *o, long long *rev) {
@@ -900,13 +939,16 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
         }
         if (!strcmp(s, "put")) {
             int64_t size;
-            if (st_stat(dstfd, o->dst, &size, NULL) == 0) {
+            int dr = st_stat(dstfd, o->dst, &size, NULL);
+            if (dr == 0) {
                 if (size == a->size) return ok_next(); /* verify decides */
                 return fail(-EEXIST, "dest_exists", "another file is at the destination");
             }
+            if (dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
             if (x->inboxfd < 0 || !o->src) return fail(-ENOENT, "source_missing", "the inbox is unavailable");
             int fd = st_open_file(x->inboxfd, o->src);
-            if (fd < 0) return fail(fd, "source_missing", "the inbox copy is missing");
+            if (fd == -ENOENT) return fail(fd, "source_missing", "the inbox copy is missing");
+            if (fd < 0) return uncertain(fd, "the inbox copy cannot be read");
             step_res r = put_checked(x, dstfd, o->dst, fd, a, o->id);
             close(fd);
             return r;
@@ -926,7 +968,9 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
             st_ext_of(a->name, ext);
             st_cache_rel("originals", a->shahex, ext, rel, sizeof rel);
             int64_t isz;
-            int have = x->inboxfd >= 0 && o->src && st_stat(x->inboxfd, o->src, &isz, NULL) == 0;
+            int ir = x->inboxfd >= 0 && o->src ? st_stat(x->inboxfd, o->src, &isz, NULL) : -ENOENT;
+            if (ir && ir != -ENOENT) return uncertain(ir, "the inbox copy cannot be checked");
+            int have = ir == 0;
             if (have && x->set.cap[3] > 0 && x->cachefd >= 0) {
                 pthread_mutex_lock(&st->a->mu);
                 int ok;
@@ -934,12 +978,18 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
                 pthread_mutex_unlock(&st->a->mu);
                 if (ok && used + a->size <= x->set.cap[3] && parent_mkdir(x->cachefd, rel) == 0) {
                     int r = st_rename2(x->inboxfd, o->src, x->cachefd, rel);
-                    if (r == -EEXIST && intact(x, x->cachefd, rel, a, 1)) r = 0;
+                    if (r == -EEXIST) {
+                        int why, v = intact(x, x->cachefd, rel, a, 1, &why);
+                        if (v == ST_UNKNOWN) return uncertain(why, "the cache copy cannot be read");
+                        if (v == ST_INTACT) r = 0;
+                    }
                     if (r == 0) adopted = 1;
                 }
             } else if (!have && x->cachefd >= 0) {
                 int64_t csz;
-                adopted = st_stat(x->cachefd, rel, &csz, NULL) == 0 && csz == a->size; /* replay after the rename */
+                int cr = st_stat(x->cachefd, rel, &csz, NULL);
+                if (cr && cr != -ENOENT) return uncertain(cr, "the cache copy cannot be checked");
+                adopted = cr == 0 && csz == a->size; /* replay after the rename */
             }
             if (adopted) {
                 const char *base = strrchr(rel, '/') + 1;
@@ -970,7 +1020,9 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
             if (r == 0 && size == a->size) return ok_next(); /* streamed from the source root at put */
             /* already committed by an earlier attempt? */
             if (!strcmp(a->tier, o->dst_root) && !strcmp(a->stored_path, o->dst)) return ok_next();
-            return fail(r ? r : -ENOENT, "source_missing", "no copy of the original to read");
+            if (r && r != -ENOENT) return uncertain(r, "the source copy cannot be checked");
+            if (fd != -ENOENT) return uncertain(fd, "the local copy cannot be read");
+            return fail(-ENOENT, "source_missing", "no copy of the original to read");
         }
         if (!strcmp(s, "mkdir")) {
             int r = parent_mkdir(dstfd, o->dst);
@@ -978,13 +1030,16 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
         }
         if (!strcmp(s, "put")) {
             int64_t size;
-            if (st_stat(dstfd, o->dst, &size, NULL) == 0) {
+            int dr = st_stat(dstfd, o->dst, &size, NULL);
+            if (dr == 0) {
                 if (size == a->size) return ok_next();
                 return fail(-EEXIST, "dest_exists", "another file is at the destination");
             }
+            if (dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
             int fd = open_local(x, a, 0);
             if (fd < 0) fd = st_open_file(srcfd, o->src);
-            if (fd < 0) return fail(fd, "source_missing", NULL);
+            if (fd == -ENOENT) return fail(fd, "source_missing", NULL);
+            if (fd < 0) return uncertain(fd, "the source cannot be read");
             step_res r = put_checked(x, dstfd, o->dst, fd, a, o->id);
             close(fd);
             return r;
@@ -1013,6 +1068,7 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
         if (!strcmp(s, "recheck")) {
             int64_t size;
             int r = st_stat(dstfd, o->dst, &size, NULL);
+            if (r && r != -ENOENT) return uncertain(r, "the new copy cannot be checked; the source stays");
             if (r || size != a->size) return fail(r ? r : ST_E_HASH, "source_missing", "the new copy is gone or changed; the source stays");
             return ok_next();
         }
@@ -1051,9 +1107,10 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
         }
         if (!strcmp(s, "rename")) {
             int64_t sz;
-            int src_there = st_stat(fd, o->src, &sz, NULL) == 0;
-            int dst_there = st_stat(fd, o->dst, &sz, NULL) == 0;
-            if (!src_there && dst_there) return ok_next();
+            int sr = st_stat(fd, o->src, &sz, NULL), dr = st_stat(fd, o->dst, &sz, NULL);
+            if (sr && sr != -ENOENT) return uncertain(sr, "the source cannot be checked");
+            if (dr && dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
+            if (sr == -ENOENT && dr == 0) return ok_next(); /* renamed by an earlier attempt */
             int r = st_rename(fd, o->src, o->dst);
             if (r == -EEXIST) return fail(r, "dest_exists", "the destination exists");
             if (r == -ENOENT) return fail(r, "source_missing", NULL);
@@ -1063,10 +1120,13 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
             char *a1 = NULL, *a2 = NULL;
             if (asprintf(&a1, "%s.okp", o->src) < 0 || asprintf(&a2, "%s.okp", o->dst) < 0) { free(a1); return fail(-ENOMEM, "io_error", NULL); }
             int64_t sz;
-            int r = 0;
-            if (st_stat(fd, a1, &sz, NULL) == 0) r = st_rename(fd, a1, a2);
+            int r = st_stat(fd, a1, &sz, NULL), unsure = 0;
+            if (r == 0) r = st_rename(fd, a1, a2);
+            else if (r == -ENOENT) r = 0; /* no sidecar, or renamed by an earlier attempt */
+            else unsure = 1;
             free(a1);
             free(a2);
+            if (unsure) return uncertain(r, "the sidecar cannot be checked");
             return r ? fail(r, "rename_refused", NULL) : ok_next();
         }
         if (!strcmp(s, "commit")) {
@@ -1114,28 +1174,35 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
         if (dstfd < 0) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
         if (!strcmp(s, "local")) {
             int fd = open_local(x, a, 1);
-            if (fd < 0) return fail(-ENOENT, "source_missing", "no intact local copy; forget is the remaining repair");
+            if (fd == -ENOENT) return fail(-ENOENT, "source_missing", "no intact local copy; forget is the remaining repair");
+            if (fd < 0) return uncertain(fd, "a local copy cannot be read");
             close(fd);
             return ok_next();
         }
         if (!strcmp(s, "check")) {
-            int64_t sz;
-            if (st_stat(x->roots[tier_index(o->dst_root)].fd, o->dst, &sz, NULL) != 0) return ok_next();
-            if (intact(x, dstfd, o->dst, a, 1)) {
+            int why, v = intact(x, dstfd, o->dst, a, 1, &why);
+            if (v == ST_UNKNOWN) return uncertain(why, "the recorded copy cannot be read");
+            if (v == ST_DIFFERENT && why == -ENOENT) return ok_next(); /* nothing there to move aside */
+            if (v == ST_INTACT) {
                 if (commit_step(st, o, "UPDATE assets SET stored_verified_at = ?2 WHERE id = ?1", NULL, 0, NULL))
                     return fail(-EIO, "io_error", "catalog commit failed");
                 step_res r = {R_SKIP, 0, NULL, ""};
                 return r;
             }
+            tier_lock(x);
             int r = quarantine(dstfd, o->dst, o->id);
+            tier_unlock(x);
             return r ? fail(r, "io_error", NULL) : ok_next();
         }
         if (!strcmp(s, "put")) {
             int64_t size;
-            if (st_stat(dstfd, o->dst, &size, NULL) == 0 && size == a->size) return ok_next();
+            int dr = st_stat(dstfd, o->dst, &size, NULL);
+            if (dr == 0 && size == a->size) return ok_next();
+            if (dr && dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
             if (parent_mkdir(dstfd, o->dst)) return fail(-EIO, "io_error", NULL);
             int fd = open_local(x, a, 0);
-            if (fd < 0) return fail(-ENOENT, "source_missing", NULL);
+            if (fd == -ENOENT) return fail(-ENOENT, "source_missing", NULL);
+            if (fd < 0) return uncertain(fd, "the local copy cannot be read");
             step_res r = put_checked(x, dstfd, o->dst, fd, a, o->id);
             close(fd);
             return r;
@@ -1143,7 +1210,9 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
         if (!strcmp(s, "verify")) {
             step_res r = verify_copy(x, dstfd, o->dst, a);
             if (r.kind == R_ERR && r.err == ST_E_HASH) {
+                tier_lock(x);
                 quarantine(dstfd, o->dst, o->id); /* written again at the next attempt */
+                tier_unlock(x);
                 pthread_mutex_lock(&st->a->mu);
                 op_update_locked(st->a->db, o->id, "step = 'put'", NULL, NULL);
                 pthread_mutex_unlock(&st->a->mu);
@@ -1162,7 +1231,9 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
     if (!strcmp(k, "forget")) {
         if (srcfd < 0) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
         if (!strcmp(s, "check")) {
-            if (intact(x, srcfd, o->src, a, 1)) {
+            int why, v = intact(x, srcfd, o->src, a, 1, &why);
+            if (v == ST_UNKNOWN) return uncertain(why, "the recorded copy cannot be read; the asset stays");
+            if (v == ST_INTACT) {
                 commit_step(st, o, "UPDATE assets SET stored_verified_at = ?2 WHERE id = ?1", NULL, 0, NULL);
                 step_res r = {R_SKIP, 0, NULL, ""};
                 return r;
@@ -1204,10 +1275,16 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
     }
     if (!strcmp(k, "release_duplicate")) {
         if (srcfd < 0 || dstfd < 0) return fail(ST_E_OFFLINE, "root_offline", "a tier root is not online");
-        if (!strcmp(s, "verify"))
-            return intact(x, dstfd, o->dst, a, 1) ? ok_next() : fail(ST_E_HASH, "hash_mismatch", "the kept copy does not match; nothing removed");
-        if (!strcmp(s, "check"))
-            return intact(x, srcfd, o->src, a, 1) ? ok_next() : fail(-EEXIST, "dest_exists", "the extra copy is a different file; it stays");
+        if (!strcmp(s, "verify")) {
+            int why, v = intact(x, dstfd, o->dst, a, 1, &why);
+            if (v == ST_UNKNOWN) return uncertain(why, "the kept copy cannot be read; nothing removed");
+            return v == ST_INTACT ? ok_next() : fail(ST_E_HASH, "hash_mismatch", "the kept copy does not match; nothing removed");
+        }
+        if (!strcmp(s, "check")) {
+            int why, v = intact(x, srcfd, o->src, a, 1, &why);
+            if (v == ST_UNKNOWN) return uncertain(why, "the extra copy cannot be read; it stays");
+            return v == ST_INTACT ? ok_next() : fail(-EEXIST, "dest_exists", "the extra copy is a different file; it stays");
+        }
         if (!strcmp(s, "release")) {
             int r = st_remove(srcfd, o->src);
             char *sc = NULL;
@@ -1309,6 +1386,17 @@ static void record_error(st_state *st, const st_op *o, const step_res *r) {
     free(ej);
 }
 
+/* Steps that change a file in a tier root (or its catalog row) run under a->tier_mu, so an
+ * import never sees half of one (app.h "Tier files"). Copies and whole-file hashes (put, verify,
+ * the repair checks) run without it and take it themselves for their final change. */
+static int step_locks_tier(const char *kind, const char *step) {
+    if (!strcmp(step, "local") || !strcmp(step, "verify") || !strcmp(step, "unpin") || !strcmp(step, "done") ||
+        !strcmp(step, "check"))
+        return 0;
+    if (!strcmp(kind, "sidecar_put")) return !strcmp(step, "put") || !strcmp(step, "commit");
+    return strcmp(step, "put") != 0;
+}
+
 /* Runs one operation as far as it can go now. */
 static void run_op(exctx *x, long long id) {
     st_state *st = x->st;
@@ -1336,7 +1424,10 @@ static void run_op(exctx *x, long long id) {
     for (int guard = 0; guard < 32; guard++) {
         char ran[24];
         snprintf(ran, sizeof ran, "%s", o.step);
+        int locked = step_locks_tier(o.kind, o.step);
+        if (locked) tier_lock(x);
         step_res sr = run_step(x, &o, have_asset ? &a : &empty);
+        if (locked) tier_unlock(x);
         if (sr.kind == R_ERR) { record_error(st, &o, &sr); break; }
         if (sr.kind == R_PARK) break;
         if (sr.kind == R_DONE || sr.kind == R_SKIP) {
@@ -1518,9 +1609,13 @@ static void settle_batch(st_state *st, long long batch, ok_job *job) {
     sqlite3_finalize(s);
     pthread_mutex_unlock(&st->a->mu);
     if (job && sum) {
+        /* the final message carries the summary; OkCore keeps 255 bytes of it, so by_kind is
+         * left out (with "truncated":true) when the whole summary does not fit */
         char msg[512];
         snprintf(msg, sizeof msg, "result %s", sum);
-        ok_job_progress(job, (unsigned)ended, (unsigned)total, strlen(sum) < 480 ? msg : "batch ended");
+        char *bk = strlen(msg) > 255 ? strstr(msg, ",\"by_kind\":") : NULL;
+        if (bk) snprintf(bk, sizeof msg - (size_t)(bk - msg), ",\"truncated\":true}");
+        ok_job_progress(job, (unsigned)ended, (unsigned)total, strlen(msg) <= 255 ? msg : "batch ended");
     }
     free(sum);
 }
@@ -1565,6 +1660,9 @@ static int execute(st_state *st, ok_job *job, long long batch) {
     }
     exctx x;
     memset(&x, 0, sizeof x);
+    /* No root is open yet: fd 0 after the memset would make the first st_root_close close
+     * whatever descriptor 0 is at that moment (stdin, or a client socket once stdin is gone). */
+    for (int i = 0; i < 2; i++) x.roots[i].fd = -1;
     x.st = st;
     x.job = job;
     x.inboxfd = st_sub_dir(st, "inbox", 0);
@@ -1664,7 +1762,7 @@ long long storage_kick(app *a) {
     ja->st = st;
     ja->token = tok;
     ja->slot = 1;
-    long long id = ok_jobs_submit(a->jobs, "storage_ops", runner_fn, ja, st_jobarg_destroy);
+    long long id = app_jobs_submit(a->jobs, "storage_ops", runner_fn, ja, st_jobarg_destroy);
     if (id <= 0) {
         free(ja);
         st_slot_release(st, 1, tok);
@@ -1924,13 +2022,15 @@ out:
 
 /* ---- empty trash (STORAGE.md 8.4) ---------------------------------------------------------- */
 
-typedef struct trash_walk { int fd; long long files, bytes; ok_job *job; int err; } trash_walk;
+typedef struct trash_walk { app *a; int fd; long long files, bytes; ok_job *job; int err; } trash_walk;
 
 static int trash_rm(const char *rel, int64_t size, time_t mtime, void *user) {
     (void)mtime;
     trash_walk *t = user;
     if (t->job && ok_job_cancelled(t->job)) return ST_E_CANCEL;
+    pthread_mutex_lock(&t->a->tier_mu);
     int r = st_remove(t->fd, rel);
+    pthread_mutex_unlock(&t->a->tier_mu);
     if (r) { t->err = r; return 0; }
     t->files++;
     t->bytes += size;
@@ -1947,7 +2047,7 @@ static int trash_fn(ok_job *job, void *arg) {
         st_root r;
         st_root_load(st, i ? "picked" : "working", &r);
         if (r.state != ST_ONLINE) { st_root_close(&r); continue; } /* skipped: its assets stay */
-        trash_walk t = {r.fd, 0, 0, job, 0};
+        trash_walk t = {st->a, r.fd, 0, 0, job, 0};
         int64_t sz;
         int w = 0;
         int dfd = st_open_dir(r.fd, ST_TRASH_DIR);
@@ -1983,13 +2083,20 @@ static int trash_fn(ok_job *job, void *arg) {
         sqlite3_finalize(s);
         pthread_mutex_unlock(&st->a->mu);
         for (size_t k = 0; k < n; k++) {
-            if (!paths[k] || st_stat(r.fd, paths[k], &sz, NULL) == 0) continue; /* still there: stays */
-            pthread_mutex_lock(&st->a->mu);
-            int e = st_begin_locked(db);
-            if (!e) e = st_asset_delete_locked(db, ids[k]);
-            if (e) st_rollback_locked(db);
-            else if (!st_commit_locked(db)) assets++;
-            pthread_mutex_unlock(&st->a->mu);
+            if (!paths[k]) continue;
+            pthread_mutex_lock(&st->a->tier_mu);
+            int sr = st_stat(r.fd, paths[k], &sz, NULL);
+            if (sr == -ENOENT) { /* only a file that is really gone lets its row go */
+                pthread_mutex_lock(&st->a->mu);
+                int e = st_begin_locked(db);
+                if (!e) e = st_asset_delete_locked(db, ids[k]);
+                if (e) st_rollback_locked(db);
+                else if (!st_commit_locked(db)) assets++;
+                pthread_mutex_unlock(&st->a->mu);
+            } else if (sr) {
+                failed = failed ? failed : 1; /* cannot tell: the row stays */
+            }
+            pthread_mutex_unlock(&st->a->tier_mu);
         }
         for (size_t k = 0; k < n; k++) free(paths[k]);
         free(paths);
@@ -2030,7 +2137,7 @@ int st_h_trash_empty(st_state *st, const ok_request *req, ok_response *res) {
                 ja->st = st;
                 ja->token = tok;
                 ja->slot = 0;
-                id = ok_jobs_submit(st->a->jobs, "trash_empty", trash_fn, ja, st_jobarg_destroy);
+                id = app_jobs_submit(st->a->jobs, "trash_empty", trash_fn, ja, st_jobarg_destroy);
             }
             if (id <= 0) {
                 free(ja);

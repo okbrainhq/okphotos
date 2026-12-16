@@ -1759,7 +1759,8 @@ out:
     }
     close(lockfd);
     if (rc == EXIT_OKAY) logf_("stopped");
-    paths_free(&p);
+    /* The root's paths (a->root ...) are not freed: Develop's detached warm-up threads may still
+     * read them until the process exits right after this (they find a->db closed). */
     return rc;
 }
 

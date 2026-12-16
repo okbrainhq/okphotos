@@ -397,7 +397,12 @@ static int walk_dir(int dfd, sb *path, int top, int skip_marker, st_walk_fn fn, 
     size_t n = 0, cap = 0;
     struct dirent *de;
     int err = 0;
-    while ((de = readdir(d))) {
+    for (;;) {
+        errno = 0;
+        if (!(de = readdir(d))) {
+            if (errno) err = -errno; /* a listing cut short is an error, never "fewer files" */
+            break;
+        }
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         if (top && skip_marker && !strcmp(de->d_name, ST_MARKER_DIR)) continue;
         if (n == cap) {
@@ -422,19 +427,32 @@ static int walk_dir(int dfd, sb *path, int top, int skip_marker, st_walk_fn fn, 
         if (fstatat(dfd, names[i], &st, AT_SYMLINK_NOFOLLOW) < 0) {
             if (errno == ENOENT) continue;
             err = -errno;
-            break;
+            if (bad) err = bad(path->p, -1, 0, user); /* unreadable: reported, never "absent" */
+            continue;
         }
         if (S_ISDIR(st.st_mode)) {
             int cfd = openat(dfd, names[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (cfd < 0) { if (errno == ENOENT) continue; err = -errno; break; }
+            if (cfd < 0) {
+                if (errno == ENOENT) continue;
+                err = -errno;
+                if (bad) err = bad(path->p, -1, 0, user);
+                continue;
+            }
             struct stat pst;
             if (fstat(dfd, &pst) == 0 && pst.st_dev != st.st_dev) { /* another mount: never entered */
                 close(cfd);
                 if (bad) err = bad(path->p, 0, 0, user);
                 continue;
             }
+            size_t at = path->n;
             err = walk_dir(cfd, path, 0, skip_marker, fn, bad, user, depth + 1);
             close(cfd);
+            if (err && bad && err != ST_E_CANCEL && err != -ENOMEM && !path->oom) {
+                /* a folder that could not be read to the end: everything below it is unknown */
+                path->n = at;
+                path->p[at] = 0;
+                err = bad(path->p, -1, 0, user);
+            }
         } else if (S_ISREG(st.st_mode)) {
             err = fn(path->p, (int64_t)st.st_size, st.st_mtim.tv_sec, user);
         } else if (bad) {

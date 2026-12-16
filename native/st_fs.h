@@ -62,8 +62,10 @@ int st_rmdir_empty(int dirfd, const char *rel);              /* best effort; ENO
 
 /* Depth-first walk of regular files below rel ("" = whole tree), names sorted. Skips
  * `.okphotos` at the top when skip_marker. Symbolic links and special files are reported
- * through bad (may be NULL) and never followed. A callback result != 0 stops the walk and is
- * returned. */
+ * through bad (may be NULL) and never followed. An entry that cannot be examined, or a folder
+ * that cannot be opened or listed to the end (EACCES, EIO...), is reported through bad with
+ * size -1 and the walk goes on; without bad such an error ends the walk and is returned. A
+ * callback result != 0 stops the walk and is returned. */
 typedef int (*st_walk_fn)(const char *rel, int64_t size, time_t mtime, void *user);
 int st_walk(int dirfd, const char *rel, int skip_marker, st_walk_fn fn, st_walk_fn bad, void *user);
 

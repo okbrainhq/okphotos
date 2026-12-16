@@ -317,7 +317,7 @@ static long long start_probe(st_state *st, const char *role, long long *busy) {
         ja->token = tok;
         ja->slot = 2 + ri;
         snprintf(ja->role, sizeof ja->role, "%s", role);
-        id = ok_jobs_submit(st->a->jobs, "storage_probe", probe_fn, ja, st_jobarg_destroy);
+        id = app_jobs_submit(st->a->jobs, "storage_probe", probe_fn, ja, st_jobarg_destroy);
     }
     if (id <= 0) {
         free(ja);

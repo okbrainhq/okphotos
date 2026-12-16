@@ -65,13 +65,36 @@ static void fset_free(fset *f) {
     memset(f, 0, sizeof *f);
 }
 
-typedef struct wctx { fset *set; ok_job *job; } wctx;
+typedef struct wctx { fset *set; fset *unread; ok_job *job; } wctx;
 
 static int walk_add(const char *rel, int64_t size, time_t mtime, void *user) {
     (void)mtime;
     wctx *w = user;
     if (w->job && ok_job_cancelled(w->job)) return ST_E_CANCEL;
     return fset_put(w->set, rel, size) ? -ENOMEM : 0;
+}
+
+/* st_walk's bad: size -1 is a file or folder that could not be examined (kept, so nothing
+ * below it is judged from the walk); symbolic links and special files are not originals. */
+static int walk_bad(const char *rel, int64_t size, time_t mtime, void *user) {
+    (void)mtime;
+    wctx *w = user;
+    if (size >= 0) return 0;
+    fprintf(stderr, "storage: verify: cannot read %s; nothing below it is reported missing\n", rel);
+    return fset_put(w->unread, rel, -1) ? -ENOMEM : 0;
+}
+
+/* Is rel an unreadable entry or below one? */
+static int under_unread(fset *u, const char *rel) {
+    if (!u->n) return 0;
+    char buf[4096];
+    snprintf(buf, sizeof buf, "%s", rel);
+    for (;;) {
+        if (fset_get(u, buf)) return 1;
+        char *sl = strrchr(buf, '/');
+        if (!sl) return 0;
+        *sl = 0;
+    }
 }
 
 /* ---- findings ------------------------------------------------------------------------------ */
@@ -83,6 +106,7 @@ typedef struct vrun {
     long long seq;
     long long counts[8]; /* missing unknown size_mismatch hash_mismatch leftover_part both_tiers sidecar_stale misplaced */
     long long checked, bytes_hashed;
+    long long unreadable; /* originals that could not be examined: no finding, no repair */
 } vrun;
 
 static const char *const finding_names[8] = {"missing", "unknown", "size_mismatch", "hash_mismatch",
@@ -122,24 +146,62 @@ static int add_finding_locked(vrun *v, const char *phase, const char *finding, c
     return 0;
 }
 
-/* Is there an intact-looking SSD copy (cache original or inbox file of the right size)? */
+/* Is there an intact-looking SSD copy (cache original or inbox file of the right size)?
+ * 1 yes, 0 definitely not, -1 cannot tell (then no repair is planned: restore and forget both
+ * need a definite answer). */
 static int local_copy(st_state *st, const st_asset *a) {
     char ext[16], rel[256];
     int64_t sz;
     st_ext_of(a->name, ext);
     int fd = st_sub_dir(st, "cache", 0);
-    int ok = 0;
+    int ok = 0, unsure = 0;
     if (fd >= 0) {
         st_cache_rel("originals", a->shahex, ext, rel, sizeof rel);
-        ok = st_stat(fd, rel, &sz, NULL) == 0 && sz == a->size;
+        int r = st_stat(fd, rel, &sz, NULL);
+        ok = r == 0 && sz == a->size;
+        if (r && r != -ENOENT) unsure = 1;
         close(fd);
+    } else if (fd != -ENOENT) {
+        unsure = 1;
     }
     if (!ok && a->import_id && st_rel_ok(a->import_id, 0) && (fd = st_sub_dir(st, "inbox", 0)) >= 0) {
         snprintf(rel, sizeof rel, "%s/%s.%s", a->import_id, a->shahex, ext);
-        ok = st_stat(fd, rel, &sz, NULL) == 0 && sz == a->size;
+        int r = st_stat(fd, rel, &sz, NULL);
+        ok = r == 0 && sz == a->size;
+        if (r && r != -ENOENT) unsure = 1;
         close(fd);
     }
-    return ok;
+    return ok ? 1 : unsure ? -1 : 0;
+}
+
+/* The repair kind for a bad tier copy: restore, forget, or NULL when undecidable. */
+static const char *repair_for(st_state *st, const st_asset *a) {
+    int l = local_copy(st, a);
+    return l > 0 ? "restore" : l == 0 ? "forget" : NULL;
+}
+
+/* 1 when an import still owns the asset (its row is inserted, its file not yet linked). */
+static int importing_locked(sqlite3 *db, long long id) {
+    int ok;
+    long long n = st_scalar_locked(db, "SELECT count(*) FROM import_files WHERE asset_id = ? AND state = 'inserted'", id, &ok);
+    return !ok || n > 0;
+}
+
+/* The re-check before a finding is recorded (a->tier_mu held, a->mu not): the row reloaded
+ * must still be the same file at the same place, not imported right now and without a live
+ * operation. 1 = still to be judged (*now filled; the caller frees it), 0 = skip. */
+static int recheck_row(st_state *st, const st_asset *was, st_asset *now) {
+    pthread_mutex_lock(&st->a->mu);
+    int r = st_asset_load_locked(st->a->db, was->id, now);
+    int busy = r == 0 && importing_locked(st->a->db, was->id);
+    pthread_mutex_unlock(&st->a->mu);
+    if (r) return 0;
+    if (busy || now->live_ops > 0 || strcmp(now->tier, was->tier) || strcmp(now->stored_path, was->stored_path) ||
+        memcmp(now->sha, was->sha, 32) || now->size != was->size || now->copy_of) {
+        st_asset_free(now);
+        return 0;
+    }
+    return 1;
 }
 
 static const char *base_of(const char *rel) {
@@ -153,20 +215,22 @@ static int is_sidecar(const char *rel) {
     return n > 4 && !strcmp(rel + n - 4, ".okp");
 }
 
-/* The walk phase: compares the files on the roots with the catalog. */
+/* The walk phase: compares the files on the roots with the catalog. Only a file that is
+ * absent (ENOENT, checked again under a->tier_mu) is missing; a file or folder that cannot be
+ * examined is counted as unreadable and gets no finding and no repair. */
 static int walk_phase(vrun *v, st_root *roots, int nroots, int sel[2]) {
     st_state *st = v->st;
     sqlite3 *db = st->a->db;
-    fset sets[2] = {{0}, {0}};
+    fset sets[2] = {{0}, {0}}, unread[2] = {{0}, {0}};
     int err = 0;
     for (int i = 0; i < 2 && !err; i++) {
         if (!sel[i]) continue;
-        wctx w = {&sets[i], v->job};
-        err = st_walk(roots[i].fd, "", 1, walk_add, NULL, &w);
+        wctx w = {&sets[i], &unread[i], v->job};
+        err = st_walk(roots[i].fd, "", 1, walk_add, walk_bad, &w);
         if (err == ST_E_CANCEL) break;
     }
     (void)nroots;
-    if (err) { fset_free(&sets[0]); fset_free(&sets[1]); return err; }
+    if (err) goto out;
     for (int i = 0; i < 2 && !err; i++) {
         if (!sel[i]) continue;
         const char *role = i ? "picked" : "working", *other = i ? "working" : "picked";
@@ -191,6 +255,7 @@ static int walk_phase(vrun *v, st_root *roots, int nroots, int sel[2]) {
                 st_asset a;
                 pthread_mutex_lock(&st->a->mu);
                 int r = st_asset_load_locked(db, ids[k], &a);
+                int importing = r == 0 && importing_locked(db, ids[k]);
                 pthread_mutex_unlock(&st->a->mu);
                 if (r) continue;
                 fent *e = fset_get(&sets[i], a.stored_path);
@@ -201,36 +266,66 @@ static int walk_phase(vrun *v, st_root *roots, int nroots, int sel[2]) {
                     if (se) se->used = 1;
                     free(sc);
                 }
+                /* an import that has not finished owns its asset and file; an operation in
+                 * flight owns its asset (STORAGE.md 7.3) */
                 v->checked++;
-                if (a.live_ops > 0) { st_asset_free(&a); continue; } /* in flight: its operation owns it */
-                const char *repl = local_copy(st, &a) ? "restore" : "forget";
-                pthread_mutex_lock(&st->a->mu);
-                if (!e) {
-                    /* a file of the same name and size elsewhere on a tier root: misplaced */
-                    const char *found = NULL, *froot = NULL;
-                    for (int t = 0; t < 2 && !found; t++) {
-                        if (!sel[t]) continue;
-                        for (size_t q = 0; q < sets[t].cap; q++) {
-                            fent *c = &sets[t].t[q];
-                            if (c->rel && !c->used && c->size == a.size && !strcmp(base_of(c->rel), a.name)) {
-                                found = c->rel;
-                                froot = t ? "picked" : "working";
-                                c->used = 1;
-                                break;
+                if (importing || a.live_ops > 0) { st_asset_free(&a); continue; }
+                if (!e || e->size != a.size) {
+                    /* bad by the walk: judged again under a->tier_mu, on the row as it is now */
+                    pthread_mutex_lock(&st->a->tier_mu);
+                    st_asset cur;
+                    if (recheck_row(st, &a, &cur)) {
+                        int64_t sz = 0;
+                        int sr = st_stat(roots[i].fd, cur.stored_path, &sz, NULL);
+                        const char *repl = NULL;
+                        if (sr == 0 && sz == cur.size) {
+                            /* there now (linked after the walk): not a finding */
+                        } else if ((sr && sr != -ENOENT) || under_unread(&unread[i], cur.stored_path)) {
+                            v->unreadable++; /* cannot tell: never missing, never repaired */
+                            fprintf(stderr, "storage: verify: %s/%s cannot be examined (%s); not reported missing\n", role,
+                                    cur.stored_path, st_strerror(sr ? sr : -EACCES));
+                        } else if (sr == 0) {
+                            repl = repair_for(st, &cur);
+                            char d[80];
+                            snprintf(d, sizeof d, "size %lld, recorded %lld", (long long)sz, cur.size);
+                            pthread_mutex_lock(&st->a->mu);
+                            err = add_finding_locked(v, "walk", "size_mismatch", repl, cur.id, cur.name, role,
+                                                     repl && repl[0] == 'f' ? cur.stored_path : NULL, role,
+                                                     repl && repl[0] == 'r' ? cur.stored_path : NULL, cur.size, d);
+                            pthread_mutex_unlock(&st->a->mu);
+                        } else {
+                            /* absent: a file of the same name and size elsewhere on a tier root is misplaced */
+                            const char *found = NULL, *froot = NULL;
+                            for (int t = 0; t < 2 && !found; t++) {
+                                if (!sel[t]) continue;
+                                for (size_t q = 0; q < sets[t].cap; q++) {
+                                    fent *c = &sets[t].t[q];
+                                    if (c->rel && !c->used && c->size == cur.size && !strcmp(base_of(c->rel), cur.name)) {
+                                        found = c->rel;
+                                        froot = t ? "picked" : "working";
+                                        c->used = 1;
+                                        break;
+                                    }
+                                }
                             }
+                            if (!found) repl = repair_for(st, &cur);
+                            pthread_mutex_lock(&st->a->mu);
+                            if (found)
+                                err = add_finding_locked(v, "walk", "misplaced", "adopt", cur.id, cur.name, froot, found, role,
+                                                         cur.stored_path, cur.size, NULL);
+                            else
+                                err = add_finding_locked(v, "walk", "missing", repl, cur.id, cur.name, role,
+                                                         repl && repl[0] == 'f' ? cur.stored_path : NULL, role,
+                                                         repl && repl[0] == 'r' ? cur.stored_path : NULL, cur.size, NULL);
+                            pthread_mutex_unlock(&st->a->mu);
                         }
+                        st_asset_free(&cur);
                     }
-                    if (found) err = add_finding_locked(v, "walk", "misplaced", "adopt", a.id, a.name, froot, found, role, a.stored_path, a.size, NULL);
-                    else err = add_finding_locked(v, "walk", "missing", repl, a.id, a.name, role, repl[0] == 'f' ? a.stored_path : NULL,
-                                                  role, repl[0] == 'r' ? a.stored_path : NULL, a.size, NULL);
-                } else if (e->size != a.size) {
-                    char d[80];
-                    snprintf(d, sizeof d, "size %lld, recorded %lld", (long long)e->size, a.size);
-                    err = add_finding_locked(v, "walk", "size_mismatch", repl, a.id, a.name, role, repl[0] == 'f' ? a.stored_path : NULL,
-                                             role, repl[0] == 'r' ? a.stored_path : NULL, a.size, d);
+                    pthread_mutex_unlock(&st->a->tier_mu);
                 }
                 int oi = !i;
                 fent *dup = sel[oi] ? fset_get(&sets[oi], a.stored_path) : NULL;
+                pthread_mutex_lock(&st->a->mu);
                 if (!err && dup && dup->size == a.size && !dup->used) {
                     dup->used = 1;
                     char *dsc = NULL;
@@ -250,10 +345,12 @@ static int walk_phase(vrun *v, st_root *roots, int nroots, int sel[2]) {
             if (v->job) ok_job_progress(v->job, (unsigned)v->checked, 0, "verifying");
         }
     }
-    /* files nobody accounts for: leftover parts and unknown originals */
+    /* files nobody accounts for: leftover parts and unknown originals (an unknown file is
+     * checked again under a->tier_mu: an import may have recorded it since the walk) */
     for (int i = 0; i < 2 && !err; i++) {
         if (!sel[i]) continue;
         const char *role = i ? "picked" : "working";
+        pthread_mutex_lock(&st->a->tier_mu);
         pthread_mutex_lock(&st->a->mu);
         for (size_t q = 0; q < sets[i].cap && !err; q++) {
             fent *c = &sets[i].t[q];
@@ -270,13 +367,26 @@ static int walk_phase(vrun *v, st_root *roots, int nroots, int sel[2]) {
             } else if (is_sidecar(c->rel)) {
                 continue; /* a sidecar travels with its original */
             } else {
+                sqlite3_stmt *s = NULL;
+                long long claimed = 1;
+                if (sqlite3_prepare_v2(db, "SELECT count(*) FROM assets WHERE tier = ?1 AND stored_path = ?2", -1, &s, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(s, 1, role, -1, SQLITE_STATIC);
+                    sqlite3_bind_text(s, 2, c->rel, -1, SQLITE_STATIC);
+                    if (sqlite3_step(s) == SQLITE_ROW) claimed = sqlite3_column_int64(s, 0);
+                }
+                sqlite3_finalize(s);
+                if (claimed) continue; /* recorded since the walk, or undecidable: not unknown */
                 err = add_finding_locked(v, "walk", "unknown", "adopt", 0, base_of(c->rel), role, c->rel, NULL, NULL, c->size, NULL);
             }
         }
         pthread_mutex_unlock(&st->a->mu);
+        pthread_mutex_unlock(&st->a->tier_mu);
     }
+out:
     fset_free(&sets[0]);
     fset_free(&sets[1]);
+    fset_free(&unread[0]);
+    fset_free(&unread[1]);
     return err;
 }
 
@@ -290,7 +400,8 @@ static int hash_phase(vrun *v, st_root *roots, int sel[2], long long cursor) {
         pthread_mutex_lock(&st->a->mu);
         sqlite3_stmt *s = NULL;
         if (sqlite3_prepare_v2(db, "SELECT id FROM assets WHERE id > ? AND copy_of IS NULL AND tier IN (?, ?) AND live_ops = 0 "
-                                   "AND substr(stored_path, 1, 16) <> '.okphotos/trash/' ORDER BY id LIMIT 1", -1, &s, NULL) == SQLITE_OK) {
+                                   "AND substr(stored_path, 1, 16) <> '.okphotos/trash/' AND NOT EXISTS (SELECT 1 FROM import_files f "
+                                   "WHERE f.asset_id = assets.id AND f.state = 'inserted') ORDER BY id LIMIT 1", -1, &s, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(s, 1, cursor);
             sqlite3_bind_text(s, 2, sel[0] ? "working" : "-", -1, SQLITE_STATIC);
             sqlite3_bind_text(s, 3, sel[1] ? "picked" : "-", -1, SQLITE_STATIC);
@@ -308,16 +419,37 @@ static int hash_phase(vrun *v, st_root *roots, int sel[2], long long cursor) {
         int64_t n = 0, sz;
         int fr = st_stat(fd, a.stored_path, &sz, NULL);
         if (fr == 0 && sz == a.size) fr = st_fetch(fd, a.stored_path, sha, &n, st_cancelled_cb, v->job);
-        else fr = 1; /* missing or wrong size: the walk reported it */
+        else if (fr == 0 || fr == -ENOENT) fr = 1; /* missing or wrong size: the walk reported it */
         if (fr == ST_E_CANCEL) { st_asset_free(&a); err = fr; break; }
+        if (fr < 0 && fr != -ENOENT) {
+            v->unreadable++; /* cannot tell: no finding */
+            fprintf(stderr, "storage: verify: %s/%s cannot be read (%s); not judged\n", a.tier, a.stored_path, st_strerror(fr));
+        }
+        /* a mismatch is judged again under a->tier_mu on the row as it is now (same file, same
+         * place, still there with its size) before it is recorded */
+        int mismatch = fr == 0 && memcmp(sha, a.sha, 32) != 0, tier_held = mismatch;
+        const char *repl = NULL;
+        if (mismatch) {
+            pthread_mutex_lock(&st->a->tier_mu);
+            st_asset cur;
+            mismatch = recheck_row(st, &a, &cur);
+            if (mismatch) {
+                int64_t sz2;
+                mismatch = st_stat(fd, cur.stored_path, &sz2, NULL) == 0 && sz2 == cur.size;
+                st_asset_free(&cur);
+            }
+            if (mismatch) repl = repair_for(st, &a);
+        }
         pthread_mutex_lock(&st->a->mu);
         int e = st_begin_locked(db);
         if (fr == 0) {
             v->bytes_hashed += n;
-            if (memcmp(sha, a.sha, 32)) {
-                const char *repl = local_copy(st, &a) ? "restore" : "forget";
-                e = e ? e : add_finding_locked(v, "hash", "hash_mismatch", repl, a.id, a.name, a.tier, repl[0] == 'f' ? a.stored_path : NULL,
-                                               a.tier, repl[0] == 'r' ? a.stored_path : NULL, a.size, NULL);
+            if (mismatch) {
+                e = e ? e : add_finding_locked(v, "hash", "hash_mismatch", repl, a.id, a.name, a.tier,
+                                               repl && repl[0] == 'f' ? a.stored_path : NULL, a.tier,
+                                               repl && repl[0] == 'r' ? a.stored_path : NULL, a.size, NULL);
+            } else if (memcmp(sha, a.sha, 32)) {
+                /* changed since it was read: judged by the next verify */
             } else {
                 sqlite3_stmt *u = NULL;
                 if (!e && sqlite3_prepare_v2(db, "UPDATE assets SET stored_verified_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?",
@@ -340,6 +472,7 @@ static int hash_phase(vrun *v, st_root *roots, int sel[2], long long cursor) {
         if (e) st_rollback_locked(db);
         else e = st_commit_locked(db);
         pthread_mutex_unlock(&st->a->mu);
+        if (tier_held) pthread_mutex_unlock(&st->a->tier_mu);
         cursor = a.id;
         v->checked++;
         st_asset_free(&a);
@@ -445,16 +578,32 @@ static int verify_fn(ok_job *job, void *arg) {
     }
     sqlite3_finalize(s);
     pthread_mutex_unlock(&st->a->mu);
-    sb b;
-    sb_init(&b);
-    sb_printf(&b, "result {\"depth\":\"%s\",\"checked\":%lld,\"bytes_hashed\":%lld,\"findings\":{", ja->depth, v.checked, v.bytes_hashed);
-    for (int i = 0; i < 8; i++) sb_printf(&b, "%s\"%s\":%lld", i ? "," : "", finding_names[i], v.counts[i]);
-    sb_puts(&b, "},\"plan_id\":");
-    sb_jstr(&b, plan[0] ? plan : NULL);
-    sb_printf(&b, ",\"complete\":%s,\"sidecars_applied\":0", err ? "false" : "true");
-    if (err == ST_E_OFFLINE) sb_puts(&b, ",\"error\":\"root_offline\"");
-    sb_puts(&b, "}");
-    char *msg = sb_take(&b);
+    /* The result is the job's final message, which OkCore caps at OK_JOBS_MAX_MESSAGE (255)
+     * bytes: the full form when it fits, else zero findings and sidecars_applied are left out
+     * and "truncated":true is added. */
+    char *msg = NULL;
+    for (int compact = 0; compact < 2 && !msg; compact++) {
+        sb b;
+        sb_init(&b);
+        sb_printf(&b, "result {\"depth\":\"%s\",\"checked\":%lld,\"bytes_hashed\":%lld,\"findings\":{", ja->depth, v.checked,
+                  v.bytes_hashed);
+        int nf = 0;
+        for (int i = 0; i < 8; i++)
+            if (!compact || v.counts[i]) sb_printf(&b, "%s\"%s\":%lld", nf++ ? "," : "", finding_names[i], v.counts[i]);
+        sb_puts(&b, "},\"plan_id\":");
+        sb_jstr(&b, plan[0] ? plan : NULL);
+        /* unreadable originals were not judged: such a verify is not complete (no reconcile) */
+        sb_printf(&b, ",\"complete\":%s,%s\"unreadable\":%lld", err || v.unreadable ? "false" : "true",
+                  compact ? "\"truncated\":true," : "\"sidecars_applied\":0,", v.unreadable);
+        if (err == ST_E_OFFLINE) sb_puts(&b, ",\"error\":\"root_offline\"");
+        sb_puts(&b, "}");
+        msg = sb_take(&b);
+        if (msg && strlen(msg) > 255 && !compact) {
+            fprintf(stderr, "storage: verify %lld: %s\n", v.id, msg);
+            free(msg);
+            msg = NULL;
+        }
+    }
     if (msg) {
         ok_job_progress(job, 1, 1, msg);
         fprintf(stderr, "storage: verify %lld: %s\n", v.id, msg);
@@ -553,7 +702,7 @@ int st_h_verify(st_state *st, const ok_request *req, ok_response *res) {
         ja->run_id = run;
         snprintf(ja->depth, sizeof ja->depth, "%s", dp);
         snprintf(ja->roles, sizeof ja->roles, "%s", rolestr);
-        id = ok_jobs_submit(st->a->jobs, "storage_verify", verify_fn, ja, st_jobarg_destroy);
+        id = app_jobs_submit(st->a->jobs, "storage_verify", verify_fn, ja, st_jobarg_destroy);
     }
     if (id <= 0) {
         free(ja);
