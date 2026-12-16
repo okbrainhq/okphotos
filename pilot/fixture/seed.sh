@@ -16,6 +16,10 @@
 #
 # Every image is rendered by the C core (okphotoctl export of its synthetic chart). Nothing here
 # reads photos, sample drives or a user's state. The output is deterministic for one okphotoctl.
+# A thumbnail URL and ETag (/img/thumb/<sha>/<rev>) are immutable, so every asset identity binds
+# the SHA-256 of its thumbnail: a JPEG or TIFF original carries it (a JPEG COM segment, a TIFF
+# trailer; the sha stays the SHA-256 of the original's bytes) and a placeholder RAW's identity
+# string includes it. An okphotoctl that renders any thumbnail differently changes its sha.
 # Files are made read-only (directories stay writable, so `rm -rf` and `make clean` work).
 # Needs: okphotoctl, sqlite3 (CLI), sha256sum, POSIX sh tools. No network.
 set -eu
@@ -56,10 +60,22 @@ render() {
 # Thumbnails: the production edge (384 px) and quality (85; ingest/thumb.go). The chart is much
 # flatter than a photograph, so the "detail" case uses quality 97 to get a thumbnail over 16 KiB
 # (real 384 px q85 photo thumbnails are commonly 20-40 KiB).
-thumb() { # SPEC PARAMS SHA REV [QUALITY]
-  d="$W/cache/thumbs/$(printf %s "$3" | cut -c1-2)/$(printf %s "$3" | cut -c3-4)"
+# thumb SPEC PARAMS [QUALITY]: renders $W/scratch/thumb.jpg and sets TSHA to its SHA-256.
+thumb() {
+  render "$1" "$2" "$W/scratch/thumb.jpg" "${3:-85}" 384
+  TSHA=$(sha_of "$W/scratch/thumb.jpg")
+}
+# place SHA REV: moves that thumbnail into the cache as <sha>-<rev>.jpg.
+place() {
+  d="$W/cache/thumbs/$(printf %s "$1" | cut -c1-2)/$(printf %s "$1" | cut -c3-4)"
   mkdir -p "$d"
-  render "$1" "$2" "$d/$3-$4.jpg" "${5:-85}" 384
+  mv "$W/scratch/thumb.jpg" "$d/$1-$2.jpg"
+}
+# bind_thumb FILE: records TSHA in a JPEG original as a COM segment right after SOI (2 + 94 bytes).
+bind_thumb() {
+  { head -c 2 "$1" && printf '\377\376\000\140okcore-pilot thumbnail sha256 %s' "$TSHA" && tail -c +3 "$1"; } \
+    > "$1.bound" || die "binding $1 failed"
+  mv "$1.bound" "$1"
 }
 
 # ---- schema: exactly what catalog.Migrate does --------------------------------------------
@@ -124,23 +140,26 @@ jpeg() {
   name=$1 spec=$2 params=$3 cap=$4 rating=$5 flag=$6 label=$7 tq=${8:-85} trashed=${9:-} nothumb=${10:-}
   o="$W/scratch/original.jpg"
   render "$spec" "$params" "$o" 90
+  if [ -z "$nothumb" ]; then thumb "$spec" "$params" "$tq"; bind_thumb "$o"; fi
   sha=$(sha_of "$o")
   [ -e "$W/state/inbox/i_00001/$sha.jpg" ] && die "duplicate original for $name"
   mv "$o" "$W/state/inbox/i_00001/$sha.jpg"
   size=$(wc -c < "$W/state/inbox/i_00001/$sha.jpg" | tr -d ' ')
   w=${spec%x*} h=${spec#*x}
-  if [ -n "$nothumb" ]; then st=503 trv=''; else thumb "$spec" "$params" "$sha" 0 "$tq"; st=200 trv=0; fi
+  if [ -n "$nothumb" ]; then st=503 trv=''; else place "$sha" 0; st=200 trv=0; fi
   asset jpeg "$name" "$sha" "$size" "$w" "$h" "$cap" jpeg "$rating" "$flag" "$label" 0 '' inbox "$trashed" "$st" "$trv"
 }
 
 # raw NAME REV PARAMS CACHEDREV: a RAW stored on the working root (not configured here, so the
 # original is unreachable, as with an offline disk). The catalog identity is the SHA-256 of a
-# fixed placeholder string; only its thumbnail exists, rendered with the stored edit.
+# placeholder string naming the asset and its thumbnail's SHA-256; only that thumbnail exists,
+# rendered with the stored edit.
 raw() {
   name=$1 rev=$2 params=$3 crev=$4
-  sha=$(printf 'okcore-pilot placeholder RAW %s\n' "$name" | sha256sum | cut -c1-64)
   edit=$("$CTL" params check "$params") || die "params check failed"
-  thumb 6000x4000 "$params" "$sha" "$crev"
+  thumb 6000x4000 "$params"
+  sha=$(printf 'okcore-pilot placeholder RAW %s thumbnail %s\n' "$name" "$TSHA" | sha256sum | cut -c1-64)
+  place "$sha" "$crev"
   if [ "$crev" = "$rev" ]; then st=200; else st=503; fi   # an older rev only: stale, see README
   trv=$crev; [ "$st" = 503 ] && trv=''
   asset raw "$name" "$sha" 48123904 6000 4000 2026-11-03T16:40:00 '' 4 none blue "$rev" "$edit" working '' "$st" "$trv"
@@ -166,8 +185,10 @@ asset video MVI_0009.MOV "$vsha" "$(wc -c < "$W/state/inbox/i_00001/$vsha.mov" |
 o="$W/scratch/scan.tif"
 "$CTL" export synthetic:600x400 --format tiff8 --out "$o" --metadata none --params '{"v":1,"look":"neutral"}' >/dev/null ||
   die "okphotoctl export tiff failed"
+thumb 600x400 '{"v":1,"look":"neutral"}'
+printf '\nokcore-pilot thumbnail sha256 %s\n' "$TSHA" >> "$o"   # after the last IFD and strip
 tsha=$(sha_of "$o"); mv "$o" "$W/state/inbox/i_00001/$tsha.tif"
-thumb 600x400 '{"v":1,"look":"neutral"}' "$tsha" 0
+place "$tsha" 0
 asset other SCAN0010.TIF "$tsha" "$(wc -c < "$W/state/inbox/i_00001/$tsha.tif" | tr -d ' ')" 600 400 \
   2026-11-05T12:00:00 tiff 1 none none 0 '' inbox '' 200 0
 

@@ -236,14 +236,16 @@ grid *grid_open(const char *root, const grid_info *info, char *err, size_t errca
     snprintf(g->version, sizeof g->version, "%s", info && info->version ? info->version : "");
     snprintf(g->okcore, sizeof g->okcore, "%s", info && info->okcore ? info->okcore : "");
     g->port = info ? info->port : 0;
-    g->nconns = info && info->conns ? info->conns : 4;
+    unsigned want = info && info->conns ? info->conns : 4;
     g->pid = (long)getpid();
     time_t now = time(NULL);
     struct tm tm;
     gmtime_r(&now, &tm);
     strftime(g->started_at, sizeof g->started_at, "%Y-%m-%dT%H:%M:%SZ", &tm);
 
-    if (g->nconns > MAX_CONNS) {
+    /* g->nconns counts only opened connections (grid_close walks them), so it stays 0 until
+     * then and a refused count never reaches it. */
+    if (want > MAX_CONNS) {
         fail(err, errcap, "too many connections (max %d)", MAX_CONNS);
         goto bad;
     }
@@ -272,11 +274,8 @@ grid *grid_open(const char *root, const grid_info *info, char *err, size_t errca
         fail(err, errcap, "cache/thumbs: %s", strerror(errno));
         goto bad;
     }
-    for (unsigned i = 0; i < g->nconns; i++)
-        if (conn_open(&g->conns[i], g->db_fd, err, errcap) != 0) {
-            g->nconns = i;
-            goto bad;
-        }
+    for (; g->nconns < want; g->nconns++)
+        if (conn_open(&g->conns[g->nconns], g->db_fd, err, errcap) != 0) goto bad;
     if (read_library(g, err, errcap) != 0) goto bad;
     close(cat_fd);
     close(cache_fd);
