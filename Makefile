@@ -30,6 +30,10 @@
 #   make macos-app         macOS: build/OKPhotos.app (menu bar launcher, signed ad hoc; also in `make build`)
 #   make test-macos        macOS: bundle, icon, menu button and launcher lifecycle checks (macos/)
 #
+#   make okcore-pilot      opt-in: build/okphotos-grid, a read-only C thumbnail grid on the OkCore
+#                          SDK (OKCORE_SDK); make okcore-run serves it, make okcore-check tests it.
+#                          Not part of build, test or ci (pilot/README.md, pilot/pilot.mk)
+#
 # How later work packages plug in WITHOUT editing this file:
 #   C sources          core/src/<dir>/*.c, found by wildcard (core/core.mk)
 #   C tests            core/tests/test_*.c, bench_*.c, fuzz_*.c, found by wildcard
@@ -268,3 +272,6 @@ clean:
 # macOS menu bar app (macos/). Each target fails with a clear message on the other OS.
 include packaging/packaging.mk
 include macos/macos.mk
+
+# Opt-in OkCore C pilot (pilot/README.md): okcore-pilot, okcore-run, okcore-check, okcore-fixture.
+include pilot/pilot.mk
