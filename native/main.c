@@ -839,6 +839,8 @@ static atomic_int g_streams;
 static pthread_mutex_t g_streams_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_streams_cv = PTHREAD_COND_INITIALIZER;
 
+int app_stopping(void) { return atomic_load(&g_stopping) != 0; }
+
 static int is_read(const char *m) { return strcmp(m, "GET") == 0 || strcmp(m, "HEAD") == 0; }
 
 /* docs/API.md 1.2, in order: Host, Origin, Sec-Fetch-Site, OPTIONS, X-OKPhotos. 0 = pass;

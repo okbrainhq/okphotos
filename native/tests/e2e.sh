@@ -82,7 +82,7 @@ wait_job() { # wait_job ID: polls GET /api/jobs/ID until it ends; JSTATE, result
     _i=$((_i + 1)); [ $_i -gt 2400 ] && { JSTATE=timeout; break; }
     sleep 0.05
   done
-  jq -c '.job.message | fromjson? // null' "$S/body" > "$S/result"
+  jq -c '.job.result' "$S/body" > "$S/result"
   [ "$JSTATE" = done ] || echo "  job $1: $JSTATE $(head -c 400 "$S/body")" >&2
 }
 r() { jq -r "$1" "$S/result"; }
@@ -93,6 +93,11 @@ q() { sqlite3 -batch "$DB" "$1"; }
 sha() { sha256sum "$1" | cut -c1-64; }
 
 cc -std=c11 -O1 -Icore/tests -o "$S/mkdng" native/tests/mkdng.c || die "cannot build mkdng"
+dng() { # dng W H SEED OUT: a synthetic DNG whose embedded preview is its own rendering, as a camera's
+  "$S/mkdng" "$1" "$2" "$3" "$S/raw.dng" &&
+    "$CTL" export "$S/raw.dng" --out "$S/prev.jpg" --max-width 1024 --quality 85 --metadata none >/dev/null &&
+    "$S/mkdng" "$1" "$2" "$3" "$4" "$S/prev.jpg" || die "dng $4"
+}
 
 # ---- start-up order -------------------------------------------------------------------------
 "$BIN" init --root "$ROOT" >/dev/null 2>> "$S/server.log" || die "init failed"
@@ -123,8 +128,7 @@ check "status: a library" eq "$(j '.library.library_id | length')" 32
 # ---- import ---------------------------------------------------------------------------------
 SRC=$ROOT/inbox/shoot
 mkdir -p "$SRC"
-"$S/mkdng" 1200 800 1 "$SRC/L1000001.DNG" && "$S/mkdng" 900 600 2 "$SRC/L1000002.DNG" &&
-  "$S/mkdng" 640 480 3 "$SRC/L1000003.DNG" || die "mkdng"
+dng 1200 800 1 "$SRC/L1000001.DNG"; dng 900 600 2 "$SRC/L1000002.DNG"; dng 640 480 3 "$SRC/L1000003.DNG"
 "$CTL" export synthetic:800x600 --out "$SRC/DSCF0004.JPG" --quality 85 --metadata none >/dev/null || die "okphotoctl export"
 for f in "$SRC"/*; do printf '%s %s\n' "$(basename "$f")" "$(sha "$f")"; done > "$S/sums"
 post /api/import/scan "{\"source\":\"$SRC\",\"dest_folder\":\"Trip\"}"
@@ -177,7 +181,7 @@ browse() { # browse LABEL
     sleep 0.05; _i=$((_i + 1)); post /api/develop/open "{\"id\":$A1}"
   done
   check "$1: develop base ready from the original" eq "$(j .base.state)" ready
-  check "$1: develop size is the original's" eq "$(j -c .full)" '{"width":1200,"height":800}'
+  check "$1: develop size is the original's" eq "$(jq -c .full "$S/body")" '{"width":1200,"height":800}'
   post /api/develop/render "{\"session\":\"$SID\",\"seq\":1,\"view\":{\"x\":0,\"y\":0,\"w\":1,\"h\":1,\"out_w\":300,\"out_h\":200}}"
   check "$1: develop render" is 200
   check "$1: render bytes" [ "$(wc -c < "$S/body")" -gt 1000 ]
@@ -188,7 +192,8 @@ browse() { # browse LABEL
   check "$1: verify done" eq "$JSTATE" done
   check "$1: verify complete" eq "$(r .complete)" true
   check "$1: verify checked the 4 originals" [ "$(r .checked)" -ge 4 ]
-  check "$1: no finding (nothing missing, unknown or mismatched)" eq "$(r '[.findings[]] | add')" 0
+  check "$1: no finding in the result (nothing missing, unknown or mismatched)" eq "$(r '[.findings[]] | add // 0')" 0
+  check "$1: no finding recorded" eq "$(q "SELECT count(*) FROM verify_findings")" 0
 }
 browse "first run"
 
@@ -203,7 +208,7 @@ check "catalog integrity" eq "$(q 'PRAGMA integrity_check')" ok
 SRC2=$ROOT/inbox/more
 mkdir -p "$SRC2"
 n=1
-while [ $n -le 6 ]; do "$S/mkdng" 2400 1600 $((n + 10)) "$SRC2/M00$n.DNG" || die mkdng; n=$((n + 1)); done
+while [ $n -le 6 ]; do dng 2400 1600 $((n + 10)) "$SRC2/M00$n.DNG"; n=$((n + 1)); done
 post /api/import/scan "{\"source\":\"$SRC2\",\"dest_folder\":\"More\"}"
 SCAN=$(j .scan_id)
 wait_job "$(j .job_id)"
@@ -222,7 +227,9 @@ check "no part file left" eq "$(find "$ROOT/temp" "$ROOT/originals" -name '*.par
 post /api/storage/verify '{"depth":"deep","roles":["working","picked"]}'
 wait_job "$(j .job_id)"
 check "verify after the resumed import: done" eq "$JSTATE" done
-check "verify after the resumed import: no finding" eq "$(r '[.findings[]] | add')" 0
+check "verify after the resumed import: no finding" eq "$(r '[.findings[]] | add // 0')" 0
+check "verify after the resumed import: no finding recorded" eq "$(q "SELECT count(*) FROM verify_findings")" 0
+check "the resumed import is done" eq "$(q "SELECT group_concat(state) FROM imports ORDER BY seq")" "done,done"
 stop
 check "final SIGTERM: exit 0" eq "$STOPPED" 0
 : "$JOB"

@@ -131,6 +131,11 @@ long long app_jobs_submit(ok_jobs *jobs, const char *kind, int (*fn)(ok_job *job
                           void (*destroy)(void *arg));
 int app_jobs_publish(ok_jobs *jobs, const char *event, const char *json);
 
+/* main.c: 1 once the daemon is stopping (a signal, or the end of serving). ok_job_cancelled is
+ * then true for every running job: a job tells a stop (resumable work stays resumable, as after
+ * a crash) from a user's cancel (which may end the work for good) with this. */
+int app_stopping(void);
+
 /* main.c: the number of queued or running jobs whose kind is one of the NULL-terminated kinds,
  * or -1 when the runner cannot be read. Modules use it to refuse work that must not overlap. */
 int app_jobs_active(app *a, const char *const *kinds);

@@ -820,7 +820,7 @@ static int export_job(ok_job *job, void *arg)
                         else if (pr < 0) {
                             int pe = errno;
                             snprintf(code, sizeof code, "%s", pe == ENOSPC ? "no_space" : "io_error");
-                            snprintf(msg, sizeof msg, "cannot publish %.160s: %.80s", name, strerror(pe));
+                            snprintf(msg, sizeof msg, "cannot publish %.140s: %.80s", name, strerror(pe));
                         }
                     }
                     unlinkat(j->dirfd, tmp, 0);
@@ -964,7 +964,7 @@ int dv_export_start(app *a, const ok_request *req, ok_response *res, const dj *b
         dv_error(res, 503, "unavailable", "export jobs are not available", NULL);
         goto fail;
     }
-    long long jid = ok_jobs_submit(a->jobs, "export", export_job, j, xjob_destroy);
+    long long jid = app_jobs_submit(a->jobs, "export", export_job, j, xjob_destroy);
     if (jid <= 0) {
         dv_error(res, 503, "unavailable", "the export job could not be started", NULL);
         goto fail;

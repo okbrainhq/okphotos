@@ -2729,7 +2729,7 @@ static int bk_submit(app *a, ok_response *res, bk_job *bj)
     bk.busy = bj->kind;
     bk.job_id = 0;
     pthread_mutex_unlock(&bk.mu);
-    long long id = a->jobs ? ok_jobs_submit(a->jobs, bj->kind == BK_BACKUP ? "backup" : "restore", bk_job_fn, bj,
+    long long id = a->jobs ? app_jobs_submit(a->jobs, bj->kind == BK_BACKUP ? "backup" : "restore", bk_job_fn, bj,
                                             bk_job_destroy)
                            : -1;
     if (id <= 0) {

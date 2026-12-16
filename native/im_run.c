@@ -1105,7 +1105,7 @@ int im_import_job(ok_job *job, void *arg) {
     const im_jobarg *ja = arg;
     const char *id = ja->text;
     run r = {.a = G.a, .job = job, .id = id, .tmp = -1};
-    int rc = load(&r), cancelled = 0, failed = 0;
+    int rc = load(&r), cancelled = 0, failed = 0, resume_next = 1;
     if (rc != SQLITE_OK) {
         im_log("import %s: cannot load the plan (%d)", id, rc);
         failed = 1;
@@ -1153,6 +1153,14 @@ int im_import_job(ok_job *job, void *arg) {
         ok_job_progress(job, r.done, total, f->rel);
     }
     if (ok_job_cancelled(job)) cancelled = 1;
+    if (cancelled && !failed && app_stopping()) {
+        /* The daemon stops (it cancels every job): not the user's cancel. The import stays
+         * running with its pending rows and resumes with the next start, as after a crash. */
+        ok_job_progress(job, r.done, total, "the daemon stopped; the import resumes with the next start");
+        im_log("import %s: interrupted by the stop; it resumes with the next start", id);
+        resume_next = 0;
+        goto out;
+    }
     if (!failed) {
         if (stack(&r) != SQLITE_OK) im_log("import %s: stacking failed", id);
         if (finish(&r, cancelled) != SQLITE_OK) failed = 1;
@@ -1171,7 +1179,7 @@ out:
     if (r.tmp >= 0) close(r.tmp);
     rows_free(&r);
     free(r.source); free(r.dest); free(r.state);
-    im_job_done_import(ja->gen, 1);
+    im_job_done_import(ja->gen, resume_next);
     return failed ? -1 : cancelled ? 1 : 0;
 }
 

@@ -255,7 +255,7 @@ static long long start_import(app *a, const char *id) {
     G.import_job = -1;
     pthread_mutex_unlock(&G.mu);
     im_jobarg *arg = jobarg(gen, id);
-    long long jid = arg ? ok_jobs_submit(a->jobs, "import", im_import_job, arg, im_import_arg_free) : 0;
+    long long jid = arg ? app_jobs_submit(a->jobs, "import", im_import_job, arg, im_import_arg_free) : 0;
     if (jid <= 0) free(arg);
     pthread_mutex_lock(&G.mu);
     if (G.import_gen == gen && G.import_job == -1) G.import_job = jid > 0 ? jid : 0;
@@ -269,7 +269,7 @@ void im_job_result(ok_job *job, unsigned done, unsigned total, const char *full,
     } else {
         ok_job_progress(job, done, total, counts);
     }
-    if (full && G.a && strlen(full) < 3500) ok_jobs_publish(G.a->jobs, "import", full);
+    if (full && G.a && strlen(full) < 3500) app_jobs_publish(G.a->jobs, "import", full);
 }
 
 /* Releases the import slot of generation gen; with resume_next (from the job itself, never from
@@ -645,7 +645,7 @@ static int post_scan(app *a, const ok_request *req, ok_response *res) {
     pthread_mutex_unlock(&G.mu);
     im_scan *mine = s;
     s = NULL;
-    long long jid = ok_jobs_submit(a->jobs, "import_scan", im_scan_job, mine, im_scan_job_destroy);
+    long long jid = app_jobs_submit(a->jobs, "import_scan", im_scan_job, mine, im_scan_job_destroy);
     pthread_mutex_lock(&G.mu);
     if (jid <= 0) {
         mine->refs--; /* the job's reference */
@@ -944,7 +944,7 @@ static int post_import(app *a, const ok_request *req, ok_response *res) {
     long long jid = 0;
     if (st == 0) {
         im_jobarg *arg = jobarg(gen, import_id);
-        jid = arg ? ok_jobs_submit(a->jobs, "import", im_import_job, arg, im_import_arg_free) : 0;
+        jid = arg ? app_jobs_submit(a->jobs, "import", im_import_job, arg, im_import_arg_free) : 0;
         if (jid <= 0) free(arg);
     }
     pthread_mutex_lock(&G.mu);
@@ -1020,7 +1020,7 @@ static int post_in_place(app *a, const ok_request *req, ok_response *res) {
     if (running) { free(argtext); rc = job_running(res, running, "an add in place"); goto out; }
     im_jobarg *arg = jobarg(gen, argtext);
     free(argtext);
-    long long jid = arg ? ok_jobs_submit(a->jobs, "import_in_place", im_inplace_job, arg, im_inplace_arg_free) : 0;
+    long long jid = arg ? app_jobs_submit(a->jobs, "import_in_place", im_inplace_job, arg, im_inplace_arg_free) : 0;
     if (jid <= 0) free(arg);
     pthread_mutex_lock(&G.mu);
     if (G.inplace_gen == gen && G.inplace_job == -1) G.inplace_job = jid > 0 ? jid : 0;
