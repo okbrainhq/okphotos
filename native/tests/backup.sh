@@ -156,6 +156,26 @@ flip_byte() { # flip_byte FILE OFFSET: changes one byte in place
   printf "$(printf '\\%03o' $(( (_b + 1) % 256 )))" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
 }
 
+# craft SRC.gz NAME SQL: a copy of snapshot SRC on the backup root of $R as NAME, changed by SQL
+# (a snapshot taken while that work was in progress).
+craft() {
+  gzip -dc "$R/backup/catalog/$1" > "$W/craft.db" && sqlite3 -bail "$W/craft.db" "$3" > /dev/null &&
+    gzip -c "$W/craft.db" > "$R/backup/catalog/$2" && rm -f "$W/craft.db"
+}
+NOW_SQL="'2026-12-01T00:00:00Z'"
+LIVE_OP="INSERT INTO ops(kind, step, state, created_at, updated_at) VALUES('trash', 'trash', 'queued', $NOW_SQL, $NOW_SQL)"
+# log_mark / log_wait PATTERN: waits (20 s) for PATTERN in the log lines written since log_mark.
+log_mark() { LOGN=$(wc -l < "$W/log"); }
+log_wait() {
+  _i=0
+  while [ $_i -lt 400 ]; do
+    tail -n +"$((LOGN + 1))" "$W/log" | grep -q -- "$1" && return 0
+    sleep 0.05; _i=$((_i + 1))
+  done
+  echo "  no [$1] in the log" >&2; return 1
+}
+reconcile_flag() { sql "$1" "SELECT count(*) FROM settings WHERE key = 'restore.reconcile_needed'"; }
+
 R="$W/r1"
 new_root "$R"
 LIB=$(lib_of "$R")
@@ -275,6 +295,29 @@ check "validate refuses the foreign snapshot" sh -c 'jq -e ".snapshots[] | selec
 rm -f "$R/backup/catalog/$FOREIGN"
 check "catalog unchanged after the foreign snapshot" assets_are "$R" 25
 check "no staging after the foreign snapshot" no_staging "$R"
+
+# ---- restore: a snapshot that recorded work in progress is never restored ---------------------
+# Its imports, storage operations or verify runs would be resumed against tier files that moved on
+# since (app.h "restore reconcile"): refused before anything is staged, also by validate.
+n=0
+for case in "live op|$LIVE_OP" \
+    "running import|INSERT INTO imports(seq, import_id, source, dest_folder, state, created_at) VALUES(1, 'i_00001', '/x', '', 'running', $NOW_SQL)" \
+    "paused verify|INSERT INTO verify_runs(depth, roles, state, created_at, updated_at) VALUES('deep', 'picked,working', 'paused', $NOW_SQL, $NOW_SQL)" \
+    "unstored import|UPDATE assets SET import_id = 'i_00001' WHERE id = 1" \
+    "blocked op|$LIVE_OP; UPDATE ops SET state = 'blocked'"; do
+  n=$((n + 1))
+  name=okphotos-2026100${n}T000000Z.db.gz
+  craft "$S" "$name" "${case#*|}" || fail "crafting ${case%%|*}"
+  job /api/backup/restore "{\"replace\":true,\"snapshot\":\"$name\"}"
+  check "snapshot with a ${case%%|*}: refused ($JSTATE: $JMSG)" sh -c '[ "$1" = failed ] && case "$2" in snapshot_invalid:*"work in progress"*) exit 0;; esac; exit 1' _ "$JSTATE" "$JMSG"
+  check "snapshot with a ${case%%|*}: nothing staged" sh -c '[ ! -e "$1" ] && ! ls "$2"/state/snapshots/restore-* >/dev/null 2>&1' _ "$(journal "$R")" "$R"
+done
+get "/api/backup/snapshots?validate=1"
+check "validate flags a snapshot with work in progress" sh -c 'jq -e ".snapshots[] | select(.name == \"okphotos-20261001T000000Z.db.gz\") | .valid == false and (.error.message | test(\"work in progress\"))" "$1" >/dev/null' _ "$W/body"
+rm -f "$R"/backup/catalog/okphotos-202610*.db.gz
+get /api/backup
+check "refused snapshots: nothing pending, catalog unchanged" sh -c '[ "$1" = null ] && [ "$2" = 25 ]' _ "$(jb .restore_pending)" "$(sql "$R" 'SELECT count(*) FROM assets')"
+check "refused snapshots: writes still allowed" sh -c 'curl -q --noproxy 127.0.0.1 -sS -o /dev/null -w "%{http_code}" -X PUT -H "X-OKPhotos: 1" -H "Content-Type: application/json" --data-binary "{}" "$1/api/settings" | grep -qx 200' _ "$URL"
 
 # ---- restore: staged, then installed by the next start ----------------------------------------
 stop
@@ -400,6 +443,20 @@ get /api/backup
 check "other library: last_restore rejected (library)" sh -c 'jq -e ".last_restore.state == \"rejected\" and (.last_restore.message | test(\"library\"))" "$1" >/dev/null' _ "$W/body"
 stop
 
+# A staged copy that records work in progress (an earlier build staged it, or it was changed with
+# a matching hash): checked again at the start and never installed.
+stage "$R"
+F="$R/$(staged_of "$R")"
+sqlite3 "$F" "PRAGMA journal_mode=DELETE; $LIVE_OP" > /dev/null
+H=$(sha256sum "$F" | cut -c1-64) Z=$(wc -c < "$F" | tr -d ' ')
+jq -c --arg h "$H" --argjson z "$Z" '.staged_sha256 = $h | .staged_size = $z' "$(journal "$R")" > "$W/j" && cat "$W/j" > "$(journal "$R")"
+check "staged copy with work in progress: the daemon starts" start "$R"
+check "staged copy with work in progress: not installed" assets_are "$R" 7
+check "staged copy with work in progress: no op came in" eq "$(sql "$R" "SELECT count(*) FROM ops")" 0
+get /api/backup
+check "staged copy with work in progress: last_restore rejected" sh -c 'jq -e ".last_restore.state == \"rejected\" and (.last_restore.message | test(\"work in progress\"))" "$1" >/dev/null' _ "$W/body"
+stop
+
 # ---- fail closed: refused starts --------------------------------------------------------------
 printf '{"format":"okphotos-native-restore","version":1}' > "$(journal "$R")"
 run_fg "$R" "$BIN"
@@ -427,6 +484,34 @@ mv "$(cat_of "$R")" "$W/cat.db"
 run_fg "$R" "$BIN"
 check "no catalog and no journal: start refused (1)" eq "$RC" 1
 mv "$W/cat.db" "$(cat_of "$R")"
+
+# ---- a restored catalog: work from before the restore is never resumed -------------------------
+check "restored root carries the reconcile flag with a baseline" eq "$(sql "$R" "SELECT json_type(value, '\$.baseline.ops') || json_type(value, '\$.baseline.verify_runs') FROM settings WHERE key = 'restore.reconcile_needed'")" integerinteger
+BASE_OPS=$(sql "$R" "SELECT json_extract(value, '\$.baseline.ops') FROM settings WHERE key = 'restore.reconcile_needed'")
+sql "$R" "$LIVE_OP"
+OPID=$(sql "$R" "SELECT max(id) FROM ops")
+check "an operation queued after the restore is above the baseline" [ "$OPID" -gt "$BASE_OPS" ]
+check "work queued after the restore: the daemon starts" start "$R"
+get /api/backup
+check "GET /api/backup: reconcile_needed" sh -c 'jq -e ".reconcile_needed.baseline.ops == ($2 | tonumber) and (.reconcile_needed.snapshot | type) == \"string\"" "$1" >/dev/null' _ "$W/body" "$BASE_OPS"
+sleep 0.5
+check "the held operation did not run" eq "$(sql "$R" "SELECT state FROM ops WHERE id = $OPID")" queued
+post /api/storage/ops/retry '{"all_failed":true}'
+check "retry while reconcile is needed: 409 reconcile_needed" err_is 409 reconcile_needed
+stop
+# A flag without a baseline (an earlier build installed it): all recorded work counts as older.
+sql "$R" "UPDATE settings SET value = '{\"snapshot\":\"$S\",\"restored_at\":\"2026-12-01T00:00:00Z\"}' WHERE key = 'restore.reconcile_needed'"
+log_mark
+run_fg "$R" "$BIN"
+check "flag without a baseline and a queued op: start refused (1)" eq "$RC" 1
+check "refused start says why" log_wait "records work in progress"
+check "refused start: the op is kept" eq "$(sql "$R" "SELECT state FROM ops WHERE id = $OPID")" queued
+check "refused start: the flag is kept, unchanged" eq "$(sql "$R" "SELECT json_type(value, '\$.baseline') IS NULL FROM settings WHERE key = 'restore.reconcile_needed'")" 1
+sql "$R" "UPDATE ops SET state = 'cancelled' WHERE id = $OPID"
+check "flag without a baseline, no work: the daemon starts" start "$R"
+check "the baseline was recorded" eq "$(sql "$R" "SELECT json_extract(value, '\$.baseline.ops') FROM settings WHERE key = 'restore.reconcile_needed'")" "$OPID"
+check "the flag stays" eq "$(reconcile_flag "$R")" 1
+stop
 
 # ---- crash recovery (HOOKS_BIN) -----------------------------------------------------------------
 if [ -n "$HOOKS" ]; then
@@ -514,6 +599,192 @@ check "no backup root: not created" [ ! -e "$R3/backup" ]
 check "no backup root: nothing staged" eq "$(ls -A "$R3/state/snapshots" 2>/dev/null)" ""
 mkdir -m 700 "$R3/backup"
 stop
+
+# ---- the reconcile after a restore: storage actions held until a clean verify of both roots ---------
+R4="$W/r4"
+new_root "$R4"
+WR4=$R4/originals/w PR4=$R4/originals/p
+mkdir -p "$WR4/2026" "$PR4"
+start "$R4" || fail "start r4"
+put /api/storage/roots "{\"working\":\"$WR4\",\"picked\":\"$PR4\",\"backup\":\"$R4/backup\",\"create_markers\":true}"
+check "r4: tier roots set" st_is 200
+for _p in $(jb '.probe_jobs[]?.job_id // empty'); do wait_job "$_p"; done
+printf p > "$WR4/2026/.X.JPG.part-99999"
+job /api/storage/verify '{"depth":"quick"}'
+check "r4: verify before the backup finds the leftover part" sh -c '[ "$1" = done ] && printf "%s" "$2" | jq -e ".findings.leftover_part == 1 and (.plan_id | type) == \"string\"" >/dev/null' _ "$JSTATE" "$JMSG"
+RP1=$(jm .plan_id)
+job /api/backup/run '{}'
+check "r4: backup done" eq "$JSTATE" done
+S4=$(manifest_snap "$R4")
+job /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S4\"}"
+check "r4: restore staged" eq "$JSTATE" done
+stop
+# The install with the picked root away: no reconcile verify can start, the flag holds storage.
+mv "$PR4" "$PR4.away"
+log_mark
+start "$R4" || fail "r4: restart installs"
+check "r4: no reconcile verify while a tier root is offline" log_wait "a tier root is not online"
+check "r4: flag set after the install" eq "$(reconcile_flag "$R4")" 1
+get /api/backup
+check "r4: GET /api/backup reconcile_needed (snapshot, baseline)" sh -c 'jq -e ".reconcile_needed.snapshot == \"$2\" and .reconcile_needed.baseline.verify_runs == 1" "$1" >/dev/null' _ "$W/body" "$S4"
+post /api/storage/apply "{\"plan_id\":\"$RP1\",\"kinds\":[\"remove_part\"]}"
+check "r4: the repair plan of a verify from before the restore: 409 reconcile_needed" err_is 409 reconcile_needed
+check "r4: the part is still there" [ -f "$WR4/2026/.X.JPG.part-99999" ]
+check "r4: no batch was recorded" eq "$(sql "$R4" "SELECT count(*) FROM batches")" 0
+stop
+mv "$PR4.away" "$PR4"
+log_mark
+start "$R4" || fail "r4: restart with both roots"
+check "r4: the reconcile verify starts by itself (both roots online)" log_wait "quick verify of both tier roots started"
+VJ=$(tail -n +"$((LOGN + 1))" "$W/log" | sed -n 's/.*quick verify of both tier roots started (job \([0-9]*\)).*/\1/p' | head -n 1)
+wait_job "$(printf 'j_%05d' "${VJ:-0}")"
+check "r4: the reconcile verify ended ($JSTATE)" eq "$JSTATE" done
+check "r4: it finds the part and holds storage" log_wait "NOT reconciled"
+check "r4: flag kept after a verify with findings" eq "$(reconcile_flag "$R4")" 1
+post /api/storage/apply "{\"plan_id\":\"$RP1\",\"kinds\":[\"remove_part\"]}"
+check "r4: the old repair plan stays refused" sh -c '[ "$1" = 409 ] && jq -e ".error == \"reconcile_needed\" or .error == \"plan_stale\"" "$2" >/dev/null' _ "$ST" "$W/body"
+post /api/storage/trash/empty '{"confirm":true}'
+check "r4: empty trash held: 409 reconcile_needed" err_is 409 reconcile_needed
+post /api/storage/ops/retry '{"all_failed":true}'
+check "r4: retry held: 409 reconcile_needed" err_is 409 reconcile_needed
+post /api/import '{"scan_id":"s_00001"}'
+check "r4: import held: 409 reconcile_needed" err_is 409 reconcile_needed
+post /api/import/in-place '{"folder":"2026"}'
+check "r4: add in place held: 409 reconcile_needed" err_is 409 reconcile_needed
+RP2=$(sql "$R4" "SELECT plan_id FROM verify_runs WHERE id = 2")
+check "r4: the reconcile verify made a repair plan" [ -n "$RP2" ]
+job /api/storage/apply "{\"plan_id\":\"$RP2\",\"kinds\":[\"remove_part\"]}"
+check "r4: its repair plan runs while held ($JSTATE: $JMSG)" eq "$JSTATE" done
+check "r4: the part is removed" [ ! -e "$WR4/2026/.X.JPG.part-99999" ]
+job /api/storage/verify '{"depth":"quick","roles":["working"]}'
+check "r4: a clean verify of one root" sh -c '[ "$1" = done ] && printf "%s" "$2" | jq -e "([.findings[]] | add // 0) == 0" >/dev/null' _ "$JSTATE" "$JMSG"
+check "r4: one root is not a reconcile: flag kept" eq "$(reconcile_flag "$R4")" 1
+log_mark
+job /api/storage/verify '{"depth":"quick"}'
+check "r4: a clean verify of both roots" sh -c '[ "$1" = done ] && printf "%s" "$2" | jq -e "([.findings[]] | add // 0) == 0 and .complete" >/dev/null' _ "$JSTATE" "$JMSG"
+check "r4: reconciled: flag cleared" eq "$(reconcile_flag "$R4")" 0
+check "r4: the log says so" log_wait "the restore is reconciled"
+get /api/backup
+check "r4: GET /api/backup reconcile_needed null" eq "$(jb .reconcile_needed)" null
+post /api/import '{"scan_id":"s_00001"}'
+check "r4: import no longer held (unknown scan)" sh -c '[ "$1" != 409 ] && [ "$1" != 503 ]' _ "$ST"
+post /api/storage/trash/empty '{"confirm":true}'
+check "r4: empty trash no longer held" st_is 202
+wait_job "$(jb .job_id)"
+check "r4: empty trash done" eq "$JSTATE" done
+stop
+
+# ---- staging is atomic with the writers (HOOKS_BIN) ----------------------------------------------
+if [ -n "$HOOKS" ]; then
+  R5="$W/r5"
+  new_root "$R5"
+  seed "$R5" 3
+  sql "$R5" "INSERT INTO ops(kind, src_root, src, step, state, created_at, updated_at, last_error) VALUES('remove_part', 'working', '2026/.x.part-1', 'remove', 'failed', $NOW_SQL, $NOW_SQL, '{\"error\":\"io_error\",\"message\":\"seeded\"}')"
+  OP5=$(sql "$R5" "SELECT max(id) FROM ops")
+  HOLD=$W/bk.hold RHOLD=$W/runner.hold
+  USE=$HOOKS; start "$R5" BK_HOLD_AT=30 BK_HOLD_FILE="$HOLD" OKPHOTOS_TEST_RUNNER_HOLD="$RHOLD" || fail "r5 starts"; USE=
+  job /api/backup/run '{}'
+  check "r5: backup done" eq "$JSTATE" done
+  S5=$(manifest_snap "$R5")
+  # A storage_ops job that starts after the restore's first check (hold point 30) is seen by its
+  # last check: not staged, the gate opens again.
+  : > "$HOLD"; : > "$RHOLD"; log_mark
+  post /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S5\"}"
+  RJ=$(jb .job_id)
+  check "r5: restore job held before the gate closes" log_wait "test hold point 30"
+  post /api/storage/ops/retry "{\"ids\":[$OP5]}"
+  check "r5: a retry starts storage_ops meanwhile" sh -c '[ "$1" = 200 ] && jq -e ".retried == 1" "$2" >/dev/null' _ "$ST" "$W/body"
+  rm -f "$HOLD"
+  wait_job "$RJ"
+  check "r5: restore refused by its last check (storage_ops) ($JSTATE: $JMSG)" sh -c '[ "$1" = failed ] && case "$2" in job_running:*) exit 0;; esac; exit 1' _ "$JSTATE" "$JMSG"
+  check "r5: not staged: no journal" [ ! -e "$(journal "$R5")" ]
+  check "r5: not staged: no staged copy" no_staging "$R5"
+  post /api/backup/run '{"x":1}'
+  check "r5: the gate is open again (a write is answered, not 503)" err_is 400 invalid_json
+  get /api/backup
+  check "r5: nothing pending" eq "$(jb .restore_pending)" null
+  # The first check also sees storage_ops (it was missing from the writers).
+  post /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S5\"}"
+  check "r5: restore while storage_ops runs: 409 job_running" err_is 409 job_running
+  rm -f "$RHOLD"
+  stop
+  sql "$R5" "UPDATE ops SET state = 'failed' WHERE id = $OP5"
+
+  # Inside the window (hold point 31: the gate is closed) writes are refused and writer jobs not
+  # submitted; reads go on. Then the restore is staged and the gate stays closed.
+  USE=$HOOKS; start "$R5" BK_HOLD_AT=31 BK_HOLD_FILE="$HOLD" || fail "r5 restarts"; USE=
+  : > "$HOLD"; log_mark
+  post /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S5\"}"
+  RJ=$(jb .job_id)
+  check "r5: restore job held with the gate closed" log_wait "test hold point 31"
+  put /api/settings '{"verify":"hash"}'
+  check "r5: write while staging: 503 unavailable" err_is 503 unavailable
+  check "r5: ... saying a restore is being staged" sh -c 'jq -e ".message | test(\"being staged\")" "$1" >/dev/null' _ "$W/body"
+  post /api/storage/ops/retry "{\"ids\":[$OP5]}"
+  check "r5: retry while staging: 503" err_is 503 unavailable
+  get /api/status
+  check "r5: reads while staging: 200" st_is 200
+  check "r5: the refused retry changed nothing" eq "$(sql "$R5" "SELECT state FROM ops WHERE id = $OP5")" failed
+  rm -f "$HOLD"
+  wait_job "$RJ"
+  check "r5: restore staged after the window ($JSTATE: $JMSG)" eq "$JSTATE" done
+  put /api/settings '{"verify":"hash"}'
+  check "r5: staged: writes 503 (restore is staged)" sh -c '[ "$1" = 503 ] && jq -e ".message | test(\"is staged\")" "$2" >/dev/null' _ "$ST" "$W/body"
+  stop
+  start "$R5" || fail "r5: restart installs"
+  get /api/backup
+  check "r5: installed" sh -c '[ "$1" = installed ] && [ "$2" = 3 ]' _ "$(jb .last_restore.state)" "$(sql "$R5" 'SELECT count(*) FROM assets')"
+  stop
+
+  # A write request that outlasts the drain wait: the restore is refused (not staged, nothing
+  # deadlocks), the write completes, the gate opens again.
+  USE=$HOOKS; start "$R5" BK_HOLD_AT=30 BK_HOLD_FILE="$HOLD" BK_DRAIN_MS=800 OKPHOTOS_TEST_SLOW_WRITE=/api/settings:4000 || fail "r5 slow start"; USE=
+  : > "$HOLD"; log_mark
+  post /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S5\"}"
+  RJ=$(jb .job_id)
+  check "r5: held before the gate (slow write)" log_wait "test hold point 30"
+  curl -q --noproxy 127.0.0.1 -sS --max-time 30 -o "$W/slow.body" -w '%{http_code}' -X PUT -H 'X-OKPhotos: 1' \
+    -H 'Content-Type: application/json' --data-binary '{"verify":"size"}' "$URL/api/settings" > "$W/slow.code" 2>&1 &
+  SLOW=$!
+  sleep 1
+  rm -f "$HOLD"
+  wait_job "$RJ"
+  check "r5: a slow write outlasts the drain: restore refused ($JSTATE: $JMSG)" sh -c '[ "$1" = failed ] && case "$2" in job_running:*"in time"*) exit 0;; esac; exit 1' _ "$JSTATE" "$JMSG"
+  wait "$SLOW"
+  check "r5: the slow write completed (200)" eq "$(cat "$W/slow.code")" 200
+  check "r5: its change is kept" eq "$(sql "$R5" "SELECT json_extract(value, '\$.verify') FROM settings WHERE key = 'config'")" size
+  post /api/backup/run '{"x":1}'
+  check "r5: the gate is open again after the timeout" err_is 400 invalid_json
+  check "r5: no journal after the timeout" [ ! -e "$(journal "$R5")" ]
+  stop
+
+  # A write in progress when the gate closes is waited for: it commits before the journal.
+  USE=$HOOKS; start "$R5" BK_HOLD_AT=30 BK_HOLD_FILE="$HOLD" OKPHOTOS_TEST_SLOW_WRITE=/api/settings:2000 || fail "r5 drain start"; USE=
+  : > "$HOLD"; log_mark
+  post /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S5\"}"
+  RJ=$(jb .job_id)
+  check "r5: held before the gate (drain)" log_wait "test hold point 30"
+  curl -q --noproxy 127.0.0.1 -sS --max-time 30 -o "$W/slow.body" -w '%{http_code}' -X PUT -H 'X-OKPhotos: 1' \
+    -H 'Content-Type: application/json' --data-binary '{"verify":"hash"}' "$URL/api/settings" > "$W/slow.code" 2>&1 &
+  SLOW=$!
+  sleep 1
+  rm -f "$HOLD"
+  wait_job "$RJ"
+  wait "$SLOW"
+  check "r5: the restore waited for the write and was staged ($JSTATE: $JMSG)" eq "$JSTATE" done
+  check "r5: the write in progress completed (200)" eq "$(cat "$W/slow.code")" 200
+  check "r5: ... and committed before the journal" eq "$(sql "$R5" "SELECT json_extract(value, '\$.verify') FROM settings WHERE key = 'config'")" hash
+  check "r5: journal staged" eq "$(jq -r .phase "$(journal "$R5")" 2>/dev/null)" staged
+  stop
+
+  # An end of the server loop that nobody asked for is a failure, and is logged.
+  log_mark
+  run_fg "$R5" "$HOOKS" OKPHOTOS_TEST_HOST_STOP_MS=300
+  check "unrequested end of the server loop: exit status 1 ($RC)" eq "$RC" 1
+  check "unrequested end of the server loop: logged" log_wait "ended without a stop request"
+else
+  skip "staging atomicity and server-loop checks: HOOKS_BIN is not set"
+fi
 
 echo "backup.sh: $PASSES passed, $FAILS failed, $SKIPS skipped"
 [ "$FAILS" -eq 0 ]

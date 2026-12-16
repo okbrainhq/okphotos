@@ -93,13 +93,18 @@ all end on shutdown before `ok_jobs_free`.
 2. `backup_recover` with no catalog open: installs a restore staged by `POST /api/backup/restore`
    after checking it again (hash, SQLite integrity, the marker's `library_id`, no symlink), or
    completes/undoes an install a crash interrupted; an uncertain state stops the start (exit 1);
-3. the catalog: present and private, migrated, its `library_id` equal to the marker's;
+3. the catalog: present and private, migrated, its `library_id` equal to the marker's; for a
+   restored catalog `backup_reconcile_check` (below): work recorded before the restore stops the
+   start (exit 1, nothing cleared);
 4. the job runner, then `import_recover` (upload leftovers, imports a stop interrupted are
-   queued again) and `storage_recover` (operations; on failure only storage answers 503).
+   queued again) and `storage_recover` (operations; on failure only storage answers 503; a
+   restored catalog gets its reconcile verify when both tier roots are online).
 
 Signals during the start-up end it between steps. Shutdown: new requests get 503, event
 streams end, the host stops (handlers in flight finish), the job gate closes and the runner
-cancels and joins every job, then the catalog is closed and the lock released.
+cancels and joins every job, then the catalog is closed and the lock released. A server loop
+that ends without SIGINT/SIGTERM is logged ("ended without a stop request") and exits 1 after
+the same orderly shutdown.
 
 ## Tier files, restore and simultaneous writers
 
@@ -111,8 +116,27 @@ decode RAW files). `a->tier_mu` serialises a file change with its catalog row (i
 + link, storage's operation steps) against verify's re-check of a file before it reports it.
 
 Restore never swaps the catalog of a running daemon: the job fetches and checks the snapshot
-and stages it (`state/snapshots/restore.json`); from then on writes answer 503 until the daemon
-is restarted, and the next start installs it before the catalog is opened.
+and stages it (`state/snapshots/restore.json`); the next start installs it before the catalog is
+opened. Staging is atomic with every writer (main.c's writer gate, `app.h`): the job closes the
+gate (write requests then answer 503, writer jobs of `app_writer_kinds`, `storage_ops`
+included, are not submitted), waits up to 30 s for the write requests in progress, and only
+then checks that no writer job is queued or running. A refusal, timeout, cancel or failure opens
+the gate again (and restarts the storage runner); once the journal is written it stays closed
+until the restart.
+
+After a restore (`app.h` "restore reconcile"), the catalog is older than the tier files:
+- A snapshot that recorded work in progress (a running import, a live storage operation, a
+  running or paused verify, an imported original not yet stored) is refused as
+  `snapshot_invalid` before staging, by `?validate=1`, and again before install; restore needs a
+  snapshot taken while the library was idle.
+- The install records `restore.reconcile_needed` with the restored catalog's largest ids. A
+  start that finds live work at or below them refuses to serve (put back
+  `okphotos.db.replaced-*` with the daemon stopped, or restore an idle snapshot).
+- Until a complete quick or deep verify of BOTH tier roots, started after the restore, finds
+  nothing, `409 reconcile_needed` answers sync-plan apply, repair plans of older verifies,
+  `ops/retry`, `trash/empty`, `POST /api/import` and `/import/in-place`; the operation runner
+  runs only repair batches (other operations stay queued). Findings keep it held: apply the
+  verify's repair plan, then verify again. `GET /api/backup` reports `reconcile_needed`.
 
 Modules call the job runner through `app_jobs_submit`/`app_jobs_publish` (main.c's gate), so no
 call reaches it while `ok_jobs_free` runs. Job objects follow docs/API.md 2.3 (`j_00042` ids,
@@ -150,9 +174,10 @@ launches from `/` with an empty environment on port 0 (UI bytes, `/api/status`, 
 - SIGPIPE is ignored (a client that goes away is an `EPIPE`, not a death); the program starts no
   other program. SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGABRT write `okphotos-native: fatal signal N` to
   stderr and then take their default action.
-- Crash points (`BK_CRASH_AT`, `OKPHOTOS_IMPORT_KILL_AT`) are compiled only with
-  `-DAPP_TEST_HOOKS` (`build/native/okphotos-native-hooks`); the daemon and the package ignore
-  these variables.
+- Test hooks (`BK_CRASH_AT`, `BK_HOLD_AT`/`BK_HOLD_FILE`, `BK_DRAIN_MS`,
+  `OKPHOTOS_IMPORT_KILL_AT`, `OKPHOTOS_TEST_RUNNER_HOLD`, `OKPHOTOS_TEST_SLOW_WRITE`,
+  `OKPHOTOS_TEST_HOST_STOP_MS`) are compiled only with `-DAPP_TEST_HOOKS`
+  (`build/native/okphotos-native-hooks`); the daemon and the package ignore these variables.
 - `init` creates the root under `DIR.partial.<pid>` (mode 700) and renames it without
   replacing anything; serving refuses a root that is not private or contains a symlink.
 - `native/tests/storage.sh` checks every SIGTERM stop ends with status 0, reports a daemon
@@ -168,7 +193,13 @@ launches from `/` with an empty environment on port 0 (UI bytes, `/api/status`, 
 - Job objects have no `created_at`/`started_at`/`finished_at` or `refs` (the runner keeps none),
   and a result longer than the runner's 255-byte message is summarised by its module.
 - Restore needs a restart to take effect (by design, see above); the API's live swap is not
-  offered.
+  offered. The reconcile does not take over sidecars newer than the restored catalog
+  (`sidecars_applied` is 0) and `adopt` is 501, so `sidecar_stale`, `misplaced` or `unknown`
+  findings after a restore keep storage actions and imports held (fail closed) until resolved
+  by hand (remove or move the files, or put the previous catalog back). Snapshots taken during
+  an import or with blocked/retrying operations cannot be restored. A writer job that a job
+  submits while a restore is being staged is refused (an interrupted import chain resumes at
+  the next start).
 - No `--log-requests`, no `rebuild-catalog` (storage answers 501 `not_implemented`).
 - Not supported in a native root (each refused or answered explicitly, never faked): an existing
   Go library (`var/state`, `--state/--cache/--temp`) cannot be served or migrated; the previews

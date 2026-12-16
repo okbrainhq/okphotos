@@ -349,3 +349,78 @@ int app_open_original(app *a, const char *tier, const char *stored_path, const c
     }
     return rc;
 }
+
+/* ---- restore reconcile (app.h) ------------------------------------------------------------- */
+
+int app_reconcile_locked(sqlite3 *db, app_reconcile *r)
+{
+    memset(r, 0, sizeof *r);
+    r->ops = r->imports = r->verify_runs = r->assets = -1;
+    if (!db) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT CASE WHEN json_valid(value) AND json_type(value) = 'object' THEN 1 ELSE 0 END,"
+                           " CASE WHEN json_valid(value) AND json_type(value, '$.baseline.ops') = 'integer'"
+                           "  AND json_type(value, '$.baseline.imports') = 'integer'"
+                           "  AND json_type(value, '$.baseline.verify_runs') = 'integer'"
+                           "  AND json_type(value, '$.baseline.assets') = 'integer' THEN 1 ELSE 0 END,"
+                           " CASE WHEN json_valid(value) THEN json_extract(value, '$.baseline.ops') END,"
+                           " CASE WHEN json_valid(value) THEN json_extract(value, '$.baseline.imports') END,"
+                           " CASE WHEN json_valid(value) THEN json_extract(value, '$.baseline.verify_runs') END,"
+                           " CASE WHEN json_valid(value) THEN json_extract(value, '$.baseline.assets') END"
+                           " FROM settings WHERE key = '" APP_RECONCILE_KEY "'",
+                           -1, &st, NULL) != SQLITE_OK) {
+        r->needed = 1; /* fail closed */
+        return -1;
+    }
+    int s = sqlite3_step(st), rc = 0;
+    if (s == SQLITE_ROW) {
+        r->needed = 1;
+        if (sqlite3_column_int(st, 1)) {
+            r->baseline = 1;
+            r->ops = sqlite3_column_int64(st, 2);
+            r->imports = sqlite3_column_int64(st, 3);
+            r->verify_runs = sqlite3_column_int64(st, 4);
+            r->assets = sqlite3_column_int64(st, 5);
+        }
+    } else if (s != SQLITE_DONE) {
+        r->needed = 1;
+        rc = -1;
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
+long long app_live_work(sqlite3 *db, const app_reconcile *b, char *why, size_t cap)
+{
+    if (why && cap) why[0] = '\0';
+    if (!db) return -1;
+    sqlite3_stmt *st = NULL;
+    /* imports.seq, ops.id, verify_runs.id and assets.id only grow (INTEGER PRIMARY KEY of rows
+     * that are never renumbered): work at or below a baseline was recorded before it. */
+    if (sqlite3_prepare_v2(db,
+                           "SELECT (SELECT count(*) FROM imports WHERE state = 'running' AND seq <= ?1),"
+                           " (SELECT count(*) FROM ops WHERE state IN ('queued', 'running', 'retrying', 'blocked') AND id <= ?2),"
+                           " (SELECT count(*) FROM verify_runs WHERE state IN ('running', 'paused') AND id <= ?3),"
+                           " (SELECT count(*) FROM assets WHERE copy_of IS NULL AND tier = '' AND import_id IS NOT NULL"
+                           "   AND id <= ?4)",
+                           -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    const long long all = 0x7fffffffffffffffLL;
+    int has = b && b->baseline;
+    sqlite3_bind_int64(st, 1, has ? b->imports : all);
+    sqlite3_bind_int64(st, 2, has ? b->ops : all);
+    sqlite3_bind_int64(st, 3, has ? b->verify_runs : all);
+    sqlite3_bind_int64(st, 4, has ? b->assets : all);
+    long long n = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        long long im = sqlite3_column_int64(st, 0), op = sqlite3_column_int64(st, 1);
+        long long vr = sqlite3_column_int64(st, 2), un = sqlite3_column_int64(st, 3);
+        n = im + op + vr + un;
+        if (n > 0 && why && cap)
+            snprintf(why, cap, "work in progress (imports %lld, storage ops %lld, verify runs %lld, unstored %lld)",
+                     im, op, vr, un);
+    }
+    sqlite3_finalize(st);
+    return n;
+}

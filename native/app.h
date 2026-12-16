@@ -121,6 +121,12 @@ int storage_recover(app *a);
  * is written that the restore would silently discard), else 0. */
 int backup_restore_pending(app *a);
 
+/* After the catalog is opened (a->db set, before import_recover): when a restore installed it
+ * (APP_RECONCILE_KEY), records the baseline ids if they are missing (a restore of an earlier
+ * build) and checks that no work from before the restore is left to resume (app_live_work).
+ * 0, or -1: do not start (the reason is logged; nothing is changed or cleared). */
+int backup_reconcile_check(app *a);
+
 /* main.c: the job runner behind a gate. <ok/jobs.h> forbids any call on the runner while
  * ok_jobs_free runs, and ok_jobs_free waits for running jobs, which may submit follow-up jobs
  * or publish events. Modules therefore never call ok_jobs_submit / ok_jobs_publish directly but
@@ -192,5 +198,49 @@ int app_tier_rel(app *a, const char *tier, char *out, size_t cap);
  * I/O error is never reported as missing). Takes a->mu briefly; call without holding it. */
 int app_open_original(app *a, const char *tier, const char *stored_path, const char *sha_hex,
                       const char *name);
+
+/* ---- restore reconcile (common.c) --------------------------------------------------------- */
+
+/* A restore installs an older catalog over newer tier files. The catalog setting
+ * APP_RECONCILE_KEY (JSON {"snapshot", "restored_at", "baseline": {"ops", "imports",
+ * "verify_runs", "assets"}}, the largest ids the restored catalog had) stays until a complete
+ * verify of both tier roots, started after the restore, finds nothing (storage, st_verify.c).
+ * Until then work that acts on the tier roots from the catalog is held (docs: native/README.md
+ * "Restore"): sync plans, retries, emptying the trash, imports and every storage operation but
+ * those of a repair plan of such a verify. Work recorded before the restore (ids at or below the
+ * baseline) is never resumed: a snapshot that records any is refused before it is staged and
+ * again before it is installed, and a start that finds some refuses to serve. */
+#define APP_RECONCILE_KEY "restore.reconcile_needed"
+typedef struct app_reconcile {
+    int needed;   /* the setting exists (also 1 when it could not be read: fail closed) */
+    int baseline; /* the four ids below were recorded; else they are -1 */
+    long long ops, imports, verify_runs, assets;
+} app_reconcile;
+
+/* Reads the setting; the caller holds a->mu (or owns db). 0, or -1 on an SQLite error (then
+ * r->needed is 1). */
+int app_reconcile_locked(sqlite3 *db, app_reconcile *r);
+
+/* Work in progress that a catalog records at or below the baseline ids of b (all of it when b
+ * is NULL or has no baseline): running imports, live storage operations, running or paused
+ * verify runs, and imported originals not yet stored (which storage recovery would queue).
+ * Returns the count (why, when not NULL, says what it is), or -1 on an SQLite error. */
+long long app_live_work(sqlite3 *db, const app_reconcile *b, char *why, size_t cap);
+
+/* main.c: the writer gate. Every write request (all but GET/HEAD and job cancels) and every
+ * submission of a job of app_writer_kinds runs inside it. A restore closes it before its last
+ * check for writers and keeps it closed once staged: app_writes_quiesce closes it and waits (at
+ * most timeout_ms, never holding a lock that a writer needs) until no writer is inside; 0 then,
+ * else -1 with the gate open again (errno EBUSY: already closed, ETIMEDOUT: writers stayed).
+ * app_writes_reopen opens it again (a restore that was not staged). Inside a write request a
+ * writer job may still be submitted (the request is counted, so the restore sees the job);
+ * anywhere else a writer submission while the gate is closed fails with errno EBUSY. */
+extern const char *const app_writer_kinds[];
+int app_writes_quiesce(int timeout_ms);
+void app_writes_reopen(app *a); /* also restarts storage's runner (its kicks were refused) */
+
+/* storage (st_ops.c): starts the runner of storage operations when none runs; the job id, the
+ * running one's, or -1. main.c calls it only when the storage module is built in. */
+long long storage_kick(app *a);
 
 #endif /* OKPHOTOS_NATIVE_APP_H */

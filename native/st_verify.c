@@ -567,17 +567,42 @@ static int verify_fn(ok_job *job, void *arg) {
     long long repairs = st_scalar_locked(db, "SELECT count(*) FROM verify_findings WHERE run_id = ? AND repair IS NOT NULL", v.id, &ok);
     const char *state = err == 0 ? "done" : (deep && err == ST_E_CANCEL) ? "paused" : "failed";
     if (!err && ok && repairs > 0) snprintf(plan, sizeof plan, "r_%s_%lld", stamp, v.id);
+    /* A restore's reconcile (app.h) ends with this run, in the same transaction, only when it is
+     * a complete verify of both tier roots, started after the restore, with no finding at all
+     * (and every original examined). Anything else leaves storage actions held. */
+    app_reconcile rr;
+    int hold = st_reconcile_locked(db, &rr), cleared = 0, began = st_begin_locked(db) == 0;
+    long long nfind = st_scalar_locked(db, "SELECT count(*) FROM verify_findings WHERE run_id = ?", v.id, &ok);
+    if (!ok) nfind = -1;
     s = NULL;
+    int upd = 0;
     if (sqlite3_prepare_v2(db, "UPDATE verify_runs SET state = ?2, plan_id = ?3, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), "
                                "finished_at = CASE WHEN ?2 = 'paused' THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%SZ','now') END, "
                                "phase = CASE WHEN ?2 = 'done' THEN 'done' ELSE phase END WHERE id = ?1", -1, &s, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(s, 1, v.id);
         sqlite3_bind_text(s, 2, state, -1, SQLITE_STATIC);
         if (plan[0]) sqlite3_bind_text(s, 3, plan, -1, SQLITE_STATIC);
-        sqlite3_step(s);
+        upd = sqlite3_step(s) == SQLITE_DONE;
     }
     sqlite3_finalize(s);
+    int complete = !err && !v.unreadable && sel[0] && sel[1];
+    if (began && upd && hold && rr.baseline && v.id > rr.verify_runs && complete && nfind == 0)
+        cleared = st_setting_put_locked(db, APP_RECONCILE_KEY, NULL) == 0;
+    if (began && (st_commit_locked(db) != 0)) {
+        st_rollback_locked(db);
+        cleared = 0;
+    }
     pthread_mutex_unlock(&st->a->mu);
+    if (cleared) {
+        fprintf(stderr, "storage: verify %lld: the restore is reconciled (both tier roots verified, nothing found); "
+                        "storage actions resume\n", v.id);
+        storage_kick(st->a);
+    } else if (hold && !err) {
+        fprintf(stderr, "storage: verify %lld: the restore is NOT reconciled (%s); storage actions stay held\n", v.id,
+                !rr.baseline ? "no baseline recorded" : v.id <= rr.verify_runs ? "a run from before the restore"
+                : !(sel[0] && sel[1]) ? "both tier roots must be verified" : v.unreadable ? "unreadable originals"
+                : nfind != 0 ? "findings remain: apply the repair plan, then verify again" : "not recorded");
+    }
     /* The result is the job's final message, which OkCore caps at OK_JOBS_MAX_MESSAGE (255)
      * bytes: the full form when it fits, else zero findings and sidecars_applied are left out
      * and "truncated":true is added. */
@@ -610,6 +635,76 @@ static int verify_fn(ok_job *job, void *arg) {
     }
     free(msg);
     return err ? -1 : 0;
+}
+
+long long st_verify_start(st_state *st, const char *dp, const int sel[2], long long *busy) {
+    char rolestr[32];
+    snprintf(rolestr, sizeof rolestr, "%s", sel[0] && sel[1] ? "picked,working" : sel[0] ? "working" : "picked");
+    *busy = 0;
+    unsigned tok = st_slot_take(st, 0, "storage_verify", busy);
+    if (!tok) return 0;
+    sqlite3 *db = st->a->db;
+    long long run = 0;
+    pthread_mutex_lock(&st->a->mu);
+    int ok;
+    if (!strcmp(dp, "deep")) {
+        sqlite3_stmt *s = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT id FROM verify_runs WHERE depth = 'deep' AND roles = ? AND state = 'paused' "
+                                   "ORDER BY id DESC LIMIT 1", -1, &s, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(s, 1, rolestr, -1, SQLITE_STATIC);
+            if (sqlite3_step(s) == SQLITE_ROW) run = sqlite3_column_int64(s, 0);
+        }
+        sqlite3_finalize(s);
+    }
+    sqlite3_stmt *s = NULL;
+    const char *sql = run ? "UPDATE verify_runs SET state = 'running', updated_at = ?3 WHERE id = ?4"
+                          : "INSERT INTO verify_runs (depth, roles, state, created_at, updated_at) VALUES (?1, ?2, 'running', ?3, ?3)";
+    char now[32];
+    st_fmt_time(time(NULL), now);
+    ok = sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK;
+    if (ok) {
+        if (!run) {
+            sqlite3_bind_text(s, 1, dp, -1, SQLITE_STATIC);
+            sqlite3_bind_text(s, 2, rolestr, -1, SQLITE_STATIC);
+        }
+        sqlite3_bind_text(s, 3, now, -1, SQLITE_STATIC);
+        if (run) sqlite3_bind_int64(s, 4, run);
+        ok = sqlite3_step(s) == SQLITE_DONE;
+        if (ok && !run) run = sqlite3_last_insert_rowid(db);
+    }
+    sqlite3_finalize(s);
+    pthread_mutex_unlock(&st->a->mu);
+    if (!ok) {
+        st_slot_release(st, 0, tok);
+        return -1;
+    }
+    st_jobarg *ja = calloc(1, sizeof *ja);
+    long long id = 0;
+    if (ja) {
+        ja->st = st;
+        ja->token = tok;
+        ja->slot = 0;
+        ja->run_id = run;
+        snprintf(ja->depth, sizeof ja->depth, "%s", dp);
+        snprintf(ja->roles, sizeof ja->roles, "%s", rolestr);
+        id = app_jobs_submit(st->a->jobs, "storage_verify", verify_fn, ja, st_jobarg_destroy);
+    }
+    if (id <= 0) {
+        free(ja);
+        st_slot_release(st, 0, tok);
+        pthread_mutex_lock(&st->a->mu);
+        sqlite3_stmt *u = NULL;
+        if (sqlite3_prepare_v2(db, "UPDATE verify_runs SET state = CASE depth WHEN 'deep' THEN 'paused' ELSE 'failed' END WHERE id = ?",
+                               -1, &u, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(u, 1, run);
+            sqlite3_step(u);
+        }
+        sqlite3_finalize(u);
+        pthread_mutex_unlock(&st->a->mu);
+        return -1;
+    }
+    st_slot_set_job(st, 0, tok, id);
+    return id;
 }
 
 int st_h_verify(st_state *st, const ok_request *req, ok_response *res) {
@@ -650,76 +745,15 @@ int st_h_verify(st_state *st, const ok_request *req, ok_response *res) {
         }
     }
     const char *dp = depth ? depth->s : "quick";
-    char rolestr[32];
-    snprintf(rolestr, sizeof rolestr, "%s", sel[0] && sel[1] ? "picked,working" : sel[0] ? "working" : "picked");
-    long long busy = 0;
-    unsigned tok = st_slot_take(st, 0, "storage_verify", &busy);
-    if (!tok) {
+    long long busy = 0, id = st_verify_start(st, dp, sel, &busy);
+    if (id == 0) {
         char extra[64], jid[32];
         st_job_id(busy, jid);
         snprintf(extra, sizeof extra, "\"job_id\":\"%s\"", jid);
         rc = st_err(res, 409, "job_running", "a storage job is already running", extra);
         goto out;
     }
-    sqlite3 *db = st->a->db;
-    long long run = 0;
-    pthread_mutex_lock(&st->a->mu);
-    int ok;
-    if (!strcmp(dp, "deep")) {
-        sqlite3_stmt *s = NULL;
-        if (sqlite3_prepare_v2(db, "SELECT id FROM verify_runs WHERE depth = 'deep' AND roles = ? AND state = 'paused' "
-                                   "ORDER BY id DESC LIMIT 1", -1, &s, NULL) == SQLITE_OK) {
-            sqlite3_bind_text(s, 1, rolestr, -1, SQLITE_STATIC);
-            if (sqlite3_step(s) == SQLITE_ROW) run = sqlite3_column_int64(s, 0);
-        }
-        sqlite3_finalize(s);
-    }
-    sqlite3_stmt *s = NULL;
-    const char *sql = run ? "UPDATE verify_runs SET state = 'running', updated_at = ?3 WHERE id = ?4"
-                          : "INSERT INTO verify_runs (depth, roles, state, created_at, updated_at) VALUES (?1, ?2, 'running', ?3, ?3)";
-    char now[32];
-    st_fmt_time(time(NULL), now);
-    ok = sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK;
-    if (ok) {
-        if (!run) {
-            sqlite3_bind_text(s, 1, dp, -1, SQLITE_STATIC);
-            sqlite3_bind_text(s, 2, rolestr, -1, SQLITE_STATIC);
-        }
-        sqlite3_bind_text(s, 3, now, -1, SQLITE_STATIC);
-        if (run) sqlite3_bind_int64(s, 4, run);
-        ok = sqlite3_step(s) == SQLITE_DONE;
-        if (ok && !run) run = sqlite3_last_insert_rowid(db);
-    }
-    sqlite3_finalize(s);
-    pthread_mutex_unlock(&st->a->mu);
-    if (!ok) { st_slot_release(st, 0, tok); rc = st_internal(res, "verify: recording the run"); goto out; }
-    st_jobarg *ja = calloc(1, sizeof *ja);
-    long long id = 0;
-    if (ja) {
-        ja->st = st;
-        ja->token = tok;
-        ja->slot = 0;
-        ja->run_id = run;
-        snprintf(ja->depth, sizeof ja->depth, "%s", dp);
-        snprintf(ja->roles, sizeof ja->roles, "%s", rolestr);
-        id = app_jobs_submit(st->a->jobs, "storage_verify", verify_fn, ja, st_jobarg_destroy);
-    }
-    if (id <= 0) {
-        free(ja);
-        st_slot_release(st, 0, tok);
-        pthread_mutex_lock(&st->a->mu);
-        sqlite3_stmt *u = NULL;
-        if (sqlite3_prepare_v2(db, "UPDATE verify_runs SET state = CASE depth WHEN 'deep' THEN 'paused' ELSE 'failed' END WHERE id = ?",
-                               -1, &u, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(u, 1, run);
-            sqlite3_step(u);
-        }
-        sqlite3_finalize(u);
-        pthread_mutex_unlock(&st->a->mu);
-        rc = st_internal(res, "verify: the job could not be started");
-        goto out;
-    }
-    st_slot_set_job(st, 0, tok, id);
+    if (id < 0) { rc = st_internal(res, "verify: the run could not be recorded or started"); goto out; }
     char o[64], jid[32];
     st_job_id(id, jid);
     snprintf(o, sizeof o, "{\"job_id\":\"%s\"}", jid);

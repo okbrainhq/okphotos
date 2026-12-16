@@ -895,6 +895,20 @@ static int scan_thumb(const ok_request *req, ok_response *res, const char *id, c
 
 /* ---- POST /api/import ------------------------------------------------------------------------- */
 
+/* After a restore (app.h "restore reconcile") the catalog is older than the tier roots: nothing
+ * is imported into them until a complete verify of both found nothing. 1 when refused (answered). */
+static int reconcile_held(app *a, ok_response *res, int *rc) {
+    app_reconcile r;
+    pthread_mutex_lock(&a->mu);
+    app_reconcile_locked(a->db, &r);
+    pthread_mutex_unlock(&a->mu);
+    if (!r.needed) return 0;
+    *rc = fail(res, 409, "reconcile_needed",
+               "importing is held: a restore installed an older catalog. Verify both tier roots (POST /api/storage/verify); "
+               "imports resume when a complete verify finds nothing", NULL, NULL);
+    return 1;
+}
+
 static int post_import(app *a, const ok_request *req, ok_response *res) {
     static const char *const keys[] = {"scan_id", "exclude", NULL};
     int rc = 0, replied;
@@ -913,6 +927,7 @@ static int post_import(app *a, const ok_request *req, ok_response *res) {
         rc = bad(res, "exclude", "exclude must be a list of rel paths");
         goto out;
     }
+    if (reconcile_held(a, res, &rc)) goto out;
     s = find_scan(scan_id, NULL);
     if (!s) { rc = no_scan(res, scan_id); goto out; }
     pthread_mutex_lock(&G.mu);
@@ -992,6 +1007,7 @@ static int post_in_place(app *a, const ok_request *req, ok_response *res) {
         rc = bad(res, "tier", "tier must be working, picked or null");
         goto out;
     }
+    if (reconcile_held(a, res, &rc)) goto out;
     /* A named tier must be online; null means every configured tier root, each online. */
     {
         static const char *const names[2] = {"working", "picked"};

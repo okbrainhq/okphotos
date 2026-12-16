@@ -565,9 +565,34 @@ int st_h_apply(st_state *st, const ok_request *req, ok_response *res) {
     char *kjs = sb_take(&kj);
     sqlite3 *db = st->a->db;
     long long batch = 0;
-    int err = !kjs;
+    int err = !kjs, held = 0;
     pthread_mutex_lock(&st->a->mu);
     if (!err && st_begin_locked(db)) err = 1;
+    if (!err) {
+        /* After a restore (app.h) only the repair plan of a verify run started since then is
+         * applied: it was computed from the tier roots as they are now. Checked in the batch's
+         * transaction. */
+        app_reconcile rr;
+        if (st_reconcile_locked(db, &rr)) {
+            long long run = -1;
+            sqlite3_stmt *q = NULL;
+            if (p.repair && rr.baseline &&
+                sqlite3_prepare_v2(db, "SELECT id FROM verify_runs WHERE plan_id = ?", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(q, 1, p.id, -1, SQLITE_STATIC);
+                if (sqlite3_step(q) == SQLITE_ROW) run = sqlite3_column_int64(q, 0);
+            }
+            sqlite3_finalize(q);
+            if (!(p.repair && rr.baseline && run > rr.verify_runs)) held = 1;
+        }
+    }
+    if (!err && held) {
+        st_rollback_locked(db);
+        pthread_mutex_unlock(&st->a->mu);
+        free(kjs);
+        st_slot_release(st, 0, tok);
+        rc = st_reconcile_held(res, p.repair ? "a repair plan of a verify from before the restore" : "applying a plan");
+        goto out;
+    }
     if (!err) {
         sqlite3_stmt *s = NULL;
         if (sqlite3_prepare_v2(db, "INSERT INTO batches (plan_id, kind, kinds, created_at, applied_at) VALUES (?,?,?,?,?)", -1, &s, NULL) != SQLITE_OK) err = 1;
@@ -1485,8 +1510,14 @@ static long long next_runnable(exctx *x, int *soon) {
     long long pick = 0;
     pthread_mutex_lock(&x->st->a->mu);
     sqlite3_stmt *s = NULL;
+    /* While a restore's reconcile is needed only the operations of repair batches run (app.h);
+     * the others stay queued until a clean verify clears it. */
+    app_reconcile rr;
+    int hold = st_reconcile_locked(db, &rr);
     if (sqlite3_prepare_v2(db, "SELECT id, kind, step, state, ifnull(batch_id,0), ifnull(src_root,''), ifnull(dst_root,''), "
-                               "ifnull(next_try_at,'') FROM ops WHERE state IN ('queued','retrying','blocked') ORDER BY id", -1, &s, NULL) == SQLITE_OK) {
+                               "ifnull(next_try_at,'') FROM ops WHERE state IN ('queued','retrying','blocked') "
+                               "AND (?1 = 0 OR batch_id IN (SELECT id FROM batches WHERE kind = 'repair')) ORDER BY id", -1, &s, NULL) == SQLITE_OK) {
+        sqlite3_bind_int(s, 1, hold);
         while (sqlite3_step(s) == SQLITE_ROW) {
             long long id = sqlite3_column_int64(s, 0);
             const char *kind = (const char *)sqlite3_column_text(s, 1), *step = (const char *)sqlite3_column_text(s, 2);
@@ -1714,6 +1745,12 @@ static int apply_fn(ok_job *job, void *arg) {
 
 static int runner_fn(ok_job *job, void *arg) {
     st_jobarg *ja = arg;
+#ifdef APP_TEST_HOOKS
+    /* Tests only (the hooks build): OKPHOTOS_TEST_RUNNER_HOLD=PATH keeps a storage_ops job
+     * running, before it touches anything, while PATH exists (at most 60 s; a cancel ends it). */
+    const char *hold = getenv("OKPHOTOS_TEST_RUNNER_HOLD");
+    for (int i = 0; hold && *hold && i < 3000 && access(hold, F_OK) == 0 && !ok_job_cancelled(job); i++) usleep(20000);
+#endif
     return execute(ja->st, job, 0);
 }
 
@@ -1730,12 +1767,16 @@ int st_live_runnable(st_state *st) {
     st_fmt_time(time(NULL), now);
     long long n = 0;
     sqlite3_stmt *s = NULL;
+    app_reconcile rr;
+    int hold = st_reconcile_locked(st->a->db, &rr);
     ok = sqlite3_prepare_v2(st->a->db, "SELECT count(*) FROM ops WHERE (state = 'queued' OR (state = 'retrying' AND "
                                        "ifnull(next_try_at,'') <= ?1) OR state = 'blocked') "
                                        "AND (ifnull(src_root,'') NOT IN ('working','picked') OR src_root = ?2 OR src_root = ?3) "
-                                       "AND (ifnull(dst_root,'') NOT IN ('working','picked') OR dst_root = ?2 OR dst_root = ?3)",
+                                       "AND (ifnull(dst_root,'') NOT IN ('working','picked') OR dst_root = ?2 OR dst_root = ?3) "
+                                       "AND (?4 = 0 OR batch_id IN (SELECT id FROM batches WHERE kind = 'repair'))",
                             -1, &s, NULL) == SQLITE_OK;
     if (ok) {
+        sqlite3_bind_int(s, 4, hold);
         sqlite3_bind_text(s, 1, now, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(s, 2, on[0] ? "working" : "-", -1, SQLITE_STATIC);
         sqlite3_bind_text(s, 3, on[1] ? "picked" : "-", -1, SQLITE_STATIC);
@@ -1957,6 +1998,13 @@ int st_h_ops_retry(st_state *st, const ok_request *req, ok_response *res) {
         for (size_t i = 0; i < ids->n; i++)
             if (ids->v[i].t != SJ_NUM || !ids->v[i].is_int || ids->v[i].i <= 0) { rc = st_bad(res, "ids", "ids must be positive integers"); goto out; }
     if (!allf && (!ids || !ids->n)) { rc = st_bad(res, "ids", "ids or all_failed is required"); goto out; }
+    {
+        app_reconcile rr;
+        pthread_mutex_lock(&st->a->mu);
+        int hold = st_reconcile_locked(st->a->db, &rr);
+        pthread_mutex_unlock(&st->a->mu);
+        if (hold) { rc = st_reconcile_held(res, "retrying operations"); goto out; }
+    }
     sqlite3 *db = st->a->db;
     char now[32];
     st_fmt_time(time(NULL), now);
@@ -2112,6 +2160,14 @@ static int trash_fn(ok_job *job, void *arg) {
     return failed ? -1 : 0;
 }
 
+static int trash_held(st_state *st) {
+    app_reconcile rr;
+    pthread_mutex_lock(&st->a->mu);
+    int hold = st_reconcile_locked(st->a->db, &rr);
+    pthread_mutex_unlock(&st->a->mu);
+    return hold;
+}
+
 int st_h_trash_empty(st_state *st, const ok_request *req, ok_response *res) {
     if (st_check_query(req, res, NULL)) return 0;
     sj *b;
@@ -2122,6 +2178,7 @@ int st_h_trash_empty(st_state *st, const ok_request *req, ok_response *res) {
     int rc;
     if (!sj_has_only(b, keys, &bad)) rc = st_bad(res, bad, "unknown field");
     else if (!c || c->t != SJ_BOOL || !c->b) rc = st_bad(res, "confirm", "emptying the trash needs \"confirm\": true");
+    else if (trash_held(st)) rc = st_reconcile_held(res, "emptying the trash");
     else {
         long long busy = 0;
         unsigned tok = st_slot_take(st, 0, "trash_empty", &busy);
@@ -2175,7 +2232,11 @@ int st_recover_ops(st_state *st, char *msg, size_t cap) {
         } else err = 1;
         sqlite3_finalize(s);
     }
-    if (!err) {
+    /* After a restore (app.h) no store is queued from the restored catalog: the inbox it
+     * describes is the snapshot's, not today's. */
+    app_reconcile rr;
+    int hold = !err && st_reconcile_locked(db, &rr);
+    if (!err && !hold) {
         long long ids[512];
         int n = 0;
         sqlite3_stmt *s = NULL;

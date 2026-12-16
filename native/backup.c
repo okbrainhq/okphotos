@@ -9,8 +9,11 @@
  *   job:   1. fetch the snapshot into state/snapshots/restore-<stamp>.db: hash (against the
  *             manifest or the catalog row), gunzip (CRC and length), integrity_check, schema
  *             version, library_id = the root marker's
- *          2. write the journal state/snapshots/restore.json, phase "staged"; from now on
- *             backup_restore_pending is 1 and writes are refused (503)
+ *          2. close the writer gate (app.h: new write requests 503, writer jobs not
+ *             submitted), wait for the write requests in progress, check that no writer job
+ *             (storage_ops included) is queued or running; any failure opens the gate again
+ *          3. write the journal state/snapshots/restore.json, phase "staged"; from now on
+ *             backup_restore_pending is 1 and the gate stays closed until the restart
  *   start: backup_recover, before the catalog is opened: verify the staged copy again (private
  *          regular file, size + SHA-256, integrity, schema, library_id), journal phase
  *          "installing", rename the catalog (and -wal/-shm) to okphotos.db.replaced-<stamp>,
@@ -50,6 +53,7 @@
 #define BK_MAX_BODY (64 * 1024)
 #define BK_MAX_SNAPS 512
 #define BK_STEP_PAGES 256
+#define BK_DRAIN_MS 30000 /* restore: the longest wait for write requests in progress */
 
 #ifdef APP_TEST_HOOKS
 /* Test builds only (native.mk's okphotos-native-hooks): BK_CRASH_AT=N ends the process at crash
@@ -60,8 +64,28 @@ static void bk_crash_point(int n)
     if (s && atoi(s) == n)
         _exit(77);
 }
+/* BK_HOLD_AT=N with BK_HOLD_FILE=PATH: the restore job waits at hold point N while PATH exists
+ * (at most 60 s), so a test can act inside the window (30: before the writer gate closes, 31:
+ * closed, before the last check for writers). BK_DRAIN_MS: how long the job waits for write
+ * requests in progress (default BK_DRAIN_MS). */
+static void bk_hold_point(int n)
+{
+    const char *s = getenv("BK_HOLD_AT"), *f = getenv("BK_HOLD_FILE");
+    if (!s || !f || atoi(s) != n)
+        return;
+    fprintf(stderr, "backup: test hold point %d\n", n);
+    for (int i = 0; i < 3000 && access(f, F_OK) == 0; i++)
+        usleep(20000);
+}
+static int bk_drain_ms(void)
+{
+    const char *s = getenv("BK_DRAIN_MS");
+    return s && atoi(s) > 0 ? atoi(s) : BK_DRAIN_MS;
+}
 #else
 #define bk_crash_point(n) ((void)0)
+#define bk_hold_point(n) ((void)0)
+#define bk_drain_ms() BK_DRAIN_MS
 #endif
 
 /* ---- errors -------------------------------------------------------------------------------- */
@@ -1428,9 +1452,16 @@ static int bk_check_snapshot(const char *dir, const char *name, const char *expe
     } else {
         if (lib && bk_valid_hex(lib, 32))
             snprintf(c->library_id, sizeof c->library_id, "%s", lib);
+        char why[160];
+        long long lw = 0;
         if (want_lib && want_lib[0] && strcmp(c->library_id, want_lib) != 0)
             rc = -2, bk_fail(e, "snapshot_invalid", "%s: library_id %s differs from the backup root's %s", name,
                              c->library_id[0] ? c->library_id : "(none)", want_lib);
+        /* Work the snapshot recorded in progress would be resumed against tier files that have
+         * moved on since (app.h "restore reconcile"): such a snapshot is never restored. */
+        else if ((lw = app_live_work(db, NULL, why, sizeof why)) != 0)
+            rc = -2, bk_fail(e, "snapshot_invalid", "%s: %s; restoring it would resume that work", name,
+                             lw < 0 ? "its work in progress cannot be read" : why);
         /* A self-contained file for the rename into place: no WAL beside it. */
         else if (db_exec(db, "PRAGMA journal_mode=DELETE"))
             rc = -1, bk_fail(e, "io_error", "%s: %s", name, sqlite3_errmsg(db));
@@ -2017,18 +2048,29 @@ static int bk_unsplit(const bk_paths *p, const char *replaced)
 static int bk_finish_install(sqlite3 *db, const bk_paths *p, const bk_journal *jn, char *warn, size_t wcap)
 {
     sqlite3 *m = jmem();
-    char now[32], info[160], param[96];
+    char now[32], *info = NULL, param[96];
     if (!m)
         return -1;
     bk_ts(time(NULL), now);
-    snprintf(info, sizeof info, "{\"snapshot\":\"%s\",\"restored_at\":\"%s\"}", jn->snapshot, now);
     int rc = db_exec(db, "BEGIN IMMEDIATE");
     if (!rc)
         rc = db_exec(db, "DELETE FROM backups WHERE state = 'local'");
     if (!rc)
         rc = bk_put_row(db, jn->snapshot, jn->at, p->broot, jn->sha256, jn->size, jn->schema, jn->assets, "ok");
+    /* The reconcile flag with the restored catalog's largest ids (app.h): what is at or below
+     * them was recorded before the restore. Always written afresh (a flag the snapshot itself
+     * carried belongs to an earlier restore); a repeated finish computes the same ids, since
+     * nothing ran on the restored catalog in between. */
     if (!rc)
-        rc = db_set_setting(db, "restore.reconcile_needed", info);
+        rc = db_text(db,
+                     "SELECT json_object('snapshot', ?1, 'restored_at', ?2, 'baseline', json_object("
+                     "  'ops', (SELECT ifnull(max(id), 0) FROM ops), 'imports', (SELECT ifnull(max(seq), 0) FROM imports),"
+                     "  'verify_runs', (SELECT ifnull(max(id), 0) FROM verify_runs),"
+                     "  'assets', (SELECT ifnull(max(id), 0) FROM assets)))",
+                     jn->snapshot, now, NULL, &info) || !info;
+    if (!rc)
+        rc = db_set_setting(db, APP_RECONCILE_KEY, info);
+    free(info);
     if (!rc)
         rc = db_set_setting(db, "root.backup", p->broot);
     if (!rc) {
@@ -2151,6 +2193,12 @@ static int bk_verify_staged(const bk_paths *p, const bk_journal *jn, const char 
                !want_lib || strcmp(lib, want_lib) != 0 || strcmp(lib, jn->library_id) != 0) {
         rc = -2, snprintf(why, wcap, "%.200s belongs to library %s, this root is library %s", jn->staged, lib ? lib : "(none)",
                           want_lib ? want_lib : "(unknown)");
+    } else {
+        char lw[160];
+        long long n = app_live_work(db, NULL, lw, sizeof lw);
+        if (n != 0)
+            rc = -2, snprintf(why, wcap, "%.200s records %s; installing it would resume that work", jn->staged,
+                              n < 0 ? "work in progress that cannot be read" : lw);
     }
     free(ic);
     free(lib);
@@ -2186,7 +2234,7 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
     static bk_snap s[BK_MAX_SNAPS];
     bk_journal jn;
     bk_check c;
-    int rc = -1;
+    int rc = -1, gated = 0;
     memset(&jn, 0, sizeof jn);
     staged[0] = 0;
     if (!m)
@@ -2298,13 +2346,23 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
         goto out;
     }
 
-    /* 2: nothing that writes the library may have started meanwhile (its work would be lost). */
-    static const char *const writers[] = {"import", "import_in_place", "storage_apply", "storage_verify",
-                                          "trash_empty", "backup", "catalog_rebuild", NULL};
-    int active = app_jobs_active(a, writers);
+    /* 2: from here on nothing may write the library (its work would be discarded by the install,
+     * or act on files the restored catalog does not know): the writer gate closes (new write
+     * requests get 503 and writer jobs are not submitted), the write requests in progress end,
+     * and then no writer job may be queued or running. Any failure below opens the gate again;
+     * once staged it stays closed until the restart. */
+    bk_hold_point(30);
+    if (app_writes_quiesce(bk_drain_ms())) {
+        bk_fail(e, "job_running", errno == ETIMEDOUT ? "write requests did not finish in time; try again"
+                                                     : "another restore is being staged");
+        goto out;
+    }
+    gated = 1;
+    bk_hold_point(31);
+    int active = app_jobs_active(a, app_writer_kinds);
     if (active != 0) {
         bk_fail(e, active < 0 ? "io_error" : "job_running",
-                active < 0 ? "cannot read the job runner" : "an import, storage or backup job started; try again when it ends");
+                active < 0 ? "cannot read the job runner" : "an import, storage or backup job is queued or running; try again when it ends");
         goto out;
     }
 
@@ -2336,6 +2394,7 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
         goto out;
     pthread_mutex_lock(&bk.mu);
     bk.pending = 1;
+    gated = 0; /* staged: the gate stays closed until the restart */
     snprintf(bk.pend_snapshot, sizeof bk.pend_snapshot, "%s", jn.snapshot);
     snprintf(bk.pend_at, sizeof bk.pend_at, "%s", jn.at);
     snprintf(bk.pend_staged_at, sizeof bk.pend_staged_at, "%s", jn.staged_at);
@@ -2359,6 +2418,10 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
 out:
     if (staged[0])
         unlink(staged);
+    if (gated) {
+        app_writes_reopen(a); /* not staged: writes and writer jobs resume */
+        fprintf(stderr, "backup: restore not staged (%s); writes resume\n", e->code[0] ? e->code : "failed");
+    }
     free(jn.prev_config);
     sqlite3_close(m);
     return rc;
@@ -2590,6 +2653,58 @@ int backup_recover(app *a)
         bk_clean_dir(p.temp, BK_CLEAN_TEMP);
     }
     return rc;
+}
+
+int backup_reconcile_check(app *a)
+{
+    if (!a || !a->db)
+        return -1;
+    char why[160] = "";
+    app_reconcile r;
+    pthread_mutex_lock(&a->mu);
+    int rc = app_reconcile_locked(a->db, &r);
+    long long n = 0;
+    if (rc == 0 && r.needed && !r.baseline) {
+        /* Installed by an earlier build (or the Go daemon): no baseline was recorded, so every
+         * piece of work in the catalog may be from before the restore. With none, the current
+         * largest ids become the baseline (the flag itself stays). */
+        n = app_live_work(a->db, NULL, why, sizeof why);
+        if (n == 0) {
+            char *info = NULL;
+            rc = db_text(a->db,
+                         "SELECT json_set(CASE WHEN json_valid(value) AND json_type(value) = 'object' THEN value"
+                         " ELSE json_object('recorded', value) END, '$.baseline', json_object("
+                         "  'ops', (SELECT ifnull(max(id), 0) FROM ops), 'imports', (SELECT ifnull(max(seq), 0) FROM imports),"
+                         "  'verify_runs', (SELECT ifnull(max(id), 0) FROM verify_runs),"
+                         "  'assets', (SELECT ifnull(max(id), 0) FROM assets)))"
+                         " FROM settings WHERE key = '" APP_RECONCILE_KEY "'",
+                         NULL, NULL, NULL, &info) || !info || db_set_setting(a->db, APP_RECONCILE_KEY, info)
+                     ? -1
+                     : 0;
+            free(info);
+            if (rc == 0)
+                fprintf(stderr, "backup: reconcile: recorded the restored catalog's baseline\n");
+        }
+    } else if (rc == 0 && r.needed) {
+        n = app_live_work(a->db, &r, why, sizeof why);
+    }
+    pthread_mutex_unlock(&a->mu);
+    if (rc != 0 || n < 0) {
+        fprintf(stderr, "backup: reconcile: cannot read the restore's reconcile state from the catalog; refusing to start\n");
+        return -1;
+    }
+    if (n > 0) {
+        fprintf(stderr,
+                "backup: reconcile: the restored catalog records %s from before the restore; it is not resumed against "
+                "newer files and nothing was cleared. Put back the previous catalog (state/catalog/okphotos.db.replaced-*) "
+                "with the daemon stopped, or restore a snapshot taken while the library was idle.\n",
+                why);
+        return -1;
+    }
+    if (r.needed)
+        fprintf(stderr, "backup: reconcile: a restore installed this catalog; storage actions are held until a complete "
+                        "verify of both tier roots finds nothing\n");
+    return 0;
 }
 
 int backup_restore_pending(app *a)
@@ -2882,6 +2997,16 @@ static int bk_get_status(app *a, ok_response *res)
     free(cur);
     free(sched);
     free(ret);
+    /* The reconcile a restore needs (app.h): its record, or null once a clean verify cleared it. */
+    char *rec = NULL;
+    if (a->db)
+        db_text(a->db,
+                "SELECT CASE WHEN json_valid(value) AND json_type(value) = 'object' THEN value"
+                " ELSE json_object('invalid', json('true')) END FROM settings WHERE key = '" APP_RECONCILE_KEY "'",
+                NULL, NULL, NULL, &rec);
+    sb_s(&b, ",\"reconcile_needed\":");
+    sb_s(&b, rec ? rec : "null");
+    free(rec);
     const char *cols = "SELECT name, at, size, sha256, schema_version, asset_count, state FROM backups ";
     char sql[256];
     snprintf(sql, sizeof sql, "%sWHERE state = 'ok' ORDER BY at DESC, name DESC LIMIT 1", cols);
@@ -3147,9 +3272,7 @@ static int bk_post_restore(app *a, const ok_request *req, ok_response *res)
         goto done;
     }
     /* docs/API.md 9: also refused while a job that writes the library runs. */
-    static const char *const writers[] = {"import", "import_in_place", "storage_apply", "storage_verify",
-                                          "trash_empty", "backup", "catalog_rebuild", NULL};
-    int active = app_jobs_active(a, writers);
+    int active = app_jobs_active(a, app_writer_kinds);
     if (active < 0) {
         rc = app_error(res, 503, "unavailable", "cannot read the job runner; try again");
         goto done;

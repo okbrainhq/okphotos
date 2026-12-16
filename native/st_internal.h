@@ -65,6 +65,12 @@ long long st_scalar_locked(sqlite3 *db, const char *sql, long long arg, int *ok)
 char *st_setting_locked(sqlite3 *db, const char *key);               /* malloc'd or NULL */
 int st_setting_put_locked(sqlite3 *db, const char *key, const char *value); /* NULL deletes */
 int st_has_library_locked(sqlite3 *db);
+/* The restore reconcile (app.h): 1 while it holds storage actions (also when the flag cannot
+ * be read), else 0; r gets the record. st_reconcile_held answers 409 reconcile_needed. */
+int st_reconcile_locked(sqlite3 *db, app_reconcile *r);
+int st_reconcile_held(ok_response *res, const char *what);
+/* verify (st_verify.c): starts a verify; the job id, 0 when a storage job runs (busy set), -1 */
+long long st_verify_start(st_state *st, const char *depth, const int sel[2], long long *busy);
 char *st_dup(const char *s);
 char *st_col_dup(sqlite3_stmt *s, int i);
 

@@ -203,6 +203,21 @@ int st_setting_put_locked(sqlite3 *db, const char *key, const char *value) {
     return rc == SQLITE_DONE ? 0 : -1;
 }
 
+int st_reconcile_locked(sqlite3 *db, app_reconcile *r) {
+    if (app_reconcile_locked(db, r) != 0) return 1;
+    return r->needed ? 1 : 0;
+}
+
+int st_reconcile_held(ok_response *res, const char *what) {
+    char msg[400];
+    snprintf(msg, sizeof msg,
+             "%s is held: a restore installed an older catalog, so the tier roots must be reconciled first. Verify both "
+             "tier roots (POST /api/storage/verify); storage actions resume when a complete verify finds nothing (apply its "
+             "repair plan, then verify again)",
+             what);
+    return st_err(res, 409, "reconcile_needed", msg, NULL);
+}
+
 int st_has_library_locked(sqlite3 *db) {
     char *v = st_setting_locked(db, "library_id");
     int ok = v && strlen(v) == 32;
@@ -770,5 +785,28 @@ int storage_recover(app *a) {
     }
     if (msg[0]) fprintf(stderr, "storage: recovery: %s\n", msg);
     if (st_live_runnable(st) > 0) storage_kick(a);
+    /* A restore installed this catalog (app.h): its reconcile starts now when both tier roots
+     * are online (docs/API.md 9: "the daemon starts it at its next start"); else it waits for
+     * a verify of both from Storage. */
+    app_reconcile rr;
+    pthread_mutex_lock(&a->mu);
+    int hold = st_reconcile_locked(a->db, &rr);
+    pthread_mutex_unlock(&a->mu);
+    if (hold) {
+        st_root r[2];
+        st_root_load(st, "working", &r[0]);
+        st_root_load(st, "picked", &r[1]);
+        int online = r[0].state == ST_ONLINE && r[1].state == ST_ONLINE;
+        st_root_close(&r[0]);
+        st_root_close(&r[1]);
+        long long busy = 0, id = 0;
+        if (online) {
+            static const int both[2] = {1, 1};
+            id = st_verify_start(st, "quick", both, &busy);
+        }
+        if (id > 0) fprintf(stderr, "storage: reconcile after a restore: quick verify of both tier roots started (job %lld)\n", id);
+        else fprintf(stderr, "storage: reconcile after a restore: %s; storage actions are held until a complete verify of "
+                             "both tier roots finds nothing\n", online ? "the verify could not be started" : "a tier root is not online");
+    }
     return 0;
 }

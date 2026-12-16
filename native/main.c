@@ -179,13 +179,94 @@ static void jobs_close(void)
     pthread_mutex_unlock(&g_jobs_mu);
 }
 
+/* ---- the writer gate (app.h) ----------------------------------------------------------------
+ * g_wg_inflight counts write requests and writer-job submissions in progress; g_wg_closed refuses
+ * new ones. tl_in_write marks the thread of a write request that is inside (its nested writer
+ * submissions are already counted). No other lock is ever taken while g_wg_mu is held. */
+
+const char *const app_writer_kinds[] = {"import", "import_in_place", "storage_apply", "storage_ops",
+                                        "storage_verify", "trash_empty", "backup", "catalog_rebuild", NULL};
+
+static pthread_mutex_t g_wg_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wg_cv = PTHREAD_COND_INITIALIZER;
+static int g_wg_closed, g_wg_inflight;
+static _Thread_local int tl_in_write;
+
+static int writes_enter(void)
+{
+    pthread_mutex_lock(&g_wg_mu);
+    int ok = !g_wg_closed;
+    if (ok) g_wg_inflight++;
+    pthread_mutex_unlock(&g_wg_mu);
+    return ok ? 0 : -1;
+}
+
+static void writes_leave(void)
+{
+    pthread_mutex_lock(&g_wg_mu);
+    if (--g_wg_inflight == 0) pthread_cond_broadcast(&g_wg_cv);
+    pthread_mutex_unlock(&g_wg_mu);
+}
+
+int app_writes_quiesce(int timeout_ms)
+{
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += timeout_ms / 1000;
+    dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) dl.tv_sec++, dl.tv_nsec -= 1000000000L;
+    pthread_mutex_lock(&g_wg_mu);
+    if (g_wg_closed) {
+        pthread_mutex_unlock(&g_wg_mu);
+        errno = EBUSY;
+        return -1;
+    }
+    g_wg_closed = 1;
+    int r = 0;
+    while (g_wg_inflight > 0 && r != ETIMEDOUT) r = pthread_cond_timedwait(&g_wg_cv, &g_wg_mu, &dl);
+    int drained = g_wg_inflight == 0;
+    if (!drained) g_wg_closed = 0; /* roll back: the writers in progress keep their gate */
+    pthread_mutex_unlock(&g_wg_mu);
+    if (!drained) errno = ETIMEDOUT;
+    return drained ? 0 : -1;
+}
+
+void app_writes_reopen(app *a)
+{
+    pthread_mutex_lock(&g_wg_mu);
+    g_wg_closed = 0;
+    pthread_mutex_unlock(&g_wg_mu);
+#if defined(APP_HAVE_STORAGE)
+    /* Kicks of the runner were refused while the gate was closed: operations left queued run. */
+    if (a && a->db) storage_kick(a);
+#else
+    (void)a;
+#endif
+}
+
+static int writer_kind(const char *kind)
+{
+    for (const char *const *k = app_writer_kinds; kind && *k; k++)
+        if (strcmp(*k, kind) == 0) return 1;
+    return 0;
+}
+
 long long app_jobs_submit(ok_jobs *jobs, const char *kind, int (*fn)(ok_job *job, void *arg), void *arg,
                           void (*destroy)(void *arg))
 {
-    if (jobs_enter(jobs) != 0) return -1;
-    long long id = ok_jobs_submit(jobs, kind, fn, arg, destroy);
-    int e = errno;
-    jobs_leave();
+    int gated = writer_kind(kind) && !tl_in_write;
+    if (gated && writes_enter() != 0) {
+        errno = EBUSY; /* a restore is being staged or is staged */
+        return -1;
+    }
+    long long id = -1;
+    int e = ECANCELED;
+    if (jobs_enter(jobs) == 0) {
+        id = ok_jobs_submit(jobs, kind, fn, arg, destroy);
+        e = errno;
+        jobs_leave();
+    }
+    if (gated) writes_leave();
     errno = e;
     return id;
 }
@@ -1530,6 +1611,22 @@ static int method_not_allowed(ok_response *res, const char *m, const char *path)
     return app_error(res, 405, "method_not_allowed", msg);
 }
 
+static int serve_in(app *a, const ok_request *req, ok_response *res, const char *m, const char *path, int rd);
+
+#ifdef APP_TEST_HOOKS
+/* Tests only (the hooks build): OKPHOTOS_TEST_SLOW_WRITE=PATH:MS holds a write request to PATH
+ * for MS milliseconds inside the writer gate, as a slow handler would. */
+static void slow_write_hook(const char *path)
+{
+    const char *spec = getenv("OKPHOTOS_TEST_SLOW_WRITE"), *colon = spec ? strrchr(spec, ':') : NULL;
+    if (colon && (size_t)(colon - spec) == strlen(path) && strncmp(spec, path, strlen(path)) == 0) {
+        long ms = atol(colon + 1);
+        struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    }
+}
+#endif
+
 /* Every request: guards, static files, system endpoints, modules, 405/404. */
 static int serve(const ok_request *req, ok_response *res, void *user)
 {
@@ -1538,13 +1635,30 @@ static int serve(const ok_request *req, ok_response *res, void *user)
     int rd = is_read(m);
     if (guards(a, req, res)) return 0;
     if (atomic_load(&g_stopping)) return app_error(res, 503, "unavailable", "the daemon is shutting down");
-#if defined(APP_HAVE_BACKUP)
     /* A staged restore replaces the catalog at the next start: nothing may be written now that
-     * it would silently discard. Reads, and cancelling jobs, keep working. */
-    if (!rd && !(strncmp(path, "/api/jobs/", 10) == 0 && strcmp(m, "POST") == 0) && backup_restore_pending(a))
-        return app_error(res, 503, "unavailable",
-                         "a restore is staged; restart the daemon to install it (nothing is written until then)");
+     * it would silently discard, nor while it is being staged (the writer gate, app.h). Reads,
+     * and cancelling jobs, keep working. */
+    if (rd || (strncmp(path, "/api/jobs/", 10) == 0 && strcmp(m, "POST") == 0)) return serve_in(a, req, res, m, path, rd);
+    if (writes_enter() != 0) {
+#if defined(APP_HAVE_BACKUP)
+        if (backup_restore_pending(a))
+            return app_error(res, 503, "unavailable",
+                             "a restore is staged; restart the daemon to install it (nothing is written until then)");
 #endif
+        return app_error(res, 503, "unavailable", "a restore is being staged; nothing is written now (try again)");
+    }
+    tl_in_write = 1;
+#ifdef APP_TEST_HOOKS
+    slow_write_hook(path);
+#endif
+    int rc = serve_in(a, req, res, m, path, rd);
+    tl_in_write = 0;
+    writes_leave();
+    return rc;
+}
+
+static int serve_in(app *a, const ok_request *req, ok_response *res, const char *m, const char *path, int rd)
+{
 
     const ok_asset *f = static_find(path);
     if (f) {
@@ -1613,6 +1727,34 @@ static int usage(void)
             "       okphotos-native --version\n");
     return EXIT_USAGE;
 }
+
+#ifdef APP_TEST_HOOKS
+/* Tests only (the hooks build): OKPHOTOS_TEST_HOST_STOP_MS=N stops the host loop after N ms
+ * without a stop request (no signal, g_stopping unset), as an unexpected end of the loop. */
+static void *host_stop_main(void *arg)
+{
+    long ms = (long)(intptr_t)arg;
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    atomic_fetch_add(&g_in_handler, 1); /* the shutdown waits for this before freeing the host */
+    ok_app *h = atomic_load(&g_host);
+    if (h && !atomic_load(&g_stopping)) ok_app_stop(h);
+    atomic_fetch_sub(&g_in_handler, 1);
+    return NULL;
+}
+
+static void host_stop_hook(void)
+{
+    const char *s = getenv("OKPHOTOS_TEST_HOST_STOP_MS");
+    if (!s || !*s) return;
+    pthread_t t;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &at, host_stop_main, (void *)(intptr_t)atol(s)) != 0) logf_("test hook: no host-stop thread");
+    pthread_attr_destroy(&at);
+}
+#endif
 
 static int serve_root(const char *root_arg, unsigned port)
 {
@@ -1689,6 +1831,13 @@ static int serve_root(const char *root_arg, unsigned port)
         logf_("%s: schema %d, this program needs %d", p.catalog, a->schema, APP_MIGRATION_COUNT);
         goto out;
     }
+#if defined(APP_HAVE_BACKUP)
+    /* A restored catalog: the work it recorded before the restore is never resumed. */
+    if (backup_reconcile_check(a) != 0) {
+        logf_("the restored catalog records work from before the restore; not starting (see above)");
+        goto out;
+    }
+#endif
     /* 4. The job runner, then the modules' crash recovery (import before storage). */
     a->jobs = ok_jobs_new(JOB_WORKERS, JOB_CAPACITY);
     if (!a->jobs) {
@@ -1727,9 +1876,22 @@ static int serve_root(const char *root_arg, unsigned port)
     if (atomic_load(&g_stopping)) goto stopped; /* a signal before g_host was set */
     if (printf("http://127.0.0.1:%u/\n", a->port) < 0 || fflush(stdout) != 0) goto out;
     logf_("serving %s (library %s, schema %d, okcore %s, core %s)", a->root, id, a->schema, ok_version(), okp_version());
+#ifdef APP_TEST_HOOKS
+    host_stop_hook();
+#endif
     int run = ok_app_run(host);
-    if (run != 0 && !atomic_load(&g_stopping)) logf_("server error: %s", strerror(errno));
-    else rc = EXIT_OKAY;
+    int run_errno = errno;
+    if (!atomic_load(&g_stopping)) {
+        /* Nobody asked the host to stop (no signal): the daemon must not look like it stopped
+         * cleanly. Exit 1 and say so; shutdown below still runs in order. */
+        if (run != 0)
+            logf_("the server loop ended without a stop request: %s; exiting with status 1", strerror(run_errno));
+        else
+            logf_("the server loop ended without a stop request (no signal); exiting with status 1");
+    } else {
+        if (run != 0) logf_("the server loop reported an error while stopping: %s", strerror(run_errno));
+        rc = EXIT_OKAY;
+    }
     goto out;
 stopped:
     rc = EXIT_OKAY;
