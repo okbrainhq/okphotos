@@ -1,4 +1,4 @@
-# Native OkPhotos daemon (Linux, C, OkCore 0.3)
+# Native OkPhotos daemon (Linux, C, OkCore 0.4)
 
 `build/okphotos-native` is the foundation of a Go-free OkPhotos daemon: one C program on the
 OkCore host (consumed only as a binary SDK), linked with `libokphoto`, the system SQLite and
@@ -25,24 +25,31 @@ Exit statuses: 0 ok (also after SIGINT/SIGTERM), 1 failure, 2 usage, 3 root lock
 
 ## SDK
 
-`NATIVE_SDK` defaults to `$(abspath build/okcore-0.3.0)` (ignored by git), a verified offline copy:
+`NATIVE_SDK` defaults to `$(abspath build/okcore-0.4.1)` (ignored by git), a verified offline copy:
 
 ```
-make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.3.0
+make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.1
 ```
 
-Every build checks it (`VERSION` 0.3+, `include/ok/jobs.h`, `ok-sdk verify`) and pins it: the
+Every build checks it (`VERSION` 0.4+, `include/ok/jobs.h`, `ok-sdk verify`) and pins it: the
 sha256 of its manifest `SHA256SUMS` (which lists the hash of every SDK file) must equal
-`NATIVE_SDK_SHA256` in `native.mk`, the final OkCore 0.3.0 release
-(`00d0d93b043ff8733b91daa82ff70387ef63c3acaeae642e7b7ab82445c2c6d0`). Another SDK needs a new,
+`NATIVE_SDK_SHA256` in `native.mk`, the OkCore 0.4.1 release
+(`0910c905a9ea3b4232c1d2ea2dbd364ada011987d4dc4e82052de16d0df5f364`; 0.4.1 is a patch release of 0.4; 0.4 is additive over 0.3:
+16 response headers, an opt-in service listener this daemon does not use). Another SDK needs a new,
 reviewed pin (`NATIVE_SDK_SHA256=<sha256>`; empty or malformed is refused). The package's
 `NOTICES` records the same hash. `main.c` refuses to compile against an older `<ok/ok.h>`. The 0.3 API used: `ok_config.write_handler` and
 `.max_upload` (POST/PUT/PATCH/DELETE), `ok_req_body_fd`/`ok_req_body_size`, `ok_res_sse`, and
 `<ok/jobs.h>` (`ok_jobs_new/free/json/cancel/subscribe`).
 
+libcurl >= 7.85 is required (`pkg-config libcurl`, checked with the SDK): the OKDisk v1 client
+`native/od_*.c` (native/OKDISK.md) used for operator-authorized `okdisk://` roots of a Go
+library (native/EXISTING.md). The package needs `libcurl.so.4` from the system.
+
 ## Root
 
-Only a native root is served; there is no `--state`, `--cache` or `--temp` (refused, status 2).
+This section is the native root (`--root`). An existing library of the Go daemon is served in
+place with `--state DIR [--cache DIR] [--temp DIR] [--okdisk URI]...` instead (exclusive with
+`--root`; no migration): native/EXISTING.md.
 
 ```
 ROOT/OKPHOTOS-NATIVE-v1        marker: "okphotos-native-root v1", "library_id <32 hex>", "created_at <TS>"
@@ -175,7 +182,8 @@ launches from `/` with an empty environment on port 0 (UI bytes, `/api/status`, 
   other program. SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGABRT write `okphotos-native: fatal signal N` to
   stderr and then take their default action.
 - Test hooks (`BK_CRASH_AT`, `BK_HOLD_AT`/`BK_HOLD_FILE`, `BK_DRAIN_MS`,
-  `OKPHOTOS_IMPORT_KILL_AT`, `OKPHOTOS_TEST_RUNNER_HOLD`, `OKPHOTOS_TEST_SLOW_WRITE`,
+  `OKPHOTOS_IMPORT_KILL_AT`, `OKPHOTOS_STORAGE_KILL_AT` (`KIND:STEP:before|after`),
+  `OKPHOTOS_TEST_MOUNTINFO`, `OKPHOTOS_TEST_RUNNER_HOLD`, `OKPHOTOS_TEST_SLOW_WRITE`,
   `OKPHOTOS_TEST_HOST_STOP_MS`) are compiled only with `-DAPP_TEST_HOOKS`
   (`build/native/okphotos-native-hooks`); the daemon and the package ignore these variables.
 - `init` creates the root under `DIR.partial.<pid>` (mode 700) and renames it without
@@ -186,8 +194,8 @@ launches from `/` with an empty environment on port 0 (UI bytes, `/api/status`, 
 
 ## Gaps (known)
 
-- OkCore 0.3 sends at most 4 `X-` headers per response: a Develop render carries
-  `X-OKPhotos-Width/Height/Format/Scale` (what the UI reads) but not `X-OKPhotos-Seq`.
+- A Develop render carries `X-OKPhotos-Width/Height/Format/Scale` but not `X-OKPhotos-Seq`
+  (the OkCore 0.3 limit of 4 `X-` headers; 0.4 allows 16, the develop module still sends four).
 - Response headers come from the host: no CSP or COOP of docs/API.md 1.3; a foreign Host may be
   refused by the host before the app's `421 bad_host`.
 - Job objects have no `created_at`/`started_at`/`finished_at` or `refs` (the runner keeps none),
@@ -202,7 +210,7 @@ launches from `/` with an empty environment on port 0 (UI bytes, `/api/status`, 
   the next start).
 - No `--log-requests`, no `rebuild-catalog` (storage answers 501 `not_implemented`).
 - Not supported in a native root (each refused or answered explicitly, never faked): an existing
-  Go library (`var/state`, `--state/--cache/--temp`) cannot be served or migrated; the previews
+  Go library is never migrated into a native root (serve it in place: native/EXISTING.md); the previews
   root (role `previews`) is refused (`503 root_offline`); repair `adopt` of unknown or misplaced
   files, export by `filter` (send `ids`) and `POST /api/assets/duplicate` answer 501; restoring
   a snapshot of an older schema is refused; missing renditions are not generated (stale or 404).

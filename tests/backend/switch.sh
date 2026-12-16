@@ -10,18 +10,18 @@
 # a failed C build exits non-zero and leaves the selection on Go, and that empty and invalid
 # BACKEND values fail before anything is built, that make -j4 works, and that a symlinked
 # selected/ or a real file at selected/okphotosd is refused, never written through or replaced. It runs no daemon and uses no state (var/ or
-# a native root). Offline: GOPROXY=off GOTOOLCHAIN=local. Needs Go and the OkCore 0.3.0 SDK
-# (OKCORE_SDK, default build/okcore-0.3.0; native/README.md "SDK").
+# a native root). Offline: GOPROXY=off GOTOOLCHAIN=local. Needs Go and the OkCore 0.4.1 SDK
+# (OKCORE_SDK, default build/okcore-0.4.1; native/README.md "SDK").
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 unset MAKEFLAGS MFLAGS MAKELEVEL BACKEND NATIVE_SDK
 MAKE=${MAKE:-make}
 B=${SWITCH_BUILD:-build/backend-switch}
-SDK=${OKCORE_SDK:-$PWD/build/okcore-0.3.0}
+SDK=${OKCORE_SDK:-$PWD/build/okcore-0.4.1}
 export GOPROXY=off GOTOOLCHAIN=local
 [ "$(uname -s)" = Linux ] || { echo "switch: SKIPPED: Linux only"; exit 0; }
 [ -f "$SDK/VERSION" ] || { echo "switch: no OkCore SDK at $SDK (OKCORE_SDK=...); fetch it offline:" >&2
-  echo "  make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.3.0" >&2; exit 2; }
+  echo "  make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.1" >&2; exit 2; }
 
 L=$B/selected/okphotosd
 work=$B/switch-test; rm -rf "$work"; mkdir -p "$work/shim"
@@ -84,7 +84,8 @@ for v in "" rust C "go " GO native c,go; do n=$((n + 1))
   else grep -q 'BACKEND' "$work/5-bad$n.log" && ok "BACKEND='$v' refused: $(grep -m1 -o 'BACKEND[^.(]*' "$work/5-bad$n.log" | head -1)" || bad "BACKEND='$v' unclear error"; fi
 done
 if run 5-envempty env BACKEND= PATH="$PWD/$work/shim:$PATH" "$MAKE" build BUILD="$B" GO="$PWD/$work/shim/go"; then bad "empty BACKEND in env accepted"; else ok "empty BACKEND in environment refused"; fi
-if run 5-run env PATH="$PWD/$work/shim:$PATH" "$MAKE" run BUILD="$B" BACKEND=c GO="$PWD/$work/shim/go"; then bad "make run BACKEND=c accepted"; else ok "make run BACKEND=c refused (build only, no daemon)"; fi
+# (make run BACKEND=c is the C launch: tests/backend/launch.sh; other goals stay refused)
+if run 5-run env PATH="$PWD/$work/shim:$PATH" "$MAKE" test BUILD="$B" BACKEND=c GO="$PWD/$work/shim/go"; then bad "make test BACKEND=c accepted"; else ok "make test BACKEND=c refused (build and run only)"; fi
 [ "$(ls -l --time-style=+%s.%N "$L")" = "$before" ] && ok "refused values left the link as it was" || bad "a refused value changed the link"
 [ -s "$work/go-calls.log" ] && bad "Go ran: $(cat "$work/go-calls.log")" || ok "0 Go calls overall from shimmed runs"
 

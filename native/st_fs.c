@@ -551,6 +551,7 @@ const char *st_strerror(int e) {
     case ST_E_BADPATH: return "bad path";
     case ST_E_FOREIGN: return "marker of another library or role";
     case ST_E_TYPE: return "not a regular file or directory (symbolic links are refused)";
+    case ST_E_RENAME: return "rename failed";
     case -EOPNOTSUPP: return "confined open (openat2) unsupported";
     }
     if (e < 0) return strerror(-e);

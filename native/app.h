@@ -29,6 +29,7 @@
 #ifndef OKPHOTOS_NATIVE_APP_H
 #define OKPHOTOS_NATIVE_APP_H
 
+#include <limits.h>
 #include <stddef.h>
 #include <time.h>
 
@@ -74,7 +75,110 @@ typedef struct app {
     unsigned port;             /* bound port on 127.0.0.1 */
     time_t started_at;
     int schema;                /* newest migration applied (== shipped migrations) */
+    /* The layout served (see "Layouts" below). Set before serving, read-only afterwards. */
+    int layout;                /* APP_LAYOUT_NATIVE or APP_LAYOUT_GO */
+    const char *config_path;   /* Go: STATE/config.json (read at start, never written); else NULL */
+    const char *temp_source;   /* Go: "cli", "env", "config" or "default"; native: "root" */
+    int tier_state[2];         /* Go: APP_TIER_* of working [0] and picked [1], fixed at start */
+    const char *tier_dir[2];   /* Go: resolved directory of an APP_TIER_OK tier root, else NULL */
+    struct go_store *go;       /* Go: config.json, the authority for roots and settings (go_config.h) */
 } app;
+
+/* Layouts (native/EXISTING.md).
+ *
+ * APP_LAYOUT_NATIVE: `--root DIR`, a native root (above). Every path below a->root.
+ * APP_LAYOUT_GO: `--state DIR [--cache DIR] [--temp DIR]`, an existing library of the Go daemon
+ *   served in place, no migration, nothing rewritten (go_layout.h). a->root is NULL (there is no
+ *   single root); a->state_dir = STATE, a->catalog_path = STATE/catalog/okphotos.db,
+ *   a->cache_dir = CACHE (same <kind>/ab/cd/<name> entries as ROOT/cache), a->temp_dir = the Go
+ *   temp choice (--temp, OKPHOTOS_TEMP, config temp_dir, CACHE/tmp; it may not exist yet),
+ *   a->inbox_dir = STATE/inbox, a->backup_dir = STATE/snapshots, a->originals_dir and
+ *   a->export_dir NULL. Tier roots are the local working/picked paths of config.json whose
+ *   marker (.okphotos/root.json) is this library's (checked at start, read only); okdisk:// roots
+ *   and the backup/previews roles are never opened. STATE/lock is okphotosd's own flock, so a Go
+ *   and a native daemon never run on one library at once.
+ *
+ * A module reaches files only through the helpers below (never a->root + "cache/..."), so one
+ * code path serves both layouts. In a Go layout main.c asks a module only when the module says
+ * it is ready, by defining (non-zero)
+ *     const int <module>_go_layout = 1;      (library_go_layout, develop_go_layout, ...)
+ * main.c declares these weak: a module that does not define it is never called in a Go layout
+ * (its paths answer 503 unavailable, its recovery is not run), with one exception: the library
+ * module's catalog routes (they touch no file); its /img/ renditions wait for library_go_layout.
+ */
+enum { APP_LAYOUT_NATIVE = 0, APP_LAYOUT_GO = 1 };
+
+/* The directories of either layout. */
+typedef enum app_dir {
+    APP_DIR_STATE,     /* ROOT/state                | STATE */
+    APP_DIR_CACHE,     /* ROOT/cache                | CACHE */
+    APP_DIR_TEMP,      /* ROOT/temp                 | Go temp choice */
+    APP_DIR_INBOX,     /* ROOT/inbox                | STATE/inbox */
+    APP_DIR_BACKUP,    /* ROOT/backup               | STATE/snapshots */
+    APP_DIR_ORIGINALS, /* ROOT/originals            | none */
+    APP_DIR_EXPORT,    /* ROOT/export               | none */
+} app_dir;
+
+/* The absolute directory of d, or NULL when the layout has none. */
+const char *app_dir_path(const app *a, app_dir d);
+
+/* <dir of d>/<rel> into out: 0, or -1 (no such directory in this layout, rel not clean, or too
+ * long). rel "" names the directory itself. */
+int app_path(const app *a, app_dir d, const char *rel, char *out, size_t cap);
+
+/* app_open_beneath below the directory of d (no symlink followed below it). -ENOTSUP when the
+ * layout has no such directory. */
+int app_open_in(const app *a, app_dir d, const char *rel, int want);
+
+/* Tier roots of either layout. */
+enum {
+    APP_TIER_OK = 0,          /* configured and usable: *out is its absolute directory */
+    APP_TIER_UNSET = 1,       /* not configured */
+    APP_TIER_UNSUPPORTED = 2, /* Go: okdisk:// (never opened by this daemon) */
+    APP_TIER_OFFLINE = 3,     /* Go: missing, unreadable, or its marker is not this library's */
+};
+
+/* The directory of tier "working" or "picked" as an absolute path: native ROOT/originals/<sub>
+ * (settings root.<tier>, as app_tier_rel), Go the config.json path checked at start. Returns
+ * APP_TIER_*, or -1 on an unknown tier, a native path not confined to ROOT/originals/<sub>, or an
+ * SQLite error. Takes a->mu in the native layout (call without holding it). */
+int app_tier_root(app *a, const char *tier, char *out, size_t cap);
+/* (Go: a live check of the configured path, as app_root_get; okdisk:// is UNSUPPORTED here.) */
+
+/* Storage roots by role ("working", "picked", "backup", "previews"), for either layout.
+ * Go: a live check of the config.json path (go_config.h): a local directory by its marker
+ * (.okphotos/root.json of this library and role), an okdisk:// root only when the operator
+ * authorized its endpoint (--okdisk) and then by its marker over OKDisk; nothing is written.
+ * Native: working/picked as app_tier_root, backup/previews APP_ROOT_UNSET (the storage
+ * module's own). Neither takes a->mu in the Go layout; the native one does (app_tier_root). */
+enum { APP_ROOT_UNSET = 0, APP_ROOT_ONLINE = 1, APP_ROOT_OFFLINE = 2, APP_ROOT_FOREIGN = 3 };
+typedef struct app_root {
+    int state;            /* APP_ROOT_* */
+    int okdisk;           /* the path is an okdisk:// URI (no local directory) */
+    int authorized;       /* okdisk: its endpoint was authorized by the operator */
+    char path[PATH_MAX];  /* as configured ("" when unset) */
+    char dir[PATH_MAX];   /* local and online: the resolved directory, else "" */
+    char why[256];        /* not online: why */
+    long long free_bytes; /* local and online: free bytes hint, else -1 */
+} app_root;
+/* 0, or -1 for an unknown role (or no memory). */
+int app_root_get(app *a, const char *role, app_root *out);
+/* A local, online root: an O_DIRECTORY fd of its resolved directory (the marker was checked
+ * just before; open below it with app_open_beneath semantics or st_fs). -ENOENT unset,
+ * -ENOTSUP okdisk, -EHOSTDOWN offline or foreign, other -errno. */
+int app_root_dirfd(app *a, const char *role);
+/* Go layout: an OKDisk client (od_client.h; od_close it) for an authorized okdisk:// root of
+ * role, with this library's identity, so every call is guarded by the server against the
+ * marker; NULL with err otherwise (not okdisk, not authorized, native layout). */
+struct od_client;
+struct od_client *app_root_okdisk(app *a, const char *role, char *err, size_t errcap);
+/* Go layout: the settings object of config.json as json.Marshal writes it (malloc'd); -1
+ * with errno ENOTSUP in the native layout (the backup module keeps the native settings). */
+int app_settings_json(app *a, char **out);
+
+/* Go layout: GET/PUT /api/settings, GET/PUT /api/storage/roots, POST /api/storage/roots/probe
+ * against config.json (go_api.c). main.c asks it before the modules; 1 = not its path. */
+int go_api_handle(app *a, const ok_request *req, ok_response *res);
 
 /* Tier files. A native root keeps every imported original in a tier root: the working and
  * picked roots of the storage engine (settings root.working / root.picked, absolute paths that
@@ -136,6 +240,12 @@ int backup_reconcile_check(app *a);
 long long app_jobs_submit(ok_jobs *jobs, const char *kind, int (*fn)(ok_job *job, void *arg), void *arg,
                           void (*destroy)(void *arg));
 int app_jobs_publish(ok_jobs *jobs, const char *event, const char *json);
+/* app_jobs_submit with the job's refs (docs/API.md 2.3): a JSON object of string or integer
+ * members (NULL: {}), e.g. {"import_id":"i_..","scan_id":"s_.."}; same gate rules. Inside the
+ * job, wire_jobs.h gives wire_job_unit / wire_job_result / wire_job_fail / wire_job_log. Events
+ * are published with the constructors of wire_events.h (checked against Go's payloads). */
+long long app_jobs_submit_refs(ok_jobs *jobs, const char *kind, const char *refs_json, int (*fn)(ok_job *job, void *arg),
+                               void *arg, void (*destroy)(void *arg));
 
 /* main.c: 1 once the daemon is stopping (a signal, or the end of serving). ok_job_cancelled is
  * then true for every running job: a job tells a stop (resumable work stays resumable, as after
@@ -186,7 +296,8 @@ int app_open_beneath(const char *root, const char *rel, int want);
 
 /* The tier root of tier "working" or "picked" as a path relative to a->root
  * ("originals/<sub>"), from settings root.<tier>. Returns 0; 1 when the tier root is unset;
- * -1 when it is not confined to ROOT/originals/<sub> (or on an SQLite error).
+ * -1 when it is not confined to ROOT/originals/<sub> (or on an SQLite error), and always -1 in a
+ * Go layout (no a->root: use app_tier_root).
  * _locked: the caller holds a->mu; app_tier_rel takes it. */
 int app_tier_rel_locked(app *a, const char *tier, char *out, size_t cap);
 int app_tier_rel(app *a, const char *tier, char *out, size_t cap);
@@ -195,7 +306,14 @@ int app_tier_rel(app *a, const char *tier, char *out, size_t cap);
  * picked and that file exists, else the SSD copy cache/originals/ab/cd/<sha>.<ext> (ext from
  * name, as the storage engine names it). Returns an fd (regular file, no symlink followed), or
  * a negated errno: -ENOENT when neither exists, another value when one could not be read (an
- * I/O error is never reported as missing). Takes a->mu briefly; call without holding it. */
+ * I/O error is never reported as missing). Go layout (md_original.c, as okphotosd's
+ * develop.CacheSource): the inbox copy of an asset not stored yet, else the SSD copy, else the
+ * file fetched from a local or authorized okdisk:// tier root holding it (the caller's first),
+ * checked against the catalog's size and FILE SHA-256 (a duplicate's file_sha256, never its
+ * rendition sha256) and kept as the SSD copy when originals_cap_bytes has room (else an unlinked
+ * private file); a hash no catalog row holds is -ENOENT, an offline/unauthorized root -EHOSTDOWN,
+ * a copy that does not match -EBADMSG. May read a root or the network: call it from a request or
+ * job thread. Takes a->mu briefly (never across I/O); call without holding it. */
 int app_open_original(app *a, const char *tier, const char *stored_path, const char *sha_hex,
                       const char *name);
 
@@ -238,9 +356,18 @@ long long app_live_work(sqlite3 *db, const app_reconcile *b, char *why, size_t c
 extern const char *const app_writer_kinds[];
 int app_writes_quiesce(int timeout_ms);
 void app_writes_reopen(app *a); /* also restarts storage's runner (its kicks were refused) */
+/* Automatic work (policy.c: the apply policy, the prune, the backup scheduler) runs inside the
+ * gate as a write request does: app_writes_begin is 0 with the calling thread inside (writer jobs
+ * it submits are counted with it), or -1 while the gate is closed (a restore or rebuild is being
+ * staged or is staged: nothing automatic starts until the restart). app_writes_end leaves. */
+int app_writes_begin(void);
+void app_writes_end(void);
 
 /* storage (st_ops.c): starts the runner of storage operations when none runs; the job id, the
- * running one's, or -1. main.c calls it only when the storage module is built in. */
+ * running one's, or -1 (storage unusable, the daemon stopping, the writer gate closed). A runner
+ * that is there looks once more before it ends, so operations committed before the call are
+ * always run: call it after the commit, without a->mu. main.c calls it only when the storage
+ * module is built in. */
 long long storage_kick(app *a);
 
 #endif /* OKPHOTOS_NATIVE_APP_H */

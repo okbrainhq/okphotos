@@ -14,7 +14,9 @@
 #include "app.h"
 
 /* Routes GET /api/backup, POST /api/backup/run, GET /api/backup/snapshots,
- * POST /api/backup/restore, GET and PUT /api/settings.
+ * POST /api/backup/restore, GET and PUT /api/settings; for a served Go library also
+ * POST /api/storage/previews/build and /warm (pv.h, native/pv_publish.c), and backups to an
+ * authorized okdisk:// backup root (native/EXISTING.md "Backup").
  * Returns 1 when the path is not one of these, 0 when a response was set, -1 on an internal
  * failure (no response set). Takes a->mu itself; call it without holding a->mu. */
 int backup_handle(app *a, const ok_request *req, ok_response *res);

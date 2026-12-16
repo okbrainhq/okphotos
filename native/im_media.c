@@ -540,10 +540,25 @@ static int open_media(int fd, int fmt, opened *o, im_meta *m, int want_meta) {
 
 int im_describe(int fd, int fmt, int render, im_meta *m, uint8_t **preview, size_t *preview_n,
                 uint8_t **thumb, size_t *thumb_n) {
+    return im_describe_ex(fd, fmt, render, m, preview, preview_n, thumb, thumb_n, NULL, NULL);
+}
+
+int im_describe_ex(int fd, int fmt, int render, im_meta *m, uint8_t **preview, size_t *preview_n,
+                   uint8_t **thumb, size_t *thumb_n, uint8_t **embedded, size_t *embedded_n) {
     opened o;
     *preview = *thumb = NULL;
     *preview_n = *thumb_n = 0;
+    if (embedded) {
+        *embedded = NULL;
+        *embedded_n = 0;
+    }
     int rc = open_media(fd, fmt, &o, m, 1);
+    /* The camera's embedded JPEG of a RAW or TIFF, unchanged (cache embedded/, Go's
+     * describe stores the extracted preview as it is). */
+    if (rc == 0 && embedded && fmt != IM_FMT_JPEG && o.jpeg && o.jpeg_n > 0 && (*embedded = malloc(o.jpeg_n))) {
+        memcpy(*embedded, o.jpeg, o.jpeg_n);
+        *embedded_n = o.jpeg_n;
+    }
     if (rc == 0 && render && o.jpeg) {
         pix up = {0};
         if (rendition(o.jpeg, o.jpeg_n, m->orientation, IM_PREVIEW_EDGE, IM_PREVIEW_Q, preview, preview_n, &up) == 0) {
@@ -601,4 +616,49 @@ int im_put_rendition(const char *root, const char *kind, const char *sha_hex, co
     if (rc == 0) im_fsync_dir(dfd);
     close(dfd);
     return rc;
+}
+
+int im_put_cache(app *a, const char *kind, const char *name, const uint8_t *p, size_t n) {
+    /* CACHE/<kind>/ab/cd/<name>, written as internal/cache writes: a temp file in CACHE/tmp
+     * (which the Go cache empties when it opens), fsync, rename into place, fsync of the
+     * directory; 0600 like os.CreateTemp. */
+    static unsigned seq;
+    char rel[64], tmp[96];
+    const char *cache = app_dir_path(a, APP_DIR_CACHE);
+    if (!cache || strlen(name) < 4) return -1;
+    snprintf(rel, sizeof rel, "%.2s/%.2s", name, name + 2);
+    snprintf(tmp, sizeof tmp, "okphotos-native-%ld-%u.tmp", (long)getpid(), __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+    int dfd = im_mkdirs_in_mode(cache, kind, rel, 0700);
+    int tfd = im_mkdirs_in_mode(cache, "tmp", "", 0700);
+    if (dfd < 0 || tfd < 0) {
+        if (dfd >= 0) close(dfd);
+        if (tfd >= 0) close(tfd);
+        return -1;
+    }
+    int fd = openat(tfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int rc = fd < 0 ? -1 : 0;
+    for (size_t off = 0; rc == 0 && off < n;) {
+        ssize_t k = write(fd, p + off, n - off);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) rc = -1;
+        else off += (size_t)k;
+    }
+    if (rc == 0 && fsync(fd) != 0) rc = -1;
+    if (fd >= 0 && close(fd) != 0) rc = -1;
+    if (rc == 0 && renameat(tfd, tmp, dfd, name) != 0) rc = -1;
+    if (rc != 0 && fd >= 0) unlinkat(tfd, tmp, 0);
+    if (rc == 0) im_fsync_dir(dfd);
+    close(dfd);
+    close(tfd);
+    return rc;
+}
+
+int im_cache_has(app *a, const char *kind, const char *name) {
+    char rel[PATH_MAX];
+    if (strlen(name) < 4) return 0;
+    snprintf(rel, sizeof rel, "%s/%.2s/%.2s/%s", kind, name, name + 2, name);
+    int fd = app_open_in(a, APP_DIR_CACHE, rel, 'f');
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
 }

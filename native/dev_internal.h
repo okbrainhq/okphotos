@@ -78,6 +78,8 @@ typedef struct dv_asset {
     char     *file_name;    /* the original's name (a virtual copy's master)                   */
     char      tier[16];     /* the original's tier ('', working, picked; the master's)         */
     char     *stored_path;  /* the original's place in its tier root (the master's), or ""     */
+    char      import_id[40];/* the original's import (FileImportID: the master's), or ""        */
+    long long size;         /* the original's size in bytes (the master's)                     */
     char     *captured_at, *imported_at;
     char     *edit_json;    /* NULL: no stored edit                                            */
     char     *edit_updated_at;
@@ -181,8 +183,5 @@ int dv_f_arr(ok_response *res, const dj *obj, const char *prefix, const char *na
 int dv_f_obj(ok_response *res, const dj *obj, const char *prefix, const char *name, const dj **v);
 /* Unknown members of obj (allowed is NULL-terminated): 400 naming the first. 0 or -1. */
 int dv_f_known(ok_response *res, const dj *obj, const char *prefix, const char *const *allowed);
-
-/* Absolute, cleaned path of the root and the root's export directory. */
-const char *dv_root(void);
 
 #endif

@@ -3,14 +3,26 @@
  *
  *   okphotos-native --root DIR [--port N]      serve a native root on 127.0.0.1:N (0 = any)
  *   okphotos-native init --root DIR            create a NEW native root at DIR (must not exist)
+ *   okphotos-native --state DIR [--cache DIR] [--temp DIR] [--okdisk URI]... [--okdisk-from-config]
+ *                   [--port N] [--log-requests]
+ *                                              serve an okphotosd (Go) library in place
+ *                                              (native/EXISTING.md, go_layout.h): no migration,
+ *                                              nothing rewritten, okphotosd's own STATE/lock; a
+ *                                              NEW or empty STATE (with --cache) gets okphotosd's
+ *                                              first start (go_setup.h), "library": null until
+ *                                              PUT /api/storage/roots creates it
+ * Go-style flags are accepted too (-state DIR, --state=DIR), as okphotosd's flag package does.
  *   okphotos-native --version
  *
  * Serving prints http://127.0.0.1:PORT/ as the first stdout line. Only a native root is served:
  * a private directory (owner only, no symlinks) holding the marker OKPHOTOS-NATIVE-v1 and
  *   state/catalog/okphotos.db  cache/  temp/  originals/  export/  inbox/  backup/
- * There is no --state/--cache/--temp: everything lives below the root. state/lock is taken with
- * flock (one daemon per root; a second one exits with status 3). The catalog gets every shipped
- * migration (internal/catalog/migrations, embedded at build time) the way catalog.Migrate does.
+ * With --root everything lives below the root. state/lock is taken with flock (one daemon per
+ * root; a second one exits with status 3). The catalog gets every shipped migration
+ * (internal/catalog/migrations, embedded at build time) the way catalog.Migrate does. With
+ * --state the Go directories are used as they are and the catalog must already have exactly the
+ * shipped migrations (it is never migrated); --cache and --temp follow okphotosd's rules (flag,
+ * OKPHOTOS_CACHE / OKPHOTOS_TEMP, then its defaults), but nothing is created.
  *
  * Exit statuses: 0 ok (also after SIGINT/SIGTERM), 1 failure, 2 usage, 3 root locked.
  * SIGINT/SIGTERM stop gracefully: event streams end, new requests get 503, requests in flight
@@ -18,10 +30,22 @@
  * A second signal exits at once with status 1.
  */
 #include "app.h"
+#include "go_config.h"
+#include "go_layout.h"
+#include "go_setup.h"
 
 #include "assets.h"     /* ok-embed: /static/<name> for every production UI file */
 #include "migrations.h" /* app_migrations[]: internal/catalog/migrations, with sha256 */
 #include "version.h"    /* APP_VERSION */
+#include "wire_events.h" /* GET /api/events: the hub (native/EVENTS.md) */
+#include "wire_jobs.h"   /* the jobs registry: Go's Job objects, history, job events */
+#include "policy.h"      /* the scheduled/idle apply and backup scheduler of a Go library */
+#if defined(APP_HAVE_STORAGE)
+#include "st_rebuild.h" /* storage_rebuild_recover: the start-up install of a rebuilt catalog */
+#endif
+#if defined(APP_HAVE_BACKUP)
+#include "bk_restore_go.h" /* backup_go_recover: a restore of a Go library, okphotosd's journal */
+#endif
 
 #include <okphoto.h>
 
@@ -43,8 +67,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#if OK_VERSION_MAJOR == 0 && OK_VERSION_MINOR < 3
-#error "okphotos-native needs OkCore SDK 0.3.0 or newer (write_handler, request bodies, ok_res_sse, <ok/jobs.h>)"
+#if OK_VERSION_MAJOR == 0 && OK_VERSION_MINOR < 4
+#error "okphotos-native needs OkCore SDK 0.4.0 or newer (write_handler, request bodies, ok_res_sse, <ok/jobs.h>, 16 response headers)"
 #endif
 
 enum { EXIT_OKAY = 0, EXIT_FAIL = 1, EXIT_USAGE = 2, EXIT_LOCKED = 3 };
@@ -53,9 +77,6 @@ enum { EXIT_OKAY = 0, EXIT_FAIL = 1, EXIT_USAGE = 2, EXIT_LOCKED = 3 };
 #define MAX_CLIENTS 64u
 #define JOB_WORKERS 4u
 #define JOB_CAPACITY 64u
-#define MAX_STREAMS 16        /* docs/API.md 2: concurrent /api/events streams */
-#define HEARTBEAT_MS 15000    /* docs/API.md 2: ": hb" after 15 s without an event */
-#define JOBS_JSON_MAX (8u << 20)
 
 /* The sub-directories of a root, in creation order (state/catalog after state). */
 static const char *const root_dirs[] = {
@@ -191,6 +212,8 @@ static pthread_mutex_t g_wg_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wg_cv = PTHREAD_COND_INITIALIZER;
 static int g_wg_closed, g_wg_inflight;
 static _Thread_local int tl_in_write;
+static _Thread_local int tl_policy_ready;
+void app_go_policy_ready(void) { tl_policy_ready = 1; }
 
 static int writes_enter(void)
 {
@@ -244,6 +267,19 @@ void app_writes_reopen(app *a)
 #endif
 }
 
+int app_writes_begin(void)
+{
+    if (tl_in_write || writes_enter() != 0) return -1;
+    tl_in_write = 1;
+    return 0;
+}
+
+void app_writes_end(void)
+{
+    tl_in_write = 0;
+    writes_leave();
+}
+
 static int writer_kind(const char *kind)
 {
     for (const char *const *k = app_writer_kinds; kind && *k; k++)
@@ -251,8 +287,8 @@ static int writer_kind(const char *kind)
     return 0;
 }
 
-long long app_jobs_submit(ok_jobs *jobs, const char *kind, int (*fn)(ok_job *job, void *arg), void *arg,
-                          void (*destroy)(void *arg))
+long long app_jobs_submit_refs(ok_jobs *jobs, const char *kind, const char *refs_json, int (*fn)(ok_job *job, void *arg),
+                               void *arg, void (*destroy)(void *arg))
 {
     int gated = writer_kind(kind) && !tl_in_write;
     if (gated && writes_enter() != 0) {
@@ -262,7 +298,7 @@ long long app_jobs_submit(ok_jobs *jobs, const char *kind, int (*fn)(ok_job *job
     long long id = -1;
     int e = ECANCELED;
     if (jobs_enter(jobs) == 0) {
-        id = ok_jobs_submit(jobs, kind, fn, arg, destroy);
+        id = wire_jobs_submit(jobs, kind, refs_json, fn, arg, destroy);
         e = errno;
         jobs_leave();
     }
@@ -271,10 +307,17 @@ long long app_jobs_submit(ok_jobs *jobs, const char *kind, int (*fn)(ok_job *job
     return id;
 }
 
+long long app_jobs_submit(ok_jobs *jobs, const char *kind, int (*fn)(ok_job *job, void *arg), void *arg,
+                          void (*destroy)(void *arg))
+{
+    return app_jobs_submit_refs(jobs, kind, NULL, fn, arg, destroy);
+}
+
+/* Module events go to the hub (checked against Go's payloads there), no longer to the runner. */
 int app_jobs_publish(ok_jobs *jobs, const char *event, const char *json)
 {
     if (jobs_enter(jobs) != 0) return -1;
-    int rc = ok_jobs_publish(jobs, event, json);
+    int rc = wire_events_publish_json(event, json);
     int e = errno;
     jobs_leave();
     errno = e;
@@ -311,105 +354,11 @@ static int gated_subscribe(ok_jobs *jobs)
     return rc;
 }
 
-/* ok_jobs_json into a malloc'd string; id 0 = the list. Returns 0, 1 when there is no such job
- * (or the runner refuses), -1 when out of memory. Accepts either return convention of the
- * runner: negative = error, >= cap = needs more room, else success. */
-static int jobs_json(app *a, long long id, char **out)
-{
-    *out = NULL;
-    size_t cap = 16384;
-    for (;;) {
-        char *buf = malloc(cap);
-        if (!buf) return -1;
-        buf[0] = '\0';
-        errno = 0;
-        int rc = gated_json(a->jobs, id, buf, cap);
-        if (rc < 0 && (errno == ENOSPC || errno == ERANGE || errno == ENOBUFS) && cap < JOBS_JSON_MAX) {
-            free(buf);
-            cap *= 4;
-            continue;
-        }
-        if (rc < 0) {
-            free(buf);
-            return 1;
-        }
-        if ((size_t)rc >= cap || strnlen(buf, cap) >= cap - 1) {
-            free(buf);
-            if (cap >= JOBS_JSON_MAX) return -1;
-            cap *= 4;
-            continue;
-        }
-        *out = buf;
-        return 0;
-    }
-}
-
-/* The Job object of docs/API.md 2.3 from the runner's {"id":N,"kind","state","done","total",
- * "message"} rows of a CTE rj(k, j). A module reports a job's result as its final progress
- * message (<ok/jobs.h> has no result slot; a "result " prefix is allowed): a JSON object there,
- * once the job ended, is the job's `result` (and progress.message is then ""). A failed job
- * without one carries `error`, its code taken from a "code: text" message. The runner keeps no
- * times or refs: created_at, started_at and finished_at are null and refs {}. */
-#define JOB_NORM_SELECT                                                                                         \
-    "SELECT k, json_object('id', printf('j_%05d', json_extract(j, '$.id')), 'kind', json_extract(j, '$.kind'),"  \
-    " 'state', st, 'progress', json_object('done', ifnull(json_extract(j, '$.done'), 0),"                        \
-    "   'total', ifnull(json_extract(j, '$.total'), 0), 'unit', 'steps',"                                         \
-    "   'message', CASE WHEN res IS NULL THEN ifnull(m, '') ELSE '' END),"                                         \
-    " 'created_at', NULL, 'started_at', NULL, 'finished_at', NULL,"                                               \
-    " 'error', CASE WHEN st = 'failed' AND res IS NULL THEN json_object("                                         \
-    "   'error', CASE WHEN instr(m, ': ') > 1 AND substr(m, 1, instr(m, ': ') - 1) NOT GLOB '*[^a-z_]*'"           \
-    "     THEN substr(m, 1, instr(m, ': ') - 1) ELSE 'failed' END,"                                                \
-    "   'message', CASE WHEN instr(m, ': ') > 1 AND substr(m, 1, instr(m, ': ') - 1) NOT GLOB '*[^a-z_]*'"         \
-    "     THEN substr(m, instr(m, ': ') + 2) ELSE ifnull(m, 'the job failed') END) END,"                           \
-    " 'result', CASE WHEN res IS NOT NULL THEN json(res) END, 'refs', json_object()) AS n"                       \
-    " FROM (SELECT k, j, st, m, CASE WHEN st IN ('done', 'failed', 'cancelled') AND json_valid(t)"               \
-    "   AND json_type(t) = 'object' THEN t END AS res"                                                            \
-    "  FROM (SELECT k, j, json_extract(j, '$.state') AS st, json_extract(j, '$.message') AS m,"                  \
-    "   CASE WHEN json_extract(j, '$.message') LIKE 'result {%' THEN substr(json_extract(j, '$.message'), 8)"      \
-    "   ELSE json_extract(j, '$.message') END AS t FROM rj))"
-
-/* The runner's list ({"jobs":[..]}, or a bare array) as a JSON array of Job objects, filtered
- * by the JSON arrays `states` and `kinds` (NULL = any), at most `limit` entries, in id order. */
-static int jobs_array(app *a, const char *states, const char *kinds, long long limit, char **out)
-{
-    char *raw;
-    int rc = jobs_json(a, 0, &raw);
-    if (rc != 0) {
-        *out = NULL;
-        return -1;
-    }
-    rc = json_sql("WITH l(j) AS (SELECT CASE WHEN json_valid(?1) = 0 THEN '[]'"
-                  " WHEN json_type(?1) = 'array' THEN ?1 ELSE coalesce(json_extract(?1, '$.jobs'), '[]') END),"
-                  " rj(k, j) AS (SELECT e.key, e.value FROM l, json_each(l.j) e"
-                  "  WHERE (?2 IS NULL OR json_extract(e.value, '$.state') IN (SELECT value FROM json_each(?2)))"
-                  "    AND (?3 IS NULL OR json_extract(e.value, '$.kind') IN (SELECT value FROM json_each(?3)))),"
-                  " nj(k, n) AS (" JOB_NORM_SELECT ")"
-                  " SELECT coalesce((SELECT json_group_array(json(n)) FROM (SELECT n FROM nj ORDER BY k LIMIT ?4)), '[]')",
-                  raw, states, kinds, limit, out);
-    free(raw);
-    return rc;
-}
-
 /* app.h: queued or running jobs of the given kinds. */
 int app_jobs_active(app *a, const char *const *kinds)
 {
     if (!a || !a->jobs || !kinds) return -1;
-    char karr[1024];
-    size_t kl = 0;
-    karr[kl++] = '[';
-    for (const char *const *k = kinds; *k; k++) {
-        int n = snprintf(karr + kl, sizeof karr - kl, "%s\"%s\"", k == kinds ? "" : ",", *k);
-        if (n < 0 || (size_t)n >= sizeof karr - kl - 2) return -1;
-        kl += (size_t)n;
-    }
-    karr[kl++] = ']';
-    karr[kl] = '\0';
-    char *arr = NULL, *n = NULL;
-    if (jobs_array(a, "[\"queued\",\"running\"]", karr, 1000000, &arr) != 0) return -1;
-    int rc = json_sql("SELECT json_array_length(?1)", arr, NULL, NULL, 0, &n) == 0 ? atoi(n) : -1;
-    free(arr);
-    free(n);
-    return rc;
+    return wire_jobs_active(kinds); /* the internal storage_ops runner counts too */
 }
 
 /* ---- the catalog --------------------------------------------------------------------------- */
@@ -914,13 +863,32 @@ static _Atomic(ok_app *) g_host; /* set once listening; read by the signal handl
 static atomic_int g_in_handler;  /* signal handlers between reading g_host and ok_app_stop */
 static atomic_int g_stopping;
 static atomic_int g_signals;
-static int g_stop_pipe[2] = {-1, -1}; /* read end becomes readable on shutdown (event streams) */
 
-static atomic_int g_streams;
-static pthread_mutex_t g_streams_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_streams_cv = PTHREAD_COND_INITIALIZER;
 
+static int g_wire_jobs; /* wire_jobs_open succeeded (main thread only) */
+static atomic_int g_go_nolib; /* a served Go layout without a library yet (go_setup.h) */
+int app_go_no_library(void) { return atomic_load(&g_go_nolib) != 0; }
 int app_stopping(void) { return atomic_load(&g_stopping) != 0; }
+
+/* A restore (ROOT/state/snapshots/restore.json) and a rebuilt catalog's install
+ * (ROOT/state/catalog/rebuild/install.json) both pending: 0 when at most one is, else -1 (logged;
+ * nothing is touched). A path that cannot be examined counts as pending. */
+static int pending_conflict(app *a)
+{
+    static const char *const j[] = {"snapshots/restore.json", "catalog/rebuild/install.json"};
+    int pending[2];
+    for (int i = 0; i < 2; i++) {
+        char *pth = join(a->state_dir, j[i]);
+        struct stat st;
+        pending[i] = !pth || lstat(pth, &st) == 0 || errno != ENOENT;
+        free(pth);
+    }
+    if (!pending[0] || !pending[1]) return 0;
+    logf_("both a restore (state/snapshots/restore.json) and the install of a rebuilt catalog "
+          "(state/catalog/rebuild/install.json) are pending; neither is installed and the daemon does not start. With the "
+          "daemon stopped, remove the journal of the one you do not want (the catalog is unchanged)");
+    return -1;
+}
 
 static int is_read(const char *m) { return strcmp(m, "GET") == 0 || strcmp(m, "HEAD") == 0; }
 
@@ -1134,7 +1102,45 @@ static int query_int(const ok_request *req, ok_response *res, const char *name, 
 /* ---- GET /api/status ----------------------------------------------------------------------- */
 
 /* The "library" object (libraryapi.libraryStatus), built by SQLite JSON1 under a->mu. */
-static int library_status(app *a, long long running, char **out)
+/* st_status.c (storage module): the live states of every root role, as storageapi's status hook
+ * gives them in Go; NULL (no storage module, storage unusable): the catalog's view below. */
+char *storage_status_roots(app *a) __attribute__((weak));
+
+/* Go layout (storageapi statusHook): every role of config.json with its configured path and its
+ * live state, as GET /api/storage/roots reports it (app_root_get: a local root by its marker, an
+ * authorized okdisk:// root over OKDisk, any other okdisk root offline and never contacted).
+ * Called without a->mu (a network root may take a while). NULL: the catalog's view below. */
+static char *go_status_roots(app *a)
+{
+    static const char *const roles[] = {"working", "picked", "backup", "previews"};
+    char *out = strdup("[");
+    app_root *r = malloc(sizeof *r);
+    for (size_t i = 0; out && i < sizeof roles / sizeof *roles; i++) {
+        char *path = NULL, *next = NULL;
+        if (!r || app_root_get(a, roles[i], r) != 0 || (r->state != APP_ROOT_UNSET && !(path = app_json_str(r->path)))) {
+            free(out);
+            out = NULL;
+            break;
+        }
+        const char *state = r->state == APP_ROOT_UNSET    ? "unset"
+                            : r->state == APP_ROOT_ONLINE  ? "online"
+                            : r->state == APP_ROOT_FOREIGN ? "foreign"
+                                                           : "offline";
+        if (asprintf(&next, "%s%s{\"role\":\"%s\",\"path\":%s,\"state\":\"%s\"}", out, i ? "," : "", roles[i],
+                     path ? path : "null", state) < 0)
+            next = NULL;
+        free(path);
+        free(out);
+        out = next;
+    }
+    free(r);
+    char *done = NULL;
+    if (out && asprintf(&done, "%s]", out) < 0) done = NULL;
+    free(out);
+    return done;
+}
+
+static int library_status(app *a, long long running, const char *roots, char **out)
 {
     static const char sql[] =
         "WITH s AS (SELECT"
@@ -1159,10 +1165,10 @@ static int library_status(app *a, long long running, char **out)
         " SELECT CASE WHEN s.id IS NULL THEN 'null' ELSE json_object("
         "  'library_id', s.id, 'schema', ?1, 'assets', c.all_ - c.trashed, 'picked', c.picked, 'trashed', c.trashed,"
         "  'inbox', json_object('count', c.inbox_count, 'bytes', c.inbox_bytes),"
-        "  'roots', json_array("
+        "  'roots', CASE WHEN ?3 IS NOT NULL THEN json(?3) ELSE json_array("
         "    json_object('role', 'working', 'path', s.rw, 'state', CASE WHEN s.rw IS NULL THEN 'unset' ELSE 'offline' END),"
         "    json_object('role', 'picked', 'path', s.rp, 'state', CASE WHEN s.rp IS NULL THEN 'unset' ELSE 'offline' END),"
-        "    json_object('role', 'backup', 'path', s.rb, 'state', CASE WHEN s.rb IS NULL THEN 'unset' ELSE 'offline' END)),"
+        "    json_object('role', 'backup', 'path', s.rb, 'state', CASE WHEN s.rb IS NULL THEN 'unset' ELSE 'offline' END)) END,"
         "  'pending_ops', c.pending, 'held_demotions', CASE WHEN s.auto_demote THEN 0 ELSE c.held END,"
         "  'running_jobs', ?2,"
         "  'last_backup_at', CASE WHEN c.last_backup GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z'"
@@ -1171,9 +1177,15 @@ static int library_status(app *a, long long running, char **out)
     sqlite3_stmt *st = NULL;
     int rc = -1;
     *out = NULL;
+    if (app_go_no_library()) { /* libraryapi: "library": null until the first PUT /api/storage/roots */
+        *out = strdup("null");
+        return *out ? 0 : -1;
+    }
     pthread_mutex_lock(&a->mu);
     if (sqlite3_prepare_v2(a->db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_bind_int(st, 1, a->schema) == SQLITE_OK &&
-        sqlite3_bind_int64(st, 2, running) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+        sqlite3_bind_int64(st, 2, running) == SQLITE_OK &&
+        (roots ? sqlite3_bind_text(st, 3, roots, -1, SQLITE_TRANSIENT) : sqlite3_bind_null(st, 3)) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
         const unsigned char *t = sqlite3_column_text(st, 0);
         *out = strdup(t ? (const char *)t : "null");
         rc = *out ? 0 : -1;
@@ -1188,16 +1200,19 @@ static int library_status(app *a, long long running, char **out)
 static int status_json(app *a, char **out)
 {
     *out = NULL;
-    char *running_s = NULL, *lib = NULL, *ver = app_json_str(APP_VERSION), *sd = app_json_str(a->state_dir),
+    char *lib = NULL, *ver = app_json_str(APP_VERSION), *sd = app_json_str(a->state_dir),
          *cd = app_json_str(a->cache_dir), *cv = app_json_str(okp_version());
-    long long running = 0;
+    long long running = wire_jobs_running();
     int rc = -1;
-    if (jobs_array(a, "[\"running\"]", NULL, 1000000, &running_s) == 0) {
-        char *n = NULL;
-        if (json_sql("SELECT json_array_length(?1)", running_s, NULL, NULL, 0, &n) == 0) running = atoll(n);
-        free(n);
-    }
-    if (!ver || !sd || !cd || !cv || library_status(a, running, &lib) != 0) goto done;
+    /* outside a->mu: the Go layout checks every root live (storageapi statusHook); no library yet
+     * (first start): library_status answers null and no root is looked at. */
+    char *roots = app_go_no_library()          ? NULL
+                  : a->layout == APP_LAYOUT_GO ? go_status_roots(a)
+                  : storage_status_roots       ? storage_status_roots(a)
+                                               : NULL;
+    int lrc = library_status(a, running, roots, &lib);
+    free(roots);
+    if (!ver || !sd || !cd || !cv || lrc != 0) goto done;
     uint32_t caps = okp_capabilities();
     const uint32_t all = OKP_CAP_SYNTHETIC | OKP_CAP_PARAMS | OKP_CAP_CONTAINER | OKP_CAP_DECODE | OKP_CAP_PROFILES |
                          OKP_CAP_BASE | OKP_CAP_RENDER | OKP_CAP_SIMD | OKP_CAP_GEOMETRY | OKP_CAP_JPEG | OKP_CAP_EXPORT;
@@ -1224,7 +1239,6 @@ static int status_json(app *a, char **out)
     }
     rc = 0;
 done:
-    free(running_s);
     free(lib);
     free(ver);
     free(sd);
@@ -1253,8 +1267,9 @@ static const char *const job_kinds[] = {"import_scan", "import", "import_in_plac
 
 static int handle_jobs(app *a, const ok_request *req, ok_response *res)
 {
+    (void)a;
     static const char *const allowed[] = {"state", "kind", "limit", NULL};
-    char *states = NULL, *kinds = NULL, *arr = NULL, *body = NULL;
+    char *states = NULL, *kinds = NULL, *body = NULL;
     long long limit;
     int rc = 0;
     if (check_query(req, res, allowed) ||
@@ -1262,7 +1277,7 @@ static int handle_jobs(app *a, const ok_request *req, ok_response *res)
         query_list(req, res, "kind", job_kinds, OK_COUNTOF(job_kinds), &kinds) ||
         query_int(req, res, "limit", 100, 1, 500, &limit))
         goto done;
-    if (jobs_array(a, states, kinds, limit, &arr) != 0 || asprintf(&body, "{\"jobs\":%s}", arr) < 0) {
+    if (wire_jobs_list(states, kinds, (int)limit, &body) != 0) {
         body = NULL;
         rc = app_error(res, 500, "internal_error", "cannot list the jobs; see the daemon log");
         goto done;
@@ -1271,66 +1286,71 @@ static int handle_jobs(app *a, const ok_request *req, ok_response *res)
 done:
     free(states);
     free(kinds);
-    free(arr);
     free(body);
     return rc;
 }
 
-/* "j_00042" or "42" -> 42; 0 when the segment is no job id of ours. */
-static long long job_id(const char *seg, size_t n)
+/* The {id} path segment as Go's PathValue gives it (percent-decoded, '+' kept), malloc'd; NULL
+ * when it does not decode (Go's mux answers such a path 404 before any handler, as job_not_found
+ * does here: no id is ever valid with a NUL byte or a bad escape). */
+static char *job_seg(const char *seg, size_t n)
 {
-    if (n > 2 && seg[0] == 'j' && seg[1] == '_') seg += 2, n -= 2;
-    if (n == 0 || n > 18) return 0;
-    long long v = 0;
+    char *out = malloc(n + 1);
+    size_t o = 0;
+    if (!out) return NULL;
     for (size_t i = 0; i < n; i++) {
-        if (seg[i] < '0' || seg[i] > '9') return 0;
-        v = v * 10 + (seg[i] - '0');
+        if (seg[i] != '%') {
+            out[o++] = seg[i];
+            continue;
+        }
+        int h = i + 2 < n ? hexval((unsigned char)seg[i + 1]) : -1, l = i + 2 < n ? hexval((unsigned char)seg[i + 2]) : -1;
+        if (h < 0 || l < 0 || (h == 0 && l == 0)) {
+            free(out);
+            return NULL;
+        }
+        out[o++] = (char)(h * 16 + l);
+        i += 2;
     }
-    return v;
+    out[o] = '\0';
+    return out;
 }
 
-static int job_not_found(ok_response *res, const char *seg, size_t n)
+static int bad_job_path(ok_response *res, const char *seg, size_t n)
 {
-    char msg[128];
-    snprintf(msg, sizeof msg, "no job %.*s", (int)(n < 64 ? n : 64), seg);
-    return app_error(res, 404, "job_not_found", msg);
+    char msg[300];
+    snprintf(msg, sizeof msg, "no such path: /api/jobs/%.*s", (int)(n < 180 ? n : 180), seg);
+    return app_error(res, 404, "not_found", msg);
 }
 
-/* {"job": J, "log": [...], "log_next": N}: the runner may answer the Job or {"job":J,"log":[..]}. */
-static int job_reply(const char *raw, long long log_after, char **out)
+static int job_not_found(ok_response *res, const char *id)
 {
-    return json_sql("WITH r(j) AS (SELECT CASE WHEN json_type(?1, '$.job') = 'object' THEN json_extract(?1, '$.job') ELSE json(?1) END),"
-                    " rj(k, j) AS (SELECT 0, j FROM r), nj(k, n) AS (" JOB_NORM_SELECT "),"
-                    " l(v) AS (SELECT CASE WHEN json_type(?1, '$.log') = 'array' THEN json_extract(?1, '$.log') ELSE '[]' END),"
-                    " n(c) AS (SELECT json_array_length(v) FROM l)"
-                    " SELECT json_object('job', json(nj.n),"
-                    "  'log', json(coalesce((SELECT json_group_array(json(e.value)) FROM l, json_each(l.v) e"
-                    "     WHERE e.key >= CASE WHEN ?4 < 0 THEN max(n.c - 200, 0) ELSE ?4 END ORDER BY e.key), '[]')),"
-                    "  'log_next', n.c) FROM nj, n",
-                    raw, NULL, NULL, log_after, out);
+    char *msg = NULL;
+    if (asprintf(&msg, "no job %s", id) < 0) return -1;
+    int rc = app_error(res, 404, "job_not_found", msg);
+    free(msg);
+    return rc;
 }
 
 static int handle_job(app *a, const ok_request *req, ok_response *res, const char *seg, size_t n)
 {
+    (void)a;
     static const char *const allowed[] = {"log_after", NULL};
     long long after;
     if (check_query(req, res, allowed) || query_int(req, res, "log_after", -1, 0, 2147483647LL, &after)) return 0;
-    long long id = job_id(seg, n);
-    char *raw = NULL, *body = NULL;
-    int rc = id ? jobs_json(a, id, &raw) : 1;
-    if (rc == 1) return job_not_found(res, seg, n);
-    if (rc != 0 || job_reply(raw, after, &body) != 0) {
-        free(raw);
-        return app_error(res, 500, "internal_error", "cannot read the job; see the daemon log");
-    }
-    rc = app_json(res, 200, body);
-    free(raw);
+    char *id = job_seg(seg, n), *body = NULL;
+    if (!id) return bad_job_path(res, seg, n);
+    int rc = wire_jobs_get(id, after, &body);
+    if (rc == 1) rc = job_not_found(res, id);
+    else if (rc != 0) rc = app_error(res, 500, "internal_error", "cannot read the job log; see the daemon log");
+    else rc = app_json(res, 200, body);
+    free(id);
     free(body);
     return rc;
 }
 
 static int handle_job_cancel(app *a, const ok_request *req, ok_response *res, const char *seg, size_t n)
 {
+    (void)a;
     static const char *const none[] = {NULL};
     if (check_query(req, res, none)) return 0;
     char *body = NULL, *key = NULL;
@@ -1349,266 +1369,148 @@ static int handle_job_cancel(app *a, const ok_request *req, ok_response *res, co
         }
         free(key);
     }
-    long long id = job_id(seg, n);
-    char *raw = NULL, *job = NULL, *out = NULL;
-    if (!id) return job_not_found(res, seg, n);
-    int crc = gated_cancel(a->jobs, id);
-    int rc = jobs_json(a, id, &raw);
-    if (rc == 1) return job_not_found(res, seg, n);
-    if (rc != 0 || job_reply(raw, 0, &job) != 0 ||
-        json_sql("SELECT json_object('job', json_extract(?1, '$.job'))", job, NULL, NULL, 0, &out) != 0) {
-        rc = app_error(res, 500, "internal_error", "cannot cancel the job; see the daemon log");
-    } else if (crc != 0) {
-        char *state = NULL, msg[160];
-        json_sql("SELECT coalesce(json_extract(?1, '$.job.state'), '?')", job, NULL, NULL, 0, &state);
-        snprintf(msg, sizeof msg, "job %.*s has already ended (%s)", (int)(n < 64 ? n : 64), seg, state ? state : "?");
-        free(state);
-        rc = app_error(res, 409, "job_finished", msg);
-    } else {
+    char *id = job_seg(seg, n), *out = NULL, state[16] = "";
+    if (!id) return bad_job_path(res, seg, n);
+    int rc = wire_jobs_cancel(id, &out, state);
+    if (rc == 0) {
         rc = app_json(res, 200, out);
+    } else if (rc == 1) {
+        rc = job_not_found(res, id);
+    } else if (rc == 2) {
+        char *msg = NULL;
+        rc = asprintf(&msg, "job %s has already ended (%s)", id, state) < 0 ? -1 : app_error(res, 409, "job_finished", msg);
+        free(msg);
+    } else {
+        rc = app_error(res, 500, "internal_error", "cannot cancel the job; see the daemon log");
     }
-    free(raw);
-    free(job);
+    free(id);
     free(out);
     return rc;
 }
 
 /* ---- GET /api/events ------------------------------------------------------------------------
- * The stream is a pipe handed to ok_res_sse. A relay thread writes the hello event, then copies
- * the job runner's subscription (whole SSE frames) into it, adds ": hb" after 15 s of silence
- * (only between frames), and ends when the client goes away, the runner closes the
- * subscription, or the daemon stops. */
-
-typedef struct relay {
-    int sub;  /* ok_jobs_subscribe read end (ours) */
-    int out;  /* write end of the pipe given to ok_res_sse */
-    char *hello;
-} relay;
-
-static void streams_done(void)
-{
-    pthread_mutex_lock(&g_streams_mu);
-    atomic_fetch_sub(&g_streams, 1);
-    pthread_cond_broadcast(&g_streams_cv);
-    pthread_mutex_unlock(&g_streams_mu);
-}
-
-/* Write all of p, unless the reader leaves or the daemon stops: -1. */
-static int relay_write(int fd, const char *p, size_t n)
-{
-    while (n > 0) {
-        struct pollfd pf[2] = {{fd, POLLOUT, 0}, {g_stop_pipe[0], POLLIN, 0}};
-        if (poll(pf, 2, -1) < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (pf[1].revents) return -1;
-        if (pf[0].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
-        ssize_t w = write(fd, p, n);
-        if (w < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (w <= 0) return -1;
-        p += w;
-        n -= (size_t)w;
-    }
-    return 0;
-}
-
-static long long now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-/* One SSE frame of the runner (ending in "\n\n") to the client: its own "event: ready" frame
- * (every subscription starts with one; our stream starts with hello) is dropped, the data of an
- * "event: job" frame becomes the Job object of docs/API.md 2.3, anything else passes as is. */
-static int relay_frame(relay *r, const char *f, size_t n)
-{
-    char head[64];
-    size_t hn = n < sizeof head - 1 ? n : sizeof head - 1;
-    memcpy(head, f, hn);
-    head[hn] = '\0';
-    const char *ev = strncmp(head, "event: ", 7) == 0 ? head : strstr(head, "\nevent: ");
-    if (ev && ev != head) ev++;
-    if (ev && strncmp(ev, "event: ready\n", 13) == 0) return 0;
-    if (!ev || strncmp(ev, "event: job\n", 11) != 0) return relay_write(r->out, f, n);
-    char *frame = strndup(f, n), *out = NULL, *norm = NULL;
-    if (!frame) return -1;
-    char *data = strstr(frame, "\ndata: ");
-    int rc;
-    if (data && strchr(data + 7, '\n') && *(strchr(data + 7, '\n') + 1) == '\n') {
-        char *end = strchr(data + 7, '\n');
-        *end = '\0';
-        data[1] = '\0';
-        if (json_sql("WITH rj(k, j) AS (SELECT 0, json(?1)), nj(k, n) AS (" JOB_NORM_SELECT ") SELECT n FROM nj",
-                     data + 7, NULL, NULL, 0, &norm) == 0 &&
-            asprintf(&out, "%sdata: %s\n\n", frame, norm) >= 0) {
-            rc = relay_write(r->out, out, strlen(out));
-        } else {
-            out = NULL;
-            data[1] = 'd';
-            *end = '\n';
-            rc = relay_write(r->out, f, n);
-        }
-    } else {
-        rc = relay_write(r->out, f, n);
-    }
-    free(norm);
-    free(out);
-    free(frame);
-    return rc;
-}
-
-static void *relay_main(void *arg)
-{
-    relay *r = arg;
-    /* Whole frames only (the runner writes each frame, at most OK_JOBS_MAX_FRAME bytes, at once). */
-    enum { ACC = 4 * OK_JOBS_MAX_FRAME };
-    char *acc = malloc(ACC);
-    size_t an = 0;
-    long long last = now_ms();
-    if (!acc || relay_write(r->out, r->hello, strlen(r->hello)) != 0) goto out;
-    for (;;) {
-        long long wait = HEARTBEAT_MS - (now_ms() - last);
-        if (wait < 0) wait = 0;
-        struct pollfd pf[3] = {{r->sub, POLLIN, 0}, {r->out, 0, 0}, {g_stop_pipe[0], POLLIN, 0}};
-        int pr = poll(pf, 3, (int)wait);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (pf[2].revents || (pf[1].revents & (POLLERR | POLLHUP | POLLNVAL))) break;
-        if (pr == 0) {
-            if (an == 0 && relay_write(r->out, ": hb\n\n", 6) != 0) break;
-            last = now_ms();
-            continue;
-        }
-        if (pf[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
-            ssize_t n = read(r->sub, acc + an, ACC - an);
-            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-            if (n <= 0) break;
-            an += (size_t)n;
-            size_t off = 0;
-            int failed = 0;
-            for (;;) {
-                char *end = memmem(acc + off, an - off, "\n\n", 2);
-                if (!end) break;
-                size_t fl = (size_t)(end - (acc + off)) + 2;
-                if (relay_frame(r, acc + off, fl) != 0) {
-                    failed = 1;
-                    break;
-                }
-                off += fl;
-                last = now_ms();
-            }
-            if (failed) break;
-            memmove(acc, acc + off, an - off);
-            an -= off;
-            if (an == ACC) { /* no frame boundary in a full buffer: not SSE; pass it on */
-                if (relay_write(r->out, acc, an) != 0) break;
-                an = 0;
-            }
-        }
-    }
-out:
-    free(acc);
-    close(r->sub);
-    close(r->out);
-    free(r->hello);
-    free(r);
-    streams_done();
-    return NULL;
-}
+ * The hub of wire_events.h (one thread for every stream, Go's framing, ids, throttling and
+ * limits): the stream is the socket it hands to ok_res_sse. */
 
 static int handle_events(app *a, const ok_request *req, ok_response *res)
 {
     static const char *const none[] = {NULL};
     if (check_query(req, res, none)) return 0;
     if (strcmp(ok_req_method(req), "HEAD") == 0) return ok_res_bytes(res, 200, "text/event-stream", "", 0);
-    if (atomic_fetch_add(&g_streams, 1) >= MAX_STREAMS) {
-        streams_done();
-        return app_error(res, 503, "unavailable", "too many event streams are open (at most 16)");
+    unsigned long long hid = 0;
+    wire_sub *s = wire_events_subscribe(&hid);
+    if (!s)
+        return app_error(res, 503, "unavailable",
+                         errno == EAGAIN ? "too many event streams are open (at most 16)" : "the daemon is shutting down");
+    char *st = NULL, *jobs = NULL, *hello = NULL;
+    if (status_json(a, &st) != 0 || !(jobs = wire_jobs_active_json()) ||
+        !(hello = wire_events_hello_data(APP_API_VERSION, time(NULL), st, jobs))) {
+        free(st);
+        free(jobs);
+        wire_events_unsubscribe(s);
+        return app_error(res, 503, "unavailable", "cannot open an event stream; try again");
     }
-    relay *r = calloc(1, sizeof *r);
-    char *st = NULL, *jobs = NULL, now[21];
-    int p[2] = {-1, -1};
-    int sub = -1, rc;
-    if (!r) goto fail;
-    sub = gated_subscribe(a->jobs);
-    if (sub < 0) {
-        free(r);
-        streams_done();
-        return app_error(res, 503, "unavailable", "the daemon is shutting down");
-    }
-    fmt_time(time(NULL), now);
-    if (status_json(a, &st) != 0 || jobs_array(a, "[\"queued\",\"running\"]", NULL, 1000000, &jobs) != 0) goto fail;
-    if (asprintf(&r->hello, "id: 0\nevent: hello\ndata: {\"api\":%d,\"server_time\":\"%s\",\"status\":%s,\"jobs\":%s}\n\n",
-                 APP_API_VERSION, now, st, jobs) < 0) {
-        r->hello = NULL;
-        goto fail;
-    }
-    if (pipe2(p, O_CLOEXEC) != 0) goto fail;
-    r->sub = sub;
-    r->out = p[1];
-    pthread_t t;
-    pthread_attr_t at;
-    pthread_attr_init(&at);
-    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&t, &at, relay_main, r) != 0) {
-        pthread_attr_destroy(&at);
-        goto fail;
-    }
-    pthread_attr_destroy(&at);
     free(st);
     free(jobs);
-    rc = ok_res_sse(res, p[0]); /* dups p[0] */
-    close(p[0]); /* on failure the relay sees the reader gone and ends */
-    if (rc != 0) logf_("event stream: %s", strerror(errno));
+    int fd = wire_events_stream(s, hello); /* consumes s */
+    free(hello);
+    if (fd < 0) return app_error(res, 503, "unavailable", "cannot open an event stream; try again");
+    int rc = ok_res_sse(res, fd);
+    int e = errno;
+    if (rc == 0 && ok_res_header(res, "X-Accel-Buffering", "no") != 0) logf_("event stream: X-Accel-Buffering: %s", strerror(errno));
+    close(fd);
+    if (rc != 0) logf_("event stream: %s", strerror(e));
     return rc;
-fail:
-    if (sub >= 0) close(sub);
-    if (p[0] >= 0) close(p[0]);
-    if (p[1] >= 0) close(p[1]);
-    if (r) free(r->hello);
-    free(r);
-    free(st);
-    free(jobs);
-    streams_done();
-    return app_error(res, 503, "unavailable", "cannot open an event stream; try again");
 }
 
 /* ---- dispatch ------------------------------------------------------------------------------ */
 
 typedef int (*module_fn)(app *, const ok_request *, ok_response *);
 
+/* app.h "Layouts": a module that defines <module>_go_layout (non-zero) serves a Go layout. */
+extern const int library_go_layout __attribute__((weak));
+extern const int develop_go_layout __attribute__((weak));
+extern const int import_go_layout __attribute__((weak));
+extern const int storage_go_layout __attribute__((weak));
+extern const int backup_go_layout __attribute__((weak));
+extern const int backup_go_restore __attribute__((weak));
+#define GO_READY(sym) (&(sym) != NULL && (sym) != 0)
+
 static const struct {
     const char *name;
     module_fn fn;
+    const int *go_ready; /* the module's weak <module>_go_layout (NULL address: not defined) */
 } modules[] = {
 #if defined(APP_HAVE_LIBRARY)
-    {"library", library_handle},
+    {"library", library_handle, &library_go_layout},
 #endif
 #if defined(APP_HAVE_DEVELOP)
-    {"develop", develop_handle},
+    {"develop", develop_handle, &develop_go_layout},
 #endif
 #if defined(APP_HAVE_IMPORT)
-    {"import", import_handle},
+    {"import", import_handle, &import_go_layout},
 #endif
 #if defined(APP_HAVE_STORAGE)
-    {"storage", storage_handle},
+    {"storage", storage_handle, &storage_go_layout},
 #endif
 #if defined(APP_HAVE_BACKUP)
-    {"backup", backup_handle},
+    {"backup", backup_handle, &backup_go_layout},
 #endif
-    {NULL, NULL},
+    {NULL, NULL, NULL},
 };
+
+static int module_go_ready(size_t i) { return modules[i].go_ready && *modules[i].go_ready; }
+
+/* Go layout: may module i be asked for path? A ready module always; the library module's
+ * catalog routes (no files) also before it is ready, but not its /img/ renditions (they are
+ * read below a->root, which a Go layout does not have). */
+static int go_may_ask(size_t i, const char *path)
+{
+    if (module_go_ready(i)) return 1;
+    return strcmp(modules[i].name, "library") == 0 && strncmp(path, "/img/", 5) != 0;
+}
+
+/* Go layout: paths of the modules (or parts) not ready for it, answered 503 instead of 404. */
+static int go_gated_path(const char *path)
+{
+    static const char *const prefixes[] = {"/img/", "/api/develop/", "/api/edits/", "/api/export", "/api/presets",
+                                           "/api/import", "/api/fs/", "/api/storage/", "/api/backup", "/api/settings"};
+    for (size_t i = 0; i < OK_COUNTOF(prefixes); i++)
+        if (strncmp(path, prefixes[i], strlen(prefixes[i])) == 0) return 1;
+    /* Develop's /api/assets/{id}/edit... */
+    if (strncmp(path, "/api/assets/", 12) == 0 && strchr(path + 12, '/')) return 1;
+    return 0;
+}
 
 static int method_not_allowed(ok_response *res, const char *m, const char *path)
 {
     char msg[300];
     snprintf(msg, sizeof msg, "%.16s is not allowed for %.200s", m, path);
     return app_error(res, 405, "method_not_allowed", msg);
+}
+
+/* A Go layout before its library exists (docs/API.md 1.5): what needs the catalog is 409
+ * no_library. Of the exceptions, status, events, jobs, settings and GET/PUT storage/roots are
+ * served (above); the rest (folder browser, import sources, cache and temp cards, restore and
+ * rebuild) are not served by this daemon before the library exists: 503, nothing touched. */
+static int no_library(ok_response *res, const char *m, const char *path)
+{
+    static const char *const later[] = {"/api/fs/list", "/api/import/sources", "/api/storage/cache", "/api/storage/temp",
+                                        "/api/dev/chart", "/api/backup/snapshots", "/api/backup/restore",
+                                        "/api/storage/rebuild", "/api/storage/rebuild/install"};
+    (void)m;
+    for (size_t i = 0; i < OK_COUNTOF(later); i++)
+        if (strcmp(path, later[i]) == 0) {
+            char msg[400];
+            snprintf(msg, sizeof msg, "%.200s is not served by the native daemon before the library exists; create the library "
+                                      "(Settings, storage folders) or use okphotosd for it", path);
+            return app_error(res, 503, "unavailable", msg);
+        }
+    if (strncmp(path, "/api/", 5) == 0 || strncmp(path, "/img/", 5) == 0)
+        return app_error(res, 409, "no_library", "there is no library yet: set the storage roots or restore a backup");
+    char msg[300];
+    snprintf(msg, sizeof msg, "no such path: %.200s", path);
+    return app_error(res, 404, "not_found", msg);
 }
 
 static int serve_in(app *a, const ok_request *req, ok_response *res, const char *m, const char *path, int rd);
@@ -1635,6 +1537,7 @@ static int serve(const ok_request *req, ok_response *res, void *user)
     int rd = is_read(m);
     if (guards(a, req, res)) return 0;
     if (atomic_load(&g_stopping)) return app_error(res, 503, "unavailable", "the daemon is shutting down");
+    if (!rd && strncmp(path, "/api/", 5) == 0) policy_touch(); /* server.OnInput: the idle apply policy */
     /* A staged restore replaces the catalog at the next start: nothing may be written now that
      * it would silently discard, nor while it is being staged (the writer gate, app.h). Reads,
      * and cancelling jobs, keep working. */
@@ -1643,17 +1546,30 @@ static int serve(const ok_request *req, ok_response *res, void *user)
 #if defined(APP_HAVE_BACKUP)
         if (backup_restore_pending(a))
             return app_error(res, 503, "unavailable",
-                             "a restore is staged; restart the daemon to install it (nothing is written until then)");
+                             a->layout == APP_LAYOUT_GO
+                                 ? "a restore is staged; restart OkPhotos on the C backend to install it (nothing is written "
+                                   "until then; starting the Go backend instead discards it)"
+                                 : "a restore is staged; restart the daemon to install it (nothing is written until then)");
 #endif
         return app_error(res, 503, "unavailable", "a restore is being staged; nothing is written now (try again)");
     }
     tl_in_write = 1;
+    tl_policy_ready = 0;
 #ifdef APP_TEST_HOOKS
     slow_write_hook(path);
 #endif
     int rc = serve_in(a, req, res, m, path, rd);
+    int pol_ready = tl_policy_ready;
+    tl_policy_ready = 0;
     tl_in_write = 0;
     writes_leave();
+    if (pol_ready) {
+        if (policy_start(a) != 0)
+            logf_("cannot start the apply policy and backup scheduler: %s (automatic work stays off)", strerror(errno));
+        policy_poke();
+    } else if (strcmp(path, "/api/settings") == 0) {
+        policy_poke(); /* backup Reload: the schedule may have changed */
+    }
     return rc;
 }
 
@@ -1675,7 +1591,21 @@ static int serve_in(app *a, const ok_request *req, ok_response *res, const char 
         if (n > 0 && strcmp(slash, "/cancel") == 0)
             return strcmp(m, "POST") == 0 ? handle_job_cancel(a, req, res, seg, n) : method_not_allowed(res, m, path);
     }
+    if (a->layout == APP_LAYOUT_GO) {
+        int grc = go_api_handle(a, req, res);
+        if (grc == 0) return 0;
+        if (grc < 0) {
+            logf_("go layout: internal error in %s %s", m, path);
+            return app_error(res, 500, "internal_error", "internal error; see the daemon log");
+        }
+    }
+    if (a->layout == APP_LAYOUT_GO && app_go_no_library()) return no_library(res, m, path);
+    int skipped = 0;
     for (size_t i = 0; modules[i].fn; i++) {
+        if (a->layout == APP_LAYOUT_GO && !go_may_ask(i, path)) {
+            skipped = 1;
+            continue;
+        }
         int rc = modules[i].fn(a, req, res);
         if (rc == 0) return 0;
         if (rc < 0) {
@@ -1684,6 +1614,11 @@ static int serve_in(app *a, const ok_request *req, ok_response *res, const char 
         }
     }
     char msg[300];
+    if (skipped && go_gated_path(path)) {
+        snprintf(msg, sizeof msg, "%.200s is not served for an existing Go library by this build (native/EXISTING.md); use okphotosd for it",
+                 path);
+        return app_error(res, 503, "unavailable", msg);
+    }
     snprintf(msg, sizeof msg, "no such path: %.200s", path);
     return app_error(res, 404, "not_found", msg);
 }
@@ -1695,10 +1630,6 @@ static void on_signal(int sig)
     (void)sig;
     if (atomic_fetch_add(&g_signals, 1) > 0) _exit(EXIT_FAIL); /* second signal: at once */
     atomic_store(&g_stopping, 1);
-    if (g_stop_pipe[1] >= 0) {
-        ssize_t w = write(g_stop_pipe[1], "x", 1);
-        (void)w;
-    }
     atomic_fetch_add(&g_in_handler, 1); /* before reading g_host: see serve_root's shutdown */
     ok_app *h = atomic_load(&g_host);
     if (h) ok_app_stop(h);
@@ -1724,6 +1655,17 @@ static int usage(void)
     fprintf(stderr,
             "usage: okphotos-native --root DIR [--port N]   serve a native root on 127.0.0.1 (N 0..65535, 0 = any)\n"
             "       okphotos-native init --root DIR         create a new native root (DIR must not exist)\n"
+            "       okphotos-native --state DIR [--cache DIR] [--temp DIR] [--okdisk URI]... [--okdisk-from-config]\n"
+            "                       [--port N] [--log-requests]\n"
+            "                                               serve an okphotosd (Go) library in place (no migration;\n"
+            "                                               okphotosd must not be running on it); a new or empty\n"
+            "                                               STATE with an explicit --cache gets okphotosd's first\n"
+            "                                               start (no library until the storage folders are set);\n"
+            "                                               --okdisk okdisk://IP[:PORT]/Share authorizes that\n"
+            "                                               endpoint for okdisk:// roots (numeric host only);\n"
+            "                                               --okdisk-from-config authorizes the okdisk:// roots\n"
+            "                                               config.json holds at start. Go spellings (-state DIR,\n"
+            "                                               --state=DIR) are accepted\n"
             "       okphotos-native --version\n");
     return EXIT_USAGE;
 }
@@ -1756,47 +1698,273 @@ static void host_stop_hook(void)
 }
 #endif
 
-static int serve_root(const char *root_arg, unsigned port)
+static const char *mig_sha(int v) { return v >= 1 && v <= APP_MIGRATION_COUNT ? app_migrations[v - 1].sha256 : ""; }
+
+/* The Go layout (go_layout.h): everything is checked read-only before the lock is taken (the
+ * pid line in STATE/lock, as okphotosd writes it) and again under the lock where okphotosd could
+ * have changed it meanwhile; the catalog is opened without migrating. 0, or -1 with *code. */
+static go_layout g_go;
+
+static int go_prepare(app *a, const go_opts *o, int *lockfd, int *code)
+{
+    char err[1024];
+    int locked = 0;
+    go_layout *L = &g_go;
+    *lockfd = -1;
+    *code = EXIT_FAIL;
+    /* A restore journal is completed or undone under the lock (backup_go_recover) when the
+     * backup module does that; otherwise it is okphotosd's. */
+    int recover = 0;
+#if defined(APP_HAVE_BACKUP)
+    recover = GO_READY(backup_go_restore);
+#endif
+    /* A new or empty STATE: okphotosd's first start (go_setup.h), under the lock it returns. */
+    int created = 0;
+    if (go_setup(o, lockfd, &created, &locked, err, sizeof err) != 0) {
+        if (locked) *code = EXIT_LOCKED;
+        goto fail;
+    }
+    if (created) logf_("go layout: first start: created okphotosd's layout in %s (config.json defaults, lock, jobs, snapshots) and %s",
+                       o->state, o->cache);
+    if (*lockfd < 0) {
+        if (go_select(o, L, err, sizeof err) != 0 || go_temp_override(L, o->temp, err, sizeof err) != 0 ||
+            go_read_config(L, err, sizeof err) != 0 || go_temp_finish(L, err, sizeof err) != 0 ||
+            (!recover && go_check_pending(L, err, sizeof err) != 0))
+            goto fail;
+        *lockfd = go_lock(L, err, sizeof err, &locked);
+        if (*lockfd < 0) {
+            if (locked) *code = EXIT_LOCKED;
+            goto fail;
+        }
+    }
+    /* Under the lock: okphotosd may have rewritten config.json or begun a restore before. */
+    go_layout again;
+    for (int pass = 0;; pass++) {
+        if (go_select(o, &again, err, sizeof err) != 0 || go_temp_override(&again, o->temp, err, sizeof err) != 0 ||
+            go_read_config(&again, err, sizeof err) != 0 || go_temp_finish(&again, err, sizeof err) != 0)
+            goto fail;
+        int r = 0;
+#if defined(APP_HAVE_BACKUP)
+        if (recover && pass == 0) r = backup_go_recover(&again, APP_MIGRATION_COUNT, mig_sha, err, sizeof err);
+#endif
+        if (r < 0) goto fail;
+        if (r == 0) break; /* r == 1: config.json was rewritten; read it again */
+    }
+    if (go_check_pending(&again, err, sizeof err) != 0) goto fail;
+    *L = again;
+    if (L->no_library) {
+        /* libraryapi.OpenLibrary without a catalog file: nothing is created until
+         * PUT /api/storage/roots makes the library (app_go_create_library). */
+        a->db = NULL;
+        a->schema = 0;
+        atomic_store(&g_go_nolib, 1);
+    } else {
+        a->db = go_catalog_open(L, APP_MIGRATION_COUNT, mig_sha, &a->schema, err, sizeof err);
+        if (!a->db) goto fail;
+    }
+    go_check_roots(L);
+    /* okdisk endpoints: the operator's --okdisk URIs, and with --okdisk-from-config the
+     * okdisk:// roots config.json holds now (folders the user already saved; numeric hosts only).
+     * Nothing a request names later is ever added. */
+    static char cfg_uri[GO_ROLES][PATH_MAX];
+    const char *allow[GO_MAX_OKDISK + GO_ROLES];
+    int nallow = 0;
+    for (int k = 0; k < o->nokdisk; k++) allow[nallow++] = o->okdisk[k];
+    for (int r = 0; o->okdisk_from_config && r < GO_ROLES; r++) {
+        const char *pth = L->roots[r].path;
+        if (L->roots[r].state == GO_ROOT_UNSET || strncmp(pth, "okdisk://", 9) != 0) continue;
+        od_uri u;
+        if (od_uri_parse(pth, &u) != 0 || !u.numeric) {
+            logf_("go layout: --okdisk-from-config: the %s root %s has no numeric host; not authorized (it stays offline)",
+                  go_role_names[r], pth);
+            continue;
+        }
+        snprintf(cfg_uri[r], sizeof cfg_uri[r], "%s", pth);
+        allow[nallow++] = cfg_uri[r];
+    }
+    /* config.json is the authority for roots and settings from now on (go_config.h). */
+    err[0] = '\0';
+    a->go = go_store_open(L, allow, nallow, err, sizeof err);
+    if (!a->go) {
+        if (a->db) sqlite3_close(a->db);
+        a->db = NULL;
+        goto fail;
+    }
+    for (int k = 0; k < nallow; k++)
+        logf_("go layout: okdisk endpoint authorized by the operator%s: %s", k < o->nokdisk ? "" : " (--okdisk-from-config)", allow[k]);
+    if (o->okdisk_from_config && nallow == o->nokdisk) logf_("go layout: --okdisk-from-config: config.json has no okdisk:// root");
+    a->layout = APP_LAYOUT_GO;
+    a->root = NULL;
+    a->state_dir = L->state;
+    a->catalog_path = L->catalog;
+    a->cache_dir = L->cache;
+    a->temp_dir = L->temp;
+    a->temp_source = L->temp_source;
+    a->inbox_dir = L->inbox;
+    a->backup_dir = L->snapshots;
+    a->config_path = L->config;
+    memcpy(a->library_id, L->library_id, 33);
+    for (int t = 0; t < 2; t++) {
+        const go_root *r = &L->roots[t];
+        a->tier_state[t] = r->state == GO_ROOT_UNSET ? APP_TIER_UNSET : r->state == GO_ROOT_ONLINE ? APP_TIER_OK
+                           : r->state == GO_ROOT_UNSUPPORTED ? APP_TIER_UNSUPPORTED : APP_TIER_OFFLINE;
+        a->tier_dir[t] = r->state == GO_ROOT_ONLINE ? r->real : NULL;
+    }
+    for (int r = 0; r < GO_ROLES; r++)
+        if (L->roots[r].state != GO_ROOT_UNSET)
+            logf_("go layout: %s root %s: %s%s%s", go_role_names[r], L->roots[r].path,
+                  L->roots[r].state == GO_ROOT_ONLINE ? "online" : L->roots[r].state == GO_ROOT_OFFLINE ? "offline" : "left alone",
+                  L->roots[r].why[0] ? ", " : "", L->roots[r].why);
+    if (L->temp_fallback[0])
+        logf_("go layout: config.json temp_dir unavailable (%s); falling back to %s", L->temp_fallback, L->temp);
+    logf_("go layout: state %s, cache %s, temp %s (%s%s)", L->state, L->cache, L->temp, L->temp_source,
+          L->temp_exists ? "" : ", not created yet");
+    if (L->no_library) logf_("go layout: no library yet (no catalog); PUT /api/storage/roots creates it, as okphotosd does");
+    *code = EXIT_OKAY;
+    return 0;
+fail:
+    logf_("%s", err);
+    if (*lockfd >= 0) close(*lockfd);
+    *lockfd = -1;
+    return -1;
+}
+
+/* go_setup.h: libraryapi.Create of a served Go layout that had no library. */
+int app_go_create_library(struct app *a, const char id[33], char *err, size_t errcap)
+{
+    static pthread_mutex_t create_mu = PTHREAD_MUTEX_INITIALIZER;
+    go_layout *L = &g_go;
+    char dir[PATH_MAX + 16], tmp[PATH_MAX + 80], side[PATH_MAX + 96];
+    sqlite3 *db = NULL;
+    int schema = 0, rc = -1;
+    pthread_mutex_lock(&create_mu);
+    if (!app_go_no_library()) {
+        snprintf(err, errcap, "a library already exists");
+        goto out;
+    }
+    if (strlen(id) != 32 || !is_hex32(id)) {
+        snprintf(err, errcap, "library id %s is not 32 lowercase hex characters", id);
+        goto out;
+    }
+    snprintf(dir, sizeof dir, "%s/catalog", L->state);
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        snprintf(err, errcap, "cannot create %s: %s", dir, strerror(errno));
+        goto out;
+    }
+    /* Made under a name nothing else uses, then renamed into place without replacing: a crash
+     * leaves either no library (and at most this temporary file) or the whole new catalog. */
+    snprintf(tmp, sizeof tmp, "%s/.okphotos.db.create-%ld", dir, (long)getpid());
+    static const char *const sfx[] = {"", "-wal", "-shm", "-journal"};
+    for (size_t k = 0; k < OK_COUNTOF(sfx); k++) {
+        snprintf(side, sizeof side, "%s%s", tmp, sfx[k]);
+        unlink(side);
+    }
+    db = catalog_open(tmp, 1, &schema, err, errcap);
+    if (!db) goto cleanup;
+    sqlite3_stmt *ins = NULL;
+    if (sqlite3_prepare_v2(db, "INSERT INTO settings(key, value) VALUES('library_id', ?)", -1, &ins, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(ins, 1, id, -1, SQLITE_STATIC) != SQLITE_OK || sqlite3_step(ins) != SQLITE_DONE) {
+        snprintf(err, errcap, "%s: %s", tmp, sqlite3_errmsg(db));
+        sqlite3_finalize(ins);
+        goto cleanup;
+    }
+    sqlite3_finalize(ins);
+    if (exec_sql(db, "PRAGMA wal_checkpoint(TRUNCATE)", err, errcap) != 0) goto cleanup;
+    if (sqlite3_close(db) != SQLITE_OK) {
+        snprintf(err, errcap, "%s: cannot close: %s", tmp, sqlite3_errmsg(db));
+        goto cleanup;
+    }
+    db = NULL;
+    if (fsync_path(tmp) != 0 || renameat2(AT_FDCWD, tmp, AT_FDCWD, L->catalog, RENAME_NOREPLACE) != 0) {
+        snprintf(err, errcap, "cannot install %s: %s", L->catalog, strerror(errno));
+        goto cleanup;
+    }
+    fsync_path(dir);
+    /* storage.Engine: STATE/inbox (0700). */
+    if (mkdir(L->inbox, 0700) != 0 && errno != EEXIST) logf_("go layout: cannot create %s: %s", L->inbox, strerror(errno));
+    /* Opened exactly as at start: no migration, every check. */
+    db = go_catalog_open(L, APP_MIGRATION_COUNT, mig_sha, &schema, err, errcap);
+    if (!db) goto out;
+    pthread_mutex_lock(&a->tier_mu);
+    pthread_mutex_lock(&a->mu);
+    a->db = db;
+    a->schema = schema;
+    memcpy(a->library_id, L->library_id, 33);
+    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->tier_mu);
+    db = NULL;
+    /* The start-up the modules skipped while there was no library. */
+#if defined(APP_HAVE_IMPORT)
+    if (GO_READY(import_go_layout) && import_recover(a) != 0) logf_("go layout: import start-up failed after creating the library");
+#endif
+#if defined(APP_HAVE_STORAGE)
+    if (GO_READY(storage_go_layout) && storage_recover(a) != 0)
+        logf_("storage recovery failed: the storage endpoints answer 503 (see above)");
+#endif
+    atomic_store(&g_go_nolib, 0);
+    logf_("go layout: library %s created (%s, schema %d)", a->library_id, L->catalog, schema);
+    rc = 0;
+    goto out;
+cleanup:
+    if (db) sqlite3_close(db);
+    db = NULL;
+    for (size_t k = 0; k < OK_COUNTOF(sfx); k++) {
+        snprintf(side, sizeof side, "%s%s", tmp, sfx[k]);
+        unlink(side);
+    }
+out:
+    if (db) sqlite3_close(db);
+    pthread_mutex_unlock(&create_mu);
+    return rc;
+}
+
+static int serve_root(const char *root_arg, const go_opts *go, unsigned port)
 {
     char err[1024], id[33];
     root_paths p;
-    int locked;
+    int locked, lockfd = -1;
+    memset(&p, 0, sizeof p);
     if (okp_abi_version() != OKP_ABI_VERSION) {
         logf_("libokphoto ABI %d does not match its header (%d)", okp_abi_version(), OKP_ABI_VERSION);
         return EXIT_FAIL;
     }
-    /* 1. The root: marker and private directories, then the lock (one daemon per root). */
-    if (root_check(root_arg, &p, id, err, sizeof err) != 0) {
-        logf_("%s", err);
-        return EXIT_FAIL;
-    }
-    int lockfd = root_lock(p.lock, err, sizeof err, &locked);
-    if (lockfd < 0) {
-        logf_("%s", err);
-        paths_free(&p);
-        return locked ? EXIT_LOCKED : EXIT_FAIL;
-    }
     app *a = &g_app;
     memset(a, 0, sizeof *a);
     int rc = EXIT_FAIL;
-    a->root = p.root;
-    a->state_dir = p.state;
-    a->catalog_path = p.catalog;
-    a->cache_dir = p.cache;
-    a->temp_dir = p.temp;
-    a->originals_dir = p.originals;
-    a->export_dir = p.export_;
-    a->inbox_dir = p.inbox;
-    a->backup_dir = p.backup;
+    if (go) {
+        /* 1-3 of a Go layout: directories, config.json, lock, catalog (no migration). */
+        int code;
+        if (go_prepare(a, go, &lockfd, &code) != 0) return code;
+        memcpy(id, a->library_id, 33);
+    } else {
+        /* 1. The root: marker and private directories, then the lock (one daemon per root). */
+        if (root_check(root_arg, &p, id, err, sizeof err) != 0) {
+            logf_("%s", err);
+            return EXIT_FAIL;
+        }
+        lockfd = root_lock(p.lock, err, sizeof err, &locked);
+        if (lockfd < 0) {
+            logf_("%s", err);
+            paths_free(&p);
+            return locked ? EXIT_LOCKED : EXIT_FAIL;
+        }
+        a->layout = APP_LAYOUT_NATIVE;
+        a->root = p.root;
+        a->state_dir = p.state;
+        a->catalog_path = p.catalog;
+        a->cache_dir = p.cache;
+        a->temp_dir = p.temp;
+        a->temp_source = "root";
+        a->originals_dir = p.originals;
+        a->export_dir = p.export_;
+        a->inbox_dir = p.inbox;
+        a->backup_dir = p.backup;
+        memcpy(a->library_id, id, 33);
+    }
     a->started_at = time(NULL);
-    memcpy(a->library_id, id, 33);
     pthread_mutex_init(&a->mu, NULL);
     pthread_mutex_init(&a->tier_mu, NULL);
     /* Signals from here on stop the start-up between steps (checked before listening). */
-    if (pipe2(g_stop_pipe, O_CLOEXEC) != 0) {
-        logf_("pipe: %s", strerror(errno));
-        goto out;
-    }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_signal;
@@ -1804,10 +1972,21 @@ static int serve_root(const char *root_arg, unsigned port)
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    /* 2. A staged or interrupted restore, before anything opens the catalog. */
+    if (go) goto go_catalog_ready;
+    /* 2. A staged or interrupted restore, then a staged or interrupted install of a rebuilt
+     * catalog, before anything opens the catalog. Both replace okphotos.db: when both are
+     * pending, neither is installed and the daemon does not start (one was staged from a library
+     * the other replaces; which one the user wants is not ours to guess). */
+    if (pending_conflict(a) != 0) goto out;
 #if defined(APP_HAVE_BACKUP)
     if (backup_recover(a) != 0 || a->db != NULL) {
         logf_("the catalog could not be brought to a consistent state after a restore; not starting (see above)");
+        goto out;
+    }
+#endif
+#if defined(APP_HAVE_STORAGE)
+    if (storage_rebuild_recover(a) != 0 || a->db != NULL) {
+        logf_("the catalog could not be brought to a consistent state after a catalog rebuild; not starting (see above)");
         goto out;
     }
 #endif
@@ -1838,23 +2017,55 @@ static int serve_root(const char *root_arg, unsigned port)
         goto out;
     }
 #endif
+go_catalog_ready:
+#if defined(APP_HAVE_BACKUP)
+    /* Go layout: only once the backup module serves it (its staging is okphotosd's otherwise). */
+    if (go && a->db && GO_READY(backup_go_layout) && backup_reconcile_check(a) != 0) {
+        logf_("the restored catalog records work from before the restore; not starting (see above)");
+        goto out;
+    }
+#endif
     /* 4. The job runner, then the modules' crash recovery (import before storage). */
     a->jobs = ok_jobs_new(JOB_WORKERS, JOB_CAPACITY);
     if (!a->jobs) {
         logf_("cannot start the job runner: %s", strerror(errno));
         goto out;
     }
+    /* The registry (ROOT/state/jobs: Go's history layout) and the event hub, before any job. */
+    {
+        wire_jobs_ops ops = {a->jobs, gated_json, gated_cancel, gated_subscribe, app_stopping, logf_};
+        wire_events_opts eo;
+        memset(&eo, 0, sizeof eo);
+        eo.logf = logf_;
+        char *jd = join(a->state_dir, "jobs");
+        int ok = jd && wire_jobs_open(jd, &ops) == 0;
+        if (ok) g_wire_jobs = 1;
+        ok = ok && wire_events_start(&eo) == 0;
+        int e = errno;
+        free(jd);
+        if (!ok) {
+            logf_("cannot start the job registry: %s", strerror(e));
+            goto out;
+        }
+    }
     if (atomic_load(&g_stopping)) goto stopped;
+    /* Go layout: a module's recovery runs only once the module serves the layout; until then
+     * okphotosd resumes its own interrupted work at its next start (nothing is touched here). */
 #if defined(APP_HAVE_IMPORT)
-    if (import_recover(a) != 0) {
+    if ((!go || (a->db && GO_READY(import_go_layout))) && import_recover(a) != 0) {
         logf_("import recovery failed; not starting (see above)");
         goto out;
     }
 #endif
 #if defined(APP_HAVE_STORAGE)
-    if (storage_recover(a) != 0) logf_("storage recovery failed: the storage endpoints answer 503 (see above)");
+    if ((!go || (a->db && GO_READY(storage_go_layout))) && storage_recover(a) != 0)
+        logf_("storage recovery failed: the storage endpoints answer 503 (see above)");
 #endif
     if (atomic_load(&g_stopping)) goto stopped;
+    /* The automatic apply and backup scheduler (policy.h), once recovery is complete: Go layout
+     * only (policy_start does nothing otherwise). Stopped first thing in the shutdown below. */
+    if (go && policy_start(a) != 0)
+        logf_("cannot start the apply policy and backup scheduler: %s (automatic work stays off)", strerror(errno));
 
     /* 5. Listen. */
     ok_config cfg;
@@ -1866,6 +2077,11 @@ static int serve_root(const char *root_arg, unsigned port)
     cfg.fallback = serve;       /* every GET/HEAD: no routes and no host assets, so all of them */
     cfg.write_handler = serve;  /* POST/PUT/PATCH/DELETE pass the same guards and dispatch */
     cfg.max_upload = APP_MAX_BODY;
+#ifdef OK_HTML_POLICY_BLOB
+    /* OkCore 0.4.1+: Go's CSP (img-src 'self' blob:; form-action 'none'), COOP and Date on every
+     * reply, host errors included (internal/server httpx.go setBaseHeaders). */
+    cfg.html_isolation = OK_HTML_POLICY_BLOB;
+#endif
     ok_app *host = ok_app_open(&cfg);
     if (!host) {
         logf_("cannot listen on 127.0.0.1:%u: %s", port, strerror(errno));
@@ -1875,7 +2091,8 @@ static int serve_root(const char *root_arg, unsigned port)
     atomic_store(&g_host, host);
     if (atomic_load(&g_stopping)) goto stopped; /* a signal before g_host was set */
     if (printf("http://127.0.0.1:%u/\n", a->port) < 0 || fflush(stdout) != 0) goto out;
-    logf_("serving %s (library %s, schema %d, okcore %s, core %s)", a->root, id, a->schema, ok_version(), okp_version());
+    logf_("serving %s%s (library %s, schema %d, okcore %s, core %s)", go ? "the Go library in " : "",
+          go ? a->state_dir : a->root, id[0] ? id : "none yet", a->schema, ok_version(), okp_version());
 #ifdef APP_TEST_HOOKS
     host_stop_hook();
 #endif
@@ -1900,27 +2117,21 @@ out:
      * host stops (requests in flight finish), the job runner cancels and joins every job (no
      * job touches the catalog afterwards), the catalog is closed, the lock dropped. */
     atomic_store(&g_stopping, 1);
-    if (g_stop_pipe[1] >= 0) {
-        ssize_t w = write(g_stop_pipe[1], "x", 1); /* event streams end */
-        (void)w;
-    }
+    policy_stop();      /* nothing automatic starts from now on (jobs it started are the runner's) */
+    wire_events_stop(); /* every event stream ends (the host waits for none of them) */
     ok_app *h = atomic_exchange(&g_host, NULL);
     /* ok_app_stop must never race ok_app_free: a handler that read g_host before the exchange
      * has incremented g_in_handler first, so wait for it; later ones read NULL. */
     while (atomic_load(&g_in_handler) > 0) sched_yield();
     if (h) ok_app_free(h);
-    /* Relays hold the job runner's subscriptions: let them finish (they do at once) first. */
-    struct timespec dl;
-    clock_gettime(CLOCK_REALTIME, &dl);
-    dl.tv_sec += 2;
-    pthread_mutex_lock(&g_streams_mu);
-    while (atomic_load(&g_streams) > 0 && pthread_cond_timedwait(&g_streams_cv, &g_streams_mu, &dl) == 0) {}
-    int left = atomic_load(&g_streams);
-    pthread_mutex_unlock(&g_streams_mu);
-    if (left > 0) logf_("%d event stream(s) did not end in time", left);
+    /* The registry stops following the runner before its gate closes; jobs finishing inside
+     * ok_jobs_free still get their records written (failed "interrupted"). */
+    if (g_wire_jobs) wire_jobs_quiesce();
     jobs_close(); /* no call on the runner from now on (app.h) */
     if (a->jobs) ok_jobs_free(a->jobs); /* cancels and joins the jobs */
     a->jobs = NULL;
+    if (g_wire_jobs) wire_jobs_close();
+    g_wire_jobs = 0;
     if (a->db) {
         /* tier_mu first (app.h order): no module is between a file change and its row. */
         pthread_mutex_lock(&a->tier_mu);
@@ -1940,9 +2151,60 @@ out:
     return rc;
 }
 
+/* okphotosd's command line is parsed by Go's flag package: -name and --name, value as the next
+ * argument or after '='. The same spellings are accepted here (for every flag of this program),
+ * so one launcher line serves either daemon. Returns a new argv (argc updated), NULL on usage. */
+static char **go_style_args(int *argc, char **argv)
+{
+    static const char *const valued[] = {"state", "cache", "temp", "port", "okdisk", "root"};
+    static const char *const bools[] = {"version", "log-requests", "okdisk-from-config"};
+    char **out = calloc((size_t)*argc * 2 + 1, sizeof *out);
+    int n = 0;
+    if (!out) return NULL;
+    for (int i = 0; i < *argc; i++) {
+        char *s = argv[i];
+        if (i == 0 || s[0] != '-' || s[1] == '\0' || (s[1] == '-' && s[2] == '\0')) {
+            out[n++] = s;
+            continue;
+        }
+        const char *name = s + (s[1] == '-' ? 2 : 1);
+        const char *eq = strchr(name, '=');
+        size_t nl = eq ? (size_t)(eq - name) : strlen(name);
+        int kind = 0; /* 1 valued, 2 bool */
+        for (size_t k = 0; !kind && k < OK_COUNTOF(valued); k++)
+            if (strlen(valued[k]) == nl && strncmp(valued[k], name, nl) == 0) kind = 1;
+        for (size_t k = 0; !kind && k < OK_COUNTOF(bools); k++)
+            if (strlen(bools[k]) == nl && strncmp(bools[k], name, nl) == 0) kind = 2;
+        if (!kind) {
+            out[n++] = s; /* unknown: the parser reports it */
+            continue;
+        }
+        char *flag = NULL;
+        if (asprintf(&flag, "--%.*s", (int)nl, name) < 0) return NULL;
+        if (!eq) {
+            out[n++] = flag;
+        } else if (kind == 1) {
+            out[n++] = flag;
+            out[n++] = (char *)eq + 1;
+        } else if (strcmp(eq + 1, "true") == 0 || strcmp(eq + 1, "1") == 0) {
+            out[n++] = flag;
+        } else if (strcmp(eq + 1, "false") == 0 || strcmp(eq + 1, "0") == 0) {
+            free(flag);
+        } else {
+            free(flag);
+            return NULL;
+        }
+    }
+    out[n] = NULL;
+    *argc = n;
+    return out;
+}
+
 int main(int argc, char **argv)
 {
     const char *root = NULL;
+    go_opts go;
+    memset(&go, 0, sizeof go);
     unsigned port = 0;
     int init = 0, version = 0;
     umask(077);
@@ -1956,6 +2218,9 @@ int main(int argc, char **argv)
         static const int fatal[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT};
         for (size_t k = 0; k < OK_COUNTOF(fatal); k++) sigaction(fatal[k], &fa, NULL);
     }
+    int log_requests = 0;
+    argv = go_style_args(&argc, argv);
+    if (!argv) return usage();
     int i = 1;
     if (argc > 1 && strcmp(argv[1], "init") == 0) init = 1, i = 2;
     for (; i < argc; i++) {
@@ -1971,9 +2236,25 @@ int main(int argc, char **argv)
             port = (unsigned)x;
         } else if (!init && strcmp(s, "--version") == 0) {
             version = 1;
-        } else if (strcmp(s, "--state") == 0 || strcmp(s, "--cache") == 0 || strcmp(s, "--temp") == 0) {
-            logf_("%s is refused: the native daemon keeps state, cache and temp below its --root", s);
+        } else if (!init && strcmp(s, "--log-requests") == 0) {
+            log_requests = 1; /* okphotosd's flag; this daemon logs changes and errors only */
+        } else if (!init && strcmp(s, "--okdisk-from-config") == 0) {
+            go.okdisk_from_config = 1;
+        } else if ((strcmp(s, "--state") == 0 || strcmp(s, "--cache") == 0 || strcmp(s, "--temp") == 0) && init) {
+            logf_("init %s is refused: init creates a native root; a Go library is created by okphotosd", s);
             return EXIT_USAGE;
+        } else if (strcmp(s, "--state") == 0 && i + 1 < argc) {
+            go.state = argv[++i];
+        } else if (strcmp(s, "--cache") == 0 && i + 1 < argc) {
+            go.cache = argv[++i];
+        } else if (strcmp(s, "--temp") == 0 && i + 1 < argc) {
+            go.temp = argv[++i];
+        } else if (!init && strcmp(s, "--okdisk") == 0 && i + 1 < argc) {
+            if (go.nokdisk >= GO_MAX_OKDISK) {
+                logf_("at most %d --okdisk endpoints", GO_MAX_OKDISK);
+                return EXIT_USAGE;
+            }
+            go.okdisk[go.nokdisk++] = argv[++i];
         } else {
             return usage();
         }
@@ -1983,6 +2264,25 @@ int main(int argc, char **argv)
                okp_version(), okp_abi_version(), ok_version(), sqlite3_libversion());
         return EXIT_OKAY;
     }
+    int want_go = go.state || go.cache || go.temp;
+    if ((go.nokdisk || go.okdisk_from_config) && !want_go) {
+        logf_("--okdisk and --okdisk-from-config authorize okdisk:// roots of a Go library: they need --state");
+        return EXIT_USAGE;
+    }
+    if (log_requests) logf_("--log-requests: accepted for okphotosd compatibility; this daemon logs changes, errors and its jobs");
+    if (want_go) {
+        /* An explicit --state is required: the Go defaults (~/.local/share/okphotos) are never
+         * picked up by accident; --cache and --temp then follow okphotosd's rules. */
+        if (root) {
+            logf_("--root and --state/--cache/--temp are exclusive: a native root or an existing Go library");
+            return EXIT_USAGE;
+        }
+        if (!go.state || !go.state[0] || (go.cache && !go.cache[0]) || (go.temp && !go.temp[0])) {
+            logf_("serving an existing Go library needs an explicit, non-empty --state DIR");
+            return EXIT_USAGE;
+        }
+        return serve_root(NULL, &go, port);
+    }
     if (!root || !root[0]) return usage();
-    return init ? init_root(root) : serve_root(root, port);
+    return init ? init_root(root) : serve_root(root, NULL, port);
 }

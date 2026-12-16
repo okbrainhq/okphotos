@@ -2,7 +2,8 @@
 # Included by the root Makefile; opt-in: nothing in build, test or ci depends on these targets,
 # and the Go daemon, its defaults and the OkCore pilot are unchanged. No Go, npm or network.
 #
-#   make native                  build $(BUILD)/okphotos-native (needs NATIVE_SDK, OkCore 0.3+)
+#   make native                  build $(BUILD)/okphotos-native (needs NATIVE_SDK, OkCore 0.4+, and
+#                                libcurl >= 7.85 via pkg-config for okdisk:// roots, native/od_*.c)
 #   make native-init ROOT=DIR    create a NEW native root at DIR (DIR must not exist)
 #   make native-run              create a new isolated root under $(BUILD)/native/run/ and serve
 #                                it on 127.0.0.1:$(NATIVE_PORT) (0 = any); first line is the URL
@@ -12,20 +13,25 @@
 #
 # Sources: every native/*.c is compiled (one object each, recompiled only when its content, the
 # native/*.h headers, the flags or the SDK change) and linked with libokphoto ($(CORE_LIB)),
-# the OkCore SDK's libokcore.a, the system SQLite, zlib and pthreads. A module file
+# the OkCore SDK's libokcore.a, the system SQLite, zlib, libcurl (pkg-config libcurl >= 7.85: the
+# OKDisk client native/od_*.c, native/OKDISK.md) and pthreads. A module file
 # native/{library,develop,import,storage,backup}.c also defines APP_HAVE_<MODULE>, so main.c
 # dispatches to its <module>_handle (native/app.h). The UI files are the production ones of
 # internal/server/static (embedded with the SDK's ok-embed), the schema is every
 # internal/catalog/migrations/*.sql (embedded with its sha256).
 #
 # The SDK is a verified local copy, for example
-#   make -C /path/to/okcore/build/sdk fetch DEST=$(abspath build/okcore-0.3.0)
+#   make -C /path/to/okcore/build/sdk fetch DEST=$(abspath build/okcore-0.4.1)
 
-NATIVE_SDK    ?= $(abspath build/okcore-0.3.0)
+NATIVE_SDK    ?= $(abspath build/okcore-0.4.1)
 # sha256 of the SDK's SHA256SUMS (its manifest, which lists the hash of every SDK file): the
-# final OkCore 0.3.0 release this daemon was verified against. Another SDK needs a new pin here
+# OkCore 0.4.1 release this daemon was verified against. Another SDK needs a new pin here
 # (or NATIVE_SDK_SHA256=<its manifest sha256> on the command line, never empty).
-NATIVE_SDK_SHA256 ?= 00d0d93b043ff8733b91daa82ff70387ef63c3acaeae642e7b7ab82445c2c6d0
+NATIVE_SDK_SHA256 ?= 0910c905a9ea3b4232c1d2ea2dbd364ada011987d4dc4e82052de16d0df5f364
+# libcurl of the OKDisk client: pkg-config only (never a vendored copy), C build only.
+NATIVE_CURL_MIN := 7.85
+NATIVE_PKG_CONFIG ?= pkg-config
+native_curl = $(shell $(NATIVE_PKG_CONFIG) $(1) libcurl 2>/dev/null)
 NATIVE_PORT   ?= 0
 NATIVE_CFLAGS ?= -O2 -g
 
@@ -57,8 +63,8 @@ NATIVE_DEFS := $(call native_mod,library,LIBRARY) $(call native_mod,develop,DEVE
 
 NATIVE_CC   = $(CC) -std=c11 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Wall -Wextra -Wpedantic -Wshadow \
               -fstack-protector-strong $(NATIVE_CFLAGS) -pthread -I$(NATIVE_SDK)/include -Icore/include \
-              -Inative -I$(NATIVE_OUT)/gen
-NATIVE_LIBS = $(CORE_LIB) $(NATIVE_SDK)/lib/libokcore.a -lsqlite3 -lz -lm -pthread
+              -Inative -I$(NATIVE_OUT)/gen $(call native_curl,--cflags)
+NATIVE_LIBS = $(CORE_LIB) $(NATIVE_SDK)/lib/libokcore.a -lsqlite3 -lz $(call native_curl,--libs) -lm -pthread
 native_sq   = '$(subst ','\'',$(1))'
 
 .PHONY: native native-init native-run native-check
@@ -72,13 +78,16 @@ native: $(NATIVE_BIN)
 native_stamp = @mkdir -p $(dir $@); t=$@.tmp.$$$$; { printf '%s\n' $(call native_sq,$(1)) && cksum $(2); } \
   > $$t || { rm -f $$t; exit 1; }; if cmp -s $$t $@; then rm -f $$t; else mv -f $$t $@; fi
 
-# The SDK: a verified 0.3+ copy with <ok/jobs.h>. Its SHA256SUMS stands for all of its files.
+# The SDK: a verified 0.4+ copy with <ok/jobs.h>. Its SHA256SUMS stands for all of its files.
+# libcurl is checked here too (every object depends on this stamp).
 $(NATIVE_OUT)/sdk.stamp: FORCE
+	@$(NATIVE_PKG_CONFIG) --atleast-version=$(NATIVE_CURL_MIN) libcurl 2>/dev/null || { \
+	  echo "native: libcurl >= $(NATIVE_CURL_MIN) development files not found by $(NATIVE_PKG_CONFIG) (okdisk:// client)" >&2; exit 1; }
 	@test -f $(call native_sq,$(NATIVE_SDK)/VERSION) || { \
 	  echo "native: no OkCore SDK at $(NATIVE_SDK) (NATIVE_SDK=...). Fetch a local copy, offline:" >&2; \
 	  echo "  make -C /path/to/okcore/build/sdk fetch DEST=$(NATIVE_SDK)" >&2; exit 1; }
-	@v=$$(cat $(call native_sq,$(NATIVE_SDK)/VERSION)); case "$$v" in 0.0.*|0.1.*|0.2.*) \
-	  echo "native: $(NATIVE_SDK) is OkCore SDK $$v; okphotos-native needs 0.3.0+" >&2; exit 1;; esac
+	@v=$$(cat $(call native_sq,$(NATIVE_SDK)/VERSION)); case "$$v" in 0.0.*|0.1.*|0.2.*|0.3.*) \
+	  echo "native: $(NATIVE_SDK) is OkCore SDK $$v; okphotos-native needs 0.4.0+" >&2; exit 1;; esac
 	@test -f $(call native_sq,$(NATIVE_SDK)/include/ok/jobs.h) || { \
 	  echo "native: $(NATIVE_SDK) has no include/ok/jobs.h" >&2; exit 1; }
 	@sh $(call native_sq,$(NATIVE_SDK)/bin/ok-sdk) verify $(call native_sq,$(NATIVE_SDK)) >/dev/null
@@ -86,8 +95,8 @@ $(NATIVE_OUT)/sdk.stamp: FORCE
 	  echo "native: NATIVE_SDK_SHA256 must be the 64-digit sha256 of the SDK's SHA256SUMS" >&2; exit 1; }; \
 	got=$$(sha256sum < $(call native_sq,$(NATIVE_SDK)/SHA256SUMS) | cut -c1-64); [ "$$got" = "$$want" ] || { \
 	  echo "native: $(NATIVE_SDK)/SHA256SUMS has sha256 $$got, not the pinned $$want" >&2; \
-	  echo "  (NATIVE_SDK_SHA256 in native/native.mk: the verified OkCore 0.3.0 release)" >&2; exit 1; }
-	$(call native_stamp,$(NATIVE_CC) | $(NATIVE_LIBS) | $(NATIVE_SDK_SHA256),$(call native_sq,$(NATIVE_SDK)/SHA256SUMS))
+	  echo "  (NATIVE_SDK_SHA256 in native/native.mk: the verified OkCore 0.4.1 release)" >&2; exit 1; }
+	$(call native_stamp,$(NATIVE_CC) | $(NATIVE_LIBS) | $(NATIVE_SDK_SHA256) | curl $(call native_curl,--modversion),$(call native_sq,$(NATIVE_SDK)/SHA256SUMS))
 
 # Generated headers, each rewritten only when its content changes.
 $(NATIVE_OUT)/gen/version.h: FORCE

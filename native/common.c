@@ -1,5 +1,7 @@
 /* common.c - shared helpers of the native daemon: request bodies and JSON replies (app.h). */
 #include "app.h"
+#include "go_config.h"
+#include "md_original.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -71,8 +73,13 @@ done:
     return ok;
 }
 
+/* Why the last app_body of this thread failed with EINVAL: 1 the body does not start with '{'
+ * (Go: "request body must be a JSON object"), else not valid JSON (server.DecodeJSONBody). */
+static _Thread_local int tl_body_not_object;
+
 int app_body(const ok_request *req, char **out, size_t limit)
 {
+    tl_body_not_object = 0;
     if (!out) {
         errno = EINVAL;
         return -1;
@@ -122,6 +129,11 @@ int app_body(const ok_request *req, char **out, size_t limit)
         return -1;
     }
     int ok = json_is_object(buf, size);
+    if (ok == 0) {
+        size_t i = 0;
+        while (i < size && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
+        tl_body_not_object = i == size || buf[i] != '{';
+    }
     if (ok != 1) {
         free(buf);
         errno = ok == 0 ? EINVAL : ENOMEM;
@@ -135,13 +147,14 @@ int app_body_error(ok_response *res, int err)
 {
     switch (err) {
     case ENOTSUP:
-        return app_error(res, 415, "unsupported_media_type", "the request body must be sent with Content-Type: application/json");
+        return app_error(res, 415, "unsupported_media_type", "Content-Type must be application/json");
     case EFBIG:
         return app_error(res, 413, "too_large", "request body is larger than 1 MiB");
     case ENODATA:
-        return app_error(res, 400, "invalid_json", "the request needs a JSON object body");
+        return app_error(res, 400, "invalid_json", "request body must be a JSON object");
     case EINVAL:
-        return app_error(res, 400, "invalid_json", "the request body must be one JSON object");
+        return app_error(res, 400, "invalid_json",
+                         tl_body_not_object ? "request body must be a JSON object" : "request body is not valid JSON");
     case ENOMEM:
         return app_error(res, 503, "unavailable", "out of memory; try again");
     default:
@@ -273,7 +286,9 @@ static int rel_clean(const char *s)
 
 int app_tier_rel_locked(app *a, const char *tier, char *out, size_t cap)
 {
-    if (!a || !a->db || !tier || (strcmp(tier, "working") != 0 && strcmp(tier, "picked") != 0) || cap == 0) return -1;
+    if (!a || !a->db || !a->root || a->layout != APP_LAYOUT_NATIVE || !tier ||
+        (strcmp(tier, "working") != 0 && strcmp(tier, "picked") != 0) || cap == 0)
+        return -1;
     out[0] = '\0';
     char key[32];
     snprintf(key, sizeof key, "root.%s", tier);
@@ -312,8 +327,68 @@ int app_tier_rel(app *a, const char *tier, char *out, size_t cap)
     return rc;
 }
 
+/* ---- layouts (app.h) ------------------------------------------------------------------------ */
+
+const char *app_dir_path(const app *a, app_dir d)
+{
+    if (!a) return NULL;
+    switch (d) {
+    case APP_DIR_STATE: return a->state_dir;
+    case APP_DIR_CACHE: return a->cache_dir;
+    case APP_DIR_TEMP: return a->temp_dir;
+    case APP_DIR_INBOX: return a->inbox_dir;
+    case APP_DIR_BACKUP: return a->backup_dir;
+    case APP_DIR_ORIGINALS: return a->layout == APP_LAYOUT_NATIVE ? a->originals_dir : NULL;
+    case APP_DIR_EXPORT: return a->layout == APP_LAYOUT_NATIVE ? a->export_dir : NULL;
+    }
+    return NULL;
+}
+
+int app_path(const app *a, app_dir d, const char *rel, char *out, size_t cap)
+{
+    const char *base = app_dir_path(a, d);
+    if (!base || !rel || (rel[0] && !rel_clean(rel)) || cap == 0) return -1;
+    int n = rel[0] ? snprintf(out, cap, "%s/%s", base, rel) : snprintf(out, cap, "%s", base);
+    return n < 0 || (size_t)n >= cap ? -1 : 0;
+}
+
+int app_open_in(const app *a, app_dir d, const char *rel, int want)
+{
+    const char *base = app_dir_path(a, d);
+    if (!base) return -ENOTSUP;
+    return app_open_beneath(base, rel, want);
+}
+
+int app_tier_root(app *a, const char *tier, char *out, size_t cap)
+{
+    if (!a || !tier || cap == 0) return -1;
+    int t = strcmp(tier, "working") == 0 ? 0 : strcmp(tier, "picked") == 0 ? 1 : -1;
+    if (t < 0) return -1;
+    out[0] = '\0';
+    if (a->layout == APP_LAYOUT_GO) {
+        if (!a->go) { /* before the store exists: the check made at start */
+            int st = a->tier_state[t];
+            if (st == APP_TIER_OK && (!a->tier_dir[t] || snprintf(out, cap, "%s", a->tier_dir[t]) >= (int)cap)) return -1;
+            return st;
+        }
+        app_root r;
+        if (app_root_get(a, tier, &r) != 0) return -1;
+        if (r.state == APP_ROOT_UNSET) return APP_TIER_UNSET;
+        if (r.okdisk) return APP_TIER_UNSUPPORTED; /* no local directory: app_root_okdisk */
+        if (r.state != APP_ROOT_ONLINE) return APP_TIER_OFFLINE;
+        return snprintf(out, cap, "%s", r.dir) < (int)cap ? APP_TIER_OK : -1;
+    }
+    char rel[PATH_MAX];
+    int rc = app_tier_rel(a, tier, rel, sizeof rel);
+    if (rc != 0) return rc;
+    return snprintf(out, cap, "%s/%s", a->root, rel) < (int)cap ? APP_TIER_OK : -1;
+}
+
 int app_open_original(app *a, const char *tier, const char *stored_path, const char *sha_hex, const char *name)
 {
+    /* A served Go library: inbox, SSD copy, else fetched from a local or authorized okdisk://
+     * tier root and checked against the catalog (md_original.c). */
+    if (a && a->layout == APP_LAYOUT_GO) return md_open_original_go(a, tier, stored_path, sha_hex, name);
     int rc = -ENOENT;
     char rel[PATH_MAX], troot[PATH_MAX];
     if (tier && (strcmp(tier, "working") == 0 || strcmp(tier, "picked") == 0) && stored_path && rel_clean(stored_path) &&
@@ -325,10 +400,10 @@ int app_open_original(app *a, const char *tier, const char *stored_path, const c
     }
     if (sha_hex && strlen(sha_hex) == 64) {
         /* storage.c st_ext_of + st_cache_rel("originals", ...) */
-        char ext[16];
+        char ext[17];
         const char *dot = name ? strrchr(name, '.') : NULL;
         size_t n = dot ? strlen(dot + 1) : 0;
-        if (!dot || dot == name || n == 0 || n > 10) {
+        if (!dot || n == 0 || n > 16) { /* storage.OriginalExt */
             strcpy(ext, "bin");
         } else {
             for (size_t i = 0; i < n; i++) {
@@ -342,8 +417,8 @@ int app_open_original(app *a, const char *tier, const char *stored_path, const c
                 ext[i + 1] = '\0';
             }
         }
-        snprintf(rel, sizeof rel, "cache/originals/%.2s/%.2s/%s.%s", sha_hex, sha_hex + 2, sha_hex, ext);
-        int fd = app_open_beneath(a->root, rel, 'f');
+        snprintf(rel, sizeof rel, "originals/%.2s/%.2s/%s.%s", sha_hex, sha_hex + 2, sha_hex, ext);
+        int fd = app_open_in(a, APP_DIR_CACHE, rel, 'f');
         if (fd >= 0) return fd;
         if (fd != -ENOENT && rc == -ENOENT) rc = fd;
     }
@@ -423,4 +498,87 @@ long long app_live_work(sqlite3 *db, const app_reconcile *b, char *why, size_t c
     }
     sqlite3_finalize(st);
     return n;
+}
+
+/* ---- roots by role (app.h) ------------------------------------------------------------------ */
+
+int app_root_get(app *a, const char *role, app_root *out)
+{
+    int r = go_role_index(role);
+    if (!a || !out || r < 0) return -1;
+    memset(out, 0, sizeof *out);
+    out->free_bytes = -1;
+    if (a->layout == APP_LAYOUT_GO) {
+        if (!a->go) return -1;
+        go_root_view *v = malloc(sizeof *v);
+        if (!v) return -1;
+        go_store_root(a->go, r, v);
+        out->state = v->state == GO_RV_UNSET ? APP_ROOT_UNSET : v->state == GO_RV_ONLINE ? APP_ROOT_ONLINE
+                     : v->state == GO_RV_FOREIGN                                         ? APP_ROOT_FOREIGN
+                                                                                         : APP_ROOT_OFFLINE;
+        out->okdisk = v->okdisk;
+        out->authorized = v->authorized;
+        out->free_bytes = v->free_bytes;
+        snprintf(out->path, sizeof out->path, "%s", v->path);
+        snprintf(out->dir, sizeof out->dir, "%s", v->real);
+        snprintf(out->why, sizeof out->why, "%s", v->why);
+        free(v);
+        return 0;
+    }
+    /* Native: the tier roots below ROOT/originals; backup and previews are the storage
+     * module's (st_roots.c) and reported unset here. */
+    if (r > GO_PICKED) {
+        out->state = APP_ROOT_UNSET;
+        return 0;
+    }
+    int t = app_tier_root(a, role, out->dir, sizeof out->dir);
+    if (t < 0) return -1;
+    out->state = t == APP_TIER_UNSET ? APP_ROOT_UNSET : t == APP_TIER_OK ? APP_ROOT_ONLINE : APP_ROOT_OFFLINE;
+    if (t == APP_TIER_OK) snprintf(out->path, sizeof out->path, "%s", out->dir);
+    else out->dir[0] = '\0';
+    return 0;
+}
+
+int app_root_dirfd(app *a, const char *role)
+{
+    app_root r;
+    if (app_root_get(a, role, &r) != 0) return -EINVAL;
+    if (r.state == APP_ROOT_UNSET) return -ENOENT;
+    if (r.okdisk) return -ENOTSUP;
+    if (r.state != APP_ROOT_ONLINE) return -EHOSTDOWN;
+    int fd = open(r.dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
+
+od_client *app_root_okdisk(app *a, const char *role, char *err, size_t errcap)
+{
+    int r = go_role_index(role);
+    if (errcap) err[0] = '\0';
+    if (!a || r < 0 || a->layout != APP_LAYOUT_GO || !a->go) {
+        snprintf(err, errcap, "okdisk roots exist only for a served Go library");
+        return NULL;
+    }
+    go_file *f = malloc(sizeof *f);
+    if (!f) return NULL;
+    go_store_get(a->go, f);
+    od_client *c = NULL;
+    if (!f->root_set[r] || strncmp(f->root[r], "okdisk://", 9) != 0) snprintf(err, errcap, "the %s root is not an okdisk:// root", role);
+    else c = go_store_okdisk(a->go, f->root[r], r, err, errcap);
+    free(f);
+    return c;
+}
+
+int app_settings_json(app *a, char **out)
+{
+    *out = NULL;
+    if (!a || a->layout != APP_LAYOUT_GO || !a->go) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    go_file *f = malloc(sizeof *f);
+    if (!f) return -1;
+    go_store_get(a->go, f);
+    *out = go_settings_json(&f->s);
+    free(f);
+    return *out ? 0 : -1;
 }

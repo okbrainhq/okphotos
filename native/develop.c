@@ -10,17 +10,24 @@
  * Tests: native/tests/develop.sh (HTTP, against a fresh synthetic root).
  *
  * Gaps (contract points this module cannot meet through the host API it is given):
- *   - Events: no assets/plan/develop SSE events are published (app.h has no publisher); edits
- *     still bump meta_rev, so sidecar sync sees them.
- *   - Export job result: the jobs API has no result setter, so the API.md 6.6 result object is
- *     the job's final progress message; the progress unit cannot be set ("assets").
- *   - Export by `filter` answers 501 not_implemented (owner C2: the filter language of API.md 3
- *     belongs to the library module). `ids` exports are complete.
+ *   - Events (wire_events.h, as internal/develop): `develop` on each session state change
+ *     (dev_session.c: fetching, decoding, ready, failed; full_res always true, no proxies) and
+ *     `assets` (reason edit) after a changed edit or paste; edits bump meta_rev, so sidecar sync
+ *     sees them.
+ *   - Export job (dev_export.c): unit "assets", the API.md 6.6 result via wire_job_result, the
+ *     task log of export_batch.go; no refs (Go sets none).
+ *   - Export by `filter` resolves the scope with the library's parser and SQL (lib_filter.h,
+ *     as GET /api/assets/ids). A filter naming an unknown folder, keyword or collection answers
+ *     400 bad_filter; the Go daemon lets that compile error through as 500 internal_error.
  *   - Confinement: export `dest` (and an export preset's dest) must lie in ROOT/export; nothing
- *     outside the root is created or written, and symlinks there are not followed.
- *   - Originals: ROOT/originals or ROOT/inbox/<sha>.<ext>, else the synthetic chart at the
- *     asset's size (a synthetic root); no storage roots, so root_offline never occurs and
- *     capabilities.full_res is true. Proxies (CACHE/proxies, .okpx) are neither read nor written.
+ *     outside the root is created or written, and symlinks there are not followed. An existing
+ *     Go library (develop_go_layout, native/EXISTING.md "Develop") exports anywhere outside
+ *     STATE, CACHE, temp and its roots, checked by inode (dev_export.c open_dest_go).
+ *   - Originals: the tier root or CACHE/originals (app_open_original), in a Go layout first
+ *     okphotosd's inbox copy; else the synthetic chart for a stub core only. Proxies
+ *     (CACHE/proxies, .okpx) are neither read nor written.
+ *   - Saved edits (Go layout): storage_publish_plan (EditsChanged) and pv_schedule
+ *     (OnEditsSaved); a native root has neither follow-up.
  *   - A dropped HTTP connection does not cancel its render (no API to see it); a newer seq and
  *     closing the session do.
  *   - Prefetch answers 204 when the host can send it, else 200 {}.
@@ -30,6 +37,10 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "dev_internal.h"
+#include "pv.h"
+#include "wire_events.h"
+
+#include <stdatomic.h>
 
 #include <errno.h>
 #include <limits.h>
@@ -44,6 +55,36 @@
 #define MAX_PASTE       10000
 #define MAX_PRESET_NAME 100
 
+/* app.h "Layouts": this module serves an existing Go library (native/EXISTING.md "Develop"). */
+const int develop_go_layout = 1;
+
+/* Other modules' hooks (weak: develop links without them). */
+void pv_schedule(app *a, long long asset_id) __attribute__((weak));
+void storage_publish_plan(app *a) __attribute__((weak));
+
+/* After changed edits were committed (PUT edit, paste), as the Go daemon's Options: EditsChanged
+ * (libraryapi PlanChanged: the sync plan, with its sidecar writes, is recomputed and a `plan`
+ * event sent if it changed) and OnEditsSaved (storageapi SchedulePreviews: the shared previews
+ * follow). Go layout only (a native root has neither hook). Called without a->mu. The plan is
+ * computed on the calling request thread; concurrent savers coalesce into the one computing
+ * (Go debounces 200 ms on a goroutine), so no thread outlives the request (shutdown order). */
+static atomic_int plan_busy, plan_again;
+
+static void edits_saved(app *a, const long long *ids, size_t n)
+{
+    if (!a || a->layout != APP_LAYOUT_GO || n == 0) return;
+    if (pv_schedule)
+        for (size_t i = 0; i < n; i++) pv_schedule(a, ids[i]);
+    if (!storage_publish_plan || app_stopping()) return;
+    atomic_store(&plan_again, 1);
+    for (;;) {
+        if (atomic_exchange(&plan_busy, 1)) return; /* the busy one picks plan_again up */
+        while (atomic_exchange(&plan_again, 0) && !app_stopping()) storage_publish_plan(a);
+        atomic_store(&plan_busy, 0);
+        if (!atomic_load(&plan_again) || app_stopping()) return;
+    }
+}
+
 /* ---- responses -------------------------------------------------------------------------- */
 
 int dv_error(ok_response *res, int status, const char *code, const char *msg, const char *extra)
@@ -55,6 +96,38 @@ int dv_error(ok_response *res, int status, const char *code, const char *msg, co
     ds_puts(&d, ",\"message\":");
     ds_jstrz(&d, msg);
     ds_puts(&d, extra);
+    ds_putc(&d, '}');
+    const char *s  = ds_cstr(&d);
+    int         rc = s ? app_json(res, status, s) : app_error(res, 500, "internal_error", "out of memory");
+    ds_free(&d);
+    return rc;
+}
+
+/* An error object with extra members (raw JSON values): written with every key in byte order, as
+ * the Go daemon marshals its error map (server.HTTPError.With), e.g. {"error","ids","message"}. */
+static int dv_error_members(ok_response *res, int status, const char *code, const char *msg, size_t n,
+                            const char *const *keys, const char *const *vals)
+{
+    const char *k[8], *v[8];
+    size_t      m = 0;
+    k[m] = "error", v[m++] = NULL;
+    k[m] = "message", v[m++] = NULL;
+    for (size_t i = 0; i < n && m < 8; i++) k[m] = keys[i], v[m++] = vals[i];
+    for (size_t i = 1; i < m; i++)
+        for (size_t j = i; j > 0 && strcmp(k[j - 1], k[j]) > 0; j--) {
+            const char *tk = k[j], *tv = v[j];
+            k[j] = k[j - 1], v[j] = v[j - 1];
+            k[j - 1] = tk, v[j - 1] = tv;
+        }
+    ds d = {0};
+    for (size_t i = 0; i < m; i++) {
+        ds_putc(&d, i ? ',' : '{');
+        ds_jstrz(&d, k[i]);
+        ds_putc(&d, ':');
+        if (!strcmp(k[i], "error") && !v[i]) ds_jstrz(&d, code);
+        else if (!strcmp(k[i], "message") && !v[i]) ds_jstrz(&d, msg);
+        else ds_puts(&d, v[i] ? v[i] : "null");
+    }
     ds_putc(&d, '}');
     const char *s  = ds_cstr(&d);
     int         rc = s ? app_json(res, status, s) : app_error(res, 500, "internal_error", "out of memory");
@@ -80,9 +153,10 @@ int dv_bad(ok_response *res, const char *param, const char *fmt, ...)
 int dv_bad_params(ok_response *res, const okp_err *e)
 {
     ds d = {0};
-    ds_puts(&d, ",\"field\":");
     ds_jstrz(&d, e->field);
-    int rc = dv_error(res, 400, "bad_params", e->msg[0] ? e->msg : "invalid params", ds_cstr(&d) ? d.p : NULL);
+    const char *key = "field", *val = ds_cstr(&d);
+    int rc = val ? dv_error_members(res, 400, "bad_params", e->msg[0] ? e->msg : "invalid params", 1, &key, &val)
+                 : dv_internal(res);
     ds_free(&d);
     return rc;
 }
@@ -95,10 +169,11 @@ int dv_internal(ok_response *res)
 int dv_not_found_ids(ok_response *res, const long long *ids, size_t n)
 {
     ds d = {0};
-    ds_puts(&d, ",\"ids\":[");
+    ds_putc(&d, '[');
     for (size_t i = 0; i < n; i++) ds_printf(&d, i ? ",%lld" : "%lld", ids[i]);
     ds_putc(&d, ']');
-    int rc = dv_error(res, 404, "asset_not_found", "no such asset", ds_cstr(&d) ? d.p : NULL);
+    const char *key = "ids", *val = ds_cstr(&d);
+    int rc = val ? dv_error_members(res, 404, "asset_not_found", "no such asset", 1, &key, &val) : dv_internal(res);
     ds_free(&d);
     return rc;
 }
@@ -430,12 +505,17 @@ static int put_edit(app *a, const ok_request *req, ok_response *res, long long i
     else if (r == 1) rc = dv_not_found_ids(res, &id, 1);
     else if (r == DV_PUT_LABEL) rc = dv_bad(res, "label", "label must be at most 60 characters");
     else if (r == DV_PUT_CONFLICT) {
-        ds d = {0};
-        ds_printf(&d, ",\"edit_rev\":%lld,\"params\":%s", e.edit_rev, e.params ? e.params : "null");
-        rc = dv_error(res, 409, "edit_conflict", "the edit changed since base_rev; reload it", ds_cstr(&d) ? d.p : NULL);
-        ds_free(&d);
+        char rev[24];
+        snprintf(rev, sizeof rev, "%lld", e.edit_rev);
+        const char *keys[2] = {"edit_rev", "params"}, *vals[2] = {rev, e.params ? e.params : "null"};
+        rc = dv_error_members(res, 409, "edit_conflict", "the edit changed since base_rev; reload it", 2, keys, vals);
     } else if (r != DV_PUT_OK) rc = dv_internal(res);
     else {
+        /* edits.go handlePutEdit: an `assets` event (reason edit) when the edit changed */
+        if (changed) {
+            wire_ev_assets("edit", &id, 1, &x.folder_id, 1);
+            edits_saved(a, &id, 1);
+        }
         ds d = {0};
         edit_json(&d, &e);
         rc = dv_send(req, res, 200, &d);
@@ -512,7 +592,7 @@ static int history(app *a, const ok_request *req, ok_response *res, long long id
 
 typedef struct target {
     long long id, folder;
-    int       found;
+    int       found, updated;
     char      reason[24];
     char     *defaults; /* image defaults resolved before the transaction                     */
 } target;
@@ -522,6 +602,25 @@ static int cmp_pair(const void *x, const void *y)
     const long long *a = x, *b = y;
     if (a[0] != b[0]) return a[0] < b[0] ? -1 : 1;
     return a[1] < b[1] ? -1 : a[1] > b[1];
+}
+
+/* edits.go paste: an `assets` event (reason edit) for the updated assets and their folders,
+ * after the commit. Go lists the folders from a map (any order); here in first-seen order. */
+static void paste_event(app *a, const target *t, size_t n)
+{
+    long long *ids = malloc((n ? n : 1) * sizeof *ids), *folders = malloc((n ? n : 1) * sizeof *folders);
+    size_t     ni = 0, nf = 0;
+    for (size_t i = 0; ids && folders && i < n; i++) {
+        if (!t[i].updated) continue;
+        ids[ni++] = t[i].id;
+        size_t k  = 0;
+        while (k < nf && folders[k] != t[i].folder) k++;
+        if (k == nf) folders[nf++] = t[i].folder;
+    }
+    if (ids && folders && ni) wire_ev_assets("edit", ids, ni, folders, nf);
+    if (ids && ni) edits_saved(a, ids, ni);
+    free(ids);
+    free(folders);
 }
 
 static int paste(app *a, const ok_request *req, ok_response *res)
@@ -718,6 +817,7 @@ static int paste(app *a, const ok_request *req, ok_response *res)
                 ds_printf(&upd, "%s{\"id\":%lld,\"edit_rev\":%lld,\"meta_rev\":%lld}", fu ? "" : ",", t[i].id,
                           ne.edit_rev, ne.meta_rev);
                 fu = 0;
+                t[i].updated = 1;
             }
             dv_edit_free(&ne);
         }
@@ -736,6 +836,7 @@ static int paste(app *a, const ok_request *req, ok_response *res)
     else if (fail == 4) rc = no_library(res);
     else if (fail) rc = dv_internal(res);
     else {
+        paste_event(a, t, nids);
         ds_puts(&out, "{\"updated\":[");
         if (upd.n) ds_putn(&out, upd.p, upd.n);
         ds_puts(&out, "],\"skipped\":[");
@@ -1041,8 +1142,13 @@ static int prefetch(app *a, const ok_request *req, ok_response *res)
                 goto out;
             }
     dv_prefetch(a, ids, n);
-    /* API.md 6.2: 204 No Content; a host that cannot send 204 gets an empty object. */
+    /* API.md 6.2: 204 No Content, no Content-Type (developapi WriteHeader(204)). ok_res_empty
+     * came with OkCore 0.4; an older host cannot send 204 and gets an empty object. */
+#if OK_VERSION_MAJOR > 0 || OK_VERSION_MINOR >= 4
+    if (ok_res_empty(res, 204) != 0) rc = dv_internal(res);
+#else
     if (ok_res_bytes(res, 204, "application/json", "", 0) != 0) rc = app_json(res, 200, "{}");
+#endif
 out:
     free(ids);
     dj_free(body);

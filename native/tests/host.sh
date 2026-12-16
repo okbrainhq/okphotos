@@ -144,7 +144,7 @@ check "status fields" jq -e --argjson port "$PORT" --arg lib "$LIB" --arg sd "$(
    (.pid | type) == "number" and (.started_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$")) and
    (.core.abi | type) == "number" and (.core.caps | index("synthetic")) != null and
    .library.library_id == $lib and .library.schema == $n and .library.assets == 0 and
-   .library.running_jobs == 0 and ([.library.roots[].role] == ["working","picked","backup"]) and
+   .library.running_jobs == 0 and ([.library.roots[] | .role + ":" + .state] == ["working:unset","picked:unset","backup:unset","previews:unset"]) and
    .library.last_backup_at == null' "$S/body"
 req HEAD /api/status; expect "HEAD status" 200 ""
 check "HEAD has no body" sh -c "! grep -q '^{' '$S/body'"
@@ -206,8 +206,10 @@ req GET /api/jobs/j_1/cancel; expect "GET cancel" 405 method_not_allowed
 req HEAD /api/events; expect "HEAD events" 200 ""
 check "events type" [ "$(hdr Content-Type)" = text/event-stream ]
 curl -s -N --max-time 2 "http://127.0.0.1:$PORT/api/events" > "$S/sse" 2>/dev/null
-check "events start with hello" [ "$(head -n 2 "$S/sse" | tr '\n' ' ')" = "id: 0 event: hello " ]
-sed -n '3s/^data: //p' "$S/sse" > "$S/hello"
+# Go's stream (internal/server/sse.go): "retry: 2000", then hello with the id taken at subscribe
+# (one counter for the process, never 0), then frames.
+check "events start with retry, then hello" sh -c "head -n 4 '$S/sse' | tr '\n' ' ' | grep -Eqx 'retry: 2000  id: [1-9][0-9]* event: hello '"
+sed -n '5s/^data: //p' "$S/sse" > "$S/hello"
 check "hello data" jq -e --argjson port "$PORT" '.api == 1 and .status.port == $port and .jobs == [] and
   (.server_time | test("Z$"))' "$S/hello"
 

@@ -7,6 +7,8 @@
 #define _GNU_SOURCE
 #endif
 #include "st_internal.h"
+#include "wire_events.h"
+#include "wire_jobs.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -16,12 +18,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static time_t g_started;
-
 static void root_json(st_state *st, sb *b, const st_root *r, long long assets, long long bytes, int transfers) {
     char since[32];
-    if (!g_started) g_started = time(NULL);
-    st_fmt_time(g_started, since);
+    st_fmt_time(st_root_since(r), since);
     sb_puts(b, "{\"role\":");
     sb_jstr(b, r->role);
     sb_puts(b, ",\"path\":");
@@ -169,10 +168,18 @@ static int probe_put_large(int fd, const char *rel, const char *tag, uint8_t sha
 static int probe_fn(ok_job *job, void *arg) {
     st_jobarg *ja = arg;
     st_state *st = ja->st;
+    wire_job_unit(job, "steps"); /* storageapi startProbe */
+    ok_job_progress(job, 0, 9, "probe");
     st_root r;
     st_root_load(st, ja->role, &r);
-    pstep steps[9] = {{"mkdir", 0, 0, 0, "", -1}, {"put_small", 0, 0, 0, "", -1}, {"put_large", 0, 0, 0, "", PROBE_LARGE},
-                      {"fetch_small", 0, 0, 0, "", -1}, {"fetch_large", 0, 0, 0, "", PROBE_LARGE}, {"mtime", 0, 0, 0, "", -1},
+    if (r.state != ST_ONLINE) {
+        wire_job_fail(job, "root_offline", "the %s root is %s", ja->role, st_root_state_name(r.state));
+        st_root_close(&r);
+        return -1;
+    }
+    /* bytes as fsx ProbeStep (omitempty): the size moved by the put and fetch steps */
+    pstep steps[9] = {{"mkdir", 0, 0, 0, "", -1}, {"put_small", 0, 0, 0, "", PROBE_SMALL}, {"put_large", 0, 0, 0, "", PROBE_LARGE},
+                      {"fetch_small", 0, 0, 0, "", PROBE_SMALL}, {"fetch_large", 0, 0, 0, "", PROBE_LARGE}, {"mtime", 0, 0, 0, "", -1},
                       {"rename", 0, 0, 0, "", -1}, {"remove", 0, 0, 0, "", -1}, {"free_space", 0, 0, 0, "", -1}};
     char rnd[17], dir[64], small[96], large[96], moved[96], tag[20];
     st_random_hex(rnd, 8);
@@ -186,11 +193,11 @@ static int probe_fn(ok_job *job, void *arg) {
     unsigned char sbuf[PROBE_SMALL];
     fill_random(sbuf, sizeof sbuf, 42);
     struct timespec mt = {.tv_sec = 1700000000, .tv_nsec = 0};
-    double wmbps = 0, rmbps = 0;
+    double wmbps = -1, rmbps = -1;
     int64_t freeb = -1;
-    int required_failed = !okall;
+    int required_failed = !okall, cancelled = 0;
     for (int i = 0; i < 9 && !required_failed; i++) {
-        if (ok_job_cancelled(job)) { required_failed = 1; break; }
+        if (ok_job_cancelled(job)) { required_failed = cancelled = 1; break; }
         pstep *p = &steps[i];
         struct timespec t0;
         clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -257,8 +264,12 @@ static int probe_fn(ok_job *job, void *arg) {
         p->ms = ms_since(&t0);
         p->ok = e == 0;
         if (e && !p->err[0]) snprintf(p->err, sizeof p->err, "%s", st_strerror(e));
-        if (i == 2 && !e) wmbps = p->ms > 0 ? (double)PROBE_LARGE / 1e6 / ((double)p->ms / 1000.0) : 0;
-        if (i == 4 && !e) rmbps = p->ms > 0 ? (double)PROBE_LARGE / 1e6 / ((double)p->ms / 1000.0) : 0;
+        if ((i == 2 || i == 4) && !e) { /* fsx Probe mbps: at least 1 ms, rounded to 0.1 */
+            double secs = (double)p->ms / 1000.0, v = (double)PROBE_LARGE / 1e6 / (secs < 0.001 ? 0.001 : secs);
+            v = (double)(long long)(v * 10 + 0.5) / 10;
+            if (i == 2) wmbps = v;
+            else rmbps = v;
+        }
         if (e && i != 5 && i != 8) required_failed = 1;
     }
     if (required_failed && r.state == ST_ONLINE) {
@@ -268,40 +279,59 @@ static int probe_fn(ok_job *job, void *arg) {
         st_remove(r.fd, large);
         st_rmdir_empty(r.fd, dir);
     }
+    if (cancelled) { /* storageapi startProbe: ctx.Err(), no result */
+        st_root_close(&r);
+        return -1;
+    }
     char now[32];
     st_fmt_time(time(NULL), now);
     sb b;
     sb_init(&b);
+    /* fsx ProbeResult */
     sb_puts(&b, "{\"path\":");
     sb_jstr(&b, r.path);
     sb_puts(&b, ",\"role\":");
     sb_jstr(&b, ja->role);
     sb_printf(&b, ",\"at\":\"%s\",\"ok\":%s,\"steps\":[", now, required_failed ? "false" : "true");
-    for (int i = 0, n = 0; i < 9; i++) {
+    int nsteps = 0;
+    for (int i = 0; i < 9; i++) {
         if (!steps[i].ran) continue;
-        sb_printf(&b, "%s{\"name\":\"%s\",\"ok\":%s,\"ms\":%lld,\"error\":", n++ ? "," : "", steps[i].name,
+        sb_printf(&b, "%s{\"name\":\"%s\",\"ok\":%s,\"ms\":%lld,\"error\":", nsteps++ ? "," : "", steps[i].name,
                   steps[i].ok ? "true" : "false", (long long)steps[i].ms);
         sb_jstr(&b, steps[i].ok ? NULL : steps[i].err);
-        if (steps[i].bytes >= 0) sb_printf(&b, ",\"bytes\":%lld", steps[i].bytes);
+        if (steps[i].bytes > 0) sb_printf(&b, ",\"bytes\":%lld", steps[i].bytes);
         sb_puts(&b, "}");
     }
-    sb_printf(&b, "],\"write_mbps\":%.1f,\"read_mbps\":%.1f,\"free_bytes_hint\":", wmbps, rmbps);
+    sb_puts(&b, "]");
+    /* Go marshals a float64 in its shortest form: 12.5, 100 */
+    const double mb[2] = {wmbps, rmbps};
+    for (int k = 0; k < 2; k++) {
+        sb_puts(&b, k ? ",\"read_mbps\":" : ",\"write_mbps\":");
+        if (mb[k] < 0) sb_puts(&b, "null");
+        else if (mb[k] == (double)(long long)mb[k]) sb_printf(&b, "%lld", (long long)mb[k]);
+        else sb_printf(&b, "%.1f", mb[k]);
+    }
+    sb_puts(&b, ",\"free_bytes_hint\":");
     if (freeb >= 0) sb_printf(&b, "%lld}", (long long)freeb);
     else sb_puts(&b, "null}");
     char *js = sb_take(&b);
-    if (js && r.path[0]) {
+    if (js) {
         char key[48];
         snprintf(key, sizeof key, "native.probe.%s", ja->role);
         pthread_mutex_lock(&st->a->mu);
         st_setting_put_locked(st->a->db, key, js);
         pthread_mutex_unlock(&st->a->mu);
-        char msg[64];
-        snprintf(msg, sizeof msg, "probe %s", required_failed ? "failed" : "ok");
-        ok_job_progress(job, 1, 1, msg);
+        wire_job_result(job, js);
     }
+    wire_job_log(job, "info", "probe of the %s root: ok=%s", ja->role, required_failed ? "false" : "true");
+    ok_job_progress(job, (unsigned)nsteps, (unsigned)nsteps, "");
     free(js);
     st_root_close(&r);
-    return required_failed ? -1 : 0;
+    if (!js) {
+        wire_job_fail(job, "internal_error", "cannot encode the job result");
+        return -1;
+    }
+    return 0; /* a probe that found the root unusable is done with "ok": false (storageapi startProbe) */
 }
 
 /* Starts a probe of a role; returns the job id, 0 when one runs already (busy set), -1. */
@@ -317,7 +347,9 @@ static long long start_probe(st_state *st, const char *role, long long *busy) {
         ja->token = tok;
         ja->slot = 2 + ri;
         snprintf(ja->role, sizeof ja->role, "%s", role);
-        id = app_jobs_submit(st->a->jobs, "storage_probe", probe_fn, ja, st_jobarg_destroy);
+        char refs[48]; /* storageapi startProbe: Refs{"role"} */
+        snprintf(refs, sizeof refs, "{\"role\":\"%s\"}", role);
+        id = app_jobs_submit_refs(st->a->jobs, "storage_probe", refs, probe_fn, ja, st_jobarg_destroy);
     }
     if (id <= 0) {
         free(ja);
@@ -562,6 +594,7 @@ int st_h_roots_put(st_state *st, const ok_request *req, ok_response *res) {
     else e = st_commit_locked(db);
     pthread_mutex_unlock(&st->a->mu);
     if (e) { rc = st_internal(res, "roots: saving the paths"); goto out; }
+    st_roots_publish(st); /* storageapi publishRoots after the session changed */
     sb o;
     sb_init(&o);
     if (roots_body(st, &o)) { sb_free(&o); rc = st_internal(res, "roots"); goto out; }

@@ -360,7 +360,9 @@ req POST /api/assets/move '{"ids":[14],"folder_id":999}'; expect "move unknown f
 req POST /api/assets/move "{\"ids\":[$VC1],\"folder_id\":$NEW}"; expect "move vc alone" 409 virtual_copy
 req POST /api/assets/move "{\"ids\":[10],\"folder_id\":$NEW}"; eq "move master moves copies" "$(j '[.assets[]|[.id,.want_path]]')" "[[10,\"New/IMG_0010.DNG\"],[$VC1,\"New/IMG_0010 (Copy 1).DNG\"]]"
 req POST /api/assets/move '{"ids":[14]}'; expect "move no folder" 400 bad_request folder_id
-req POST /api/assets/duplicate '{"ids":[3]}'; expect "duplicate (storage service)" 501 not_implemented
+# duplicate is implemented (lib_dup.h; files and recovery in media_compat.sh); this root has no
+# working root, so the storage side is not ready (Go: storageapi without a session)
+req POST /api/assets/duplicate '{"ids":[3]}'; expect "duplicate without a working root" 503 unavailable
 req POST /api/assets/duplicate '{"ids":[3,3]}'; expect "duplicate dup ids" 400 bad_request ids
 
 # ---- saved filters (4.7) ---------------------------------------------------------------------

@@ -4,11 +4,15 @@
  * A native root confines every export to ROOT/export: dest must be that directory or below it
  * (otherwise 400 bad_request, param dest). Destination folders are created and opened one
  * component at a time from ROOT/export without following symlinks, and outputs are published
- * with linkat/renameat relative to that directory, so nothing outside the root is touched. */
+ * with linkat/renameat relative to that directory, so nothing outside the root is touched.
+ * An existing Go library has no ROOT/export: dest is any directory outside STATE, CACHE, temp and
+ * the local roots, as okphotosd (open_dest_go; native/EXISTING.md "Develop"). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "dev_internal.h"
+#include "lib_filter.h"
+#include "wire_jobs.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -298,13 +302,224 @@ static int clean_abs(const char *in, char *out, size_t cap)
     return 0;
 }
 
-/* dest: absolute, cleaned, and inside ROOT/export. */
-static int parse_dest(ok_response *res, const char *raw, xopts *o)
+static int path_within(const char *p, const char *dir)
+{
+    size_t n = strlen(dir);
+    while (n > 1 && dir[n - 1] == '/') n--;
+    return n > 0 && strncmp(p, dir, n) == 0 && (p[n] == '\0' || p[n] == '/' || n == 1);
+}
+
+/* m.exclude of the Go daemon (develop.Register): the state and cache directories and the
+ * working, picked and backup roots (settings root.<role>; okdisk:// URIs are not directories).
+ * 1 when dest is one of them or below one. Takes a->mu briefly: call without it. */
+static int dest_excluded(app *a, const char *dest)
+{
+    if (!a) return 0;
+    if ((a->state_dir && path_within(dest, a->state_dir)) || (a->cache_dir && path_within(dest, a->cache_dir))) return 1;
+    int hit = 0;
+    pthread_mutex_lock(&a->mu);
+    sqlite3_stmt *st = NULL;
+    if (a->db && sqlite3_prepare_v2(a->db,
+                                    "SELECT value FROM settings WHERE key IN ('root.working', 'root.picked', 'root.backup')"
+                                    " AND value <> '' AND value NOT LIKE 'okdisk://%'",
+                                    -1, &st, NULL) == SQLITE_OK)
+        while (!hit && sqlite3_step(st) == SQLITE_ROW) {
+            const char *v = (const char *)sqlite3_column_text(st, 0);
+            char        c[PATH_MAX];
+            if (v && v[0] == '/' && clean_abs(v, c, sizeof c) == 0) hit = path_within(dest, c);
+        }
+    sqlite3_finalize(st);
+    pthread_mutex_unlock(&a->mu);
+    return hit;
+}
+
+/* ---- an existing Go library (app.h "Layouts") ------------------------------------------- */
+
+/* The umask the process started with (cmd/okphotosd startUmask): main.c sets 077 for the
+ * library's own files; exports are the user's files and get the permissions of the start umask
+ * (develop.Options ExportFileMode 0666 &^ umask, ExportDirMode 0777 &^ umask) in a Go layout. */
+static mode_t start_umask = 022;
+__attribute__((constructor)) static void record_start_umask(void)
+{
+    mode_t m = umask(022);
+    umask(m);
+    start_umask = m;
+}
+
+/* The directories an export of a Go layout may not write into: develop.Register's m.exclude
+ * (STATE, CACHE, the local working/picked/backup roots of config.json) plus, as a native
+ * addition, the temp directory and the shared previews root. Paths as configured and as
+ * resolved (app_root_get); dev/ino of those that exist. */
+typedef struct xexcl {
+    char  path[12][PATH_MAX];
+    size_t np;
+    dev_t dev[12];
+    ino_t ino[12];
+    size_t ni;
+} xexcl;
+
+static void excl_add(xexcl *x, const char *p)
+{
+    if (!p || p[0] != '/' || x->np >= 12) return;
+    if (clean_abs(p, x->path[x->np], sizeof x->path[x->np]) == 0) x->np++;
+    struct stat st;
+    if (x->ni < 12 && stat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+        x->dev[x->ni] = st.st_dev;
+        x->ino[x->ni] = st.st_ino;
+        x->ni++;
+    }
+}
+
+static int excl_load(app *a, xexcl *x)
+{
+    memset(x, 0, sizeof *x);
+    excl_add(x, a->state_dir);
+    excl_add(x, a->cache_dir);
+    excl_add(x, a->temp_dir);
+    static const char *const roles[] = {"working", "picked", "backup", "previews"};
+    app_root *r = malloc(sizeof *r);
+    if (!r) return -1;
+    for (size_t i = 0; i < 4; i++) {
+        if (app_root_get(a, roles[i], r) != 0 || r->okdisk || !r->path[0]) continue;
+        excl_add(x, r->path);
+        if (r->dir[0] && strcmp(r->dir, r->path) != 0 && x->np < 12 &&
+            clean_abs(r->dir, x->path[x->np], sizeof x->path[x->np]) == 0)
+            x->np++;
+    }
+    free(r);
+    return 0;
+}
+
+static int excl_hit_path(const xexcl *x, const char *dest)
+{
+    for (size_t i = 0; i < x->np; i++)
+        if (path_within(dest, x->path[i])) return 1;
+    return 0;
+}
+
+/* 1 when the directory fd or any directory above it (walking "..", so however it was reached:
+ * symlinks, bind mounts) is an excluded directory; 0 when none is; -1 on an error. */
+static int excl_hit_fd(const xexcl *x, int fd)
+{
+    int cur = dup(fd);
+    if (cur < 0) return -1;
+    for (int depth = 0; depth < 4096; depth++) {
+        struct stat st, up;
+        if (fstat(cur, &st) != 0) break;
+        for (size_t i = 0; i < x->ni; i++)
+            if (st.st_dev == x->dev[i] && st.st_ino == x->ino[i]) {
+                close(cur);
+                return 1;
+            }
+        int p = openat(cur, "..", O_PATH | O_DIRECTORY | O_CLOEXEC); /* search permission only */
+        if (p < 0 || fstat(p, &up) != 0) {
+            if (p >= 0) close(p);
+            break;
+        }
+        close(cur);
+        cur = p;
+        if (up.st_dev == st.st_dev && up.st_ino == st.st_ino) { /* "/" */
+            close(cur);
+            return 0;
+        }
+    }
+    close(cur);
+    return -1;
+}
+
+static int dest_bad_excluded(ok_response *res)
+{
+    return dv_bad(res, "dest", "dest must not be inside a storage root, the state or the cache directory");
+}
+
+/* Go layout: export.go makeDest on dest itself (os.MkdirAll, symlinks followed as Go does),
+ * except that every directory is opened and created one component at a time from "/" and
+ * checked before anything is created in it and at the end: neither it nor any directory above
+ * it may be an excluded one (400 as exportOptions), so a symlink or a bind mount into STATE, CACHE
+ * or a root is refused, never written. Created directories get 0777 &^ the start umask (Go's
+ * ExportDirMode). The directory fd, or -1 after answering. */
+static int open_dest_go(app *a, ok_response *res, const xopts *o)
+{
+    xexcl *x = malloc(sizeof *x);
+    if (!x || excl_load(a, x) != 0) {
+        free(x);
+        return dv_internal(res), -1;
+    }
+    int  fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC), hit = 0;
+    char rel[PATH_MAX];
+    snprintf(rel, sizeof rel, "%s", o->rel);
+    char *save = NULL;
+    for (char *c = strtok_r(rel, "/", &save); c && fd >= 0 && !hit; c = strtok_r(NULL, "/", &save)) {
+        int nfd = openat(fd, c, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (nfd < 0 && errno == ENOENT) {
+            int h = excl_hit_fd(x, fd); /* about to create inside fd */
+            if (h != 0) {
+                hit = h;
+                break;
+            }
+            if (mkdirat(fd, c, 0700) == 0) {
+                nfd  = openat(fd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (nfd >= 0 && fchmod(nfd, 0777 & ~start_umask) != 0) {
+                    int e = errno;
+                    close(nfd);
+                    nfd   = -1;
+                    errno = e;
+                }
+            } else if (errno == EEXIST) {
+                nfd = openat(fd, c, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            }
+        }
+        int e = errno;
+        close(fd);
+        fd    = nfd;
+        errno = e;
+    }
+    if (fd >= 0 && !hit) hit = excl_hit_fd(x, fd);
+    free(x);
+    if (hit) {
+        if (fd >= 0) close(fd);
+        if (hit > 0) return dest_bad_excluded(res), -1;
+        return dv_error(res, 403, "fs_denied", "cannot check the destination folder", NULL), -1;
+    }
+    if (fd >= 0) return fd;
+    char msg[PATH_MAX + 128];
+    if (errno == ENOTDIR || errno == EEXIST) {
+        snprintf(msg, sizeof msg, "%s is not a directory", o->dest);
+        dv_error(res, 400, "fs_not_dir", msg, NULL);
+    } else if (errno == EACCES || errno == EPERM || errno == EROFS) {
+        snprintf(msg, sizeof msg, "cannot create or write %s", o->dest);
+        dv_error(res, 403, "fs_denied", msg, NULL);
+    } else {
+        snprintf(msg, sizeof msg, "cannot create %s: %s", o->dest, strerror(errno));
+        dv_error(res, 403, "fs_denied", msg, NULL);
+    }
+    return -1;
+}
+
+/* dest: absolute, cleaned, outside the directories Go excludes (same message), and inside
+ * ROOT/export (a native root writes nowhere else). A Go layout has no ROOT/export: any other
+ * absolute directory, as okphotosd (open_dest_go checks it again by inode). */
+static int parse_dest(app *a, ok_response *res, const char *raw, xopts *o)
 {
     if (!raw || dv_has_control(raw) || raw[0] != '/' || clean_abs(raw, o->dest, sizeof o->dest) < 0)
         return dv_bad(res, "dest", "dest must be an absolute path"), -1;
+    if (a && a->layout == APP_LAYOUT_GO) {
+        xexcl *x = malloc(sizeof *x);
+        if (!x || excl_load(a, x) != 0) {
+            free(x);
+            return dv_internal(res), -1;
+        }
+        int hit = excl_hit_path(x, o->dest);
+        free(x);
+        if (hit) return dest_bad_excluded(res), -1;
+        snprintf(o->rel, sizeof o->rel, "%s", o->dest + 1);
+        return 0;
+    }
+    if (dest_excluded(a, o->dest))
+        return dv_bad(res, "dest", "dest must not be inside a storage root, the state or the cache directory"), -1;
     char base[PATH_MAX];
-    snprintf(base, sizeof base, "%s/export", dv_root());
+    if (!a || !a->export_dir || snprintf(base, sizeof base, "%s", a->export_dir) >= (int)sizeof base)
+        return dv_bad(res, "dest", "this library has no export directory"), -1;
     size_t bl = strlen(base);
     if (strncmp(o->dest, base, bl) != 0 || (o->dest[bl] != '\0' && o->dest[bl] != '/'))
         return dv_bad(res, "dest",
@@ -365,12 +580,12 @@ static int parse_opts(ok_response *res, const dj *body, xopts *o)
     return 0;
 }
 
-/* Creates (mkdir -p) and opens o->rel below ROOT/export without following symlinks
+/* Creates (mkdir -p) and opens o->rel below a->export_dir (ROOT/export) without following symlinks
  * (export.go makeDest: 403 fs_denied, 400 fs_not_dir). The directory fd, or -1 after answering. */
-static int open_dest(ok_response *res, const xopts *o)
+static int open_dest(app *a, ok_response *res, const xopts *o)
 {
-    char base[PATH_MAX];
-    snprintf(base, sizeof base, "%s/export", dv_root());
+    if (a->layout == APP_LAYOUT_GO) return open_dest_go(a, res, o);
+    const char *base = a->export_dir; /* checked by parse_dest */
     int fd = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0 && errno == ENOENT && mkdir(base, 0777) == 0)
         fd = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -751,6 +966,28 @@ static int temp_in(int dirfd, char name[64])
     return -1;
 }
 
+/* The job result of API.md 6.6 (export.go exportResult, in its member order), also on a cancel
+ * or a failure (Go returns res with the error). 0, or -1 (out of memory). */
+static int export_result(ok_job *job, const xjob *j, double start, long long gpu, long long copied, long long exported,
+                         const ds *skipped, const ds *failed, const ds *files)
+{
+    ds out = {0};
+    ds_printf(&out, "{\"elapsed_ms\":%lld,\"gpu_requested\":%s,\"gpu_accelerated\":%lld,\"copied\":%lld,\"dest\":",
+              (long long)((dv_mono() - start) * 1000), j->o.format == OKP_EXPORT_JPEG && j->o.gpu ? "true" : "false",
+              gpu, copied);
+    ds_jstrz(&out, j->o.dest);
+    ds_printf(&out, ",\"exported\":%lld,\"skipped\":[", exported);
+    if (skipped->n) ds_putn(&out, skipped->p, skipped->n);
+    ds_puts(&out, "],\"failed\":[");
+    if (failed->n) ds_putn(&out, failed->p, failed->n);
+    ds_puts(&out, "],\"files\":[");
+    if (files->n) ds_putn(&out, files->p, files->n);
+    ds_puts(&out, "]}");
+    int rc = ds_cstr(&out) ? wire_job_result(job, out.p) : -1;
+    ds_free(&out);
+    return rc;
+}
+
 static int export_job(ok_job *job, void *arg)
 {
     xjob   *j     = arg;
@@ -758,9 +995,15 @@ static int export_job(ok_job *job, void *arg)
     double  start = dv_mono();
     long long exported = 0, gpu = 0, copied = 0, nfailed = 0, nskipped = 0, nfiles = 0;
     ds      skipped = {0}, failed = {0}, files = {0};
+    char    last[PATH_MAX] = ""; /* the current asset's name: Go's progress message */
+    wire_job_unit(job, "assets");
+    wire_job_log(job, "info", "export of %zu assets to %s", j->n, j->o.dest);
     xnames *names   = names_open(j->dirfd);
     if (!names) {
-        ok_job_progress(job, 0, (unsigned)j->n, "cannot read the destination folder");
+        int e = errno ? errno : ENOMEM;
+        export_result(job, j, start, 0, 0, 0, &skipped, &failed, &files);
+        wire_job_fail(job, "internal_error", "cannot read the destination folder %s: %s", j->o.dest, strerror(e));
+        ok_job_progress(job, 0, (unsigned)j->n, "");
         return -1;
     }
     long long seq = j->o.has_naming ? j->o.nm.seq_start : 1;
@@ -774,7 +1017,8 @@ static int export_job(ok_job *job, void *arg)
         pthread_mutex_lock(&a->mu);
         r = a->db ? dv_db_asset_locked(a, id, &x) : -1;
         pthread_mutex_unlock(&a->mu);
-        ok_job_progress(job, (unsigned)i, (unsigned)j->n, r == 0 ? x.name : "");
+        snprintf(last, sizeof last, "%s", r == 0 ? x.name : "");
+        ok_job_progress(job, (unsigned)i, (unsigned)j->n, last);
         if (r == 1) snprintf(code, sizeof code, "asset_not_found"), snprintf(msg, sizeof msg, "the asset no longer exists");
         else if (r < 0) snprintf(code, sizeof code, "internal_error"), snprintf(msg, sizeof msg, "cannot read the catalog");
         else if (x.reason[0]) snprintf(skip, sizeof skip, "unsupported_file");
@@ -804,6 +1048,14 @@ static int export_job(ok_job *job, void *arg)
             else {
                 char tmp[64];
                 int  fd = temp_in(j->dirfd, tmp);
+                /* Go layout: the user's file, 0666 &^ the start umask (ExportFileMode) */
+                if (fd >= 0 && a->layout == APP_LAYOUT_GO && fchmod(fd, 0666 & ~start_umask) != 0) {
+                    int e = errno;
+                    close(fd);
+                    unlinkat(j->dirfd, tmp, 0);
+                    fd    = -1;
+                    errno = e;
+                }
                 if (fd < 0) {
                     snprintf(code, sizeof code, "%s", errno == ENOSPC ? "no_space" : "io_error");
                     snprintf(msg, sizeof msg, "cannot create a file in the destination: %s", strerror(errno));
@@ -831,6 +1083,7 @@ static int export_job(ok_job *job, void *arg)
         if (r == 0) dv_asset_free(&x);
         if (!strcmp(code, "cancelled") && !published[0]) break;
         if (code[0]) {
+            wire_job_log(job, "error", "%s (asset %lld): %s", last, id, msg);
             ds_printf(&failed, "%s{\"id\":%lld,\"error\":", nfailed++ ? "," : "", id);
             ds_jstrz(&failed, code);
             ds_puts(&failed, ",\"message\":");
@@ -847,29 +1100,21 @@ static int export_job(ok_job *job, void *arg)
                 ds_jstrz(&files, published);
             }
         }
-        ok_job_progress(job, (unsigned)(i + 1), (unsigned)j->n, "");
+        ok_job_progress(job, (unsigned)(i + 1), (unsigned)j->n, last);
     }
     names_close(names);
-    /* The job result of API.md 6.6. The jobs API of the host has no result setter, so the
-     * object goes out as the final progress message (develop.c, "Gaps"). */
-    ds out = {0};
-    ds_printf(&out, "{\"elapsed_ms\":%lld,\"gpu_requested\":%s,\"gpu_accelerated\":%lld,\"copied\":%lld,\"dest\":",
-              (long long)((dv_mono() - start) * 1000), j->o.format == OKP_EXPORT_JPEG && j->o.gpu ? "true" : "false",
-              gpu, copied);
-    ds_jstrz(&out, j->o.dest);
-    ds_printf(&out, ",\"exported\":%lld,\"skipped\":[", exported);
-    if (skipped.n) ds_putn(&out, skipped.p, skipped.n);
-    ds_puts(&out, "],\"failed\":[");
-    if (failed.n) ds_putn(&out, failed.p, failed.n);
-    ds_puts(&out, "],\"files\":[");
-    if (files.n) ds_putn(&out, files.p, files.n);
-    ds_puts(&out, "]}");
-    ok_job_progress(job, (unsigned)i, (unsigned)j->n, ds_cstr(&out) ? out.p : "");
-    ds_free(&out);
+    int rc = ok_job_cancelled(job) ? -1 : 0; /* a cancel (or a stop) keeps the partial result */
+    if (rc == 0) wire_job_log(job, "info", "exported %lld, skipped %lld, failed %lld", exported, nskipped, nfailed);
+    /* The job result of API.md 6.6 (wire_job_result: no size limit), then the last progress. */
+    if (export_result(job, j, start, gpu, copied, exported, &skipped, &failed, &files) != 0 && rc == 0) {
+        wire_job_fail(job, "internal_error", "cannot encode the job result");
+        rc = -1;
+    }
+    ok_job_progress(job, (unsigned)i, (unsigned)j->n, last);
     ds_free(&skipped);
     ds_free(&failed);
     ds_free(&files);
-    return ok_job_cancelled(job) ? -1 : 0;
+    return rc;
 }
 
 int dv_export_start(app *a, const ok_request *req, ok_response *res, const dj *body)
@@ -901,19 +1146,48 @@ int dv_export_start(app *a, const ok_request *req, ok_response *res, const dj *b
         dv_bad(res, "ids", "ids must list 1 to 50000 asset ids");
         goto fail;
     }
-    if (parse_dest(res, dest ? dest->s : NULL, &j->o) < 0 || parse_opts(res, body, &j->o) < 0) goto fail;
+    if (parse_dest(a, res, dest ? dest->s : NULL, &j->o) < 0 || parse_opts(res, body, &j->o) < 0) goto fail;
     if (nobj) {
         if (naming_parse(res, nobj, j->o.ext, &j->o.nm) < 0) goto fail;
         j->o.has_naming = 1;
     }
+    /* A filter scope (export.go): ParseFilterString (400 bad_filter with its param), then
+     * Catalog.AssetIDs under the catalog lock, in the filter's sort order, at most 1,000,000 ids
+     * (MaxIDs); none is fine (the job exports nothing). The same parser and SQL as
+     * GET /api/assets/ids (lib_filter.c). */
+    lib_arena ar  = {0};
+    lib_err   fe  = {0};
+    lib_filter lf;
     if (filter) {
-        /* Filter scopes are the library's query language (API.md 3, owned by C2), which this
-         * module does not parse. */
-        dv_error(res, 501, "not_implemented",
-                 "export by filter needs the library's filter parser (C2), which the native host has not landed; "
-                 "send ids",
-                 ",\"owner\":\"C2\"");
+        if (filter_parse_string(&ar, filter->s, &lf, &fe) != 0) {
+            if (!fe.status) err_set(&fe, 400, "bad_filter", "%s", ar.oom ? "out of memory" : "bad filter");
+            if (ar.oom) err_set(&fe, 500, "internal_error", "internal error; see the daemon log");
+            goto filter_fail;
+        }
+        int nolib = 0;
+        pthread_mutex_lock(&a->mu);
+        if (!a->db) nolib = 1;
+        else if (lib_filter_ids(a->db, &ar, &lf, 1000000, &j->ids, &j->n, &fe) != 0 && !fe.status)
+            err_set(&fe, 500, "internal_error", "internal error; see the daemon log");
+        pthread_mutex_unlock(&a->mu);
+        if (nolib) {
+            app_error(res, 409, "no_library", "there is no library yet: set the storage roots or restore a backup");
+            ar_free(&ar);
+            goto fail;
+        }
+        if (fe.status) goto filter_fail;
+        ar_free(&ar);
+        goto scoped;
+    filter_fail: {
+        jbuf eb = {0};
+        err_json(&fe, &eb);
+        if (eb.err) dv_internal(res);
+        else app_json(res, fe.status, jb_cstr(&eb));
+        jb_free(&eb);
+        err_free(&fe);
+        ar_free(&ar);
         goto fail;
+    }
     }
     /* Distinct ids in request order; every one must exist. */
     j->ids = malloc(ids->n * sizeof *j->ids);
@@ -959,7 +1233,8 @@ int dv_export_start(app *a, const ok_request *req, ok_response *res, const dj *b
         goto fail;
     }
     free(missing);
-    if ((j->dirfd = open_dest(res, &j->o)) < 0) goto fail;
+scoped:
+    if ((j->dirfd = open_dest(a, res, &j->o)) < 0) goto fail;
     if (!a->jobs) {
         dv_error(res, 503, "unavailable", "export jobs are not available", NULL);
         goto fail;
@@ -1142,7 +1417,7 @@ int dv_export_presets_save(app *a, const ok_request *req, ok_response *res, cons
             dv_bad(res, "dest", "dest is required unless ask_dest is true");
             goto out;
         }
-        if (!dj_utf8_valid(dbuf, strlen(dbuf)) || parse_dest(res, dbuf, o) < 0) goto out;
+        if (!dj_utf8_valid(dbuf, strlen(dbuf)) || parse_dest(a, res, dbuf, o) < 0) goto out;
     }
     if (parse_opts(res, body, o) < 0) goto out;
     if (naming_parse(res, nobj, o->ext, &nm) < 0) goto out;

@@ -171,6 +171,9 @@ req GET "/api/assets/$A1/edit"
 expect "get edit (none)" 200 ".id == $A1" '.edit_rev == 0' '.params == null' '.updated_at == null' '.meta_rev == 0'
 req GET /api/assets/999999/edit
 expect "get edit unknown" 404 '.error == "asset_not_found"' '.ids == [999999]'
+# Go writes error objects with extra members as a map: every key in byte order.
+[ "$(cat "$T/body")" = '{"error":"asset_not_found","ids":[999999],"message":"no such asset"}' ] && ok ||
+  bad "asset_not_found key order: $(cat "$T/body")"
 req GET /api/assets/abc/edit
 expect "get edit bad id" 400 '.error == "bad_request"' '.param == "id"'
 req GET "/api/assets/$A1/edit?x=1"
@@ -238,14 +241,20 @@ expect "open" 200 '.session | test("^s_[0-9a-f]{16}$")' ".id == $A1" '.sha | tes
   '.capabilities.full_res == true'
 req POST /api/develop/open "{\"id\": $A1}"
 expect "open again: same session" 200 ".session == \"$S1\""
+# openJSON member order (render.go): session first.
+[ "$(jq -r 'keys_unsorted | join(",")' "$T/body")" = "session,id,sha,edit_rev,params,defaults,size,full,base,capabilities" ] && ok ||
+  bad "open key order: $(jq -r 'keys_unsorted | join(",")' "$T/body")"
 
 # ---- 6.3 render ---------------------------------------------------------------------------
 # OkCore 0.3 allows 4 X- headers per response: Width, Height, Format and Scale are sent, Seq is
 # not (native/README.md "Gaps"); the check pins that down.
 VIEW='"view": {"x": 0, "y": 0, "w": 1, "h": 1, "out_w": 120, "out_h": 80}'
 req POST /api/develop/render "{\"session\": \"$S1\", \"seq\": 1, $VIEW}"
+# X-OKPhotos-Seq: the request's seq (render.go) when the SDK has room for a 5th X- header (OkCore
+# 0.4); OkCore 0.3 allows four, so it is absent there (media_compat.sh checks the same).
 if [ "$CODE" = 200 ] && [ "$(size)" = 38400 ] && [ "$(hdr X-OKPhotos-Width)" = 120 ] && [ "$(hdr X-OKPhotos-Height)" = 80 ] &&
-   [ "$(hdr X-OKPhotos-Format)" = rgba8 ] && [ -z "$(hdr X-OKPhotos-Seq)" ] && [ "$(hdr X-OKPhotos-Scale)" = 1 ] &&
+   [ "$(hdr X-OKPhotos-Format)" = rgba8 ] && { [ -z "$(hdr X-OKPhotos-Seq)" ] || [ "$(hdr X-OKPhotos-Seq)" = 1 ]; } &&
+   [ "$(hdr X-OKPhotos-Scale)" = 1 ] &&
    [ "$(hdr Content-Type)" = application/octet-stream ]; then ok; else bad "render rgba8 ($CODE, $(size) bytes)"; fi
 STORED=$(mean)
 req POST /api/develop/render "{\"session\": \"$S1\", \"seq\": 2, \"params\": {\"v\": 1, \"exposure\": 2}, $VIEW}"
@@ -304,10 +313,13 @@ expect "open rotated" 200 '.size == {"width":600,"height":450}' '.full == {"widt
 req POST /api/develop/histogram "{\"session\": \"$S1\", \"seq\": 1, \"params\": null}"
 expect "histogram" 200 '.seq == 1' '.bins == 256' '(.r | length) == 256' '(.luma | length) == 256' \
   '.pixels > 0' '([.luma[]] | add) == .pixels' '([.r[]] | add) == .pixels'
+[ "$(jq -r 'keys_unsorted | join(",")' "$T/body")" = "b,bins,g,luma,pixels,r,seq" ] && ok ||
+  bad "histogram key order (a Go map): $(jq -r 'keys_unsorted | join(",")' "$T/body")"
 req POST /api/develop/histogram "{\"session\": \"$S1\", \"seq\": 0}"
 expect "histogram older seq" 409 '.error == "superseded"'
 req POST /api/develop/histogram "{\"session\": \"$S1\", \"seq\": 2, \"params\": {\"v\": 1, \"exposure\": 6}}"
 expect "histogram bad params" 400 '.error == "bad_params"' '.field == "exposure"'
+[ "$(jq -r 'keys_unsorted | join(",")' "$T/body")" = "error,field,message" ] && ok || bad "bad_params key order: $(cat "$T/body")"
 req POST /api/develop/wb-pick "{\"session\": \"$S1\", \"params\": {\"v\": 1}, \"x\": 0.5, \"y\": 0.5}"
 expect "wb-pick" 200 '(.wb == null and (.reason == "clipped" or .reason == "too_dark")) or (.wb.mode == "custom" and .reason == null and .wb.temp >= 2000 and .wb.temp <= 50000)'
 if jq -e '.wb != null' "$T/body" >/dev/null; then
@@ -410,6 +422,8 @@ req POST /api/develop/render "{\"session\": \"$S1\", \"seq\": 32, $VIEW}"
 expect "render after close" 404 '.error == "session_gone"'
 req POST /api/develop/prefetch "{\"asset_ids\": [$A1, $A2]}"
 case $CODE in 204) ok;; 200) jq -e '. == {}' "$T/body" >/dev/null && ok || bad "prefetch body";; *) bad "prefetch $CODE";; esac
+# 204 (developapi WriteHeader): no body and no Content-Type (OkCore 0.4 ok_res_empty).
+[ "$CODE" != 204 ] || { [ "$(size)" = 0 ] && [ -z "$(hdr Content-Type)" ]; } && ok || bad "prefetch 204 carries a body or a type"
 req POST /api/develop/prefetch "{\"asset_ids\": [$A1, $A1]}"
 expect "prefetch duplicate ids" 400 '.param == "asset_ids"'
 req POST /api/develop/prefetch '{"asset_ids": []}'
@@ -447,12 +461,41 @@ wait_job "$(jq -r .job_id "$T/body")"
 req POST /api/export "{\"ids\": [$A1], \"dest\": \"$WORK/outside\"}"
 expect "export outside the root" 400 '.param == "dest"'
 [ ! -e "$WORK/outside" ] && ok || bad "nothing created outside the root"
+# develop.Register exclude: a dest in a storage root, the state or the cache directory gets Go's
+# message (before the native root's own export-directory rule).
+for d in "$W/out" "$ROOT/state/x" "$ROOT/cache"; do
+  req POST /api/export "{\"ids\": [$A1], \"dest\": \"$d\"}"
+  expect "export into an excluded directory ($d)" 400 '.param == "dest"' \
+    '.message == "dest must not be inside a storage root, the state or the cache directory"'
+done
+[ ! -e "$W/out" ] && [ ! -e "$ROOT/state/x" ] && ok || bad "an excluded export created its directory"
 req POST /api/export "{\"ids\": [$A1], \"dest\": \"relative/path\"}"
 expect "export relative dest" 400 '.param == "dest"'
 req POST /api/export "{\"ids\": [999999], \"dest\": \"$OUT\"}"
 expect "export unknown asset" 404 '.error == "asset_not_found"' '.ids == [999999]'
-req POST /api/export "{\"filter\": \"rating=3\", \"dest\": \"$OUT\"}"
-expect "export by filter (not in the native host yet)" 501 '.error == "not_implemented"' '.owner == "C2"'
+# export by filter (export.go): the library's filter language, the ids of GET /api/assets/ids
+req GET "/api/assets/ids?q=L1000001"
+FIDS=$(jq -c .ids "$T/body")
+req POST /api/export "{\"filter\": \"q=L1000001\", \"dest\": \"$ROOT/export/byfilter\", \"long_edge\": 64}"
+expect "export by filter" 202 '.job_id | test("^j_[0-9]{5,}$")'
+wait_job "$(jq -r .job_id "$T/body")"
+[ "$JOB_STATE" = done ] && [ "$FIDS" = "[$A1]" ] && ok || bad "export by filter job $JOB_STATE ids $FIDS"
+[ "$(ls "$ROOT/export/byfilter" 2>&1 | tr '\n' ' ')" = "L1000001.jpg " ] && ok || bad "export by filter files: $(ls "$ROOT/export/byfilter" 2>&1)"
+jq -e '.exported == 1 and .failed == []' "$JOB_RESULT" >/dev/null && ok || bad "export by filter result $(cat "$JOB_RESULT")"
+req POST /api/export "{\"filter\": \"q=nothing-matches-this\", \"dest\": \"$ROOT/export/byfilter0\"}"
+expect "export by filter, no match" 202 '.job_id != null'
+wait_job "$(jq -r .job_id "$T/body")"
+[ "$JOB_STATE" = done ] && jq -e '.exported == 0' "$JOB_RESULT" >/dev/null && ok || bad "empty filter export $JOB_STATE $(cat "$JOB_RESULT")"
+req POST /api/export "{\"filter\": \"rating=3&nope=1\", \"dest\": \"$OUT\"}"
+expect "export by filter, unknown parameter" 400 '.error == "bad_filter"' '.param == "nope"'
+req POST /api/export "{\"filter\": \"?rating=3\", \"dest\": \"$OUT\"}"
+expect "export by filter, leading ?" 400 '.error == "bad_filter"' '.param == "query"'
+req POST /api/export "{\"filter\": \"rating=9\", \"dest\": \"$OUT\"}"
+expect "export by filter, bad value" 400 '.error == "bad_filter"' '.param == "rating"'
+req POST /api/export "{\"filter\": \"folder=999999\", \"dest\": \"$OUT\"}"
+expect "export by filter, unknown folder" 400 '.error == "bad_filter"' '.param == "folder"'
+req POST /api/export "{\"filter\": 3, \"dest\": \"$OUT\"}"
+expect "export by filter, wrong type" 400 '.error == "bad_request"'
 req POST /api/export "{\"ids\": [$A1], \"filter\": \"x\", \"dest\": \"$OUT\"}"
 expect "export ids and filter" 400 '.param == "ids"'
 req POST /api/export "{\"ids\": [$A1], \"dest\": \"$OUT\", \"format\": \"png\"}"

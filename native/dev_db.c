@@ -81,7 +81,9 @@ int dv_db_asset_locked(app *a, long long id, dv_asset *out)
         "SELECT a.id, a.folder_id, a.edit_rev, a.meta_rev, a.width, a.height, a.orientation, "
         "a.sha256, coalesce(a.file_sha256, a.sha256), a.kind, ifnull(a.develop_reason, ''), a.name, "
         "coalesce(m.name, a.name), a.captured_at, a.imported_at, a.edit_json, a.edit_updated_at, "
-        "a.trashed_at IS NOT NULL, coalesce(m.tier, a.tier), coalesce(m.stored_path, a.stored_path, '') "
+        "a.trashed_at IS NOT NULL, coalesce(m.tier, a.tier), coalesce(m.stored_path, a.stored_path, ''), "
+        "CASE WHEN a.copy_of IS NOT NULL THEN ifnull(m.import_id, '') ELSE ifnull(a.import_id, '') END, "
+        "coalesce(m.size, a.size) "
         "FROM assets a LEFT JOIN assets m ON m.id = a.copy_of WHERE a.id = ?";
     memset(out, 0, sizeof *out);
     if (!a->db) return -1;
@@ -118,6 +120,9 @@ int dv_db_asset_locked(app *a, long long id, dv_asset *out)
     const char *tier     = (const char *)sqlite3_column_text(st, 18);
     snprintf(out->tier, sizeof out->tier, "%s", tier ? tier : "");
     out->stored_path     = dup_col(st, 19);
+    const char *imp      = (const char *)sqlite3_column_text(st, 20);
+    if (imp && strlen(imp) < sizeof out->import_id) snprintf(out->import_id, sizeof out->import_id, "%s", imp);
+    out->size            = sqlite3_column_int64(st, 21);
     sqlite3_finalize(st);
     if (!out->name || !out->file_name || !out->captured_at || !out->imported_at || !out->stored_path) {
         dv_asset_free(out);

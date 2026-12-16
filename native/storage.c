@@ -1,18 +1,36 @@
 /* storage.c - native storage engine: endpoint dispatch (docs/API.md 8, internal/server/routes.go
  * "Storage (C4)"), startup recovery, and the helpers every st_*.c file shares.
  *
- * Everything works only inside the app ROOT, a canonical, symlink-free directory:
+ * A native root (--root): everything works only inside the app ROOT, a canonical, symlink-free
+ * directory:
  *   ROOT/state/catalog/okphotos.db   the catalog (a->db), the only memory of the engine
  *   ROOT/originals/<dir>             tier roots (working, picked), each with .okphotos/root.json
  *   ROOT/backup[/<dir>]              the backup root (marker only; backups are another module)
  *   ROOT/inbox/<import_id>/<sha>.<ext>   imported originals not yet stored
  *   ROOT/cache/<kind>/ab/cd/...      SSD cache; ROOT/cache/tmp/st-* staging
  *   ROOT/temp                        default temporary directory
- * Paths outside these trees are refused (fail closed), never followed through symlinks. */
+ * Paths outside these trees are refused (fail closed), never followed through symlinks.
+ *
+ * An existing Go library (--state, app.h "Layouts"; storage_go_layout): the same engine on
+ * okphotosd's directories, served in place:
+ *   STATE/catalog/okphotos.db        the catalog
+ *   STATE/inbox/<import_id>/<sha>.<ext>  imported originals not yet stored
+ *   CACHE/<kind>/ab/cd/...           SSD cache (same entries; no cache_entries rows: okphotosd
+ *                                    keeps its index in memory, disk is the truth)
+ *   <temp>/st-*                      staging (the Go temp choice; CACHE/tmp is created when it
+ *                                    is the default, as okphotosd does)
+ *   working, picked                  config.json roots: local directories, or okdisk:// roots of
+ *                                    an endpoint the operator authorized (--okdisk), st_tier.c
+ * Roots and settings come from config.json (go_config.h), never from catalog settings; the
+ * roots endpoints are go_api.c's; previews endpoints belong to the backup module there. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "st_internal.h"
+#include "go_config.h"
+#include "od_client.h"
+#include "wire_events.h"
+#include "wire_jobs.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -20,6 +38,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <dirent.h>
 #include <unistd.h>
 
 const char *const st_roles[ST_ROLES] = {"working", "picked", "backup", "previews"};
@@ -40,6 +60,7 @@ st_state *st_get(app *a) {
             st_state *s = calloc(1, sizeof *s);
             if (!s) break;
             s->a = a;
+            s->go = a->layout == APP_LAYOUT_GO;
             s->rootfd = -1;
             pthread_mutex_init(&s->mu, NULL);
             pthread_mutex_init(&s->exec, NULL);
@@ -107,14 +128,14 @@ int st_body(const ok_request *req, ok_response *res, sj **out) {
     *out = NULL;
     if (app_body(req, &raw, 1 << 20) != 0) {
         free(raw);
-        st_err(res, 400, "invalid_json", "body is not one JSON object", NULL);
+        app_body_error(res, errno); /* Go's DecodeJSONBody codes and messages */
         return -1;
     }
     sj *v = sj_parse(raw ? raw : "", raw ? strlen(raw) : 0);
     free(raw);
     if (!v || v->t != SJ_OBJ) {
         sj_free(v);
-        st_err(res, 400, "invalid_json", "body is not one JSON object", NULL);
+        st_err(res, 400, "invalid_json", "request body is not valid JSON", NULL);
         return -1;
     }
     *out = v;
@@ -225,13 +246,29 @@ int st_has_library_locked(sqlite3 *db) {
     return ok;
 }
 
-void st_settings_locked(sqlite3 *db, st_settings *s) {
+void st_settings_locked(st_state *st, st_settings *s) {
     memset(s, 0, sizeof *s);
     strcpy(s->policy, "manual");
     s->cap[1] = 1000000000LL; /* previews */
     s->cap[4] = 1000000000LL; /* proxies */
     s->inbox_min_free = 20000000000LL;
-    char *raw = st_setting_locked(db, "config");
+    if (st->go) {
+        /* config.json is the authority (go_config.h); the catalog copy is only a mirror */
+        go_file *f = st->a->go ? malloc(sizeof *f) : NULL;
+        if (!f) return;
+        go_store_get(st->a->go, f);
+        snprintf(s->policy, sizeof s->policy, "%s", f->s.apply_policy);
+        s->auto_demote = f->s.auto_demote;
+        s->verify_size = !strcmp(f->s.verify, "size");
+        s->cap[1] = f->s.previews_cap;
+        s->cap[2] = f->s.embedded_cap;
+        s->cap[3] = f->s.originals_cap;
+        s->cap[4] = f->s.proxies_cap;
+        s->inbox_min_free = f->s.inbox_min_free;
+        free(f);
+        return;
+    }
+    char *raw = st_setting_locked(st->a->db, "config");
     sj *v = raw ? sj_parse(raw, strlen(raw)) : NULL;
     free(raw);
     if (!v) return;
@@ -254,7 +291,9 @@ void st_settings_locked(sqlite3 *db, st_settings *s) {
 
 /* ---- assets -------------------------------------------------------------------------------- */
 
-#define ASSET_COLS "id, sha256, size, kind, name, tier, stored_path, want_tier, want_path, trashed_at, " \
+/* sha is the identity of the file (coalesce(file_sha256, sha256), as Go's loadAsset): a re-import of
+ * bytes in the trash has another rendition key (sha256) but the same file hash. */
+#define ASSET_COLS "id, coalesce(file_sha256, sha256), size, kind, name, tier, stored_path, want_tier, want_path, trashed_at, " \
     "meta_rev, sidecar_rev_stored, edit_rev, rating, flag, label, edit_json, local_state, import_id, " \
     "damaged, ifnull(copy_of, 0), live_ops, captured_at, captured_offset, imported_at, " \
     "EXISTS (SELECT 1 FROM asset_keywords k WHERE k.asset_id = assets.id)"
@@ -429,10 +468,12 @@ int st_asset_delete_locked(sqlite3 *db, long long id) {
 
 /* ---- cache layout -------------------------------------------------------------------------- */
 
-void st_ext_of(const char *name, char out[16]) {
+/* storage.OriginalExt: the extension of name (filepath.Ext), lowercased, without the dot; "bin"
+ * when there is none or it is not [a-z0-9]{1,16}. */
+void st_ext_of(const char *name, char out[17]) {
     const char *dot = strrchr(name, '.');
     size_t n = dot ? strlen(dot + 1) : 0;
-    if (!dot || dot == name || n == 0 || n > 10) { strcpy(out, "bin"); return; }
+    if (!dot || n == 0 || n > 16) { strcpy(out, "bin"); return; }
     for (size_t i = 0; i < n; i++) {
         char c = dot[1 + i];
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
@@ -464,6 +505,7 @@ int st_role_index(const char *role) {
 }
 
 int st_sub_dir(st_state *st, const char *rel, int create) {
+    if (st->go) return -EBADF; /* no ROOT: st_dir_fd */
     pthread_mutex_lock(&st->mu);
     int rfd = st->rootfd >= 0 ? dup(st->rootfd) : -1;
     pthread_mutex_unlock(&st->mu);
@@ -479,7 +521,12 @@ int st_sub_dir(st_state *st, const char *rel, int create) {
 
 /* Maps an absolute path to its place below ROOT: tier roots strictly below ROOT/originals,
  * the backup root at or below ROOT/backup. Returns the relative path or NULL. */
-static const char *confined_rel(st_state *st, const char *role, const char *path, char *why, size_t cap) {
+static const char *confined_rel_(st_state *st, const char *role, const char *path, char *why, size_t cap);
+const char *st_root_confined_rel(st_state *st, const char *role, const char *path, char *why, size_t cap) {
+    return path ? confined_rel_(st, role, path, why, cap) : NULL;
+}
+
+static const char *confined_rel_(st_state *st, const char *role, const char *path, char *why, size_t cap) {
     size_t rl = strlen(st->root);
     if (path[0] != '/') { snprintf(why, cap, "not_absolute"); return NULL; }
     if (strncmp(path, st->root, rl) || path[rl] != '/') { snprintf(why, cap, "outside_root"); return NULL; }
@@ -504,7 +551,7 @@ void st_root_resolve(st_state *st, const char *role, const char *path, const cha
     snprintf(r->path, sizeof r->path, "%s", path);
     r->state = ST_OFFLINE;
     char why[32];
-    const char *rel = confined_rel(st, role, path, why, sizeof why);
+    const char *rel = confined_rel_(st, role, path, why, sizeof why);
     if (!rel) { snprintf(r->error, sizeof r->error, "path refused (%s)", why); return; }
     int fd = st_sub_dir(st, rel, 0);
     if (fd < 0) { snprintf(r->error, sizeof r->error, "cannot open the folder: %s", st_strerror(fd)); return; }
@@ -525,7 +572,105 @@ void st_root_resolve(st_state *st, const char *role, const char *path, const cha
     close(fd);
 }
 
-void st_root_load(st_state *st, const char *role, st_root *r) {
+/* Go layout: the config.json root of role, checked live (app_root_get: a local directory by its
+ * marker, an authorized okdisk:// root by its marker over OKDisk, anything else offline and
+ * never contacted). An online local root is opened confined; an online okdisk root gets its
+ * own OKDisk client with this library's identity (every call is guarded by the server). */
+static void go_root_load(st_state *st, const char *role, st_root *r) {
+    memset(r, 0, sizeof *r);
+    r->fd = -1;
+    snprintf(r->role, sizeof r->role, "%s", role);
+    app_root ar;
+    if (app_root_get(st->a, role, &ar) != 0) {
+        r->state = ST_OFFLINE;
+        snprintf(r->error, sizeof r->error, "the root cannot be read");
+        return;
+    }
+    snprintf(r->path, sizeof r->path, "%s", ar.path);
+    r->okdisk = ar.okdisk;
+    snprintf(r->error, sizeof r->error, "%s", ar.why);
+    r->state = ar.state == APP_ROOT_UNSET ? ST_UNSET : ar.state == APP_ROOT_ONLINE ? ST_ONLINE
+             : ar.state == APP_ROOT_FOREIGN ? ST_FOREIGN : ST_OFFLINE;
+    r->has_marker = ar.state == APP_ROOT_ONLINE || ar.state == APP_ROOT_FOREIGN;
+    if (r->state != ST_ONLINE) return;
+    if (ar.okdisk) {
+        char err[200];
+        r->od = app_root_okdisk(st->a, role, err, sizeof err);
+        if (!r->od) {
+            r->state = ST_OFFLINE;
+            snprintf(r->error, sizeof r->error, "%s", err[0] ? err : "the okdisk root cannot be opened");
+        }
+        return;
+    }
+    int fd = st_open_abs_dir(ar.dir);
+    if (fd < 0) {
+        r->state = ST_OFFLINE;
+        snprintf(r->error, sizeof r->error, "cannot open the folder: %s", st_strerror(fd));
+        return;
+    }
+    r->fd = fd;
+}
+
+/* ---- root events (storageapi monitor, publishRoots) ---------------------------------------- */
+
+/* The state of each root as last observed (st_root_load): a change is published as a `root`
+ * event with the time it was seen (fsx State.Since); the first observation is not a change, its
+ * since is the daemon's start (storageapi s.started). */
+static pthread_mutex_t g_obs_mu = PTHREAD_MUTEX_INITIALIZER;
+static time_t g_obs_start;
+static struct { int seen, state; time_t since; char path[PATH_MAX]; char error[256]; } g_obs[ST_ROLES];
+
+static void root_observed(const st_root *r, int force) {
+    int i = st_role_index(r->role);
+    if (i < 0) return;
+    char path[PATH_MAX], error[256];
+    pthread_mutex_lock(&g_obs_mu);
+    time_t now = time(NULL);
+    if (!g_obs_start) g_obs_start = now;
+    const char *err = r->path[0] ? r->error : ""; /* rootEvent: no path, no error */
+    int changed = !g_obs[i].seen || g_obs[i].state != r->state || strcmp(g_obs[i].path, r->path) || strcmp(g_obs[i].error, err);
+    int publish = force || (g_obs[i].seen && changed);
+    if (changed) {
+        g_obs[i].since = g_obs[i].seen ? now : g_obs_start;
+        g_obs[i].seen = 1;
+        g_obs[i].state = r->state;
+        snprintf(g_obs[i].path, sizeof g_obs[i].path, "%s", r->path);
+        snprintf(g_obs[i].error, sizeof g_obs[i].error, "%s", err);
+    }
+    time_t since = g_obs[i].since;
+    int state = g_obs[i].state;
+    memcpy(path, g_obs[i].path, sizeof path);
+    memcpy(error, g_obs[i].error, sizeof error);
+    pthread_mutex_unlock(&g_obs_mu);
+    if (publish)
+        wire_ev_root(r->role, path[0] ? path : NULL, path[0] ? st_root_state_name(state) : "unset", since, error[0] ? error : NULL);
+}
+
+time_t st_root_since(const st_root *r) {
+    int i = st_role_index(r->role);
+    pthread_mutex_lock(&g_obs_mu);
+    if (!g_obs_start) g_obs_start = time(NULL);
+    time_t t = i >= 0 && g_obs[i].seen ? g_obs[i].since : g_obs_start;
+    pthread_mutex_unlock(&g_obs_mu);
+    return t;
+}
+
+static void root_load(st_state *st, const char *role, st_root *r);
+
+void st_roots_publish(st_state *st) {
+    for (int i = 0; i < ST_ROLES; i++) {
+        st_root r;
+        root_load(st, st_roles[i], &r);
+        root_observed(&r, 1);
+        st_root_close(&r);
+    }
+}
+
+static void root_load(st_state *st, const char *role, st_root *r) {
+    if (st->go) {
+        go_root_load(st, role, r);
+        return;
+    }
     char key[32];
     snprintf(key, sizeof key, "root.%s", role);
     pthread_mutex_lock(&st->a->mu);
@@ -542,9 +687,138 @@ void st_root_load(st_state *st, const char *role, st_root *r) {
     free(lib);
 }
 
+void st_root_load(st_state *st, const char *role, st_root *r) {
+    root_load(st, role, r);
+    root_observed(r, 0);
+}
+
 void st_root_close(st_root *r) {
     if (r->fd >= 0) close(r->fd);
     r->fd = -1;
+    if (r->od) od_close(r->od);
+    r->od = NULL;
+}
+
+/* ---- local directories of either layout ---------------------------------------------------- */
+
+static const char *const native_dirs[] = {"inbox", "cache", "temp", "state"};
+
+/* The temp directory follows config.json (not --temp / OKPHOTOS_TEMP, fixed at start). */
+static int go_temp_follows_config(st_state *st) {
+    const char *src = st->a->temp_source ? st->a->temp_source : "";
+    return strcmp(src, "cli") && strcmp(src, "env");
+}
+
+/* internal/fsx local_linux.go remoteFS: network and user-space filesystems are not local. */
+static const char *remote_fs(const char *path) {
+    static const struct { unsigned long magic; const char *name; } fs[] = {
+        {0x6969, "nfs"},      {0x517B, "smb"},      {0xFF534D42, "cifs"}, {0xFE534D42, "smb2"}, {0x73757245, "coda"},
+        {0x5346414F, "afs"},  {0x6B414653, "kafs"}, {0x01021997, "9p"},   {0x65735546, "fuse"}, {0x00C36400, "ceph"},
+        {0x564C, "ncp"},      {0x0BD00BD0, "lustre"}, {0x01161970, "gfs2"}, {0x7461636F, "ocfs2"},
+    };
+    struct statfs sf;
+    if (statfs(path, &sf) != 0) return "unreadable";
+    for (size_t i = 0; i < sizeof fs / sizeof fs[0]; i++)
+        if ((unsigned long)(unsigned int)sf.f_type == fs[i].magic) return fs[i].name;
+    return NULL;
+}
+
+int st_temp_check(const char *p, char *why, size_t cap) {
+    struct stat sb2;
+    if (!p || !p[0]) { snprintf(why, cap, "empty path"); return -1; }
+    if (stat(p, &sb2) != 0) {
+        if (errno == ENOENT) snprintf(why, cap, "%s does not exist", p);
+        else snprintf(why, cap, "cannot access %s: %s", p, strerror(errno));
+        return -1;
+    }
+    if (!S_ISDIR(sb2.st_mode)) { snprintf(why, cap, "%s is not a directory", p); return -1; }
+    const char *rf = remote_fs(p);
+    if (rf) { snprintf(why, cap, "temp directory must be on a local disk: %s is on %s", p, rf); return -1; }
+    char probe[PATH_MAX];
+    if (snprintf(probe, sizeof probe, "%s/.tmp-check-XXXXXX", p) >= (int)sizeof probe) { snprintf(why, cap, "path too long"); return -1; }
+    int fd = mkostemp(probe, O_CLOEXEC);
+    if (fd < 0) { snprintf(why, cap, "%s is not writable: %s", p, strerror(errno)); return -1; }
+    close(fd);
+    unlink(probe);
+    return 0;
+}
+
+int st_temp_effective(st_state *st, char *out, size_t cap, char source[16], char *configured, size_t ccap, char *fallback,
+                      size_t fcap) {
+    if (configured && ccap) configured[0] = 0;
+    if (fallback && fcap) fallback[0] = 0;
+    if (!st->go) {
+        if (source) snprintf(source, 16, "root");
+        return storage_temp_dir(st->a, out, cap);
+    }
+    app *a = st->a;
+    char def[PATH_MAX];
+    if (snprintf(def, sizeof def, "%s/tmp", a->cache_dir) >= (int)sizeof def) return -1;
+    go_file *f = a->go ? malloc(sizeof *f) : NULL;
+    int have = 0;
+    char *conf = malloc(PATH_MAX);
+    if (!conf) { free(f); return -1; }
+    conf[0] = 0;
+    if (f) {
+        go_store_get(a->go, f);
+        have = f->temp_set;
+        if (have) snprintf(conf, PATH_MAX, "%s", f->temp_dir);
+        free(f);
+    }
+    if (have && configured) snprintf(configured, ccap, "%s", conf);
+    const char *eff = def, *src = "default";
+    if (!go_temp_follows_config(st)) {
+        eff = a->temp_dir;
+        src = a->temp_source;
+    } else if (have) {
+        char why[PATH_MAX + 80];
+        if (st_temp_check(conf, why, sizeof why) == 0) {
+            eff = conf;
+            src = "config";
+        } else if (fallback) {
+            snprintf(fallback, fcap, "%s", why);
+        }
+    }
+    if (source) snprintf(source, 16, "%s", src);
+    int rc = snprintf(out, cap, "%s", eff) >= (int)cap ? -1 : 0;
+    free(conf);
+    return rc;
+}
+
+void st_dir_path(st_state *st, int which, char *out, size_t cap) {
+    out[0] = 0;
+    if (which < 0 || which > ST_DIR_STATE) return;
+    if (st->go) {
+        if (which == ST_DIR_TEMP) {
+            if (st_temp_effective(st, out, cap, NULL, NULL, 0, NULL, 0) != 0) out[0] = 0;
+            return;
+        }
+        static const app_dir map[] = {APP_DIR_INBOX, APP_DIR_CACHE, APP_DIR_TEMP, APP_DIR_STATE};
+        const char *p = app_dir_path(st->a, map[which]);
+        snprintf(out, cap, "%s", p ? p : "");
+        return;
+    }
+    pthread_mutex_lock(&st->mu);
+    if (st->root[0]) snprintf(out, cap, "%s/%s", st->root, native_dirs[which]);
+    pthread_mutex_unlock(&st->mu);
+}
+
+int st_dir_fd(st_state *st, int which, int create) {
+    if (which < 0 || which > ST_DIR_STATE) return -EINVAL;
+    if (!st->go) return st_sub_dir(st, native_dirs[which], create);
+    char p[PATH_MAX];
+    st_dir_path(st, which, p, sizeof p);
+    if (!p[0]) return -ENOENT;
+    int fd = st_open_abs_dir(p);
+    if (fd == -ENOENT && create && which == ST_DIR_TEMP) {
+        /* okphotosd creates its default temp directory CACHE/tmp (RefreshTempDir); nothing else */
+        char def[PATH_MAX];
+        snprintf(def, sizeof def, "%s/tmp", st->a->cache_dir);
+        if (strcmp(def, p)) return fd;
+        if (mkdir(p, 0700) != 0 && errno != EEXIST) return -errno;
+        fd = st_open_abs_dir(p);
+    }
+    return fd;
 }
 
 /* ---- job slots ----------------------------------------------------------------------------- */
@@ -554,15 +828,23 @@ unsigned st_slot_take(st_state *st, int slot, const char *kind, long long *busy_
     unsigned *tok = slot == 0 ? &st->excl_token : slot == 1 ? &st->runner_token : &st->probe_token[slot - 2];
     long long *job = slot == 0 ? &st->excl_job : slot == 1 ? &st->runner_job : &st->probe_job[slot - 2];
     unsigned t = 0;
+    char held[24] = "";
     if (*tok) {
         if (busy_job) *busy_job = *job;
+        snprintf(held, sizeof held, "%s", slot == 0 ? st->excl_kind : slot == 1 ? "storage_ops" : "storage_probe");
+        /* the runner must look once more before it gives its slot up (st_runner_idle) */
+        if (slot == 1) st->runner_kicked = 1;
     } else {
         t = ++st->gen ? st->gen : ++st->gen;
         *tok = t;
         *job = 0;
+        if (slot == 1) st->runner_kicked = 0; /* a new runner looks at everything */
         if (slot == 0) snprintf(st->excl_kind, sizeof st->excl_kind, "%s", kind);
     }
     pthread_mutex_unlock(&st->mu);
+    /* taken but its job not recorded yet (between the submission and st_slot_set_job): the
+     * registry's newest unfinished job of that kind (409 job_running's job_id) */
+    if (!t && busy_job && *busy_job <= 0 && held[0]) *busy_job = wire_jobs_unfinished(held);
     return t;
 }
 
@@ -575,6 +857,7 @@ void st_slot_set_job(st_state *st, int slot, unsigned token, long long job) {
 }
 
 void st_slot_release(st_state *st, int slot, unsigned token) {
+    if (!token) return; /* passed on (follow_next) or given up already (st_runner_idle) */
     pthread_mutex_lock(&st->mu);
     unsigned *tok = slot == 0 ? &st->excl_token : slot == 1 ? &st->runner_token : &st->probe_token[slot - 2];
     if (*tok == token) {
@@ -584,9 +867,27 @@ void st_slot_release(st_state *st, int slot, unsigned token) {
     pthread_mutex_unlock(&st->mu);
 }
 
+int st_runner_idle(st_state *st, unsigned token) {
+    int again = 0;
+    pthread_mutex_lock(&st->mu);
+    if (st->runner_token == token) {
+        if (st->runner_kicked) {
+            st->runner_kicked = 0;
+            again = 1;
+        } else {
+            st->runner_token = 0;
+        }
+    }
+    pthread_mutex_unlock(&st->mu);
+    return again;
+}
+
 void st_jobarg_destroy(void *p) {
     st_jobarg *ja = p;
     if (!ja) return;
+#ifdef APP_TEST_HOOKS
+    if (ja->slot == 1) st_test_runner_point("destroy");
+#endif
     st_slot_release(ja->st, ja->slot, ja->token);
     free(ja);
 }
@@ -598,6 +899,7 @@ int st_cancelled_cb(void *job) { return job && ok_job_cancelled((ok_job *)job); 
 int storage_temp_dir(app *a, char *out, size_t cap) {
     st_state *st = st_get(a);
     if (!st || !cap) return -1;
+    if (st->go) return st_temp_effective(st, out, cap, NULL, NULL, 0, NULL, 0);
     pthread_mutex_lock(&st->mu);
     int ok = st->root[0] != 0;
     char root[PATH_MAX];
@@ -613,7 +915,7 @@ int storage_temp_dir(app *a, char *out, size_t cap) {
     return r ? -1 : 0;
 }
 
-/* ---- previews and rebuild (fail closed) ---------------------------------------------------- */
+/* ---- previews (fail closed) ---------------------------------------------------- */
 
 static int h_previews_warm(st_state *st, const ok_request *req, ok_response *res) {
     (void)st;
@@ -652,13 +954,6 @@ static int h_previews_build(st_state *st, const ok_request *req, ok_response *re
     return rc;
 }
 
-static int h_rebuild(st_state *st, const ok_request *req, ok_response *res) {
-    (void)st;
-    (void)req;
-    return st_err(res, 501, "not_implemented",
-                  "catalog rebuild is not implemented by the native storage engine; nothing was read or written",
-                  "\"owner\":\"C4\"");
-}
 
 /* ---- dispatch ------------------------------------------------------------------------------ */
 
@@ -684,8 +979,8 @@ static const struct {
     {"PUT", "/api/storage/temp", st_h_temp_put, 0},
     {"POST", "/api/storage/verify", st_h_verify, 1},
     {"POST", "/api/storage/trash/empty", st_h_trash_empty, 1},
-    {"POST", "/api/storage/rebuild", h_rebuild, 0},
-    {"POST", "/api/storage/rebuild/install", h_rebuild, 0},
+    {"POST", "/api/storage/rebuild", st_h_rebuild, 0},
+    {"POST", "/api/storage/rebuild/install", st_h_rebuild_install, 0},
 };
 
 int storage_handle(app *a, const ok_request *req, ok_response *res) {
@@ -701,10 +996,24 @@ int storage_handle(app *a, const ok_request *req, ok_response *res) {
         }
     }
     if (!path_known) return 1;
+    if (a->layout == APP_LAYOUT_GO) {
+        /* A Go library: the roots endpoints are config.json's (go_api.c, asked before every
+         * module), the previews endpoints the backup module's; never this module's own. */
+        if (!strcmp(path, "/api/storage/roots") || !strcmp(path, "/api/storage/roots/probe") ||
+            !strcmp(path, "/api/storage/previews/build") || !strcmp(path, "/api/storage/previews/warm"))
+            return 1;
+        /* Rebuilding the catalog of an existing Go library stays okphotosd's: refused before
+         * anything is read or written (the native rebuild works on a ROOT library only). */
+        if (found >= 0 && (!strcmp(path, "/api/storage/rebuild") || !strcmp(path, "/api/storage/rebuild/install")))
+            return st_err(res, 503, "unavailable",
+                          "rebuilding the catalog of an existing Go library is okphotosd's (native/EXISTING.md); nothing was read "
+                          "or written",
+                          "\"owner\":\"okphotosd\"");
+    }
     if (found < 0) return st_err(res, 405, "method_not_allowed", "method not allowed for this path", NULL);
     st_state *st = st_get(a);
     if (!st) return st_internal(res, "no storage state");
-    if (routes[found].fn != h_rebuild && st_ready(st, res)) return 0;
+    if (st_ready(st, res)) return 0;
     if (routes[found].needs_library) {
         pthread_mutex_lock(&a->mu);
         int lib = st_has_library_locked(a->db);
@@ -738,7 +1047,14 @@ int storage_recover(app *a) {
     char why[320] = "";
     char canon[PATH_MAX];
     int fd = -1;
-    if (!a->root || a->root[0] != '/' || !realpath(a->root, canon) || strcmp(canon, a->root)) {
+    st->go = a->layout == APP_LAYOUT_GO;
+    if (st->go) {
+        /* An existing Go library (no ROOT): STATE, CACHE and the inbox were checked by go_layout
+         * at start; the roots and settings are config.json's (a->go). */
+        if (!a->go) snprintf(why, sizeof why, "the library's config.json is not loaded");
+        else if (!a->db) snprintf(why, sizeof why, "no catalog is open");
+        else if (!a->cache_dir || !a->state_dir || !a->inbox_dir) snprintf(why, sizeof why, "the library directories are unknown");
+    } else if (!a->root || a->root[0] != '/' || !realpath(a->root, canon) || strcmp(canon, a->root)) {
         snprintf(why, sizeof why, "the library root is not a canonical absolute path without symbolic links");
     } else if ((fd = st_open_abs_dir(a->root)) < 0) {
         snprintf(why, sizeof why, "cannot open the library root: %s", st_strerror(fd));
@@ -763,17 +1079,32 @@ int storage_recover(app *a) {
     if (st->rootfd >= 0) close(st->rootfd);
     st->rootfd = why[0] ? -1 : fd;
     if (why[0] && fd >= 0) close(fd);
-    snprintf(st->root, sizeof st->root, "%s", why[0] ? "" : a->root);
+    snprintf(st->root, sizeof st->root, "%s", why[0] || st->go ? "" : a->root);
     snprintf(st->unusable, sizeof st->unusable, "%s", why);
     pthread_mutex_unlock(&st->mu);
     if (why[0]) {
         fprintf(stderr, "storage: disabled: %s\n", why);
         return -1;
     }
-    int tfd = st_sub_dir(st, "cache/tmp", 0);
-    if (tfd >= 0) {
-        st_walk(tfd, "", 0, rm_staging, NULL, &tfd);
-        close(tfd);
+    if (st->go) {
+        /* only this engine's own staging files at the top of the temp directory (the temp
+         * directory may be a folder of the operator's: nothing else in it is touched) */
+        int tfd = st_dir_fd(st, ST_DIR_TEMP, 0);
+        if (tfd >= 0) {
+            DIR *d = fdopendir(tfd);
+            struct dirent *de;
+            if (!d) close(tfd);
+            while (d && (de = readdir(d)) != NULL)
+                if (!strncmp(de->d_name, ST_STAGING_PREFIX, strlen(ST_STAGING_PREFIX)) && de->d_type == DT_REG)
+                    st_remove(dirfd(d), de->d_name);
+            if (d) closedir(d);
+        }
+    } else {
+        int tfd = st_sub_dir(st, "cache/tmp", 0);
+        if (tfd >= 0) {
+            st_walk(tfd, "", 0, rm_staging, NULL, &tfd);
+            close(tfd);
+        }
     }
     char msg[256];
     if (st_recover_ops(st, msg, sizeof msg) < 0) {
@@ -784,6 +1115,7 @@ int storage_recover(app *a) {
         return -1;
     }
     if (msg[0]) fprintf(stderr, "storage: recovery: %s\n", msg);
+    st_follow_batches(st);
     if (st_live_runnable(st) > 0) storage_kick(a);
     /* A restore installed this catalog (app.h): its reconcile starts now when both tier roots
      * are online (docs/API.md 9: "the daemon starts it at its next start"); else it waits for
@@ -810,3 +1142,4 @@ int storage_recover(app *a) {
     }
     return 0;
 }
+const int storage_go_layout = 1; /* app.h "Layouts": this module serves an existing Go library */

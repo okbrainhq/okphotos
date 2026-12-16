@@ -369,7 +369,7 @@ RPLAN=$(rv .plan_id)
 get "/api/storage/plan?plan_id=$RPLAN"
 expect "repair plan" 200 '.kind == "repair"' '.groups[2].count == 1' '.groups[1].count == 1' '.groups[3].count == 1' '.groups[2].held == true'
 get "/api/storage/plan/items?plan_id=$RPLAN&kind=forget"; expect "repair items" 200 '.items[0].finding == "missing"'
-send POST /api/storage/apply "{\"plan_id\":\"$RPLAN\",\"kinds\":[\"adopt\"]}"; expect "adopt fails closed" 501 '.error == "not_implemented"'
+# (adopt repairs now run as in Go; native/tests/reconcile.sh covers them end to end)
 send POST /api/storage/apply "{\"plan_id\":\"$RPLAN\",\"kinds\":[\"remove_part\",\"forget\"]}"; expect "repair apply" 202
 wait_job "$(j .job_id)"
 check "part removed, unknown file kept" test ! -e "$WR/2026/.X.JPG.part-99999" -a -f "$WR/2026/stray.JPG"
@@ -485,8 +485,11 @@ send PUT /api/storage/temp "{\"path\":\"$R/temp/sub\"}";      expect "temp set" 
 send PUT /api/storage/temp '{"path":null}';                   expect "temp reset" 200 '.source == "default"'
 send POST /api/storage/previews/warm '{"ids":[1,2]}';         expect "warm no-op" 200
 send POST /api/storage/previews/build '{}';                   expect "build offline" 503 '.root == "previews"'
-send POST /api/storage/rebuild '{}';                          expect "rebuild not implemented" 501
-send POST /api/storage/rebuild/install '{}';                  expect "install not implemented" 501
+send POST /api/storage/rebuild/install '{}';                  expect "install needs rebuild_id" 400 '.error == "bad_request"' '.param == "rebuild_id"'
+send POST /api/storage/rebuild/install '{"rebuild_id":"rb_none","replace":true}'; expect "install of no candidate" 404 '.error == "rebuild_not_found"'
+send POST /api/storage/rebuild '{}';                          expect "rebuild started" 202 '(.job_id | test("^j_[0-9]{5,}$"))'
+wait_job "$(j .job_id)"
+check "rebuild job done" eq "$JSTATE" done
 send POST /api/storage/apply 'not json';                      expect "invalid json" 400 '.error == "invalid_json"'
 # regression: the executor once closed descriptor 0 (an st_root zeroed by memset) on every run,
 # and with it whatever had been opened as fd 0 since (a client socket: "Empty reply"). The

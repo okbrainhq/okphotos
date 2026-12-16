@@ -13,20 +13,33 @@
  * is written; every write is one BEGIN IMMEDIATE transaction (all or nothing).
  *
  * Not ported, answered explicitly (never acknowledged as done):
- *   - POST /api/assets/duplicate needs the storage service (file copy to the inbox, StoreInbox):
- *     501 not_implemented after validation, exactly as the Go daemon without a Duplicator.
- *   - A rendition missing from the cache is not generated here (Go: the Renditions hook of
- *     develop/storage): an older cached rendition is served stale, else 404 no_preview or
- *     503 unavailable, as libraryapi answers without that hook.
- *   - SSE `assets`/`folders`/`plan` events: app.h has no event publisher; clients refetch.
+ *   - POST /api/assets/duplicate stores each copy directly in the working root in one
+ *     transaction with its row (lib_dup.h), not through the inbox and a queued store operation:
+ *     the answer shows the duplicates stored, where Go shows a pending store. The working root
+ *     must be online (Go queues the store until it is).
+ *   - A thumbnail, preview or embedded JPEG missing from the cache IS generated on demand
+ *     (rendition.c, after Go's Renditions hook develop.Renditions): from the original in its
+ *     tier root or its SSD copy, with the edit params at the current edit_rev, published
+ *     atomically under ROOT/cache; only when that fails is an older revision served stale, else
+ *     404 no_preview or 503 unavailable with the root, as libraryapi orders it. Differences:
+ *     an original is read in place (Go first fetches it into cache/originals), there is no
+ *     previews root, the per-kind caps are not enforced when an entry is written (Go evicts LRU,
+ *     embedded at once with its default cap 0), and a JPEG the core does not decode
+ *     (progressive...) gets none (Go falls back to image/jpeg).
+ *   - SSE `plan` events (Go's PlanChanged) are not sent. The `assets` and `folders` events of
+ *     libraryapi are (wire_events.h): same reason, ids and folder ids as Go, queued once the
+ *     write committed and published after a->mu is released (ev_flush).
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE /* getrandom, futimens, fdopendir, strtok_r */
 #endif
 #include "app.h"
 
+#include "lib_dup.h"
 #include "lib_filter.h"
 #include "lib_util.h"
+#include "rendition.h"
+#include "wire_events.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -64,6 +77,14 @@ typedef struct rq {
     int body_state; /* BODY_* */
     int ct_ok;
     char *body;
+    /* events of a committed write, published by library_handle once a->mu is released (Go
+     * publishes them after the catalog write, in this order) */
+    struct pend_ev {
+        const char *name, *reason; /* "assets" / "folders" */
+        long long *ids, *fids;     /* assets: ids NULL = null, fids NULL = [] (malloc'd) */
+        size_t nids, nf;
+    } ev[2];
+    int nev;
 } rq;
 
 enum { BODY_NONE, BODY_EMPTY, BODY_OK, BODY_INVALID, BODY_TOO_LARGE };
@@ -333,6 +354,94 @@ static int tx_end(rq *r, int ok)
     }
     if (!sqlite3_get_autocommit(r->db)) sqlite3_exec(r->db, "ROLLBACK", NULL, NULL, NULL);
     return -1;
+}
+
+/* ---- events (libraryapi publishAssets, events.Assets / events.Folders) ---------------------- */
+
+/* folderIDsOf: the distinct folders of the assets, ascending (malloc'd, also on an error: what
+ * was found). 0, or -1 (database error, out of memory). */
+static int folder_ids_of(rq *r, const int64_t *ids, size_t n, int64_t **out, size_t *nout)
+{
+    *out = NULL;
+    *nout = 0;
+    int64_t *f = malloc((n ? n : 1) * sizeof *f);
+    if (!f) return -1;
+    size_t k = 0;
+    sqlite3_stmt *st = NULL;
+    int rc = db_prep(r->db, "SELECT folder_id FROM assets WHERE id = ?", NULL, &st);
+    for (size_t i = 0; rc == SQLITE_OK && i < n; i++) {
+        sqlite3_reset(st);
+        sqlite3_bind_int64(st, 1, ids[i]);
+        int s = sqlite3_step(st);
+        if (s == SQLITE_ROW) f[k++] = sqlite3_column_int64(st, 0);
+        else if (s != SQLITE_DONE) rc = s;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_OK) fprintf(stderr, "library: assets event: %s\n", sqlite3_errstr(rc));
+    *out = unique_ids(f, k, nout);
+    free(f);
+    return rc == SQLITE_OK && *out ? 0 : -1;
+}
+
+static long long *ll_copy(const int64_t *v, size_t n)
+{
+    long long *c = malloc((n ? n : 1) * sizeof *c);
+    if (c)
+        for (size_t i = 0; i < n; i++) c[i] = (long long)v[i];
+    return c;
+}
+
+static void ev_push(rq *r, const char *name, const char *reason, long long *ids, size_t nids, long long *fids, size_t nf)
+{
+    if (r->nev >= (int)(sizeof r->ev / sizeof *r->ev)) {
+        free(ids), free(fids);
+        return;
+    }
+    r->ev[r->nev++] = (struct pend_ev){name, reason, ids, fids, nids, nf};
+}
+
+/* events.Assets(reason, ids, folders) as given (ids NULL: "many"). */
+static void ev_assets_raw(rq *r, const char *reason, const int64_t *ids, size_t n, const int64_t *fids, size_t nf)
+{
+    long long *i = ids && n ? ll_copy(ids, n) : NULL, *f = nf ? ll_copy(fids, nf) : NULL;
+    ev_push(r, "assets", reason, i, i ? n : 0, f, f ? nf : 0);
+}
+
+/* publishAssets: ids (null when empty or beyond 500) and their folders now, plus extra folders,
+ * ascending; a failed folder lookup sends ids null and folders [] (Go: "refetch everything").
+ * Call after the write committed, under a->mu. */
+static void ev_assets(rq *r, const char *reason, const int64_t *ids, size_t n, const int64_t *extra, size_t nextra)
+{
+    int64_t *fo = NULL, *all = NULL, *u = NULL;
+    size_t nf = 0, nu = 0;
+    if (folder_ids_of(r, ids, n, &fo, &nf) != 0) {
+        ev_assets_raw(r, reason, NULL, 0, NULL, 0);
+        free(fo);
+        return;
+    }
+    all = malloc((nf + nextra + 1) * sizeof *all);
+    if (all) {
+        if (nf) memcpy(all, fo, nf * sizeof *all);
+        if (nextra) memcpy(all + nf, extra, nextra * sizeof *all);
+        u = unique_ids(all, nf + nextra, &nu);
+    }
+    if (u) ev_assets_raw(r, reason, n <= WIRE_EV_MAX_ASSET_IDS ? ids : NULL, n, u, nu);
+    else ev_assets_raw(r, reason, NULL, 0, NULL, 0);
+    free(fo), free(all), free(u);
+}
+
+static void ev_folders(rq *r, const char *reason) { ev_push(r, "folders", reason, NULL, 0, NULL, 0); }
+
+/* Publish the queued events (a->mu released; a hub that is not running refuses them). */
+static void ev_flush(rq *r)
+{
+    for (int i = 0; i < r->nev; i++) {
+        struct pend_ev *e = &r->ev[i];
+        if (!strcmp(e->name, "assets")) (void)wire_ev_assets(e->reason, e->ids, e->nids, e->fids, e->nf);
+        else (void)wire_ev_folders(e->reason);
+        free(e->ids), free(e->fids);
+    }
+    r->nev = 0;
 }
 
 /* ---- query and body ------------------------------------------------------------------------- */
@@ -1437,6 +1546,30 @@ static int h_post_folders(rq *r)
     }
     if (ret == 0 && r->ar.oom) ret = oom(r);
     if (tx_end(r, ret == 0) != 0) return -1;
+    if (affected > 0) {
+        /* Every asset below the folder has a new want_path: refetch those folders (subtreeIDs:
+         * the folder and every folder below it, in path order). */
+        largs a = {0};
+        la_s(&a, out.path);
+        la_s(&a, ar_printf(&r->ar, "%s/", out.path));
+        la_s(&a, ar_printf(&r->ar, "%s0", out.path));
+        sqlite3_stmt *st = NULL;
+        ivec sub = {0};
+        int rc = r->ar.oom ? SQLITE_NOMEM : db_prep(r->db, "SELECT id FROM folders WHERE path = ? OR (path >= ? AND path < ?) ORDER BY path", &a, &st);
+        la_free(&a);
+        while (rc == SQLITE_OK && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+            iv_push(&sub, sqlite3_column_int64(st, 0));
+            rc = SQLITE_OK;
+        }
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE || sub.err) {
+            iv_free(&sub);
+            return rc == SQLITE_NOMEM || sub.err ? oom(r) : dberr(r, rc, "folders");
+        }
+        ev_assets_raw(r, "move", NULL, 0, sub.v, sub.n);
+        iv_free(&sub);
+    }
+    ev_folders(r, OPS[which].op);
     jb_printf(&r->out, "{\"affected_assets\":%lld,\"folder\":", affected);
     json_folder(&r->out, &out);
     jb_ch(&r->out, '}');
@@ -2236,6 +2369,15 @@ static int h_post_marks(rq *r)
     }
     size_t changed = 0;
     for (size_t i = 0; i < nres; i++) changed += res[i].changed;
+    if (changed) { /* the changed assets, in result order */
+        int64_t *cids = malloc(changed * sizeof *cids);
+        size_t k = 0;
+        for (size_t i = 0; cids && i < nres; i++)
+            if (res[i].changed) cids[k++] = res[i].id;
+        if (cids) ev_assets(r, "marks", cids, k, NULL, 0);
+        else ev_assets_raw(r, "marks", NULL, 0, NULL, 0);
+        free(cids);
+    }
     jbuf *b = &r->out;
     jb_printf(b, "{\"changed\":%zu,\"assets\":[", changed);
     for (size_t i = 0; i < nres; i++) {
@@ -2446,8 +2588,21 @@ static int h_post_trash(rq *r)
     if (tx_begin(r, 1)) return -1;
     trash_result *res = NULL;
     size_t n = 0;
+    /* the folders before, so deleted virtual copies still report theirs (an error is ignored) */
+    int64_t *before = NULL;
+    size_t nbefore = 0;
+    (void)folder_ids_of(r, f[0].ids, f[0].n, &before, &nbefore);
     int ret = set_trashed(r, f[0].ids, f[0].n, f[1].b, with_stack, with_copies, &res, &n);
-    if (tx_end(r, ret == 0) != 0) return -1;
+    if (tx_end(r, ret == 0) != 0) {
+        free(before);
+        return -1;
+    }
+    int64_t *tids = malloc((n ? n : 1) * sizeof *tids);
+    for (size_t i = 0; tids && i < n; i++) tids[i] = res[i].id;
+    if (tids) ev_assets(r, "trash", tids, n, before, before ? nbefore : 0);
+    else ev_assets_raw(r, "trash", NULL, 0, NULL, 0);
+    free(tids), free(before);
+    ev_folders(r, "counts");
     jb_puts(&r->out, "{\"assets\":[");
     for (size_t i = 0; i < n; i++) {
         jb_printf(&r->out, "%s{\"id\":%lld,\"trashed_at\":", i ? "," : "", (long long)res[i].id);
@@ -2519,7 +2674,11 @@ static int h_post_move(rq *r)
     const int64_t *ids = f[0].ids;
     size_t n = f[0].n;
     if (tx_begin(r, 1)) return -1;
-    int ret = check_ids(r, "ids", ids, n);
+    /* the folders the assets leave, for the event */
+    int64_t *from = NULL;
+    size_t nfrom = 0;
+    int ret = folder_ids_of(r, ids, n, &from, &nfrom) ? dberr(r, SQLITE_ERROR, "move") : 0;
+    if (ret == 0) ret = check_ids(r, "ids", ids, n);
     char *folder_path = NULL;
     ivec allv = {0}, masters = {0}, vc_only = {0}, follow = {0}, colliding = {0};
     imap copy_of = {0}, master_set = {0}, moving = {0};
@@ -2693,7 +2852,16 @@ static int h_post_move(rq *r)
     iv_free(&allv), iv_free(&masters), iv_free(&vc_only), iv_free(&follow), iv_free(&colliding);
     im_free(&copy_of), im_free(&master_set), im_free(&moving);
     sm_free(&names);
-    if (tx_end(r, ret == 0) != 0) return -1;
+    if (tx_end(r, ret == 0) != 0) {
+        free(from);
+        return -1;
+    }
+    int64_t *mids = malloc((nlist ? nlist : 1) * sizeof *mids);
+    for (size_t i = 0; mids && i < nlist; i++) mids[i] = after[i].id;
+    if (mids) ev_assets(r, "move", mids, nlist, from, nfrom);
+    else ev_assets_raw(r, "move", NULL, 0, NULL, 0);
+    free(mids), free(from);
+    ev_folders(r, "counts");
     jb_puts(&r->out, "{\"assets\":[");
     for (size_t i = 0; i < nlist; i++) {
         jb_printf(&r->out, "%s{\"id\":%lld,\"folder_id\":%lld,\"name\":", i ? "," : "", (long long)after[i].id, (long long)after[i].folder_id);
@@ -2897,28 +3065,484 @@ static int h_post_virtual_copy(rq *r)
     sqlite3_finalize(get);
     if (ret == 0 && r->ar.oom) ret = oom(r);
     if (tx_end(r, ret == 0) != 0) return -1;
+    /* each copy, then its master (Go: created[i].ID, created[i].CopyOf) */
+    int64_t *cids = malloc(2 * f.n * sizeof *cids);
+    size_t k = 0;
+    for (size_t i = 0; cids && i < f.n; i++) {
+        cids[k++] = out[i].id;
+        if (out[i].copy_of) cids[k++] = out[i].copy_of;
+    }
+    if (cids) ev_assets(r, "copy", cids, k, NULL, 0);
+    else ev_assets_raw(r, "copy", NULL, 0, NULL, 0);
+    free(cids);
+    ev_folders(r, "counts");
     jb_puts(&r->out, "{\"assets\":");
     json_assets(&r->out, out, f.n);
     jb_ch(&r->out, '}');
     return ok_json(r);
 }
 
-/* POST /api/assets/duplicate (4.6): the request is validated as in libraryapi; the physical
- * copy itself belongs to the storage service (Go: the Duplicator storageapi installs: stage the
- * original into the inbox, insert the rows, hand them to StoreInbox). This module has no access
- * to it, so it answers what libraryapi answers without a Duplicator. */
+/* POST /api/assets/duplicate (4.6; Go: libraryapi postDuplicate -> storageapi DuplicateAssets ->
+ * catalog.InsertDuplicateAssets -> storage StoreInbox). Each asset's original (a virtual copy's
+ * master's file) is copied and checked against its size and file SHA-256 before the catalog is
+ * touched; then ONE transaction inserts every standalone row (new rendition sha256, file_sha256 =
+ * the file's, " copy" name in the master's folder, the selected asset's edit, marks and keywords)
+ * while the files are hard-linked into the working root at want_path (lib_dup.h). All or
+ * nothing: a failure leaves no row and no file. The native daemon stores directly (as its
+ * import does) instead of through the inbox and a queued store operation, so the answer shows the
+ * duplicates stored (tier working, no pending store) where Go shows them pending; the end state
+ * is the same. */
+typedef struct dup_src {
+    int64_t id, size;
+    const char *tier, *stored_path, *file_name, *name;
+    unsigned char fsha[32];
+    char fsha_hex[65];
+} dup_src;
+
+/* catalog.Tx.InsertDuplicateAsset, the row stored at once (tier working, stored_path = want_path). */
+static int insert_duplicate(rq *r, sqlite3_stmt *get, int64_t src_id, int ad, const char *import_id, const char *now,
+                            char rend_hex[65], const char **dest, int64_t *new_id, int go)
+{
+    asset src, master;
+    int rc = get_asset(r, get, src_id, ad, &src);
+    if (rc == 1) return not_found(r, "asset", &src_id, 1);
+    if (rc) return -1;
+    if (src.trashed_at[0]) return conflict(r, "trashed", "cannot duplicate a trashed photo", &src_id, 1);
+    master = src;
+    if (src.copy_of) {
+        int64_t mid = src.copy_of;
+        rc = get_asset(r, get, mid, ad, &master);
+        if (rc == 1) return not_found(r, "asset", &mid, 1);
+        if (rc) return -1;
+        if (master.trashed_at[0]) return conflict(r, "trashed", "cannot duplicate a trashed photo", &src_id, 1);
+    }
+    largs a = {0};
+    char *folder_path = NULL;
+    la_i(&a, master.folder_id);
+    rc = db_text(r->db, &r->ar, "SELECT path FROM folders WHERE id = ?", &a, &folder_path);
+    la_free(&a);
+    if (rc) return dberr(r, rc == DB_NOROW ? SQLITE_ERROR : rc, "duplicate");
+    jbuf used = {0}; /* "\n<name_fold>\n" entries */
+    jb_ch(&used, '\n');
+    sqlite3_stmt *st;
+    la_i(&a, master.folder_id);
+    rc = db_prep(r->db, "SELECT name_fold FROM assets WHERE folder_id = ?", &a, &st);
+    la_free(&a);
+    if (rc) {
+        jb_free(&used);
+        return dberr(r, rc, "duplicate");
+    }
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const char *t = (const char *)sqlite3_column_text(st, 0);
+        jb_put(&used, t ? t : "", t ? (size_t)sqlite3_column_bytes(st, 0) : 0);
+        jb_ch(&used, '\n');
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) {
+        jb_free(&used);
+        return dberr(r, rc, "duplicate");
+    }
+    const char *name = NULL;
+    for (int k = 1; !used.err; k++) { /* formatDuplicateName */
+        char suffix[40];
+        if (k <= 1) snprintf(suffix, sizeof suffix, " copy");
+        else snprintf(suffix, sizeof suffix, " copy %d", k);
+        const char *cand = clamp_name_with_suffix(&r->ar, master.name, suffix);
+        const char *cf = cand ? ar_printf(&r->ar, "\n%s\n", lib_fold(&r->ar, cand, strlen(cand))) : NULL;
+        if (!cand || !cf) break;
+        if (!strstr(used.p, cf)) {
+            name = cand;
+            break;
+        }
+    }
+    int bad = used.err;
+    jb_free(&used);
+    if (bad || !name) return oom(r);
+    /* newDerivedSHA("okphotos:dup", fileSHA) */
+    unsigned char nonce[16], rend[32], zero = 0;
+    if (lib_random(nonce, sizeof nonce) != 0) return dberr(r, SQLITE_ERROR, "random");
+    const unsigned char *fsha = file_sha(&master);
+    const void *parts[] = {"okphotos:dup", &zero, fsha, &zero, nonce};
+    const size_t lens[] = {12, 1, 32, 1, 16};
+    lib_sha256(parts, lens, 5, rend);
+    lib_hex(rend, 32, rend_hex);
+    la_i(&a, src_id);
+    rc = db_prep(r->db, "SELECT edit_json, EXISTS (SELECT 1 FROM asset_keywords WHERE asset_id = ?1) FROM assets WHERE id = ?1", &a, &st);
+    la_free(&a);
+    if (rc) return dberr(r, rc, "duplicate");
+    const char *edit_json = NULL;
+    int has_kw = 0;
+    if ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        if (sqlite3_column_type(st, 0) != SQLITE_NULL) edit_json = ctext(st, 0, &r->ar);
+        has_kw = sqlite3_column_int(st, 1) != 0;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW) return dberr(r, rc == SQLITE_DONE ? SQLITE_ERROR : rc, "duplicate");
+    int meta_rev = src.rating != 0 || strcmp(src.flag, "none") || strcmp(src.label, "none") || edit_json || has_kw;
+    const char *want_path = ar_printf(&r->ar, "%s/%s", folder_path, name);
+    if (!want_path) return oom(r);
+    la_b(&a, rend, 32);
+    la_i(&a, master.size);
+    la_s(&a, master.kind);
+    la_i(&a, master.folder_id);
+    la_s(&a, name);
+    la_s(&a, lib_fold(&r->ar, name, strlen(name)));
+    la_s(&a, master.captured_at);
+    if (master.captured_offset[0]) la_s(&a, master.captured_offset);
+    else la_null(&a);
+    la_s(&a, now);
+    la_s(&a, master.make);
+    la_s(&a, master.model);
+    la_s(&a, master.lens);
+    la_i(&a, master.iso);
+    la_d(&a, master.shutter);
+    la_d(&a, master.aperture);
+    la_d(&a, master.focal);
+    la_i(&a, master.width);
+    la_i(&a, master.height);
+    la_i(&a, master.orientation);
+    if (master.emb_w > 0 && master.emb_h > 0) la_i(&a, master.emb_w), la_i(&a, master.emb_h);
+    else la_null(&a), la_null(&a);
+    if (master.develop_reason[0]) la_s(&a, master.develop_reason);
+    else la_null(&a);
+    la_i(&a, src.rating);
+    la_s(&a, src.flag);
+    la_s(&a, src.label);
+    la_i(&a, master.damaged);
+    la_s(&a, import_id);
+    la_i(&a, edit_json ? 1 : 0);
+    if (edit_json) la_s(&a, edit_json), la_s(&a, now);
+    else la_null(&a), la_null(&a);
+    la_i(&a, meta_rev);
+    if (!go) { /* stored at once */
+        la_s(&a, want_path);
+        la_s(&a, now);
+    }
+    la_s(&a, !strcmp(src.flag, "pick") && !master.damaged ? "picked" : "working");
+    la_s(&a, want_path);
+    la_b(&a, fsha, 32);
+#define DUP_INSERT_COLS                                                                                                \
+    "INSERT INTO assets("                                                                                              \
+    " sha256, size, kind, folder_id, name, name_fold, stack_id, stack_top,"                                            \
+    " captured_at, captured_offset, imported_at, make, model, lens, iso, shutter,"                                     \
+    " aperture, focal, width, height, orientation, embedded_width, embedded_height,"                                   \
+    " develop_reason, rating, flag, label, damaged, source_path, import_id,"                                           \
+    " edit_rev, edit_json, edit_updated_at, meta_rev, tier, stored_path,"                                              \
+    " stored_verified_at, sidecar_rev_stored, local_state, want_tier, want_path,"                                      \
+    " copy_of, copy_name, file_sha256"                                                                                 \
+    ") VALUES(?,?,?,?,?,?,NULL,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, '', ?,?,?,?,?,"
+    /* Go layout: catalog.Tx.InsertDuplicateAsset as is (tier '', in the inbox, a store follows) */
+    rc = db_exec(r->db,
+                 go ? DUP_INSERT_COLS "'','',NULL,0,'inbox',?,?,NULL,'',?)"
+                    : DUP_INSERT_COLS "'working',?,?,0,'none',?,?,NULL,'',?)",
+                 &a, NULL);
+#undef DUP_INSERT_COLS
+    la_free(&a);
+    if (rc) return dberr(r, rc, "insert duplicate");
+    *new_id = sqlite3_last_insert_rowid(r->db);
+    *dest = want_path;
+    if (edit_json) {
+        la_i(&a, *new_id);
+        la_i(&a, 1);
+        la_s(&a, now);
+        la_s(&a, "Duplicate");
+        la_s(&a, edit_json);
+        rc = db_exec(r->db, "INSERT INTO edit_history(asset_id, rev, at, label, params) VALUES(?,?,?,?,?)", &a, NULL);
+        la_free(&a);
+        if (rc) return dberr(r, rc, "duplicate history");
+    }
+    la_i(&a, *new_id);
+    la_i(&a, src_id);
+    rc = db_exec(r->db, "INSERT OR IGNORE INTO asset_keywords(keyword_id, asset_id) SELECT keyword_id, ? FROM asset_keywords WHERE asset_id = ?", &a, NULL);
+    la_free(&a);
+    return rc ? dberr(r, rc, "duplicate keywords") : 0;
+}
+
+static int dup_internal(rq *r, const char *what, int err)
+{
+    fprintf(stderr, "library: duplicate: %s: %s\n", what,
+            err == DUP_E_INTEGRITY ? "the copy does not match the recorded size and SHA-256" : strerror(err < 0 ? -err : err));
+    err_set(&r->e, 500, "internal_error", "internal error; see the daemon log");
+    return -1;
+}
+
+/* A served Go library (storageapi DuplicateAssets): every source is copied, verified, into its
+ * own STATE/inbox/d_<16 hex>/ before the catalog changes (lib_dup.h); then one transaction inserts
+ * the rows (tier '', local_state 'inbox') and queues their store operations; the storage engine
+ * stores them on the working root. A failure before the commit leaves no row and no staged file. */
+static int duplicate_go(rq *r, const bfield *f, const dup_src *src)
+{
+    app *A = r->a;
+    char (*ids)[24] = ar_alloc(&r->ar, f->n * sizeof *ids);
+    char (*rels)[192] = ar_alloc(&r->ar, f->n * sizeof *rels);
+    int64_t *new_ids = ar_alloc(&r->ar, f->n * sizeof *new_ids);
+    const char **dest = ar_alloc(&r->ar, f->n * sizeof *dest);
+    char (*rend)[65] = ar_alloc(&r->ar, f->n * sizeof *rend);
+    asset *out = ar_alloc(&r->ar, f->n * sizeof *out);
+    if (!ids || !rels || !new_ids || !dest || !rend || !out) return oom(r);
+    size_t staged = 0;
+    int ret = 0;
+    /* Phase 1: stage and check every file. */
+    for (size_t i = 0; i < f->n; i++) {
+        int e = dup_go_stage(A, src[i].tier, src[i].stored_path, src[i].fsha_hex, src[i].file_name, src[i].size, src[i].fsha,
+                             ids[i], rels[i], sizeof rels[i]);
+        if (e == 0) {
+            staged++;
+            continue;
+        }
+        if (e == -ENOENT || e == -EHOSTDOWN) {
+            const char *role = src[i].tier[0] ? src[i].tier : "working";
+            err_set(&r->e, 503, "root_offline", "cannot duplicate %s: the %s root is offline", src[i].name, role);
+            r->e.root_set = 1;
+            snprintf(r->e.root, sizeof r->e.root, "%s", role);
+            ret = -1;
+        } else {
+            char what[96];
+            snprintf(what, sizeof what, "the original of asset %lld", (long long)src[i].id);
+            ret = dup_internal(r, what, e == -EBADMSG ? DUP_E_INTEGRITY : e);
+        }
+        break;
+    }
+    if (ret) {
+        for (size_t i = 0; i < staged; i++) dup_go_unstage(A, ids[i]);
+        return -1;
+    }
+    /* Phase 2: rows and store operations, one transaction. */
+    char now[24];
+    lib_now(now);
+    sqlite3_stmt *get = NULL;
+    pthread_mutex_lock(&A->mu);
+    ret = tx_begin(r, 1);
+    int began = ret == 0, ad = 0;
+    if (ret == 0) {
+        ad = auto_demote(r);
+        ret = stmt_asset_by_id(r, &get);
+    }
+    for (size_t i = 0; ret == 0 && i < f->n; i++) {
+        ret = insert_duplicate(r, get, f->ids[i], ad, ids[i], now, rend[i], &dest[i], &new_ids[i], 1);
+        if (ret == 0 && dup_go_queue_store_locked(A, new_ids[i], rels[i]) != 0) ret = dberr(r, SQLITE_ERROR, "queue the store");
+    }
+    int committed = 0;
+    if (began) {
+        if (tx_end(r, ret == 0) != 0) ret = -1;
+        else committed = ret == 0;
+    }
+    if (committed) {
+        dup_kill_point("committed");
+        ev_assets(r, "duplicate", new_ids, f->n, NULL, 0);
+        ev_folders(r, "counts");
+    }
+    pthread_mutex_unlock(&A->mu);
+    if (!committed) {
+        for (size_t i = 0; i < f->n; i++) dup_go_unstage(A, ids[i]);
+        sqlite3_finalize(get);
+        return -1;
+    }
+    storage_kick(A); /* outside a->mu: the runner takes it */
+    /* The rows as they are now (pending: their store operations). */
+    pthread_mutex_lock(&A->mu);
+    sqlite3_reset(get);
+    if (tx_begin(r, 0) == 0) {
+        for (size_t i = 0; ret == 0 && i < f->n; i++) {
+            int g = get_asset(r, get, new_ids[i], ad, &out[i]);
+            if (g == 1) ret = not_found(r, "asset", &new_ids[i], 1);
+            else if (g) ret = -1;
+        }
+        tx_end(r, 0);
+    } else {
+        ret = -1;
+    }
+    sqlite3_finalize(get);
+    pthread_mutex_unlock(&A->mu);
+    if (ret) return -1;
+    jb_puts(&r->out, "{\"assets\":");
+    json_assets(&r->out, out, f->n);
+    jb_ch(&r->out, '}');
+    return ok_json(r);
+}
+
 static int h_post_duplicate(rq *r)
 {
+    app *A = r->a;
     bfield f = {.name = "ids", .kind = BK_I64S};
-    if (ids_body(r, &f, MAX_COPY_IDS)) return -1;
-    for (size_t i = 0; i < f.n; i++)
-        for (size_t j = 0; j < i; j++)
+    /* validation (body_decode reads JSON through the catalog connection: under a->mu) */
+    pthread_mutex_lock(&A->mu);
+    int ret = ids_body(r, &f, MAX_COPY_IDS);
+    for (size_t i = 0; ret == 0 && i < f.n; i++)
+        for (size_t j = 0; ret == 0 && j < i; j++)
             if (f.ids[i] == f.ids[j]) {
                 err_bad_request(&r->e, "ids", "ids must not contain duplicates");
-                return -1;
+                ret = -1;
             }
-    err_set(&r->e, 501, "not_implemented", "file duplication requires the storage service");
-    return -1;
+    /* After a restore the tier roots are reconciled first (app.h): like an import, held. */
+    app_reconcile rr;
+    if (ret == 0 && (app_reconcile_locked(r->db, &rr) != 0 || rr.needed)) {
+        err_set(&r->e, 409, "reconcile_needed",
+                "duplicate is held: a restore installed an older catalog, so the tier roots must be reconciled first. "
+                "Verify both tier roots (POST /api/storage/verify); storage actions resume when a complete verify finds "
+                "nothing (apply its repair plan, then verify again)");
+        ret = -1;
+    }
+    pthread_mutex_unlock(&A->mu);
+    if (ret) return -1;
+    int go = A->layout == APP_LAYOUT_GO;
+    int rootfd = go ? (dup_go_storage_ready(A) ? -EAGAIN : -ENOENT) : dup_tier_root(A, "working");
+    if (rootfd == -ENOENT) {
+        err_set(&r->e, 503, "unavailable", "storage engine is not ready");
+        return -1;
+    }
+    /* Pre-flight: every asset exists and is not trashed (Go's order: missing ids are listed, a
+     * trashed one answers at once). */
+    dup_src *src = ar_alloc(&r->ar, f.n * sizeof *src);
+    if (!src) ret = oom(r);
+    sqlite3_stmt *get = NULL;
+    int ad = 0;
+    if (ret == 0) {
+        pthread_mutex_lock(&A->mu);
+        ret = tx_begin(r, 0);
+        if (ret == 0) {
+            ad = auto_demote(r);
+            ret = stmt_asset_by_id(r, &get);
+            int64_t *missing = ret == 0 ? ar_alloc(&r->ar, f.n * sizeof *missing) : NULL;
+            size_t nm = 0;
+            if (ret == 0 && !missing) ret = oom(r);
+            for (size_t i = 0; ret == 0 && i < f.n; i++) {
+                asset as;
+                int g = get_asset(r, get, f.ids[i], ad, &as);
+                if (g == 1) {
+                    missing[nm++] = f.ids[i];
+                    continue;
+                }
+                if (g) ret = -1;
+                else if (as.trashed_at[0]) ret = conflict(r, "trashed", "cannot duplicate a trashed photo", &f.ids[i], 1);
+                else {
+                    src[i].id = as.id;
+                    src[i].size = as.size;
+                    src[i].tier = as.tier; /* a virtual copy's: its master's */
+                    src[i].stored_path = as.stored_path;
+                    src[i].name = as.name;
+                    src[i].file_name = as.copy_of && as.file_name[0] ? as.file_name : as.name;
+                    memcpy(src[i].fsha, file_sha(&as), 32);
+                    lib_hex(src[i].fsha, 32, src[i].fsha_hex);
+                }
+            }
+            if (ret == 0 && nm) ret = not_found(r, "asset", missing, nm);
+            sqlite3_finalize(get);
+            get = NULL;
+            tx_end(r, 0);
+        }
+        pthread_mutex_unlock(&A->mu);
+    }
+    if (ret) {
+        if (rootfd >= 0) close(rootfd);
+        return -1;
+    }
+    if (go) return duplicate_go(r, &f, src);
+    /* Phase 1: stage and check every file before the catalog changes. */
+    dup_stage *stage = NULL;
+    int e = dup_begin(A, f.n, &stage);
+    if (e) ret = dup_internal(r, "staging directory", e);
+    for (size_t i = 0; ret == 0 && i < f.n; i++) {
+        e = dup_copy(stage, i, src[i].tier, src[i].stored_path, src[i].fsha_hex, src[i].file_name, src[i].size, src[i].fsha);
+        if (e == 0) continue;
+        int tfd = -ENOENT;
+        if (e == -ENOENT && (!strcmp(src[i].tier, "working") || !strcmp(src[i].tier, "picked")))
+            tfd = dup_tier_root(A, src[i].tier);
+        if (e == -ENOENT && tfd < 0) {
+            const char *role = src[i].tier[0] ? src[i].tier : "working";
+            err_set(&r->e, 503, "root_offline", "cannot duplicate %s: the %s root is offline", src[i].name, role);
+            r->e.root_set = 1;
+            snprintf(r->e.root, sizeof r->e.root, "%s", role);
+            ret = -1;
+        } else {
+            char what[96];
+            snprintf(what, sizeof what, "the original of asset %lld", (long long)src[i].id);
+            ret = dup_internal(r, what, e);
+        }
+        if (tfd >= 0) close(tfd);
+    }
+    if (ret == 0 && rootfd < 0) {
+        err_set(&r->e, 503, "root_offline", "cannot duplicate: the working root is offline");
+        r->e.root_set = 1;
+        snprintf(r->e.root, sizeof r->e.root, "working");
+        ret = -1;
+    }
+    if (ret) {
+        dup_end(stage);
+        if (rootfd >= 0) close(rootfd);
+        return -1;
+    }
+    /* Phase 2: rows and links, one transaction (a->tier_mu, then a->mu: app.h). */
+    int64_t *new_ids = ar_alloc(&r->ar, f.n * sizeof *new_ids);
+    const char **dest = ar_alloc(&r->ar, f.n * sizeof *dest);
+    char (*rend)[65] = ar_alloc(&r->ar, f.n * sizeof *rend);
+    const char **rendp = ar_alloc(&r->ar, f.n * sizeof *rendp);
+    asset *out = ar_alloc(&r->ar, f.n * sizeof *out);
+    if (!new_ids || !dest || !rend || !rendp || !out) {
+        dup_end(stage);
+        close(rootfd);
+        return oom(r);
+    }
+    char now[24];
+    lib_now(now);
+    pthread_mutex_lock(&A->tier_mu);
+    pthread_mutex_lock(&A->mu);
+    ret = tx_begin(r, 1);
+    int began = ret == 0;
+    if (ret == 0) {
+        ad = auto_demote(r);
+        ret = stmt_asset_by_id(r, &get);
+    }
+    for (size_t i = 0; ret == 0 && i < f.n; i++) {
+        ret = insert_duplicate(r, get, f.ids[i], ad, dup_id(stage), now, rend[i], &dest[i], &new_ids[i], 0);
+        rendp[i] = rend[i];
+    }
+    if (ret == 0 && (e = dup_journal(stage, dest, rendp)) != 0) ret = dup_internal(r, "journal", e);
+    for (size_t i = 0; ret == 0 && i < f.n; i++) {
+        e = dup_link(stage, rootfd, i, dest[i]);
+        if (e == -EEXIST) {
+            err_set(&r->e, 409, "dest_exists", "cannot duplicate %s: a file named %s is already in the working root", src[i].name,
+                    dest[i]);
+            err_ids(&r->e, &f.ids[i], 1);
+            ret = -1;
+        } else if (e) {
+            ret = dup_internal(r, "link into the working root", e);
+        }
+    }
+    if (ret == 0) dup_kill_point("linked");
+    if (ret == 0 && (e = dup_sync(stage, rootfd)) != 0) ret = dup_internal(r, "sync the working root", e);
+    if (began) {
+        if (tx_end(r, ret == 0) != 0) {
+            ret = -1;
+            dup_unlink_all(stage, rootfd); /* not committed: no file without its row */
+        }
+    }
+    if (ret == 0) {
+        dup_kill_point("committed");
+        ev_assets(r, "duplicate", new_ids, f.n, NULL, 0);
+        ev_folders(r, "counts");
+        sqlite3_reset(get);
+        if (tx_begin(r, 0) == 0) {
+            for (size_t i = 0; ret == 0 && i < f.n; i++) {
+                int g = get_asset(r, get, new_ids[i], ad, &out[i]);
+                if (g == 1) ret = not_found(r, "asset", &new_ids[i], 1);
+                else if (g) ret = -1;
+            }
+            tx_end(r, 0);
+        } else {
+            ret = -1;
+        }
+    }
+    sqlite3_finalize(get);
+    pthread_mutex_unlock(&A->mu);
+    pthread_mutex_unlock(&A->tier_mu);
+    dup_end(stage);
+    close(rootfd);
+    if (ret) return -1;
+    jb_puts(&r->out, "{\"assets\":");
+    json_assets(&r->out, out, f.n);
+    jb_ch(&r->out, '}');
+    return ok_json(r);
 }
 
 /* ---- saved filters (4.7) -------------------------------------------------------------------- */
@@ -3245,6 +3869,7 @@ static int h_post_asset_keywords(rq *r)
     free(rem);
     iv_free(&add_ids), iv_free(&missing), iv_free(&kw_list);
     if (tx_end(r, ret == 0) == 0) {
+        ev_assets(r, "keywords", fids->ids, fids->n, NULL, 0); /* the request's ids, as given */
         jb_puts(&r->out, "{\"assets\":[");
         jb_put(&r->out, revs.p ? revs.p : "", revs.n);
         jb_puts(&r->out, "],\"keywords\":[");
@@ -3427,6 +4052,17 @@ static int h_post_collection_assets(rq *r)
         jb_free(&cj);
         return -1;
     }
+    if (added + removed > 0) { /* add then remove, as given (duplicates kept) */
+        int64_t *cids = malloc((total ? total : 1) * sizeof *cids);
+        if (cids) {
+            if (f[0].n) memcpy(cids, f[0].ids, f[0].n * sizeof *cids);
+            if (f[1].n) memcpy(cids + f[0].n, f[1].ids, f[1].n * sizeof *cids);
+            ev_assets(r, "collections", cids, total, NULL, 0);
+        } else {
+            ev_assets_raw(r, "collections", NULL, 0, NULL, 0);
+        }
+        free(cids);
+    }
     jb_printf(&r->out, "{\"added\":%lld,\"collection\":", added);
     jb_put(&r->out, cj.p, cj.n);
     jb_printf(&r->out, ",\"removed\":%lld}", removed);
@@ -3438,7 +4074,7 @@ static int h_post_collection_assets(rq *r)
 /* ---- images (5) ----------------------------------------------------------------------------- */
 
 typedef struct img_asset {
-    int64_t edit_rev, emb_w;
+    int64_t id, edit_rev, emb_w;
     const char *kind, *develop_reason, *tier;
     char file_sha[65];
 } img_asset;
@@ -3453,7 +4089,7 @@ static int img_lookup(rq *r, const unsigned char sum[32], img_asset *out)
                      "SELECT a.edit_rev, a.kind, ifnull(a.develop_reason, ''), ifnull(a.embedded_width, 0),"
                      " CASE WHEN a.copy_of IS NOT NULL THEN (SELECT m.tier FROM assets m WHERE m.id = a.copy_of) ELSE a.tier END,"
                      " CASE WHEN a.copy_of IS NOT NULL THEN (SELECT coalesce(m.file_sha256, m.sha256) FROM assets m WHERE m.id = a.copy_of)"
-                     " ELSE coalesce(a.file_sha256, a.sha256) END"
+                     " ELSE coalesce(a.file_sha256, a.sha256) END, a.id"
                      " FROM assets a WHERE a.sha256 = ?",
                      &a, &st);
     la_free(&a);
@@ -3465,6 +4101,7 @@ static int img_lookup(rq *r, const unsigned char sum[32], img_asset *out)
         out->develop_reason = ctext(st, 2, &r->ar);
         out->emb_w = sqlite3_column_int64(st, 3);
         out->tier = ctext(st, 4, &r->ar);
+        out->id = sqlite3_column_int64(st, 6);
         unsigned char fs[32];
         cblob32(st, 5, fs);
         static const unsigned char zero[32];
@@ -3480,10 +4117,16 @@ static int img_lookup(rq *r, const unsigned char sum[32], img_asset *out)
     return rc;
 }
 
-/* Opens ROOT/<rel> without following any symlink below the root (each component O_NOFOLLOW).
- * want_dir: the last component is a directory. Returns an fd or -1 (errno). */
+/* Opens <root>/<rel> without following any symlink below root (each component O_NOFOLLOW).
+ * want_dir: the last component is a directory. Returns an fd or -1 (errno). The image routes
+ * pass a->cache_dir and a cache-relative <kind>/ab/cd/<name> (as app_open_in(APP_DIR_CACHE) of
+ * the Go layout: never a->root + "cache/"), so one path serves ROOT/cache and a Go CACHE. */
 static int open_beneath(const char *root, const char *rel, int want_dir)
 {
+    if (!root) {
+        errno = ENOENT;
+        return -1;
+    }
     int dfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) return -1;
     char buf[512];
@@ -3543,13 +4186,37 @@ static int not_modified(const ok_request *req, const char *tag)
     return 0;
 }
 
+/* The entry's bytes as the whole body, as libraryapi serveFile does (io.Copy: always 200, no
+ * Range, no Accept-Ranges). ok_res_file would honour Range and add Accept-Ranges, so it is used
+ * only for an entry the host cannot hold in memory (above OK_MAX_BYTES, or the host's reply
+ * memory is full: ENOBUFS). 0, or -1 when the caller should fall back to the file reply. */
+static int entry_bytes(ok_response *res, int fd)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > OK_MAX_BYTES) return -1;
+    size_t n = (size_t)st.st_size, got = 0;
+    char *buf = malloc(n ? n : 1);
+    if (!buf) return -1;
+    while (got < n) {
+        ssize_t k = pread(fd, buf + got, n - got, (off_t)got);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;
+        got += (size_t)k;
+    }
+    char extra;
+    int rc = got == n && pread(fd, &extra, 1, (off_t)n) == 0 ? ok_res_bytes(res, 200, "image/jpeg", buf, n) : -1;
+    free(buf);
+    return rc;
+}
+
 /* Writes a cache entry (fd) as image/jpeg with its tag and cache policy. Cacheable answers to a
  * matching If-None-Match were sent as 304 before; OkCore's 304 is always immutable, so a
  * no-store one (rev behind or ahead, stale) is answered 200 in full, which HTTP allows. */
 static int serve_entry(rq *r, int fd, const char *tag, int immutable, const char *cur_rev, int stale, int touch)
 {
     if (touch) futimens(fd, NULL); /* LRU of previews/embedded: last use as mtime, as internal/cache */
-    int rc = ok_res_file(r->res, r->req, fd, "image/jpeg");
+    int rc = entry_bytes(r->res, fd);
+    if (rc != 0) rc = ok_res_file(r->res, r->req, fd, "image/jpeg");
     close(fd);
     if (rc == 0) rc = ok_res_cache(r->res, tag, immutable);
     if (rc == 0 && cur_rev) rc = ok_res_header(r->res, "X-OKPhotos-Rev", cur_rev);
@@ -3600,7 +4267,8 @@ static int has_no_preview(const img_asset *a)
     return !strcmp(a->kind, "video") || (!strcmp(a->kind, "other") && strcmp(a->develop_reason, "tiff") != 0);
 }
 
-/* GET /img/thumb/{sha}/{rev} and /img/preview/{sha}/{rev} (5): served from ROOT/cache/<kind>. */
+/* GET /img/thumb/{sha}/{rev} and /img/preview/{sha}/{rev} (5): served from <cache>/<kind> (a->cache_dir),
+ * generated there on a miss (rendition.c). */
 static int get_rendition(rq *r, int preview)
 {
     const char *kind = preview ? "previews" : "thumbs", *what = preview ? "preview" : "thumbnail";
@@ -3620,12 +4288,18 @@ static int get_rendition(rq *r, int preview)
     snprintf(tag, sizeof tag, "%c-%s-%lld", tchar, sha, (long long)cur);
     if (rev == cur && not_modified(r->req, tag)) return ok_res_not_modified(r->res, tag) == 0 ? 1 : -1;
     char rel[256];
-    snprintf(rel, sizeof rel, "cache/%s/%.2s/%.2s/%s-%lld.jpg", kind, sha, sha + 2, sha, (long long)cur);
-    int fd = open_beneath(r->a->root, rel, 0);
+    snprintf(rel, sizeof rel, "%s/%.2s/%.2s/%s-%lld.jpg", kind, sha, sha + 2, sha, (long long)cur);
+    int fd = open_beneath(r->a->cache_dir, rel, 0);
     if (fd >= 0) return serve_entry(r, fd, tag, rev == cur, rev == cur ? NULL : cur_rev, 0, preview) == 0 ? 1 : -1;
-    /* The current rendition is not cached (and is not generated here): an older one, stale. */
-    snprintf(rel, sizeof rel, "cache/%s/%.2s/%.2s", kind, sha, sha + 2);
-    int dfd = cur > 0 ? open_beneath(r->a->root, rel, 1) : -1;
+    /* Not cached: produced now (Go: the Renditions hook), unless the kind has none. */
+    if (!has_no_preview(&a)) {
+        fd = rendition_render(r->a, a.id, a.file_sha, preview, cur);
+        if (fd >= 0) return serve_entry(r, fd, tag, rev == cur, rev == cur ? NULL : cur_rev, 0, preview) == 0 ? 1 : -1;
+    }
+    /* The current rendition cannot be produced now: an older one, stale. A failed generation is
+     * then 503 unavailable with the root (libraryapi renditionError), as is a miss below. */
+    snprintf(rel, sizeof rel, "%s/%.2s/%.2s", kind, sha, sha + 2);
+    int dfd = cur > 0 ? open_beneath(r->a->cache_dir, rel, 1) : -1;
     if (dfd >= 0) {
         DIR *d = fdopendir(dfd);
         long long best = -1;
@@ -3646,8 +4320,8 @@ static int get_rendition(rq *r, int preview)
         if (d) closedir(d);
         else close(dfd);
         if (best >= 0) {
-            snprintf(rel, sizeof rel, "cache/%s/%.2s/%.2s/%s-%lld.jpg", kind, sha, sha + 2, sha, best);
-            fd = open_beneath(r->a->root, rel, 0);
+            snprintf(rel, sizeof rel, "%s/%.2s/%.2s/%s-%lld.jpg", kind, sha, sha + 2, sha, best);
+            fd = open_beneath(r->a->cache_dir, rel, 0);
             if (fd >= 0) {
                 char old_tag[160];
                 snprintf(old_tag, sizeof old_tag, "%c-%s-%lld", tchar, sha, best);
@@ -3682,8 +4356,10 @@ static int h_get_embedded(rq *r)
     char tag[80], rel[256];
     snprintf(tag, sizeof tag, "e-%s", a.file_sha);
     if (not_modified(r->req, tag)) return ok_res_not_modified(r->res, tag) == 0 ? 1 : -1;
-    snprintf(rel, sizeof rel, "cache/embedded/%.2s/%.2s/%s.jpg", a.file_sha, a.file_sha + 2, a.file_sha);
-    int fd = open_beneath(r->a->root, rel, 0);
+    snprintf(rel, sizeof rel, "embedded/%.2s/%.2s/%s.jpg", a.file_sha, a.file_sha + 2, a.file_sha);
+    int fd = open_beneath(r->a->cache_dir, rel, 0);
+    if (fd >= 0) return serve_entry(r, fd, tag, 1, NULL, 0, 1) == 0 ? 1 : -1;
+    fd = rendition_embedded(r->a, a.id, a.file_sha); /* Go: the Renditions hook */
     if (fd >= 0) return serve_entry(r, fd, tag, 1, NULL, 0, 1) == 0 ? 1 : -1;
     return unavailable(r, &a, "embedded JPEG");
 }
@@ -3708,7 +4384,7 @@ static const route ROUTES[] = {
     {"POST", "/api/assets/trash", h_post_trash, 0},
     {"POST", "/api/assets/move", h_post_move, 0},
     {"POST", "/api/assets/virtual-copy", h_post_virtual_copy, 0},
-    {"POST", "/api/assets/duplicate", h_post_duplicate, 0},
+    {"POST", "/api/assets/duplicate", h_post_duplicate, 1},
     {"GET", "/api/filters", h_get_filters, 0},
     {"POST", "/api/filters", h_post_filters, 0},
     {"DELETE", "/api/filters/{id}", h_delete_filter, 0},
@@ -3773,8 +4449,22 @@ static int send_error(rq *r)
     return rc == 0 ? 0 : -1;
 }
 
+/* app.h "Layouts": the library module serves a Go layout in full. Its catalog routes touch no
+ * file; its /img/ renditions are read from and published to a->cache_dir (a Go CACHE) and made
+ * from originals that app_open_original finds in a Go library (inbox, SSD copy, or a local or
+ * authorized okdisk:// tier root, verified: md_original.c); duplicates are staged in STATE/inbox
+ * and handed to the storage engine (duplicate_go). */
+const int library_go_layout = 1;
+
+static app *recover_app;
+static void recover_once(void) { dup_recover(recover_app); }
+
 int library_handle(app *a, const ok_request *req, ok_response *res)
 {
+    /* Duplicate batches a stop interrupted are settled before the first library request. */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    recover_app = a;
+    pthread_once(&once, recover_once);
     const char *path = ok_req_path(req), *method = ok_req_method(req);
     if (!path || !method) return 1;
     if (strncmp(path, "/api/", 5) != 0 && strncmp(path, "/img/", 5) != 0) return 1;
@@ -3813,6 +4503,7 @@ int library_handle(app *a, const ok_request *req, ok_response *res)
     if (rc == 0 && !found->images) rc = found->h(&r);
     pthread_mutex_unlock(&a->mu);
     if (rc == 0 && found->images) rc = found->h(&r); /* locks a->mu for its catalog lookup */
+    ev_flush(&r); /* before the answer, as Go */
     int out;
     if (rc == 1) out = 0;                       /* an image handler answered */
     else if (rc == 0 && r.status) out = app_json(res, r.status, jb_cstr(&r.out)) == 0 ? 0 : -1;
