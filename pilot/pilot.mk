@@ -10,11 +10,11 @@
 #                        OKCORE_ASSETS assets (default 500), e.g. for benchmarks
 #
 # The SDK is a local, offline copy (pilot/README.md "SDK"), for example
-#   make -C ../okcore/build/sdk fetch DEST=$(abspath build/okcore-0.2.0)
+#   make -C ../okcore/build/sdk fetch DEST=$(abspath build/okcore-0.3.0)
 # No Go, Python, npm or network. Needs cc, libsqlite3, and for the fixture and tests the sqlite3
 # CLI, sha256sum, curl and jq.
 
-OKCORE_SDK    ?= $(abspath build/okcore-0.2.0)
+OKCORE_SDK    ?= $(abspath build/okcore-0.3.0)
 OKCORE_PORT   ?= 0
 OKCORE_ROOT   ?=
 OKCORE_ASSETS ?= 500
