@@ -240,10 +240,12 @@ req POST /api/develop/open "{\"id\": $A1}"
 expect "open again: same session" 200 ".session == \"$S1\""
 
 # ---- 6.3 render ---------------------------------------------------------------------------
+# OkCore 0.3 allows 4 X- headers per response: Width, Height, Format and Scale are sent, Seq is
+# not (native/README.md "Gaps"); the check pins that down.
 VIEW='"view": {"x": 0, "y": 0, "w": 1, "h": 1, "out_w": 120, "out_h": 80}'
 req POST /api/develop/render "{\"session\": \"$S1\", \"seq\": 1, $VIEW}"
 if [ "$CODE" = 200 ] && [ "$(size)" = 38400 ] && [ "$(hdr X-OKPhotos-Width)" = 120 ] && [ "$(hdr X-OKPhotos-Height)" = 80 ] &&
-   [ "$(hdr X-OKPhotos-Format)" = rgba8 ] && [ "$(hdr X-OKPhotos-Seq)" = 1 ] && [ "$(hdr X-OKPhotos-Scale)" = 1 ] &&
+   [ "$(hdr X-OKPhotos-Format)" = rgba8 ] && [ -z "$(hdr X-OKPhotos-Seq)" ] && [ "$(hdr X-OKPhotos-Scale)" = 1 ] &&
    [ "$(hdr Content-Type)" = application/octet-stream ]; then ok; else bad "render rgba8 ($CODE, $(size) bytes)"; fi
 STORED=$(mean)
 req POST /api/develop/render "{\"session\": \"$S1\", \"seq\": 2, \"params\": {\"v\": 1, \"exposure\": 2}, $VIEW}"

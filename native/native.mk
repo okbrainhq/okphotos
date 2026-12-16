@@ -12,7 +12,7 @@
 #
 # Sources: every native/*.c is compiled (one object each, recompiled only when its content, the
 # native/*.h headers, the flags or the SDK change) and linked with libokphoto ($(CORE_LIB)),
-# the OkCore SDK's libokcore.a, the system SQLite and pthreads. A module file
+# the OkCore SDK's libokcore.a, the system SQLite, zlib and pthreads. A module file
 # native/{library,develop,import,storage,backup}.c also defines APP_HAVE_<MODULE>, so main.c
 # dispatches to its <module>_handle (native/app.h). The UI files are the production ones of
 # internal/server/static (embedded with the SDK's ok-embed), the schema is every
@@ -54,7 +54,7 @@ NATIVE_DEFS := $(call native_mod,library,LIBRARY) $(call native_mod,develop,DEVE
 NATIVE_CC   = $(CC) -std=c11 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Wall -Wextra -Wpedantic -Wshadow \
               -fstack-protector-strong $(NATIVE_CFLAGS) -pthread -I$(NATIVE_SDK)/include -Icore/include \
               -Inative -I$(NATIVE_OUT)/gen
-NATIVE_LIBS = $(CORE_LIB) $(NATIVE_SDK)/lib/libokcore.a -lsqlite3 -lm -pthread
+NATIVE_LIBS = $(CORE_LIB) $(NATIVE_SDK)/lib/libokcore.a -lsqlite3 -lz -lm -pthread
 native_sq   = '$(subst ','\'',$(1))'
 
 .PHONY: native native-init native-run native-check

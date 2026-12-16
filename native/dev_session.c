@@ -1351,11 +1351,14 @@ int dv_render(app *a, const ok_request *req, ok_response *res, const char *sid, 
         rc = dv_internal(res);
         goto out;
     }
+    /* OkCore 0.3 sends at most OK_MAX_RES_HEADERS (4) X- headers per response: the four the UI
+     * reads (static/api.js, modules/develop.js). X-OKPhotos-Seq, which only repeats the
+     * request's own seq, does not fit (native/README.md "Gaps"). */
     header(res, "X-OKPhotos-Width", v->out_w);
     header(res, "X-OKPhotos-Height", v->out_h);
     ok_res_header(res, "X-OKPhotos-Format", jpeg ? "jpeg" : "rgba8");
-    header(res, "X-OKPhotos-Seq", seq);
     header(res, "X-OKPhotos-Scale", be->scale);
+    (void)seq;
 out:
     okp_pixels_free(px);
     free(jb.p);

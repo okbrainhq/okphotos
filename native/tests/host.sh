@@ -311,5 +311,5 @@ check "schema_migrations complete" [ "$(sqlite3 "$odb" "SELECT count(*) FROM sch
 check "last migration recorded with its sha256" [ "$(sqlite3 "$odb" "SELECT sha256 FROM schema_migrations WHERE version = $NMIG")" = \
   "$(sha256sum "$(ls internal/catalog/migrations/*.sql | tail -n 1)" | cut -c1-64)" ]
 
-echo "native host tests: $PASSES passed, $FAILS failed${SHIM:+ (NATIVE_SHIM=$SHIM)}"
+echo "native host tests: $PASSES passed, $FAILS failed"
 [ "$FAILS" -eq 0 ]
