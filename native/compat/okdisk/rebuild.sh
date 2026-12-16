@@ -6,11 +6,15 @@
 #
 #   BIN=$PWD/build/okphotos-native [OKPHOTOSD=$PWD/build/okphotosd] [GO=/abs/go] \
 #     sh native/compat/okdisk/rebuild.sh          (from the repository root; KEEP=1 keeps the tree)
+#   OKDISK_SERVER=c OKDISK_C_BIN=/abs/okdisk-native OKDISK_C_CLI=/abs/okdiskctl \
+#     BIN=$PWD/build/okphotos-native OKPHOTOSD=$PWD/build/okphotosd CTL=$PWD/build/okphotoctl \
+#     sh native/compat/okdisk/rebuild.sh
 #
-# Inputs (read only) and scratch as native/compat/okdisk/tiers.sh: the OKDisk repository next to
-# this checkout's main repository (OKDISK_REPO, OKDISK_REV default main), only TRACKED sources
-# through `git archive`; a new build/okdisk-rebuild.XXXXXX (mode 700) with its own HOME and TMPDIR;
-# both servers on 127.0.0.1 only.
+# Inputs (read only) and scratch as native/compat/okdisk/tiers.sh: OKDISK_SERVER (go default, or c
+# with absolute OKDISK_C_BIN and OKDISK_C_CLI, running okdisk-native in full --state + --service-dir
+# mode with a configured 127.0.0.1 share); for go, the OKDisk repository next to this checkout's main
+# repository (OKDISK_REPO, OKDISK_REV default main), only TRACKED sources through `git archive`; a
+# new build/okdisk-rebuild.XXXXXX (mode 700) with its own HOME and TMPDIR; servers on 127.0.0.1 only.
 #
 # Steps:
 #   1. okdisk-dav on a fixed loopback port (share "empty", folders okphotos/working, /picked).
@@ -36,27 +40,28 @@ eq() { if [ "$2" = "$3" ]; then pass; else fail "$1: got [$2] want [$3]"; fi; }
 
 [ -f native/compat/okdisk/run.sh ] || die "run from the repository root"
 REPO=$(pwd -P)
+# shellcheck source=native/compat/okdisk/server.sh
+. "$REPO/native/compat/okdisk/server.sh"
 BIN=${BIN:-$REPO/build/okphotos-native}
 case "$BIN" in /*) ;; *) BIN=$REPO/$BIN ;; esac
 [ -x "$BIN" ] || die "$BIN is not executable (make native)"
 for t in curl jq sqlite3 sha256sum python3; do command -v "$t" > /dev/null || die "$t not found"; done
 python3 -I -c 'import PIL' 2> /dev/null || die "python3 PIL (Pillow) not found"
+okdisk_init
+GOD=${OKPHOTOSD:-$REPO/build/okphotosd}
+case "$GOD" in /*) ;; *) GOD=$REPO/$GOD ;; esac
 GO=${GO:-$(command -v go 2> /dev/null || true)}
 for p in "$HOME/.local/go/bin/go" /usr/local/go/bin/go; do [ -n "$GO" ] || { [ -x "$p" ] && GO=$p; } || true; done
-[ -n "$GO" ] || die "Go not found (set GO=/abs/go)"
-OKDISK_REV=${OKDISK_REV:-main}
-if [ -z "${OKDISK_REPO:-}" ]; then
-  common=$(git rev-parse --path-format=absolute --git-common-dir)
-  OKDISK_REPO=$(dirname "$(dirname "$common")")/okdisk
+if [ "$OKDISK_SERVER" = go ] || [ ! -x "$GOD" ]; then
+  [ -n "$GO" ] && [ -x "$GO" ] || die "Go not found (set GO=/abs/go)"
 fi
-GOD=${OKPHOTOSD:-$REPO/build/okphotosd}
 
 mkdir -p build
 T=$(mktemp -d "$REPO/build/okdisk-rebuild.XXXXXX") || exit 1
 T=$(cd "$T" && pwd -P)
 chmod 700 "$T"
 mkdir "$T/home" "$T/tmp" "$T/src" "$T/out" "$T/pics"
-DAVPID= SERVER=
+SERVER=
 cleanup() {
   st=$?
   [ -n "$SERVER" ] && kill -KILL "$SERVER" 2> /dev/null
@@ -67,53 +72,24 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-GOENV_=(GOPROXY=off GOTOOLCHAIN=local GOENV=off GOWORK=off GOTELEMETRY=off GOSUMDB=off GOCACHE="$T/gocache" GOPATH="$T/gopath")
+GOENV_=(HOME="$T/home" TMPDIR="$T/tmp" GOTMPDIR="$T/tmp" GOPROXY=off GOTOOLCHAIN=local GOENV=off GOWORK=off GOTELEMETRY=off GOSUMDB=off GOCACHE="$T/gocache" GOPATH="$T/gopath")
 if [ ! -x "$GOD" ]; then
   [ -z "${OKPHOTOSD:-}" ] || die "$GOD is not executable"
   say "building build/okphotosd (offline)"
   env "${GOENV_[@]}" GOFLAGS=-mod=readonly make daemon GO="$GO" > "$T/out/daemon.log" 2>&1 || die "make daemon: $(tail -5 "$T/out/daemon.log")"
 fi
 
-# ---- 1. okdisk-dav from OKDisk's tracked sources ------------------------------------------------
-git -C "$OKDISK_REPO" rev-parse --git-dir > /dev/null 2>&1 || die "no OKDisk repository at $OKDISK_REPO"
-OKDISK_SHA=$(git -C "$OKDISK_REPO" rev-parse --verify --quiet "$OKDISK_REV^{commit}") || die "no OKDisk revision $OKDISK_REV"
-git -C "$OKDISK_REPO" archive --format=tar "$OKDISK_SHA" -- pilot/fixture.sh linux/core.mk linux/core \
-  linux/include linux/dav linux/pool linux/cmd/okdisk-dav linux/go.mod | tar -x -C "$T/src"
-(cd "$T/src" && env HOME="$T/home" TMPDIR="$T/tmp" make -s -f linux/core.mk core BUILD="$T/out" > "$T/out/core.log" 2>&1) ||
-  die "okdiskctl build: $(tail -5 "$T/out/core.log")"
-CLI=$T/out/okdiskctl
-cks=$(cksum < "$T/out/libokdisk.a" | cut -d' ' -f1)
-env HOME="$T/home" TMPDIR="$T/tmp" "${GOENV_[@]}" GOFLAGS=-mod=mod CGO_ENABLED=1 \
-  CGO_CPPFLAGS="-D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -I$T/src/linux/core -I$T/src/linux/include -DOKD_CORE_CKSUM=$cks" \
-  CGO_LDFLAGS="$T/out/libokdisk.a -lsqlite3" "$GO" build -C "$T/src/linux" -o "$T/out/okdisk-dav" ./cmd/okdisk-dav \
-  > "$T/out/go.log" 2>&1 || die "okdisk-dav build: $(tail -5 "$T/out/go.log")"
-say "OKDisk $OKDISK_SHA: okdiskctl + okdisk-dav built"
-FX=$T/fx
-env HOME="$T/home" TMPDIR="$T/tmp" sh "$T/src/pilot/fixture.sh" "$FX" "$CLI" > /dev/null || die "fixture"
-ctl() { env HOME="$T/home" TMPDIR="$T/tmp" "$CLI" --state "$FX/state" "$@"; }
-SID=$(ctl status | tr '{' '\n' | sed -n 's/.*"id":"\([0-9a-f]\{32\}\)","name":"empty".*/\1/p' | head -1)
-[ -n "$SID" ] || die "fixture share id"
-for d in working picked; do ctl folder-create "$SID" "okphotos/$d" > /dev/null || die "folder-create $d"; done
-PORT=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-dav_start() {
-  : > "$T/dav.err"
-  env -i PATH=/usr/bin:/bin HOME="$T/home" TMPDIR="$T/tmp" "$T/out/okdisk-dav" --state "$FX/state" --ctl "$CLI" \
-    --host 127.0.0.1 --port "$PORT" --writable > "$T/dav.out" 2> "$T/dav.err" &
-  DAVPID=$!
-  for _ in $(seq 200); do
-    grep -q "^DAV listening on 127.0.0.1:$PORT\$" "$T/dav.err" && return 0
-    kill -0 "$DAVPID" 2> /dev/null || break
-    sleep 0.05
-  done
-  die "okdisk-dav did not start on $PORT: $(cat "$T/dav.err")"
-}
-dav_stop() { kill -TERM "$DAVPID"; wait "$DAVPID"; DAVPID=; }
+# ---- 1. OKDisk server (Go okdisk-dav or C okdisk-native) ----------------------------------------
+okdisk_setup "$T/fx" working picked
+dav_start() { okdisk_start; }
+dav_stop() { okdisk_stop; }
 pct() { printf '%s' "$1" | jq -sRr @uri | sed 's/%2F/\//g'; }
 dav_get() { # TIER REL OUT -> http code (a plain DAV read, not the native client)
-  curl -s --noproxy '*' --globoff -m 20 -o "$3" -w '%{http_code}' "http://127.0.0.1:$PORT/empty/okphotos/$1/$(pct "$2")"
+  curl -s --noproxy '*' --globoff -m 20 -o "$3" -w '%{http_code}' "http://127.0.0.1:$PORT/$OKDISK_SHARE/okphotos/$1/$(pct "$2")"
 }
-OKD="okdisk://127.0.0.1:$PORT/empty/okphotos"
 dav_start
+OKD="okdisk://127.0.0.1:$PORT/$OKDISK_SHARE/okphotos"
+say "okdisk ($OKDISK_SERVER) on 127.0.0.1:$PORT"
 
 # ---- 2. okphotosd makes the library and imports while the root is away -----------------------------
 ST="$T/state" CA="$T/cache" BK="$T/backup" DB="$T/state/catalog/okphotos.db"
@@ -298,5 +274,5 @@ eq "go: writes the rebuilt catalog" "$CODE" 200
 stop go
 dav_stop
 
-say "$PASSES passed, $FAILS failed"
+say "server=$OKDISK_SERVER okdisk=$OKDISK_LABEL: $PASSES passed, $FAILS failed"
 [ "$FAILS" = 0 ]
