@@ -483,7 +483,44 @@ static void test_refusals(const char *scratch)
         grid *keep = G;
         G = g;
         snprintf(b, sizeof b, "/img/thumb/%s/0", w->sha);
-        expect_error(b, "", 503, "unavailable", NULL);
+        /* Both ways of opening a thumbnail (openat2, the O_NOFOLLOW walk) treat each of these
+         * as a miss (503 naming the root, not a read error): the file a symlink (set up above),
+         * a shard directory a symlink (relative, staying below thumbs/, to a directory holding
+         * a real copy), the name a directory, a FIFO (must not block), or a file as the shard. */
+        char shard[8192], file[8192], alt[8192], altfile[8192 + 128];
+        size_t blen = 0;
+        char *bytes = slurp(target, &blen);
+        CHECK(bytes != NULL, "%s: %s", target, strerror(errno));
+        snprintf(shard, sizeof shard, "%s/cache/thumbs/%.2s/%.2s", a, w->sha, w->sha + 2);
+        snprintf(file, sizeof file, "%s/cache/%s", a, w->thumb);
+        snprintf(alt, sizeof alt, "%s/cache/thumbs/%.2s/real", a, w->sha);
+        snprintf(altfile, sizeof altfile, "%s/%s", alt, strrchr(w->thumb, '/') + 1);
+        mkdir(alt, 0700);
+        CHECK(bytes && write_file(altfile, bytes, blen) == 0, "%s", altfile);
+        for (int walk = 0; walk < 2; walk++) {
+            grid_test_resolve(walk);
+            expect_error(b, "", 503, "unavailable", "\"root\":");
+            CHECK(unlink(file) == 0 && rmdir(shard) == 0 && symlink("real", shard) == 0, "shard symlink");
+            expect_error(b, "", 503, "unavailable", "\"root\":");
+            CHECK(unlink(shard) == 0 && mkdir(shard, 0700) == 0 && mkdir(file, 0700) == 0, "name a directory");
+            expect_error(b, "", 503, "unavailable", "\"root\":");
+            CHECK(rmdir(file) == 0 && mkfifo(file, 0600) == 0, "fifo");
+            expect_error(b, "", 503, "unavailable", "\"root\":");
+            CHECK(unlink(file) == 0 && rmdir(shard) == 0 && write_file(shard, "x", 1) == 0, "shard a file");
+            expect_error(b, "", 503, "unavailable", "\"root\":");
+            CHECK(unlink(shard) == 0 && mkdir(shard, 0700) == 0 && symlink(target, file) == 0, "restore");
+        }
+        /* and a real copy of the file is served by both */
+        CHECK(bytes && unlink(file) == 0 && write_file(file, bytes, blen) == 0, "copy thumbnail");
+        for (int walk = 0; walk < 2; walk++) {
+            grid_test_resolve(walk);
+            grid_reply r = get(b, "");
+            CHECK(r.status == 200 && bytes && r.len == blen && memcmp(r.body, bytes, blen) == 0,
+                  "copied thumbnail (walk %d): %d, %zu bytes", walk, r.status, r.len);
+            grid_reply_free(&r);
+        }
+        free(bytes);
+        grid_test_resolve(0);
         G = keep;
         grid_close(g);
     }
@@ -509,6 +546,10 @@ int main(int argc, char **argv)
         return 1;
     }
     test_thumbs();
+    /* openat2 is in Linux 5.6+; a kernel or filter without it falls back to the walk. */
+    if (grid_test_resolve(1) != 1) fprintf(stderr, "unit: note: openat2 unavailable, thumbnails use the walk\n");
+    test_thumbs(); /* the same bytes and misses through the per-component walk */
+    grid_test_resolve(0);
     test_thumb_errors();
     test_conditional();
     test_cross_site();
