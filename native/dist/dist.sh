@@ -68,6 +68,7 @@ cp "$static/jetbrains-mono-OFL.txt" "$doc/jetbrains-mono-OFL.txt"
   echo "OkPhotos: LICENSE.md (MIT)."
   echo "OkCore SDK $(cat "$sdk/VERSION") (libokcore.a, statically linked): share/doc/okphotos-native/OKCORE-LICENSE (MIT)."
   echo "  libokcore.a sha256 $(sha256sum < "$sdk/lib/libokcore.a" | cut -c1-64)"
+  echo "  SDK manifest (SHA256SUMS) sha256 $(sha256sum < "$sdk/SHA256SUMS" | cut -c1-64)"
   echo "JetBrains Mono (web UI font, embedded): share/doc/okphotos-native/jetbrains-mono-OFL.txt (SIL OFL 1.1)."
   echo "Camera profiles (compiled in; the JSON sources with provenance): share/okphotos-native/profiles/."
   echo

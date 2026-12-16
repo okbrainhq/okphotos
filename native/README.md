@@ -4,14 +4,20 @@
 OkCore host (consumed only as a binary SDK), linked with `libokphoto`, the system SQLite and
 POSIX threads. It is opt-in and independent: `make build`, `make test`, `make ci`, the Go
 `okphotosd` (its flags, defaults and `var/` state) and the OkCore pilot (`pilot/`) are unchanged;
-the root `Makefile` only includes `native/native.mk`.
+the root `Makefile` only includes `native/native.mk` and, after it, `native/dist.mk`. Linux
+only: macOS keeps the Go daemon and its app (`macos/`), unchanged.
 
 ```
 make native                  # build/okphotos-native
 make native-init ROOT=DIR    # create a NEW native root at DIR (DIR must not exist)
 make native-run [NATIVE_PORT=N]   # fresh root under build/native/run/, served; first line is the URL
 make native-check            # native/tests/*.sh with BIN=... HOOKS_BIN=..., from the repo root; no-op if unchanged
+make native-dist             # build/okphotos-native-linux-x86_64.tar.gz (+ .sha256): the Go-free package
+make native-dist-check       # package twice (byte-identical), then smoke-test a fresh relocated extraction
 ```
+
+None of these runs Go, npm or the network (checked with a logging `go` shim first on `PATH` and
+as `GO`: zero calls for a cold `native-check` and for `native-dist-check`).
 
 The program: `okphotos-native --root DIR [--port N]` prints `http://127.0.0.1:PORT/` as its
 first stdout line (port 0 = any). `okphotos-native init --root DIR`, `okphotos-native --version`.
@@ -25,8 +31,12 @@ Exit statuses: 0 ok (also after SIGINT/SIGTERM), 1 failure, 2 usage, 3 root lock
 make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.3.0
 ```
 
-Every build checks it (`VERSION` 0.3+, `include/ok/jobs.h`, `ok-sdk verify`); `main.c` refuses
-to compile against an older `<ok/ok.h>`. The 0.3 API used: `ok_config.write_handler` and
+Every build checks it (`VERSION` 0.3+, `include/ok/jobs.h`, `ok-sdk verify`) and pins it: the
+sha256 of its manifest `SHA256SUMS` (which lists the hash of every SDK file) must equal
+`NATIVE_SDK_SHA256` in `native.mk`, the final OkCore 0.3.0 release
+(`00d0d93b043ff8733b91daa82ff70387ef63c3acaeae642e7b7ab82445c2c6d0`). Another SDK needs a new,
+reviewed pin (`NATIVE_SDK_SHA256=<sha256>`; empty or malformed is refused). The package's
+`NOTICES` records the same hash. `main.c` refuses to compile against an older `<ok/ok.h>`. The 0.3 API used: `ok_config.write_handler` and
 `.max_upload` (POST/PUT/PATCH/DELETE), `ok_req_body_fd`/`ok_req_body_size`, `ok_res_sse`, and
 `<ok/jobs.h>` (`ok_jobs_new/free/json/cancel/subscribe`).
 
@@ -109,6 +119,46 @@ call reaches it while `ok_jobs_free` runs. Job objects follow docs/API.md 2.3 (`
 `progress`, `error`, `result` from the final progress message), also in `job` events; the
 runner's own `ready` frame is not relayed.
 
+## Go-free package (`make native-dist`)
+
+`native/dist.mk` packs `build/okphotos-native-linux-x86_64.tar.gz` (reproducible: sorted names,
+mtimes = `SOURCE_DATE_EPOCH` or the commit time, owner 0, `gzip -n`) with `.sha256` beside it:
+`bin/okphotos-native` (stripped; no Go runtime, no test hooks: the crash points exist only in
+the hooks build of `native-check`), `bin/okphotos-native-launch`, `README`, `LICENSE.md`,
+`NOTICES` (SDK version, `libokcore.a` and manifest hashes, the system libraries), `VERSION`,
+the camera profile sources and `SHA256SUMS`. It needs glibc, `libsqlite3.so.0` and `libz.so.1`
+from the system, nothing else. Use, after `sha256sum -c okphotos-native-linux-x86_64.tar.gz.sha256`:
+
+```
+tar -xzf okphotos-native-linux-x86_64.tar.gz
+okphotos-native-linux-x86_64/bin/okphotos-native-launch [--base DIR] [--port N]
+```
+
+Each launch creates a NEW private root `DIR/root-<UTC time>-<pid>` (default `roots/` in the
+unpacked directory, mode 700; a symlinked `DIR` is refused) and serves it on 127.0.0.1 only; the
+first stdout line is the URL, Ctrl-C or SIGTERM stops it (exit 0). To keep a library across
+starts, create it once (`bin/okphotos-native init --root DIR`) and serve it with
+`bin/okphotos-native --root DIR`. `native-dist-check` runs `native/dist/smoke.sh`: checksum from a
+copy, archive entries, a fresh extraction moved to a path with a space, `SHA256SUMS`, two
+launches from `/` with an empty environment on port 0 (UI bytes, `/api/status`, Host guard,
+127.0.0.1-only listener), SIGTERM, exit 0.
+
+## Safety notes
+
+- Start-up stops between steps on SIGINT/SIGTERM and never listens before the root, lock,
+  restore recovery, catalog and module recovery are done; a second signal exits at once (1).
+- SIGPIPE is ignored (a client that goes away is an `EPIPE`, not a death); the program starts no
+  other program. SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGABRT write `okphotos-native: fatal signal N` to
+  stderr and then take their default action.
+- Crash points (`BK_CRASH_AT`, `OKPHOTOS_IMPORT_KILL_AT`) are compiled only with
+  `-DAPP_TEST_HOOKS` (`build/native/okphotos-native-hooks`); the daemon and the package ignore
+  these variables.
+- `init` creates the root under `DIR.partial.<pid>` (mode 700) and renames it without
+  replacing anything; serving refuses a root that is not private or contains a symlink.
+- `native/tests/storage.sh` checks every SIGTERM stop ends with status 0, reports a daemon
+  that ended by itself (exit status or signal, with its log's tail) at the first failed request,
+  and fails on a logged fatal signal; 24 parallel repeats on the final SDK passed.
+
 ## Gaps (known)
 
 - OkCore 0.3 sends at most 4 `X-` headers per response: a Develop render carries
@@ -120,3 +170,16 @@ runner's own `ready` frame is not relayed.
 - Restore needs a restart to take effect (by design, see above); the API's live swap is not
   offered.
 - No `--log-requests`, no `rebuild-catalog` (storage answers 501 `not_implemented`).
+- Not supported in a native root (each refused or answered explicitly, never faked): an existing
+  Go library (`var/state`, `--state/--cache/--temp`) cannot be served or migrated; the previews
+  root (role `previews`) is refused (`503 root_offline`); repair `adopt` of unknown or misplaced
+  files, export by `filter` (send `ids`) and `POST /api/assets/duplicate` answer 501; restoring
+  a snapshot of an older schema is refused; missing renditions are not generated (stale or 404).
+- The temp directory setting (`PUT /api/storage/temp`, `OKPHOTOS_TEMP`) is stored and reported
+  by `GET /api/storage/temp`, but imports always stage in `ROOT/temp`.
+- No `assets`/`folders`/`plan`/develop SSE events (clients refetch); a root without working and
+  picked roots answers `GET /api/storage/plan` with `503 root_offline`, as API.md 8.2 says.
+- Linux x86_64 only (the package checks it); no macOS build, no service unit or auto-start, no
+  upgrade path between package versions other than serving the same root with a newer binary.
+- `LICENSE.md` at the repository root is the single word "MIT" (no copyright line or licence
+  text); it is packaged as is.

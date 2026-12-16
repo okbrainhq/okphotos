@@ -22,6 +22,10 @@
 #   make -C /path/to/okcore/build/sdk fetch DEST=$(abspath build/okcore-0.3.0)
 
 NATIVE_SDK    ?= $(abspath build/okcore-0.3.0)
+# sha256 of the SDK's SHA256SUMS (its manifest, which lists the hash of every SDK file): the
+# final OkCore 0.3.0 release this daemon was verified against. Another SDK needs a new pin here
+# (or NATIVE_SDK_SHA256=<its manifest sha256> on the command line, never empty).
+NATIVE_SDK_SHA256 ?= 00d0d93b043ff8733b91daa82ff70387ef63c3acaeae642e7b7ab82445c2c6d0
 NATIVE_PORT   ?= 0
 NATIVE_CFLAGS ?= -O2 -g
 
@@ -58,7 +62,7 @@ NATIVE_LIBS = $(CORE_LIB) $(NATIVE_SDK)/lib/libokcore.a -lsqlite3 -lz -lm -pthre
 native_sq   = '$(subst ','\'',$(1))'
 
 .PHONY: native native-init native-run native-check
-.PRECIOUS: $(NATIVE_OUT)/obj/%.stamp
+.PRECIOUS: $(NATIVE_OUT)/obj/%.stamp $(NATIVE_OUT)/hobj/%.stamp
 
 native: $(NATIVE_BIN)
 
@@ -78,7 +82,12 @@ $(NATIVE_OUT)/sdk.stamp: FORCE
 	@test -f $(call native_sq,$(NATIVE_SDK)/include/ok/jobs.h) || { \
 	  echo "native: $(NATIVE_SDK) has no include/ok/jobs.h" >&2; exit 1; }
 	@sh $(call native_sq,$(NATIVE_SDK)/bin/ok-sdk) verify $(call native_sq,$(NATIVE_SDK)) >/dev/null
-	$(call native_stamp,$(NATIVE_CC) | $(NATIVE_LIBS),$(call native_sq,$(NATIVE_SDK)/SHA256SUMS))
+	@want=$(call native_sq,$(NATIVE_SDK_SHA256)); printf '%s\n' "$$want" | grep -Eqx '[0-9a-f]{64}' || { \
+	  echo "native: NATIVE_SDK_SHA256 must be the 64-digit sha256 of the SDK's SHA256SUMS" >&2; exit 1; }; \
+	got=$$(sha256sum < $(call native_sq,$(NATIVE_SDK)/SHA256SUMS) | cut -c1-64); [ "$$got" = "$$want" ] || { \
+	  echo "native: $(NATIVE_SDK)/SHA256SUMS has sha256 $$got, not the pinned $$want" >&2; \
+	  echo "  (NATIVE_SDK_SHA256 in native/native.mk: the verified OkCore 0.3.0 release)" >&2; exit 1; }
+	$(call native_stamp,$(NATIVE_CC) | $(NATIVE_LIBS) | $(NATIVE_SDK_SHA256),$(call native_sq,$(NATIVE_SDK)/SHA256SUMS))
 
 # Generated headers, each rewritten only when its content changes.
 $(NATIVE_OUT)/gen/version.h: FORCE

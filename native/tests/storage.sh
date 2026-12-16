@@ -58,9 +58,30 @@ start() { # start ROOT: runs the daemon, sets URL
   done
   URL=$(head -1 "$W/url"); URL=${URL%/}
 }
+# how_ended STATUS: "exit status N" or "killed by signal N" (a shell's wait status).
+how_ended() { if [ "$1" -gt 128 ]; then echo "killed by signal $(($1 - 128))"; else echo "exit status $1"; fi; }
+# daemon_gone: true (once, with the reason and the log's tail on stderr) when the daemon under
+# test has ended by itself; a failed request calls it, so a daemon death is never silent.
+daemon_gone() {
+  [ -n "$PID" ] || return 1
+  case $(ps -o stat= -p "$PID" 2>/dev/null) in ''|Z*) ;; *) return 1;; esac
+  wait "$PID"; _st=$?
+  echo "  the daemon (pid $PID) ended by itself: $(how_ended $_st); its log ends:" >&2
+  tail -20 "$W/server.log" | sed 's/^/    /' >&2
+  PID=
+  return 0
+}
+# stop: SIGTERM; the daemon must end with status 0 (a check, so a crash at shutdown is seen).
 stop() {
   [ -n "$PID" ] || return 0
-  kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null; PID=
+  if daemon_gone; then
+    CHECKS=$((CHECKS + 1)) FAILS=$((FAILS + 1)); echo "FAIL: the daemon was running until stop" >&2; return 0
+  fi
+  kill "$PID" 2>/dev/null; wait "$PID"; _st=$?
+  CHECKS=$((CHECKS + 1))
+  [ "$_st" = 0 ] || { FAILS=$((FAILS + 1)); echo "FAIL: SIGTERM ended the daemon (pid $PID) with $(how_ended $_st)" >&2
+    tail -20 "$W/server.log" | sed 's/^/    /' >&2; }
+  PID=
 }
 
 # req METHOD PATH [curl args]: ST is the status, $W/body the body.
@@ -68,7 +89,7 @@ req() {
   _m=$1 _p=$2; shift 2
   : > "$W/body"
   ST=$(curl -sS --max-time 60 --path-as-is -o "$W/body" -w '%{http_code}' -X "$_m" -H 'X-OKPhotos: 1' "$@" "$URL$_p" 2>> "$W/curl.err") ||
-    { echo "  curl $_m $_p: $(tail -1 "$W/curl.err")" >&2; ST=000; }
+    { echo "  curl $_m $_p: $(tail -1 "$W/curl.err")" >&2; ST=000; daemon_gone || :; }
 }
 get() { req GET "$1"; }
 send() { req "$1" "$2" -H 'Content-Type: application/json' --data-binary "$3"; }
@@ -474,5 +495,6 @@ wait_job "$(j .job_id)"
 check "fresh import: deep verify clean" rt '([.findings[]] | add // 0) == 0 and .bytes_hashed > 0 and .plan_id == null and .complete == true'
 stop
 
+check "the daemon logged no fatal signal or sanitizer error" sh -c "! grep -Eq 'fatal signal|Sanitizer|runtime error' '$W/server.log'"
 echo "storage.sh: $CHECKS checks, $FAILS failed"
-[ "$FAILS" -eq 0 ]
+[ "$FAILS" -eq 0 ] || { echo "--- daemon log (tail; KEEP=1 keeps $W)" >&2; tail -40 "$W/server.log" >&2; exit 1; }
