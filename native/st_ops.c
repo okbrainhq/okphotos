@@ -795,6 +795,8 @@ typedef struct exctx {
     st_root roots[2];
     int inboxfd, cachefd;
     st_settings set;
+    long long *stuck; /* operations that ended blocked with their roots online: not picked again */
+    size_t nstuck, capstuck;
 } exctx;
 
 /* a->tier_mu (app.h "Tier files"): the executor holds st_state.exec, then tier_mu, then a->mu. */
@@ -1422,6 +1424,35 @@ static int step_locks_tier(const char *kind, const char *step) {
     return strcmp(step, "put") != 0;
 }
 
+/* The roots a row of each kind needs (every row this engine writes has a root exactly when it
+ * has a path: insert_op_locked). Returns why a row cannot run, or NULL. A row that fails this is
+ * never run: with an absent or unknown root no file step can be placed, and it would otherwise
+ * come back "blocked" (root offline) with every root online and be picked again forever. */
+static const char *op_shape_problem(const st_op *o) {
+    /* need: 0 absent or present, 1 required; inbox: the side is the inbox (store's source) */
+    int need_src = 0, need_dst = 0, src_inbox = 0;
+    const char *k = o->kind;
+    if (!strcmp(k, "store")) need_src = need_dst = src_inbox = 1;
+    else if (!strcmp(k, "promote") || !strcmp(k, "demote") || !strcmp(k, "move") || !strcmp(k, "trash") ||
+             !strcmp(k, "release_duplicate")) need_src = need_dst = 1;
+    else if (!strcmp(k, "sidecar_put") || !strcmp(k, "restore")) need_dst = 1;
+    else if (!strcmp(k, "forget") || !strcmp(k, "remove_part")) need_src = 1;
+    else if (strcmp(k, "adopt")) return "unknown operation kind";
+    for (int side = 0; side < 2; side++) {
+        const char *root = side ? o->dst_root : o->src_root, *path = side ? o->dst : o->src;
+        int need = side ? need_dst : need_src, inbox = !side && src_inbox;
+        if (!root[0] && !path) {
+            if (need) return side ? "the destination root or path is missing" : "the source root or path is missing";
+            continue;
+        }
+        if (!root[0] || !path || !path[0]) return side ? "the destination has a path without a root or a root without a path"
+                                                       : "the source has a path without a root or a root without a path";
+        if (inbox ? strcmp(root, "inbox") != 0 : tier_index(root) < 0)
+            return side ? "the destination root is not a tier root" : "the source root is not valid for this kind";
+    }
+    return NULL;
+}
+
 /* Runs one operation as far as it can go now. */
 static void run_op(exctx *x, long long id) {
     st_state *st = x->st;
@@ -1435,6 +1466,21 @@ static void run_op(exctx *x, long long id) {
     if (o.asset_id) {
         int ar = st_asset_load_locked(db, o.asset_id, &a);
         have_asset = ar == 0;
+    }
+    const char *bad = op_shape_problem(&o);
+    if (bad) {
+        /* fail closed: kept, visible in the ops list with its reason, never run (a retry fails again) */
+        sb e;
+        sb_init(&e);
+        sb_puts(&e, "{\"error\":\"malformed_op\",\"message\":");
+        sb_jstr(&e, bad);
+        sb_puts(&e, "}");
+        char *ej = sb_take(&e);
+        op_update_locked(db, id, "state = 'failed', next_try_at = NULL, last_error = ?3", ej ? ej : "{\"error\":\"malformed_op\"}", NULL);
+        pthread_mutex_unlock(&st->a->mu);
+        fprintf(stderr, "storage: operation %lld (%s) is malformed: %s; failed, not run\n", id, o.kind, bad);
+        free(ej);
+        goto out;
     }
     const char *end = NULL;
     if (!have_asset && strcmp(o.kind, "remove_part")) end = "skipped"; /* the asset is gone */
@@ -1520,6 +1566,9 @@ static long long next_runnable(exctx *x, int *soon) {
         sqlite3_bind_int(s, 1, hold);
         while (sqlite3_step(s) == SQLITE_ROW) {
             long long id = sqlite3_column_int64(s, 0);
+            int stuck = 0;
+            for (size_t i = 0; i < x->nstuck && !stuck; i++) stuck = x->stuck[i] == id;
+            if (stuck) continue;
             const char *kind = (const char *)sqlite3_column_text(s, 1), *step = (const char *)sqlite3_column_text(s, 2);
             const char *state = (const char *)sqlite3_column_text(s, 3);
             long long batch = sqlite3_column_int64(s, 4);
@@ -1682,6 +1731,38 @@ static void cancel_batch(st_state *st, long long batch) {
 
 /* The executor: runs every operation that can progress until none can (batch: the job's own
  * batch is reported and settled; 0 for the background runner). */
+/* An operation that ended blocked (root offline) while both of its tier roots were online cannot
+ * progress in this run: it is not picked again, so the loop always ends. */
+static void note_stuck(exctx *x, long long id) {
+    sqlite3 *db = x->st->a->db;
+    pthread_mutex_lock(&x->st->a->mu);
+    sqlite3_stmt *s = NULL;
+    int stuck = 0;
+    if (sqlite3_prepare_v2(db, "SELECT ifnull(src_root,''), ifnull(dst_root,'') FROM ops WHERE id = ? AND state = 'blocked'",
+                           -1, &s, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(s, 1, id);
+        if (sqlite3_step(s) == SQLITE_ROW) {
+            stuck = 1;
+            for (int c = 0; c < 2; c++) {
+                int t = tier_index((const char *)sqlite3_column_text(s, c));
+                if (t >= 0 && x->roots[t].state != ST_ONLINE) stuck = 0;
+            }
+        }
+    }
+    sqlite3_finalize(s);
+    pthread_mutex_unlock(&x->st->a->mu);
+    if (!stuck) return;
+    if (x->nstuck == x->capstuck) {
+        size_t cap = x->capstuck ? x->capstuck * 2 : 8;
+        long long *n = realloc(x->stuck, cap * sizeof *n);
+        if (!n) return;
+        x->stuck = n;
+        x->capstuck = cap;
+    }
+    x->stuck[x->nstuck++] = id;
+    fprintf(stderr, "storage: operation %lld is blocked with its roots online; not retried in this run\n", id);
+}
+
 static int execute(st_state *st, ok_job *job, long long batch) {
     pthread_mutex_lock(&st->exec);
     if (batch) {
@@ -1704,6 +1785,8 @@ static int execute(st_state *st, ok_job *job, long long batch) {
             cancelled = 1;
             if (batch) cancel_batch(st, batch);
         }
+        /* a cancelled runner (a stop of the daemon) ends between operations: the rest stay queued */
+        if (cancelled && !batch) break;
         for (int i = 0; i < 2; i++) st_root_close(&x.roots[i]);
         load_tiers(st, x.roots);
         pthread_mutex_lock(&st->a->mu);
@@ -1719,8 +1802,10 @@ static int execute(st_state *st, ok_job *job, long long batch) {
             break;
         }
         run_op(&x, id);
+        note_stuck(&x, id);
         if (job && batch && pass % 8 == 0) settle_batch(st, batch, job);
     }
+    free(x.stuck);
     for (int i = 0; i < 2; i++) st_root_close(&x.roots[i]);
     if (x.inboxfd >= 0) close(x.inboxfd);
     if (x.cachefd >= 0) close(x.cachefd);

@@ -313,6 +313,50 @@ check "the part removed by its owner" test ! -e "$WR/2026/.F6.JPG.part-$OP6"
 check "only own staging removed" test ! -e "$R/cache/tmp/st-leftover" -a -f "$R/cache/tmp/other-module"
 check "replayed bytes" eq "$(content "$WR/2026/F6.JPG")" phi-bytes-66
 
+# ---- malformed rows (a hand-edited or damaged catalog): failed closed, never run, no hang -------
+# Each would otherwise come back "blocked" with every root online and be picked again forever.
+stop
+TS="'2026-12-16T00:00:00Z'"
+MAL=$(q "INSERT INTO ops (kind, asset_id, src_root, src, dst_root, dst, step, state, created_at, updated_at) VALUES
+           ('promote', $A6, NULL, '2026/F6.JPG', 'picked', '2026/F6.JPG', 'local', 'queued', $TS, $TS),
+           ('sidecar_put', $A6, NULL, NULL, NULL, NULL, 'build', 'blocked', $TS, $TS),
+           ('trash', $A6, 'inbox', '2026/F6.JPG', 'working', '.trash/F6.JPG', 'mkdir', 'retrying', $TS, $TS),
+           ('store', $A6, 'inbox', 'i_00001/x.jpg', 'working', NULL, 'mkdir', 'queued', $TS, $TS);
+         SELECT group_concat(id) FROM (SELECT id FROM ops ORDER BY id DESC LIMIT 4);")
+# legitimate rows without a root on one side (or both) keep their meaning
+printf p > "$WR/2026/.Z.JPG.part-777"
+VPART=$(q "INSERT INTO ops (kind, src_root, src, step, state, created_at, updated_at)
+             VALUES ('remove_part', 'working', '2026/.Z.JPG.part-777', 'remove', 'queued', $TS, $TS); SELECT max(id) FROM ops;")
+VADOPT=$(q "INSERT INTO ops (kind, step, state, created_at, updated_at) VALUES ('adopt', 'check', 'queued', $TS, $TS); SELECT max(id) FROM ops;")
+start "$R"
+for _m in $(echo "$MAL" | tr , ' '); do
+  check "malformed op $_m failed closed" op_state "$_m" failed 20
+  check "malformed op $_m: reason recorded" eq "$(q "SELECT json_extract(last_error, '\$.error') FROM ops WHERE id = $_m")" malformed_op
+done
+check "rootless remove_part still runs" op_state "$VPART" done 20
+check "its part file removed" test ! -e "$WR/2026/.Z.JPG.part-777"
+check "rootless adopt is not called malformed" eq "$(q "SELECT state IN ('skipped','failed') AND ifnull(json_extract(last_error, '\$.error'),'') <> 'malformed_op' FROM ops WHERE id = $VADOPT")" 1
+check "malformed rows touched no file" eq "$(content "$WR/2026/F6.JPG")" phi-bytes-66
+check "malformed rows: nothing in picked" test ! -e "$PR/2026/F6.JPG"
+check "malformed rows are logged" grep -q "is malformed" "$W/server.log"
+M1=${MAL%%,*}
+send POST /api/storage/ops/retry "{\"ids\":[$M1]}"; expect "a malformed op can be retried" 200 '.retried == 1'
+check "a retried malformed op fails closed again" op_state "$M1" failed 20
+check "the storage runner is idle" ops_idle
+# SIGTERM still stops the daemon promptly (bounded: a hang is a failure, not a stuck test)
+kill "$PID" 2>/dev/null
+_i=0; while kill -0 "$PID" 2>/dev/null && [ $_i -lt 200 ]; do sleep 0.05; _i=$((_i + 1)); done
+if kill -0 "$PID" 2>/dev/null; then
+  CHECKS=$((CHECKS + 1)) FAILS=$((FAILS + 1)); echo "FAIL: SIGTERM did not stop the daemon within 10 s" >&2
+  kill -9 "$PID" 2>/dev/null; wait "$PID" 2>/dev/null
+else
+  wait "$PID"; _st=$?
+  check "SIGTERM after malformed rows: exit 0 ($(how_ended $_st))" eq "$_st" 0
+fi
+PID=
+q "DELETE FROM ops WHERE id IN ($MAL, $VPART, $VADOPT)"
+start "$R"
+
 # ---- verify: missing, unknown, leftover part; then the repair plan ---------------------------------
 rm "$WR/2026/D4.JPG"
 printf stray > "$WR/2026/stray.JPG"
