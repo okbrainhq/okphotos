@@ -1,15 +1,19 @@
 #!/bin/sh
 # native/tests/import.sh - focused HTTP tests of the native import module (native/import.c,
 # native/im_*.c): GET /api/fs/list, GET /api/import/sources, the import scan, its items and
-# thumbnails, POST /api/import, POST /api/import/in-place, POST /api/import/upload, plus crash
-# recovery and cancellation of an import.
+# thumbnails, POST /api/import, POST /api/import/in-place, POST /api/import/upload, the tier
+# roots imports land in, plus crash recovery and cancellation of an import.
 #
-#   BIN=build/okphotos-native sh native/tests/import.sh     (run from the repository root)
+#   BIN=/abs/build/okphotos-native HOOKS_BIN=/abs/build/native/okphotos-native-hooks \
+#     sh native/tests/import.sh                               (from the repository root;
+#                                                              `make native-check` does this)
 #
-# Every library root is fresh and synthetic: made by `make native-init ROOT=...` (or by
-# $NATIVE_INIT ROOT when set) under a scratch directory that is removed at the end. Every image
-# is rendered by the C core (okphotoctl export of its synthetic chart). Nothing outside the
-# scratch directory is read or written; no network beyond 127.0.0.1.
+# Every library root is fresh and synthetic: made by "$BIN" init --root DIR under a scratch
+# directory in $TMPDIR that is removed at the end; its tier roots are ROOT/originals/working and
+# ROOT/originals/picked, set with PUT /api/storage/roots. Every image is rendered by the C core
+# (okphotoctl export of its synthetic chart). Nothing outside the scratch directory is read or
+# written; no network beyond 127.0.0.1. The crash tests need HOOKS_BIN (the same program built
+# with APP_TEST_HOOKS); without it they are skipped, and said so.
 # Needs: curl, jq, sqlite3 (CLI), sha256sum, file, and build/okphotoctl (made with `make core`
 # when missing). The server must print its URL as the first line of stdout and stop on SIGTERM.
 set -u
@@ -40,17 +44,16 @@ check() { # check DESC COMMAND...
   if "$@"; then ok; else bad "$d"; fi
 }
 
-init_root() { # init_root DIR
-  if [ -n "${NATIVE_INIT:-}" ]; then $NATIVE_INIT "$1" >/dev/null || die "NATIVE_INIT $1 failed"
-  else make -s native-init ROOT="$1" >/dev/null || die "make native-init ROOT=$1 failed"; fi
+init_root() { # init_root DIR: a new root (DIR must not exist) with empty tier root folders
+  "$BIN" init --root "$1" >/dev/null 2>> "$SCRATCH/server.log" || die "$BIN init --root $1 failed"
   [ -f "$1/state/catalog/okphotos.db" ] || die "no catalog in $1"
-  for d in inbox originals temp cache; do mkdir -p "$1/$d"; done
+  mkdir -p "$1/originals/working" "$1/originals/picked" || die "mkdir $1/originals/..."
 }
 
-start() { # start ROOT [ENV=VALUE...]: runs the daemon, sets URL
+start() { # start ROOT [ENV=VALUE...]: runs the daemon ($DAEMON, default $BIN), sets URL
   r=$1; shift
   : > "$SCRATCH/url"
-  env "$@" "$BIN" --root "$r" --port 0 > "$SCRATCH/url" 2>> "$SCRATCH/server.log" &
+  env "$@" "${DAEMON:-$BIN}" --root "$r" --port 0 > "$SCRATCH/url" 2>> "$SCRATCH/server.log" &
   PID=$!
   i=0
   while [ ! -s "$SCRATCH/url" ]; do
@@ -74,6 +77,7 @@ req() {
 get() { req GET "$@"; }
 post() { req POST "$1" -H 'Content-Type: application/json' --data-binary "$2"; }
 upload() { req POST "/api/import/upload?name=$1" -H 'Content-Type: application/octet-stream' --data-binary "@$2"; }
+put() { req PUT "$1" -H 'Content-Type: application/json' --data-binary "$2"; }
 j() { jq -r "$1" "$SCRATCH/body"; }
 status_is() { [ "$ST" = "$1" ] || { echo "  got HTTP $ST: $(head -c 300 "$SCRATCH/body")" >&2; return 1; }; }
 err_is() { status_is "$1" && [ "$(j .error)" = "$2" ] || { echo "  error: $(head -c 300 "$SCRATCH/body")" >&2; return 1; }; }
@@ -90,24 +94,35 @@ wait_job() {
     i=$((i + 1)); [ $i -gt 1200 ] && { JSTATE=timeout; break; }
     sleep 0.05
   done
-  jq -c '.job.result // (.job.progress.message | fromjson? // null)' "$SCRATCH/body" > "$SCRATCH/result"
+  # The result: .job.result when the host has one, else the final progress message (ok/jobs.h
+  # "message", 255 bytes at most), which an import job sets to its result JSON.
+  jq -c '.job.result // ((.job.message // .job.progress.message // "") | fromjson? // null)' "$SCRATCH/body" > "$SCRATCH/result"
 }
 r() { jq -r "$1" "$SCRATCH/result"; }
+
+# set_roots: the tier roots ROOT/originals/working and .../picked and the backup root ROOT/backup,
+# with markers (PUT /api/storage/roots).
+set_roots() {
+  put /api/storage/roots "{\"working\":\"$ROOT/originals/working\",\"picked\":\"$ROOT/originals/picked\",\"backup\":\"$ROOT/backup\",\"create_markers\":true}"
+  [ "$ST" = 200 ] || die "PUT /api/storage/roots: HTTP $ST $(head -c 300 "$SCRATCH/body")"
+  [ -f "$ROOT/originals/working/.okphotos/root.json" ] || die "no working marker"
+}
 
 sha() { sha256sum "$1" | cut -c1-64; }
 q() { sqlite3 -batch "$ROOT/state/catalog/okphotos.db" "$1"; }
 jpeg_dims() { file -b "$1" | grep -q '^JPEG image data' && file -b "$1" | grep -o '[0-9]*x[0-9]*,' | tail -1 | tr -d ,; }
 
-# The catalog and originals agree: every stored asset is a file with its bytes, every file in
-# originals (but the names given) is an asset, no part file is left, the database is sound.
+# The catalog and the working tier root agree: every stored asset is a file with its bytes at
+# ROOT/originals/working/<stored_path>, every file there (but .okphotos/ and the names given) is
+# an asset, no part file is left, the database is sound.
 consistent() {
   bad_n=0
   q "SELECT stored_path || '|' || size || '|' || lower(hex(coalesce(file_sha256, sha256))) FROM assets WHERE tier = 'working'" |
   while IFS='|' read -r p s h; do
-    f="$ROOT/originals/$p"
+    f="$ROOT/originals/working/$p"
     [ -f "$f" ] && [ "$(wc -c < "$f")" -eq "$s" ] && [ "$(sha "$f")" = "$h" ] || { echo "  asset file $p is wrong" >&2; exit 1; }
   done || bad_n=1
-  (cd "$ROOT/originals" && find . -type f ! -name '.*' | sed 's|^\./||' | sort) > "$SCRATCH/files"
+  (cd "$ROOT/originals/working" && find . -path ./.okphotos -prune -o -type f ! -name '.*' -print | sed 's|^\./||' | sort) > "$SCRATCH/files"
   q "SELECT stored_path FROM assets WHERE tier = 'working' ORDER BY 1" | sort > "$SCRATCH/stored"
   extra=$(comm -23 "$SCRATCH/files" "$SCRATCH/stored" | grep -v -x -F -f "$SCRATCH/unmanaged" 2>/dev/null)
   [ -z "$extra" ] || { echo "  files without an asset: $extra" >&2; bad_n=1; }
@@ -134,11 +149,34 @@ printf '\377\330\377\340 not really a jpeg' > "$IMG/broken.jpg"
 # Distinct bytes, same picture: data after EOI is ignored by decoders.
 variant() { { cat "$1"; printf 'variant %s' "$2"; } > "$3"; }
 
+# ---- no working root: nothing is copied --------------------------------------------------------
+ROOT=$SCRATCH/noroots
+init_root "$ROOT"
+ROOT=$(cd "$ROOT" && pwd -P)
+start "$ROOT"
+mkdir -p "$ROOT/inbox/src/D1"; cp "$IMG/a.jpg" "$ROOT/inbox/src/D1/A.JPG"
+post /api/import/scan "{\"source\":\"$ROOT/inbox/src\",\"dest_folder\":\"X\"}"; wait_job "$(j .job_id)"
+check "a scan needs no root" eq "$JSTATE" done
+post /api/import "{\"scan_id\":\"$(jq -r .scan_id "$SCRATCH/result")\"}"
+check "import without a working root: 503 root_offline" err_is 503 root_offline
+check "root_offline names the working root" eq "$(j .root)" working
+check "nothing planned without a working root" eq "$(q "SELECT count(*) FROM imports") $(q "SELECT count(*) FROM assets")" "0 0"
+post /api/import/in-place '{"folder":"","tier":null}'
+check "in-place without any tier root: 503 root_offline" err_is 503 root_offline
+check "in-place root_offline names working" eq "$(j .root)" working
+post /api/import/in-place '{"folder":"","tier":"picked"}'
+check "in-place on an unset picked root" err_is 503 root_offline
+check "in-place root_offline names picked" eq "$(j .root)" picked
+check "nothing written to originals without roots" eq "$(find "$ROOT/originals" -type f | wc -l)" 0
+stop
+
 ROOT=$SCRATCH/lib1
 init_root "$ROOT"
 ROOT=$(cd "$ROOT" && pwd -P)
 start "$ROOT"
+set_roots
 INBOX=$ROOT/inbox
+W=$ROOT/originals/working
 
 # ---- POST /api/import/upload --------------------------------------------------------------------
 upload A.JPG "$IMG/a.jpg"
@@ -206,7 +244,12 @@ get "/api/fs/list?files=2";                         check "fs/list files must be
 get "/api/fs/list?path=$INBOX&path=$INBOX";         check "fs/list path once" param_is path
 get "/api/fs/list?bogus=1";                         check "fs/list unknown parameter" param_is bogus
 get "/api/fs/list?path=$ROOT/originals"
-check "fs/list in originals has in_root" eq "$(j '.in_root | "\(.role):\(.folder)"')" "working:"
+check "fs/list of originals itself: not a tier root" eq "$(j .in_root)" null
+check "fs/list of originals lists the tier roots" eq "$(j '[.entries[].name] | join(",")')" "picked,working"
+get "/api/fs/list?path=$W"
+check "fs/list of the working root has in_root" eq "$(j '.in_root | "\(.role):\(.folder)"')" "working:"
+get "/api/fs/list?path=$ROOT/originals/picked"
+check "fs/list of the picked root has in_root" eq "$(j '.in_root | "\(.role):\(.folder)"')" "picked:"
 req POST "/api/fs/list";                            check "fs/list is GET only" err_is 405 method_not_allowed
 
 # ---- GET /api/import/sources ---------------------------------------------------------------------
@@ -305,7 +348,10 @@ check "import job done" eq "$JSTATE" done
 check "import result" eq "$(r '"\(.import_id) \(.imported) \(.duplicates) \(.excluded) \(.failed | length)"')" "i_00001 4 1 1 0"
 check "import result damaged" eq "$(r '[.damaged[] | "\(.rel):\(.damaged):\(.asset_id)"] | join(",")')" "100TEST/EMPTY.JPG:empty:null"
 check "dest_folder_id" eq "$(r .dest_folder_id)" "$(q "SELECT id FROM folders WHERE path = '2026/Kyoto'")"
-K=$ROOT/originals/2026/Kyoto
+K=$W/2026/Kyoto
+check "imported files land in the working tier root" test -f "$K/100TEST/B.JPG"
+check "nothing lands in originals outside the tier root" eq "$(find "$ROOT/originals" -path "$W" -prune -o -type f -print | grep -v '/\.okphotos/' | wc -l)" 0
+check "stored_path is relative to the working root" eq "$(q "SELECT stored_path FROM assets WHERE name = 'B.JPG'")" "2026/Kyoto/100TEST/B.JPG"
 check "imported files keep their bytes" eq "$(sha "$K/100TEST/B.JPG") $(sha "$K/101TEST/C.JPG")" "$(sha "$IMG/b.jpg") $(sha "$IMG/c.jpg")"
 check "duplicates and excluded files are not copied" eq "$(ls "$K/100TEST" | tr '\n' ' ')" "B.JPG BROKEN.JPG O6.JPG "
 check "the source is unchanged" eq "$(ls -A "$D/100TEST" | wc -l) $(sha "$D/100TEST/B.JPG")" "7 $(sha "$IMG/b.jpg")"
@@ -381,19 +427,22 @@ check "sources lists recent imports" eq "$(j '[.sources[] | select(.kind == "rec
 # ---- POST /api/import/in-place ---------------------------------------------------------------------
 post /api/import/in-place '{}';                                   check "in-place needs folder" param_is folder
 post /api/import/in-place '{"folder":"/x"}';                      check "in-place folder shape" param_is folder
+post /api/import/in-place '{"folder":"../outside"}';              check "in-place refuses a folder outside the root" param_is folder
 post /api/import/in-place '{"folder":"","tier":"x"}';             check "in-place tier" param_is tier
-post /api/import/in-place '{"folder":"","tier":"picked"}'
-check "in-place without a picked root" err_is 503 root_offline
-check "root_offline names the root" eq "$(j .root)" picked
-M=$ROOT/originals/Manual/Day1
+M=$W/Manual/Day1
 mkdir -p "$M"
 variant "$IMG/c.jpg" 8 "$M/IMG_1.JPG"
 cp "$IMG/b.jpg" "$M/SAME_AS_B.JPG"           # the bytes of an asset: known, not catalogued twice
 : > "$M/EMPTY.JPG"
 echo 'sidecar' > "$M/IMG_1.JPG.okp"
 cp "$IMG/a.jpg" "$M/.hidden.jpg"
-variant "$IMG/a.jpg" 9 "$ROOT/originals/ROOTFILE.JPG"
+variant "$IMG/a.jpg" 9 "$W/ROOTFILE.JPG"
 ln -s "$M/IMG_1.JPG" "$M/LINK.JPG"
+# Outside every tier root, and behind a symlinked folder inside one: never catalogued.
+mkdir -p "$ROOT/originals/elsewhere/E1" "$SCRATCH/linked-target/L1"
+variant "$IMG/a.jpg" 10 "$ROOT/originals/elsewhere/E1/OUT.JPG"
+variant "$IMG/a.jpg" 11 "$SCRATCH/linked-target/L1/LINKED.JPG"
+ln -s "$SCRATCH/linked-target" "$W/LinkDir"
 printf '%s\n' Manual/Day1/SAME_AS_B.JPG Manual/Day1/EMPTY.JPG Manual/Day1/IMG_1.JPG.okp ROOTFILE.JPG >> "$SCRATCH/unmanaged"
 # Known: every asset at its place, and SAME_AS_B by its bytes. Added: IMG_1.JPG and the
 # uncatalogued 2026/Kyoto/101TEST/D.JPG.
@@ -404,43 +453,113 @@ wait_job "$(j .job_id)"
 check "in-place job done" eq "$JSTATE" done
 check "in-place result" eq "$(r '"\(.added) \(.known)"')" "2 $((ASSETS + 1))"
 check "in-place damaged" eq "$(r '[.damaged[] | "\(.rel):\(.root):\(.damaged)"] | join(",")')" "Manual/Day1/EMPTY.JPG:working:empty"
-check "in-place failed" eq "$(r '[.failed[] | "\(.rel):\(.error)"] | join(",")')" "ROOTFILE.JPG:bad_request"
+check "in-place failed" eq "$(r '[.failed[] | "\(.rel):\(.root):\(.error)"] | join(",")')" "ROOTFILE.JPG:working:bad_request"
 check "in-place asset" eq "$(q "SELECT stored_path || ' ' || want_path || ' ' || tier || ' ' || ifnull(import_id, 'null') FROM assets WHERE name = 'IMG_1.JPG'")" \
   "Manual/Day1/IMG_1.JPG Manual/Day1/IMG_1.JPG working null"
+check "in-place never catalogues outside the tier roots" eq "$(q "SELECT count(*) FROM assets WHERE name = 'OUT.JPG'")" 0
+check "in-place never follows a symlinked folder" eq "$(q "SELECT count(*) FROM assets WHERE name = 'LINKED.JPG'")" 0
 s=$(q "SELECT lower(hex(sha256)) FROM assets WHERE name = 'IMG_1.JPG'")
 check "in-place thumbnail" sh -c "file -b '$ROOT/cache/thumbs/$(echo "$s" | cut -c1-2)/$(echo "$s" | cut -c3-4)/$s-0.jpg' | grep -q '^JPEG'"
 post /api/import/in-place '{"folder":"Manual"}'; wait_job "$(j .job_id)"
 check "in-place again adds nothing" eq "$(r '"\(.added) \(.known)"')" "0 2"
+post /api/import/in-place '{"folder":"LinkDir","tier":"working"}'; wait_job "$(j .job_id)"
+check "in-place of a symlinked folder adds nothing" eq "$(r '"\(.added) \(.known)"')" "0 0"
+check "the symlink target is untouched" eq "$(ls "$SCRATCH/linked-target/L1")" "LINKED.JPG"
+# The picked root: an asset found there is catalogued as tier picked, stored_path below it.
+mkdir -p "$ROOT/originals/picked/Best"
+variant "$IMG/d.jpg" 12 "$ROOT/originals/picked/Best/P1.JPG"
+post /api/import/in-place '{"folder":"Best","tier":"picked"}'
+check "in-place on the picked root starts" status_is 202
+wait_job "$(j .job_id)"
+check "in-place on the picked root" eq "$(r '"\(.added) \(.known)"')" "1 0"
+check "picked asset (flag pick, STORAGE.md 11)" eq "$(q "SELECT tier || ' ' || stored_path || ' ' || want_tier || ' ' || flag FROM assets WHERE name = 'P1.JPG'")" "picked Best/P1.JPG picked pick"
+rm -f "$W/LinkDir"
 check "catalog and originals agree after add in place" consistent
+
+# A scan of originals itself never walks into the tier roots; a scan inside the working root
+# offers add in place (in_root), relative to that root.
+post /api/import/scan "{\"source\":\"$ROOT/originals\",\"dest_folder\":\"Y\"}"; wait_job "$(j .job_id)"
+get "/api/import/scan/$(jq -r .scan_id "$SCRATCH/result")/items"
+check "a scan of originals skips the tier roots" eq "$(j '[.items[].rel] | join(",")')" "elsewhere/E1/OUT.JPG"
+post /api/import/scan "{\"source\":\"$W/Manual\"}"; wait_job "$(j .job_id)"
+get "/api/import/scan/$(jq -r .scan_id "$SCRATCH/result")"
+check "a scan inside the working root has in_root" eq "$(j '.in_root | "\(.role):\(.folder)"')" "working:Manual"
+post /api/import/scan "{\"source\":\"$ROOT/originals/elsewhere\"}"; wait_job "$(j .job_id)"
+get "/api/import/scan/$(jq -r .scan_id "$SCRATCH/result")"
+check "a scan outside the tier roots has no in_root" eq "$(j .in_root)" null
+
+# A storage verify of the working root finds every imported original where the catalog says.
+post /api/storage/verify '{"roles":["working","picked"],"depth":"deep"}'
+if [ "$ST" = 202 ]; then
+  wait_job "$(j .job_id)"
+  check "verify after import: done" eq "$JSTATE" done
+  check "verify reports no imported original missing or changed" eq \
+    "$(q "SELECT count(*) FROM verify_findings WHERE finding IN ('missing', 'misplaced', 'size_mismatch', 'hash_mismatch')")" 0
+else
+  bad "storage verify did not start: HTTP $ST $(head -c 300 "$SCRATCH/body")"
+fi
 
 stop
 
 # ---- crash recovery ---------------------------------------------------------------------------------
-# Kill the daemon at each step of a file's import; the next start resumes the import as a new job
-# and finishes it with one asset per file and no orphan.
-for point in copied inserted linked; do
-  ROOT=$SCRATCH/crash-$point
+# Kill the daemon (the hooks build) at each step of a file's import; the next start resumes the
+# import as a new job by itself (import_recover, before the daemon listens) and finishes it with
+# one asset per file and no orphan.
+if [ -z "${HOOKS_BIN:-}" ]; then
+  echo "import.sh: SKIP crash recovery tests (HOOKS_BIN is not set; make native-check sets it)" >&2
+else
+  [ -x "$HOOKS_BIN" ] || die "$HOOKS_BIN is not executable"
+  for point in copied inserted linked; do
+    ROOT=$SCRATCH/crash-$point
+    init_root "$ROOT"; ROOT=$(cd "$ROOT" && pwd -P); : > "$SCRATCH/unmanaged"
+    mkdir -p "$ROOT/inbox/src"
+    for n in 1 2 3; do variant "$IMG/a.jpg" "$point$n" "$ROOT/inbox/src/P$n.JPG"; done
+    DAEMON=$HOOKS_BIN start "$ROOT" OKPHOTOS_IMPORT_KILL_AT="$point:1"
+    set_roots
+    post /api/import/scan "{\"source\":\"$ROOT/inbox/src\",\"dest_folder\":\"Crash\"}"; wait_job "$(j .job_id)"
+    post /api/import "{\"scan_id\":\"$(jq -r .scan_id "$SCRATCH/result")\"}"
+    i=0; while kill -0 "$PID" 2>/dev/null && [ "$(ps -o stat= -p "$PID" | cut -c1)" != Z ] && [ $i -lt 400 ]; do i=$((i + 1)); sleep 0.05; done
+    wait "$PID" 2>/dev/null; PID=
+    check "killed at $point: the import is unfinished" eq "$(q "SELECT state FROM imports")" running
+    start "$ROOT"
+    i=0; while [ "$(q "SELECT state FROM imports")" = running ] && [ $i -lt 400 ]; do i=$((i + 1)); sleep 0.05; done
+    check "killed at $point: resumed at start and done" eq "$(q "SELECT state FROM imports")" done
+    check "killed at $point: one asset per file" eq "$(q "SELECT count(*) || ' ' || count(DISTINCT sha256) FROM assets")" "3 3"
+    check "killed at $point: every row stored" eq "$(q "SELECT group_concat(state) FROM import_files")" "stored,stored,stored"
+    check "killed at $point: files in the working root" eq "$(ls "$ROOT/originals/working/Crash" | tr '\n' ' ')" "P1.JPG P2.JPG P3.JPG "
+    check "killed at $point: thumbnails" eq "$(find "$ROOT/cache/thumbs" -name '*.jpg' | wc -l)" 3
+    check "killed at $point: catalog and originals agree" consistent
+    check "killed at $point: no import temp directory left" eq "$(ls "$ROOT/temp" | wc -l)" 0
+    stop
+  done
+
+  # Killed with the working root gone at the next start: the resumed job stops without copying
+  # anything and the import stays resumable; with the root back it finishes.
+  ROOT=$SCRATCH/crash-offline
   init_root "$ROOT"; ROOT=$(cd "$ROOT" && pwd -P); : > "$SCRATCH/unmanaged"
   mkdir -p "$ROOT/inbox/src"
-  for n in 1 2 3; do variant "$IMG/a.jpg" "$point$n" "$ROOT/inbox/src/P$n.JPG"; done
-  start "$ROOT" OKPHOTOS_IMPORT_KILL_AT="$point:1"
+  for n in 1 2 3; do variant "$IMG/a.jpg" "off$n" "$ROOT/inbox/src/P$n.JPG"; done
+  DAEMON=$HOOKS_BIN start "$ROOT" OKPHOTOS_IMPORT_KILL_AT="copied:1"
+  set_roots
   post /api/import/scan "{\"source\":\"$ROOT/inbox/src\",\"dest_folder\":\"Crash\"}"; wait_job "$(j .job_id)"
   post /api/import "{\"scan_id\":\"$(jq -r .scan_id "$SCRATCH/result")\"}"
   i=0; while kill -0 "$PID" 2>/dev/null && [ "$(ps -o stat= -p "$PID" | cut -c1)" != Z ] && [ $i -lt 400 ]; do i=$((i + 1)); sleep 0.05; done
   wait "$PID" 2>/dev/null; PID=
-  check "killed at $point: the import is unfinished" eq "$(q "SELECT state FROM imports")" running
+  mv "$ROOT/originals/working" "$ROOT/originals/working.away"
   start "$ROOT"
-  get "/api/import/sources"   # any request of the module resumes the import
-  i=0; while [ "$(q "SELECT state FROM imports")" = running ] && [ $i -lt 400 ]; do i=$((i + 1)); sleep 0.05; done
-  check "killed at $point: resumed and done" eq "$(q "SELECT state FROM imports")" done
-  check "killed at $point: one asset per file" eq "$(q "SELECT count(*) || ' ' || count(DISTINCT sha256) FROM assets")" "3 3"
-  check "killed at $point: every row stored" eq "$(q "SELECT group_concat(state) FROM import_files")" "stored,stored,stored"
-  check "killed at $point: files" eq "$(ls "$ROOT/originals/Crash" | tr '\n' ' ')" "P1.JPG P2.JPG P3.JPG "
-  check "killed at $point: thumbnails" eq "$(find "$ROOT/cache/thumbs" -name '*.jpg' | wc -l)" 3
-  check "killed at $point: catalog and originals agree" consistent
-  check "killed at $point: no import temp directory left" eq "$(ls "$ROOT/temp" | wc -l)" 0
+  i=0; while [ "$(q "SELECT count(*) FROM import_files WHERE state = 'stored'")" != 1 ] && [ $i -lt 100 ]; do i=$((i + 1)); sleep 0.05; done
+  sleep 0.5
+  check "working root offline at the resume: the import stays running" eq "$(q "SELECT state FROM imports")" running
+  check "working root offline at the resume: nothing more copied" eq "$(q "SELECT count(*) FROM import_files WHERE state IN ('inserted', 'stored')")" 1
+  check "working root offline at the resume: no stray working folder" test ! -e "$ROOT/originals/working"
   stop
-done
+  mv "$ROOT/originals/working.away" "$ROOT/originals/working"
+  start "$ROOT"
+  i=0; while [ "$(q "SELECT state FROM imports")" = running ] && [ $i -lt 400 ]; do i=$((i + 1)); sleep 0.05; done
+  check "working root back: the import finishes" eq "$(q "SELECT state FROM imports") $(q "SELECT count(*) FROM assets")" "done 3"
+  check "working root back: catalog and originals agree" consistent
+  stop
+fi
 
 # ---- cancelling an import -------------------------------------------------------------------------------
 ROOT=$SCRATCH/cancel
@@ -449,6 +568,7 @@ render 4000x3000 "$IMG/big.jpg" 97
 mkdir -p "$ROOT/inbox/many"
 n=0; while [ $n -lt 40 ]; do n=$((n + 1)); variant "$IMG/big.jpg" "$n" "$ROOT/inbox/many/F$n.JPG"; done
 start "$ROOT"
+set_roots
 post /api/import/scan "{\"source\":\"$ROOT/inbox/many\",\"dest_folder\":\"Many\"}"; wait_job "$(j .job_id)"
 post /api/import "{\"scan_id\":\"$(jq -r .scan_id "$SCRATCH/result")\"}"
 JOB=$(j .job_id)
@@ -462,12 +582,33 @@ if [ "$JSTATE" = cancelled ]; then
   check "cancelled rows" eq "$(q "SELECT count(*) FROM import_files WHERE state NOT IN ('stored', 'cancelled')")" 0
   IMPORTED=$(q "SELECT count(*) FROM import_files WHERE state = 'stored'")
   check "the partial result counts the rest as excluded" eq "$(r '"\(.imported) \(.excluded)"')" "$IMPORTED $((40 - IMPORTED))"
-  check "every copied file is catalogued" eq "$(ls -A "$ROOT/originals/Many" 2>/dev/null | wc -l)" "$IMPORTED"
+  check "every copied file is catalogued" eq "$(ls -A "$ROOT/originals/working/Many" 2>/dev/null | wc -l)" "$IMPORTED"
 else
   echo "note: the import finished before the cancel arrived ($JSTATE)" >&2
   check "import done" eq "$JSTATE" done
 fi
 check "catalog and originals agree after a cancel" consistent
+stop
+
+# ---- a symlinked tier root is never followed ------------------------------------------------------
+# The working root replaced by a symlink to a folder elsewhere: imports refuse (503) and nothing
+# is written through the link.
+ROOT=$SCRATCH/symroot
+init_root "$ROOT"; ROOT=$(cd "$ROOT" && pwd -P); : > "$SCRATCH/unmanaged"
+start "$ROOT"
+set_roots
+mkdir -p "$ROOT/inbox/src/D"; variant "$IMG/a.jpg" sym "$ROOT/inbox/src/D/S.JPG"
+post /api/import/scan "{\"source\":\"$ROOT/inbox/src\",\"dest_folder\":\"Sym\"}"; wait_job "$(j .job_id)"
+SSCAN=$(jq -r .scan_id "$SCRATCH/result")
+mv "$ROOT/originals/working" "$SCRATCH/real-working"
+ln -s "$SCRATCH/real-working" "$ROOT/originals/working"
+post /api/import "{\"scan_id\":\"$SSCAN\"}"
+check "a symlinked working root is offline for imports" err_is 503 root_offline
+check "nothing written through the symlinked root" eq "$(find "$SCRATCH/real-working" -type f ! -path '*/.okphotos/*' | wc -l)" 0
+post /api/import/in-place '{"folder":"","tier":"working"}'
+check "in-place refuses a symlinked working root" err_is 503 root_offline
+get "/api/fs/list?path=$ROOT/originals/working"
+check "fs/list refuses a symlinked tier root" err_is 403 fs_denied
 stop
 
 check "the daemon reported no sanitizer error" sh -c "! grep -Eq 'Sanitizer|runtime error' '$SCRATCH/server.log'"

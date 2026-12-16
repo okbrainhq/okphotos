@@ -103,6 +103,7 @@ typedef struct dfolder {
 
 typedef struct decider {
     const char *dest;
+    const char *tierdir; /* the working tier root ("originals/<sub>"), NULL or "" if none */
     dfolder *f;
     size_t nf, capf;
     /* sha -> index of the first file with those bytes (open addressing) */
@@ -197,16 +198,16 @@ static dfolder *folder_of(decider *d, sqlite3 *db, const char *folder, int *rc) 
     free(fold);
     if (*rc != SQLITE_OK) return NULL;
     if (!f->path) f->path = im_strdup(folder);
-    if (f->path) {
-        int fd = im_open_in(G.root, "originals", f->path, 'd');
+    if (f->path && d->tierdir && *d->tierdir) {
+        int fd = im_open_in(G.root, d->tierdir, f->path, 'd');
         f->dfd = fd >= 0 ? fd : -1;
     }
     return f;
 }
 
 /* A name is taken in the destination when the catalog has it (case-insensitively), this scan
- * gave it already, or a file of that name sits in ROOT/originals/<folder> (any case-sensitive
- * entry, catalogued or not). */
+ * gave it already, or a file of that name sits in <working tier root>/<folder> (any
+ * case-sensitive entry, catalogued or not). */
 static int name_taken(dfolder *f, const char *name, const char *fold) {
     if (set_has(&f->lib, fold) || set_has(&f->taken, fold)) return 1;
     if (f->dfd >= 0) {
@@ -344,8 +345,8 @@ static int decide(decider *d, sqlite3 *db, const char *source, im_item *items, s
 }
 
 int im_decide_all(sqlite3 *db, const char *source, const char *dest, im_item *items, size_t n,
-                 const char *excluded) {
-    decider d = {.dest = dest};
+                 const char *excluded, const char *tierdir) {
+    decider d = {.dest = dest, .tierdir = tierdir};
     int rc = SQLITE_OK;
     for (size_t i = 0; i < n && rc == SQLITE_OK; i++) rc = decide(&d, db, source, items, i, excluded && excluded[i]);
     decider_free(&d);
@@ -360,7 +361,14 @@ typedef struct walk {
     long ignored, skipped;
     ok_job *job;
     int err; /* errno of the source itself */
+    const char *skip[2]; /* tier roots below the source, relative to it (docs/API.md 7) */
 } walk;
+
+static int is_skipped(const walk *w, const char *rel) {
+    for (int i = 0; i < 2; i++)
+        if (w->skip[i] && strcmp(w->skip[i], rel) == 0) return 1;
+    return 0;
+}
 
 static int walk_dir(walk *w, int dfd, const char *rel) {
     DIR *dir = fdopendir(dfd);
@@ -380,6 +388,11 @@ static int walk_dir(walk *w, int dfd, const char *rel) {
         char *r = *rel ? im_printf("%s/%s", rel, name) : im_strdup(name);
         if (!r) { rc = -1; break; }
         if (S_ISDIR(st.st_mode)) {
+            if (is_skipped(w, r)) { /* a storage root below the source is never scanned */
+                w->skipped++;
+                free(r);
+                continue;
+            }
             int sub = openat(dirfd(dir), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (sub < 0) w->skipped++;
             else rc = walk_dir(w, sub, r);
@@ -478,6 +491,17 @@ int im_scan_job(ok_job *job, void *arg) {
         return -1;
     }
     walk w = {.job = job};
+    /* Tier roots strictly below a source in originals are skipped; the working root's folders
+     * hold the names a destination already has. */
+    im_tiers tiers;
+    im_tiers_load(a, &tiers);
+    for (int i = 0; i < 2 && area == IM_AREA_ORIGINALS; i++) {
+        if (!tiers.set[i]) continue;
+        const char *sub = tiers.rel[i] + 10; /* after "originals/" */
+        size_t sl = strlen(srcrel);
+        if (!*srcrel) w.skip[i] = sub;
+        else if (strncmp(sub, srcrel, sl) == 0 && sub[sl] == '/') w.skip[i] = sub + sl + 1;
+    }
     int rc = walk_dir(&w, dfd, "");
     if (rc != 0) {
         im_items_free(w.v, w.n);
@@ -493,7 +517,7 @@ int im_scan_job(ok_job *job, void *arg) {
     s->skipped = w.skipped;
     pthread_mutex_unlock(&G.mu);
 
-    decider d = {.dest = s->dest};
+    decider d = {.dest = s->dest, .tierdir = tiers.set[0] ? tiers.rel[0] : NULL};
     int state = IM_SCAN_DONE;
     for (size_t i = 0; i < w.n; i++) {
         if (ok_job_cancelled(job)) { state = IM_SCAN_CANCELLED; break; }

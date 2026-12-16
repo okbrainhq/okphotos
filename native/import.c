@@ -100,6 +100,14 @@ static int job_running(ok_response *res, long long job, const char *what) {
     return reply(res, 409, &b);
 }
 
+/* 503 root_offline for a tier root that is not usable (docs/API.md 1.7: extra "root"). */
+static int root_offline(ok_response *res, const char *tier, int why) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "the %s root is %s; set the storage roots (PUT /api/storage/roots) with its marker", tier,
+             why == IM_TIER_UNSET ? "not set" : why == IM_TIER_INVALID ? "not a folder below ROOT/originals" : "offline");
+    return fail(res, 503, "root_offline", msg, "root", tier);
+}
+
 /* ---- requests --------------------------------------------------------------------------------- */
 
 /* Rejects query keys not in allowed (NULL-terminated): 400 bad_request naming the key. */
@@ -287,18 +295,58 @@ void im_job_done_inplace(unsigned gen) {
     pthread_mutex_unlock(&G.mu);
 }
 
-/* First call: resolve ROOT, drop leftover upload parts, resume imports a stop interrupted. */
-static int init_module(app *a) {
+/* First call (import_recover at start, else the first request): resolve ROOT, drop leftover
+ * upload parts, queue the imports a stop interrupted (resumed one at a time). Idempotent; -1
+ * when the root cannot be resolved or the catalog cannot be read (then it is tried again). */
+int im_init(app *a) {
     pthread_mutex_lock(&G.mu);
     if (G.root) {
         pthread_mutex_unlock(&G.mu);
         return 0;
     }
+    pthread_mutex_unlock(&G.mu);
     char *real = realpath(a->root, NULL);
     if (!real) {
-        pthread_mutex_unlock(&G.mu);
         im_log("cannot resolve the root %s: %s", a->root, strerror(errno));
         return -1;
+    }
+    /* Imports left running, oldest first: one job at a time (docs/API.md 1.8). */
+    char **ids = NULL;
+    size_t n = 0, cap = 0;
+    int bad = 0;
+    pthread_mutex_lock(&a->mu);
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(a->db, "SELECT import_id FROM imports WHERE state = 'running' ORDER BY seq DESC", -1, &st, NULL) == SQLITE_OK) {
+        int s;
+        while ((s = sqlite3_step(st)) == SQLITE_ROW) {
+            if (n == cap) {
+                cap = cap ? cap * 2 : 4;
+                char **nv = realloc(ids, cap * sizeof *nv);
+                if (!nv) { bad = 1; break; }
+                ids = nv;
+            }
+            char *id = im_strdup((const char *)sqlite3_column_text(st, 0));
+            if (!id) { bad = 1; break; }
+            ids[n++] = id;
+        }
+        if (s != SQLITE_DONE && s != SQLITE_ROW) bad = 1;
+    } else {
+        bad = 1;
+    }
+    if (bad) im_log("cannot read the imports to resume: %s", sqlite3_errmsg(a->db));
+    sqlite3_finalize(st);
+    pthread_mutex_unlock(&a->mu);
+    if (bad) {
+        im_strings_free(ids, n);
+        free(real);
+        return -1;
+    }
+    pthread_mutex_lock(&G.mu);
+    if (G.root) { /* another thread got here first */
+        pthread_mutex_unlock(&G.mu);
+        im_strings_free(ids, n);
+        free(real);
+        return 0;
     }
     G.a = a;
     G.root = real;
@@ -316,25 +364,6 @@ static int init_module(app *a) {
         else if (d >= 0) close(d);
         close(t);
     }
-    /* Imports left running, oldest first: one job at a time (docs/API.md 1.8). */
-    char **ids = NULL;
-    size_t n = 0, cap = 0;
-    pthread_mutex_lock(&a->mu);
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(a->db, "SELECT import_id FROM imports WHERE state = 'running' ORDER BY seq DESC", -1, &st, NULL) == SQLITE_OK) {
-        while (sqlite3_step(st) == SQLITE_ROW) {
-            if (n == cap) {
-                cap = cap ? cap * 2 : 4;
-                char **nv = realloc(ids, cap * sizeof *nv);
-                if (!nv) break;
-                ids = nv;
-            }
-            char *id = im_strdup((const char *)sqlite3_column_text(st, 0));
-            if (id) ids[n++] = id;
-        }
-    }
-    sqlite3_finalize(st);
-    pthread_mutex_unlock(&a->mu);
     if (n) {
         char *first = ids[--n];
         pthread_mutex_lock(&G.mu);
@@ -351,6 +380,8 @@ static int init_module(app *a) {
     return 0;
 }
 
+int import_recover(app *a) { return im_init(a); }
+
 /* ---- GET /api/fs/list ------------------------------------------------------------------------- */
 
 typedef struct fsent {
@@ -366,18 +397,20 @@ static int fs_cmp(const void *pa, const void *pb) {
     return c ? c : strcmp(a->name, b->name);
 }
 
-static void in_root_json(im_jb *b, int area, const char *rel) {
-    if (area != IM_AREA_ORIGINALS) {
+/* {"role": ROLE, "folder": PATH} for a path inside a tier root, else null (docs/API.md 7). */
+static void in_root_json(im_jb *b, const char *role, const char *folder) {
+    if (!role) {
         im_jb_raw(b, "null");
         return;
     }
-    im_jb_raw(b, "{\"role\":\"working\",\"folder\":");
-    im_jb_str(b, rel);
+    im_jb_raw(b, "{\"role\":");
+    im_jb_str(b, role);
+    im_jb_raw(b, ",\"folder\":");
+    im_jb_str(b, folder ? folder : "");
     im_jb_raw(b, "}");
 }
 
 static int fs_list(app *a, const ok_request *req, ok_response *res) {
-    (void)a;
     static const char *const allowed[] = {"path", "files", NULL};
     int rc = 0, replied;
     if (check_query(req, res, allowed, &replied) || replied) return 0;
@@ -447,7 +480,22 @@ static int fs_list(app *a, const ok_request *req, ok_response *res) {
         im_jb_raw(&b, "null"); /* the top of the inbox or of originals: nothing above is browsable */
     }
     im_jb_raw(&b, ",\"in_root\":");
-    in_root_json(&b, area, rel);
+    {
+        const char *role = NULL, *folder = "";
+        if (area == IM_AREA_ORIGINALS) {
+            im_tiers *t = malloc(sizeof *t);
+            if (t) {
+                im_tiers_load(a, t);
+                role = im_tiers_find(t, rel, &folder);
+                in_root_json(&b, role, folder); /* folder points into rel, not into t */
+                free(t);
+            } else {
+                b.oom = 1;
+            }
+        } else {
+            in_root_json(&b, NULL, NULL);
+        }
+    }
     im_jb_raw(&b, ",\"entries\":[");
     size_t shown = n < IM_LIST_MAX ? n : IM_LIST_MAX;
     for (size_t i = 0; i < shown; i++) {
@@ -560,13 +608,22 @@ static int post_scan(app *a, const ok_request *req, ok_response *res) {
     close(dfd);
     if (!im_valid_folder(dest, 1)) { rc = bad(res, "dest_folder", "dest_folder must be a library folder path"); goto out; }
 
+    const char *role = NULL, *in_folder = "";
+    if (area == IM_AREA_ORIGINALS) {
+        im_tiers *tiers = malloc(sizeof *tiers);
+        if (!tiers) { rc = internal(res); goto out; }
+        im_tiers_load(a, tiers);
+        role = im_tiers_find(tiers, rel, &in_folder); /* a static name; in_folder points into rel */
+        free(tiers);
+    }
     s = calloc(1, sizeof *s);
     if (!s || !(s->source = im_strdup(source)) || !(s->dest = im_strdup(dest)) ||
-        (area == IM_AREA_ORIGINALS && !(s->in_root_folder = im_strdup(rel)))) {
+        (role && !(s->in_root_folder = im_strdup(in_folder)))) {
         rc = internal(res);
         goto out;
     }
-    s->in_root = area == IM_AREA_ORIGINALS;
+    s->in_root = role != NULL;
+    s->in_root_role = role;
     pthread_mutex_lock(&G.mu);
     sweep_locked();
     int slot = -1;
@@ -668,7 +725,7 @@ static void scan_json(im_jb *b, im_scan *s) {
     im_jb_raw(b, ",\"dest_folder\":");
     im_jb_str(b, s->dest);
     im_jb_raw(b, ",\"in_root\":");
-    in_root_json(b, s->in_root ? IM_AREA_ORIGINALS : IM_AREA_INBOX, s->in_root_folder ? s->in_root_folder : "");
+    in_root_json(b, s->in_root ? s->in_root_role : NULL, s->in_root_folder);
     long all = c[1] + c[2] + c[3] + c[4];
     im_jb_fmt(b, ",\"counts\":{\"total\":%ld,\"new\":%ld,\"duplicate\":%ld,\"damaged\":%ld,\"collision\":%ld}", all,
               c[IM_ST_NEW], c[IM_ST_DUPLICATE], c[IM_ST_DAMAGED], c[IM_ST_COLLISION]);
@@ -864,6 +921,12 @@ static int post_import(app *a, const ok_request *req, ok_response *res) {
     pthread_mutex_unlock(&G.mu);
     if (state != IM_SCAN_DONE) { rc = fail(res, 409, "scan_not_ready", "the scan has not finished", NULL, NULL); goto out; }
     if (running) { rc = job_running(res, running, "an import"); goto out; }
+    /* The native daemon has no inbox staging (docs/API.md 7 copies to the inbox and stores
+     * later): an import copies straight into the working tier root, so that root must be
+     * online. Nothing is planned or copied otherwise. */
+    char tierdir[PATH_MAX];
+    int tr = im_tier_dir(a, "working", tierdir, sizeof tierdir);
+    if (tr != IM_TIER_ONLINE) { rc = root_offline(res, "working", tr); goto out; }
     /* Reserve the import slot before writing the plan, so two requests cannot both plan. */
     pthread_mutex_lock(&G.mu);
     if (G.import_job) {
@@ -921,14 +984,31 @@ static int post_in_place(app *a, const ok_request *req, ok_response *res) {
     if (im_body_get(&jb, "folder", &folder) != IM_JT_STRING) { rc = bad(res, "folder", "folder is required"); goto out; }
     if (!im_valid_folder(folder, 1)) { rc = bad(res, "folder", "folder must be a library folder path"); goto out; }
     int t = im_body_get(&jb, "tier", &tier);
-    if (t == IM_JT_STRING && strcmp(tier, "picked") == 0) {
-        rc = fail(res, 503, "root_offline", "this library has no picked root", "root", "picked");
-        goto out;
-    }
-    if (!(t == IM_JT_MISSING || t == IM_JT_NULL || (t == IM_JT_STRING && strcmp(tier, "working") == 0))) {
+    int mask = 0;
+    if (t == IM_JT_MISSING || t == IM_JT_NULL) mask = 3;
+    else if (t == IM_JT_STRING && strcmp(tier, "working") == 0) mask = 1;
+    else if (t == IM_JT_STRING && strcmp(tier, "picked") == 0) mask = 2;
+    if (!mask) {
         rc = bad(res, "tier", "tier must be working, picked or null");
         goto out;
     }
+    /* A named tier must be online; null means every configured tier root, each online. */
+    {
+        static const char *const names[2] = {"working", "picked"};
+        int want = 0;
+        for (int i = 0; i < 2; i++) {
+            if (!(mask & (1 << i))) continue;
+            char tierdir[PATH_MAX];
+            int tr = im_tier_dir(a, names[i], tierdir, sizeof tierdir);
+            if (tr == IM_TIER_UNSET && mask == 3) continue; /* null: an unset root is not asked for */
+            if (tr != IM_TIER_ONLINE) { rc = root_offline(res, names[i], tr); goto out; }
+            want |= 1 << i;
+        }
+        if (!want) { rc = root_offline(res, "working", IM_TIER_UNSET); goto out; }
+        mask = want;
+    }
+    char *argtext = im_printf("%d%s", mask, folder);
+    if (!argtext) { rc = internal(res); goto out; }
     pthread_mutex_lock(&G.mu);
     long long running = G.inplace_job;
     unsigned gen = 0;
@@ -937,8 +1017,9 @@ static int post_in_place(app *a, const ok_request *req, ok_response *res) {
         G.inplace_job = -1;
     }
     pthread_mutex_unlock(&G.mu);
-    if (running) { rc = job_running(res, running, "an add in place"); goto out; }
-    im_jobarg *arg = jobarg(gen, folder);
+    if (running) { free(argtext); rc = job_running(res, running, "an add in place"); goto out; }
+    im_jobarg *arg = jobarg(gen, argtext);
+    free(argtext);
     long long jid = arg ? ok_jobs_submit(a->jobs, "import_in_place", im_inplace_job, arg, im_inplace_arg_free) : 0;
     if (jid <= 0) free(arg);
     pthread_mutex_lock(&G.mu);
@@ -1072,7 +1153,7 @@ int import_handle(app *a, const ok_request *req, ok_response *res) {
     }
     if (r == R_NONE) return 1;
     if (want_get ? !get : !post) return method_not_allowed(res);
-    if (init_module(a) != 0) return internal(res);
+    if (im_init(a) != 0) return internal(res);
     switch (r) {
     case R_FSLIST: return fs_list(a, req, res);
     case R_SOURCES: return import_sources(a, req, res);

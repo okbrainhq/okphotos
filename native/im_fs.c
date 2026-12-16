@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/statvfs.h>
@@ -63,14 +64,13 @@ static int errno_code(int e) {
     return IM_E_IO;
 }
 
-/* Opens ROOT/<areadir> (ROOT itself is trusted: it is the realpath the daemon resolved). */
+/* Opens ROOT/<areadir>: ROOT itself is trusted (the realpath the daemon resolved); areadir may
+ * have several components ("originals/working"), each opened with O_NOFOLLOW. */
 static int open_area(const char *root, const char *areadir) {
-    int rfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (rfd < 0) return -errno_code(errno);
-    int fd = openat(rfd, areadir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    int e = errno;
-    close(rfd);
-    return fd < 0 ? -errno_code(e) : fd;
+    int fd = app_open_beneath(root, areadir, 'd');
+    if (fd >= 0) return fd;
+    if (fd == -EISDIR || fd == -EINVAL) return -IM_E_NOTDIR;
+    return -errno_code(-fd);
 }
 
 int im_open_in(const char *root, const char *areadir, const char *rel, int want) {
@@ -233,4 +233,75 @@ int im_copy_hash(int src, int dfd, const char *name, int64_t want_size, uint8_t 
     if (copied) *copied = off;
     if (rc != 0) unlinkat(dfd, name, 0);
     return rc;
+}
+
+/* ---- tier roots (app.h "Tier files") ------------------------------------------------------------ */
+
+static const char *const tier_names[2] = {"working", "picked"};
+
+void im_tiers_load(app *a, im_tiers *t) {
+    for (int i = 0; i < 2; i++) {
+        t->set[i] = app_tier_rel(a, tier_names[i], t->rel[i], sizeof t->rel[i]) == 0;
+        if (!t->set[i]) t->rel[i][0] = 0;
+    }
+}
+
+const char *im_tiers_find(const im_tiers *t, const char *orel, const char **folder) {
+    for (int i = 0; i < 2; i++) {
+        if (!t->set[i]) continue;
+        const char *sub = t->rel[i] + 10; /* after "originals/" */
+        size_t n = strlen(sub);
+        if (strncmp(orel, sub, n) == 0 && (orel[n] == 0 || orel[n] == '/')) {
+            if (folder) *folder = orel[n] ? orel + n + 1 : orel + n;
+            return tier_names[i];
+        }
+    }
+    return NULL;
+}
+
+/* The marker <tier root>/.okphotos/root.json (storage's st_marker_check): this library, this role. */
+static int marker_ok(int dfd, const char *library_id, const char *role) {
+    int md = openat(dfd, ".okphotos", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (md < 0) return 0;
+    int fd = openat(md, "root.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    close(md);
+    if (fd < 0) return 0;
+    char buf[4096];
+    struct stat st;
+    ssize_t n = -1;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < (off_t)sizeof buf) n = pread(fd, buf, sizeof buf - 1, 0);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    int ok = 0;
+    if (sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT CASE WHEN json_valid(?1) AND json_type(?1) = 'object' THEN"
+                               " json_extract(?1, '$.format') = 'okphotos-root' AND json_type(?1, '$.version') = 'integer'"
+                               " AND json_extract(?1, '$.version') = 1 AND json_extract(?1, '$.library_id') = ?2"
+                               " AND json_extract(?1, '$.role') = ?3 ELSE 0 END", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, buf, (int)n, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, library_id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, role, -1, SQLITE_STATIC);
+        ok = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) == 1;
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    return ok;
+}
+
+int im_tier_dir(app *a, const char *tier, char *out, size_t cap) {
+    out[0] = 0;
+    int r = app_tier_rel(a, tier, out, cap);
+    if (r == 1) return IM_TIER_UNSET;
+    if (r != 0) {
+        out[0] = 0;
+        return IM_TIER_INVALID;
+    }
+    int fd = app_open_beneath(a->root, out, 'd');
+    if (fd < 0) return IM_TIER_OFFLINE;
+    int ok = marker_ok(fd, a->library_id, tier);
+    close(fd);
+    return ok ? IM_TIER_ONLINE : IM_TIER_OFFLINE;
 }

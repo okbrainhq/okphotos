@@ -20,6 +20,7 @@
 
 #include "app.h"
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -129,6 +130,8 @@ int im_area(const char *root, const char *p, const char **rel);
 /* Opens ROOT/<area dir>/<rel> walking every component with O_NOFOLLOW. want: 'd' directory,
  * 'f' regular file. Returns the fd, or a negated IM_E_*. */
 int im_open_in(const char *root, const char *areadir, const char *rel, int want);
+/* areadir may have several components ("originals/working"): every one is opened with
+ * O_NOFOLLOW, like rel's. */
 /* mkdir -p of ROOT/<areadir>/<rel> without following symlinks; returns a directory fd. */
 int im_mkdirs_in(const char *root, const char *areadir, const char *rel);
 int im_fsync_dir(int dfd);
@@ -138,6 +141,28 @@ int64_t im_mtime_ns(const struct stat *st);
 int im_copy_hash(int src, int dfd, const char *name, int64_t want_size, uint8_t sha[32],
                  int64_t *copied, ok_job *job);
 int im_hash_fd(int fd, uint8_t sha[32], int64_t *n, ok_job *job);
+
+/* ---- im_fs.c: tier roots (app.h "Tier files") ------------------------------------------ */
+
+/* Imports land in the working tier root: library folder F, file N is <working root>/F/N with
+ * tier 'working' and stored_path F/N (relative to the tier root), as storage and develop
+ * expect. The tier root's directory relative to ROOT is "originals/<sub>". */
+enum { IM_TIER_ONLINE = 0, IM_TIER_UNSET = 1, IM_TIER_INVALID = 2, IM_TIER_OFFLINE = 3 };
+
+/* The tier root of tier ("working" or "picked") into out ("originals/<sub>"), checked online:
+ * a directory reached without following a symlink that holds this library's marker for the
+ * role (.okphotos/root.json). Returns IM_TIER_*. a->mu must not be held. */
+int im_tier_dir(app *a, const char *tier, char *out, size_t cap);
+
+/* The configured tier roots (no online check), for "is this path inside a tier root". */
+typedef struct im_tiers {
+    char rel[2][PATH_MAX]; /* working, picked: "originals/<sub>" */
+    int set[2];
+} im_tiers;
+void im_tiers_load(app *a, im_tiers *t); /* a->mu must not be held */
+/* The tier ("working"/"picked") whose root holds orel (a path below ROOT/originals, "" for
+ * originals itself), with *folder set to orel below that root ("" at the root); or NULL. */
+const char *im_tiers_find(const im_tiers *t, const char *orel, const char **folder);
 
 /* ---- im_media.c: metadata and renditions through the C core ---------------------------- */
 
@@ -186,8 +211,9 @@ typedef struct im_scan {
     char id[24];
     char job_id[32];
     char *source, *dest;
-    int in_root;          /* source inside ROOT/originals */
-    char *in_root_folder; /* its folder below originals */
+    int in_root;          /* source inside a tier root (in_root_role) */
+    const char *in_root_role; /* "working" or "picked" (static strings), NULL when not in_root */
+    char *in_root_folder; /* its folder below that tier root */
     int state;
     im_item *items;       /* n_total entries once walked */
     size_t n_total, n_pub; /* n_pub: decided and visible (guarded by G.mu) */
@@ -202,7 +228,9 @@ const char *im_damaged_name(int d);
 /* Decides statuses and names of items[0..n) against the catalog (a->mu held by the caller).
  * excluded may be NULL. Returns SQLITE_OK or an SQLite error. */
 int im_decide_all(sqlite3 *db, const char *source, const char *dest, im_item *items, size_t n,
-                 const char *excluded);
+                 const char *excluded, const char *tierdir);
+/* tierdir: the working tier root relative to ROOT ("originals/<sub>"), whose folders hold the
+ * names a destination already has on disk; NULL or "" when there is none. */
 int im_scan_job(ok_job *job, void *arg);  /* returns 1 when cancelled (ok/jobs.h) */
 void im_scan_unref(void *arg);
 void im_scan_job_destroy(void *arg);       /* the job's destroy: a scan that never ran ends */
@@ -251,6 +279,8 @@ extern im_state G;
 
 void im_job_done_import(unsigned gen, int resume_next);
 void im_job_done_inplace(unsigned gen);
+/* The import's own start-up work (see import_recover in app.h); idempotent. 0 or -1. */
+int im_init(app *a);
 /* Logs to stderr with the "okphotos import:" prefix. */
 void im_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
