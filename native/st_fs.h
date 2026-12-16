@@ -21,6 +21,7 @@
 #define ST_E_BADPATH (-1005) /* a relative path breaks STORAGE.md 1 / 5.1 */
 #define ST_E_FOREIGN (-1006) /* marker of another library or role */
 #define ST_E_TYPE (-1007)    /* a directory, symlink or special file where a file was expected */
+#define ST_E_RENAME (-1008)  /* an okdisk:// rename the server refused (fsx ErrRenameFailed; permanent) */
 
 #define ST_MARKER_DIR ".okphotos"
 #define ST_MARKER_REL ".okphotos/root.json"

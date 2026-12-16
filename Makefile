@@ -8,6 +8,9 @@
 #   make test              QUICK BASELINE: C unit tests + `go vet` + `go test ./...` with scratch
 #                          directories. Passing it does NOT mean the gates below pass.
 #   make run               build, then start the daemon on 127.0.0.1:$(PORT) with state in var/
+#   make run BACKEND=c     the same launch with the Go-free C daemon (Linux, no Go needed): the same
+#                          STATE, CACHE, PORT; OKDISK='okdisk://IP:PORT/Share ...|config' grants
+#                          okdisk endpoints to the C daemon (README.md "Running either backend")
 #
 #   make core-asan         C core and its tests under ASan + UBSan (build/asan)
 #   make core-tsan         C core and its tests under ThreadSanitizer (build/tsan)        [WP-A6]
@@ -24,6 +27,8 @@
 #   make test-ui           browser pass over the web UI; opt-in                         [WP-D1, E2]
 #   make test-backend      opt-in: go -> c -> go -> default switch test of build/selected (tests/backend)
 #                          (alias: make test-backend-switch)
+#   make test-backend-launch opt-in: `make run BACKEND=c|go` on one STATE: C first -> Go -> C and
+#                          Go first -> C -> Go, numeric 127.0.0.1, private HOME (tests/backend)
 #   make test-import-drive import from the read-only sample drive; needs OKPHOTOS_DRIVE [WP-B5]
 #   make ci                build, test, storage-gate, bench-gate, test-ui (and test-roots,
 #                          test-samples when configured) with one summary (tests/ci.sh) [WP-E1]
@@ -110,8 +115,8 @@ ifeq ($(BACKEND_SEL),c)
 ifneq ($(HOST_OS),Linux)
 $(error BACKEND=c is Linux only; on $(HOST_OS) use BACKEND=go (the default))
 endif
-ifneq ($(filter-out build all,$(or $(MAKECMDGOALS),build)),)
-$(error BACKEND=c applies to `make build` only, not to: $(filter-out build all,$(MAKECMDGOALS)) (native targets: native/README.md))
+ifneq ($(filter-out build all run,$(or $(MAKECMDGOALS),build)),)
+$(error BACKEND=c applies to `make build` and `make run` only, not to: $(filter-out build all run,$(MAKECMDGOALS)) (native targets: native/README.md))
 endif
 # OKCORE_SDK given by the user picks the SDK of the native build (NATIVE_SDK, native/native.mk).
 ifneq ($(filter-out undefined default file override automatic,$(origin OKCORE_SDK)),)
@@ -140,7 +145,7 @@ GO_SRC := $(shell find cmd internal tools -type f \( -name '*.go' -o -path '*/st
 
 .PHONY: all build daemon tools test test-go run bench core-asan-go fuzz test-samples \
         storage-gate test-roots test-ui test-import-drive clean bench-gate ci build-selected \
-        test-backend test-backend-switch
+        test-backend test-backend-switch test-backend-launch
 
 all: build
 
@@ -177,6 +182,9 @@ build-selected: $(BACKEND_PARTS)
 test-backend:
 	@MAKE="$(MAKE)" sh tests/backend/switch.sh
 test-backend-switch: test-backend
+# Opt-in: the same `make run` line for both daemons, C first and Go first (tests/backend/launch.sh).
+test-backend-launch:
+	@MAKE="$(MAKE)" bash tests/backend/launch.sh
 
 daemon: $(BUILD)/okphotosd
 tools: $(BUILD)/goldendiff
@@ -215,8 +223,20 @@ test-go: $(CORE_LIB) $(CORE_CLI) $(BUILD)/goldendiff
 	$(GO_ENV) "$(GO)" test -count=1 ./...
 
 # The daemon creates STATE and CACHE itself, private to the user (mode 0700).
+# One launch line for both backends (Linux: build/selected/okphotosd is the one just built):
+#   okphotosd --state STATE --cache CACHE --port PORT          (BACKEND=go, the default)
+#   okphotos-native --state STATE --cache CACHE --port PORT [--okdisk URI]... [--okdisk-from-config]
+# OKDISK grants okdisk:// endpoints to the C daemon, which otherwise opens no network connection:
+# okdisk://IP[:PORT]/Share URIs (numeric host) and/or the word `config` (the okdisk roots that
+# STATE/config.json already holds at start). okphotosd has no such switch: it uses the okdisk
+# roots of config.json as before, so OKDISK only prints a note there.
+OKDISK ?=
+RUN_BIN := $(if $(filter Linux,$(HOST_OS)),$(SELECTED_LINK),$(BUILD)/okphotosd)
+RUN_OKDISK := $(if $(filter c,$(BACKEND_SEL)),$(foreach g,$(OKDISK),$(if $(filter config,$(g)),--okdisk-from-config,--okdisk '$(g)')))
 run: build
-	"$(BUILD)/okphotosd" --state "$(STATE)" --cache "$(CACHE)" --port "$(PORT)"
+	@case '$(STATE)' in '') echo "run: STATE is empty" >&2; exit 2;; esac; case '$(CACHE)' in '') echo "run: CACHE is empty" >&2; exit 2;; esac
+	$(if $(and $(filter go,$(BACKEND_SEL)),$(strip $(OKDISK))),@echo "run: OKDISK is for BACKEND=c; okphotosd uses the okdisk roots of config.json itself" >&2)
+	exec "$(RUN_BIN)" --state "$(STATE)" --cache "$(CACHE)" --port "$(PORT)" $(RUN_OKDISK)
 
 # ---- sanitizers, fuzzing, benchmarks -----------------------------------------------------
 

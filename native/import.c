@@ -12,8 +12,14 @@
  *   POST /api/import/upload?name=LEAF        a raw image body stored as ROOT/inbox/LEAF
  *
  * The daemon's guards (Host, Origin, Sec-Fetch-Site, X-OKPhotos) run before import_handle.
- * Job results: the C job API has no result slot, so the final ok_job_progress message of an
- * import_scan, import or import_in_place job is its result object as compact JSON.
+ * Jobs go through the wire registry (wire_jobs.h): refs as Go's importapi gives them, unit
+ * files, the whole result (wire_job_result), Go's error codes and log lines. The final
+ * ok_job_progress message still carries the result (or its counts) for hosts without it.
+ *
+ * Go layout (--state, native/EXISTING.md "Import"): okphotosd's contract instead. Sources are
+ * any readable local directory (im_go.c), imports copy into STATE/inbox and hand off to the
+ * store operation (im_gorun.c), add in place works on a local tier root of config.json, and
+ * /api/import/upload (native only) does not exist: 404 as for any unknown path.
  */
 #include "im.h"
 
@@ -31,6 +37,12 @@
 #include <unistd.h>
 
 im_state G = {.mu = PTHREAD_MUTEX_INITIALIZER};
+
+/* app.h "Layouts": this module serves a Go layout (okphotosd's import contract, im_go*.c). */
+const int import_go_layout = 1;
+
+/* The import job of the layout. */
+static int (*import_fn(void))(ok_job *, void *) { return G.go ? im_go_import_job : im_import_job; }
 
 void im_log(const char *fmt, ...) {
     va_list ap;
@@ -89,9 +101,12 @@ static int fs_fail(ok_response *res, int e, const char *what) {
     return fail(res, 403, "fs_denied", msg, NULL, NULL);
 }
 
-static int job_running(ok_response *res, long long job, const char *what) {
+/* 409 job_running with the unfinished job's id (Go: the manager's running job of kind; a slot
+ * still being submitted (-1) asks the registry). */
+static int job_running(ok_response *res, long long job, const char *what, const char *kind) {
     im_jb b = {0};
     char id[32] = "";
+    if (job <= 0) job = wire_jobs_unfinished(kind);
     if (job > 0) snprintf(id, sizeof id, IM_JOB_ID_FMT, job);
     im_jb_fmt(&b, "{\"error\":\"job_running\",\"message\":\"%s job is already running\",\"job_id\":", what);
     if (job > 0) im_jb_str(&b, id);
@@ -239,12 +254,30 @@ static im_jobarg *jobarg(unsigned gen, const char *text) {
     im_jobarg *a = malloc(sizeof *a + n);
     if (a) {
         a->gen = gen;
+        a->resumed = 0;
         memcpy(a->text, text, n);
     }
     return a;
 }
 
-/* Starts an import job for id (G.mu not held). Returns the job id or <= 0. */
+/* The refs of an import job (Go importapi): {"import_id"[,"scan_id"]}. malloc'd or NULL. */
+static char *import_refs(const char *import_id, const char *scan_id) {
+    im_jb b = {0};
+    im_jb_raw(&b, "{\"import_id\":");
+    im_jb_str(&b, import_id);
+    if (scan_id) {
+        im_jb_raw(&b, ",\"scan_id\":");
+        im_jb_str(&b, scan_id);
+    }
+    im_jb_raw(&b, "}");
+    const char *t = im_jb_cstr(&b);
+    char *out = t ? im_strdup(t) : NULL;
+    im_jb_free(&b);
+    return out;
+}
+
+/* Starts an import job for id, an import an earlier daemon left running (G.mu not held).
+ * Returns the job id or <= 0. */
 static long long start_import(app *a, const char *id) {
     pthread_mutex_lock(&G.mu);
     if (G.import_job != 0) {
@@ -255,8 +288,11 @@ static long long start_import(app *a, const char *id) {
     G.import_job = -1;
     pthread_mutex_unlock(&G.mu);
     im_jobarg *arg = jobarg(gen, id);
-    long long jid = arg ? app_jobs_submit(a->jobs, "import", im_import_job, arg, im_import_arg_free) : 0;
+    char *refs = import_refs(id, NULL); /* session.go: a resumed import has only import_id */
+    if (arg) arg->resumed = 1;
+    long long jid = arg && refs ? app_jobs_submit_refs(a->jobs, "import", refs, import_fn(), arg, im_import_arg_free) : 0;
     if (jid <= 0) free(arg);
+    free(refs);
     pthread_mutex_lock(&G.mu);
     if (G.import_gen == gen && G.import_job == -1) G.import_job = jid > 0 ? jid : 0;
     pthread_mutex_unlock(&G.mu);
@@ -264,12 +300,14 @@ static long long start_import(app *a, const char *id) {
 }
 
 void im_job_result(ok_job *job, unsigned done, unsigned total, const char *full, const char *counts) {
+    /* The whole result first: the registry then never takes the message below for it. */
+    if (full && wire_job_result(job, full) != 0) im_log("a job result could not be recorded (%s)", strerror(errno));
     if (full && strlen(full) <= 255) {
         ok_job_progress(job, done, total, full);
     } else {
         ok_job_progress(job, done, total, counts);
     }
-    if (full && G.a && strlen(full) < 3500) app_jobs_publish(G.a->jobs, "import", full);
+    /* (Go layout: the import job publishes events.ImportData itself, im_gorun.c.) */
 }
 
 /* Releases the import slot of generation gen; with resume_next (from the job itself, never from
@@ -305,9 +343,10 @@ int im_init(app *a) {
         return 0;
     }
     pthread_mutex_unlock(&G.mu);
-    char *real = realpath(a->root, NULL);
+    int go = a->layout == APP_LAYOUT_GO; /* no ROOT: STATE marks the module initialised */
+    char *real = go ? im_strdup(a->state_dir) : realpath(a->root, NULL);
     if (!real) {
-        im_log("cannot resolve the root %s: %s", a->root, strerror(errno));
+        im_log("cannot resolve the root %s: %s", go ? a->state_dir : a->root, strerror(errno));
         return -1;
     }
     /* Imports left running, oldest first: one job at a time (docs/API.md 1.8). */
@@ -351,9 +390,10 @@ int im_init(app *a) {
     G.a = a;
     G.root = real;
     G.recovered = 1;
+    G.go = go;
     pthread_mutex_unlock(&G.mu);
 
-    int t = im_open_in(G.root, "temp", "", 'd');
+    int t = go ? -1 : im_open_in(G.root, "temp", "", 'd'); /* upload parts: native only */
     if (t >= 0) {
         int d = dup(t);
         DIR *dir = d >= 0 ? fdopendir(d) : NULL;
@@ -410,9 +450,120 @@ static void in_root_json(im_jb *b, const char *role, const char *folder) {
     im_jb_raw(b, "}");
 }
 
+/* Go layout: fslist.go getFSList, one directory of the machine (symlinks listed by what they
+ * point to, as Go does; nothing is written). */
+static int go_fs_error(ok_response *res, int e) {
+    char msg[160];
+    switch (e) {
+    case ENOTDIR: return fail(res, 400, "fs_not_dir", "not a directory", NULL, NULL);
+    case ENOENT: return fail(res, 404, "fs_not_found", "no such directory", NULL, NULL);
+    case EACCES: case EPERM: return fail(res, 403, "fs_denied", "permission denied", NULL, NULL);
+    }
+    snprintf(msg, sizeof msg, "cannot read: %s", strerror(e));
+    return fail(res, 403, "fs_denied", msg, NULL, NULL);
+}
+
+static int go_fs_list(app *a, const ok_request *req, ok_response *res) {
+    static const char *const allowed[] = {"path", "files", NULL};
+    int rc = 0, replied;
+    if (check_query(req, res, allowed, &replied) || replied) return 0;
+    char files_s[8], *path = malloc(PATH_MAX);
+    if (!path) return internal(res);
+    int files = 0;
+    int k = query_value(req, res, "files", files_s, sizeof files_s, &rc);
+    if (k < 0) { free(path); return rc; }
+    if (k == 0 && strcmp(files_s, "1") == 0) files = 1;
+    else if (k == 0 && *files_s && strcmp(files_s, "0") != 0) { free(path); return bad(res, "files", "files must be 1 or 0"); }
+    k = query_value(req, res, "path", path, PATH_MAX, &rc);
+    if (k < 0) { free(path); return rc; }
+    if (k == 1) { /* os.UserHomeDir */
+        const char *home = getenv("HOME");
+        if (!home || !*home) { free(path); return internal(res); }
+        snprintf(path, PATH_MAX, "%s", home);
+    }
+    if (!im_clean_abs(path)) { free(path); return bad(res, "path", "path must be an absolute, clean path"); }
+    struct stat pst;
+    if (stat(path, &pst) != 0) { int e = errno; free(path); return go_fs_error(res, e); }
+    if (!S_ISDIR(pst.st_mode)) { free(path); return go_fs_error(res, ENOTDIR); }
+    DIR *dir = opendir(path);
+    if (!dir) { int e = errno; free(path); return go_fs_error(res, e); }
+    fsent *v = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *e;
+    int oom = 0;
+    while (!oom && (e = readdir(dir))) {
+        if (e->d_name[0] == '.') continue;
+        struct stat st, lst;
+        if (fstatat(dirfd(dir), e->d_name, &st, 0) != 0) { /* follows symlinks */
+            if (fstatat(dirfd(dir), e->d_name, &lst, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(lst.st_mode)) continue; /* dangling */
+            st = lst;
+        }
+        int isdir = S_ISDIR(st.st_mode);
+        if (!isdir && (!files || !S_ISREG(st.st_mode))) continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 64;
+            fsent *nv = realloc(v, cap * sizeof *nv);
+            if (!nv) { oom = 1; break; }
+            v = nv;
+        }
+        v[n].name = im_strdup(e->d_name);
+        if (!v[n].name) { oom = 1; break; }
+        v[n].dir = isdir;
+        v[n].size = st.st_size;
+        v[n].mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000;
+        v[n].readable = faccessat(dirfd(dir), e->d_name, isdir ? R_OK | X_OK : R_OK, 0) == 0;
+        n++;
+    }
+    closedir(dir);
+    if (oom) {
+        for (size_t i = 0; i < n; i++) free(v[i].name);
+        free(v);
+        free(path);
+        return internal(res);
+    }
+    if (n) qsort(v, n, sizeof *v, fs_cmp);
+    im_jb b = {0};
+    im_jb_raw(&b, "{\"path\":");
+    im_jb_str(&b, path);
+    im_jb_raw(&b, ",\"parent\":");
+    if (strcmp(path, "/") == 0) im_jb_raw(&b, "null");
+    else {
+        char *slash = strrchr(path, '/');
+        if (slash == path) im_jb_raw(&b, "\"/\"");
+        else im_jb_strn(&b, path, (size_t)(slash - path));
+    }
+    im_jb_raw(&b, ",\"in_root\":");
+    char *folder = NULL;
+    const char *role = im_go_in_root(a, path, &folder);
+    in_root_json(&b, role, folder);
+    free(folder);
+    im_jb_raw(&b, ",\"entries\":[");
+    size_t shown = n < IM_LIST_MAX ? n : IM_LIST_MAX;
+    for (size_t i = 0; i < shown; i++) {
+        im_jb_raw(&b, i ? ",{\"name\":" : "{\"name\":");
+        im_jb_str(&b, v[i].name);
+        im_jb_raw(&b, ",\"path\":");
+        char *full = strcmp(path, "/") == 0 ? im_printf("/%s", v[i].name) : im_printf("%s/%s", path, v[i].name);
+        im_jb_str(&b, full ? full : "");
+        free(full);
+        im_jb_fmt(&b, ",\"dir\":%s,\"size\":", v[i].dir ? "true" : "false");
+        if (v[i].dir) im_jb_raw(&b, "null");
+        else im_jb_fmt(&b, "%lld", (long long)v[i].size);
+        im_jb_raw(&b, ",\"mtime\":");
+        im_jb_time(&b, v[i].mtime_ns, 1);
+        im_jb_fmt(&b, ",\"readable\":%s}", v[i].readable ? "true" : "false");
+    }
+    im_jb_fmt(&b, "],\"truncated\":%s}", n > IM_LIST_MAX ? "true" : "false");
+    for (size_t i = 0; i < n; i++) free(v[i].name);
+    free(v);
+    free(path);
+    return reply(res, 200, &b);
+}
+
 static int fs_list(app *a, const ok_request *req, ok_response *res) {
     static const char *const allowed[] = {"path", "files", NULL};
     int rc = 0, replied;
+    if (G.go) return go_fs_list(a, req, res);
     if (check_query(req, res, allowed, &replied) || replied) return 0;
     char files_s[8], *path = malloc(PATH_MAX);
     if (!path) return internal(res);
@@ -540,6 +691,13 @@ static int import_sources(app *a, const ok_request *req, ok_response *res) {
     int replied;
     static const char *const none[] = {NULL};
     if (check_query(req, res, none, &replied) || replied) return 0;
+    if (G.go) { /* sources.go Sources: cards and drives, home, recent */
+        im_jb b = {0};
+        im_jb_raw(&b, "{\"sources\":[");
+        if (im_go_sources_json(a, &b) != 0) { im_jb_free(&b); return internal(res); }
+        im_jb_raw(&b, "]}");
+        return reply(res, 200, &b);
+    }
     char *inbox = im_printf("%s/inbox", G.root);
     if (!inbox) return internal(res);
     im_jb b = {0};
@@ -584,7 +742,7 @@ static int post_scan(app *a, const ok_request *req, ok_response *res) {
     if (check_query(req, res, NULL, &replied) || replied) return 0;
     im_body jb;
     if (read_body(req, res, &jb, &rc) != 0) return rc;
-    char *source = NULL, *dest = NULL;
+    char *source = NULL, *dest = NULL, *go_folder = NULL;
     im_scan *s = NULL;
     if (unknown_fields(&jb, res, keys, &rc)) goto out;
     int t = im_body_get(&jb, "source", &source);
@@ -593,22 +751,34 @@ static int post_scan(app *a, const ok_request *req, ok_response *res) {
     if (t != IM_JT_STRING && t != IM_JT_MISSING && t != IM_JT_NULL) { rc = bad(res, "dest_folder", "dest_folder must be a string"); goto out; }
     if (!dest && !(dest = im_strdup(""))) { rc = internal(res); goto out; }
     if (!im_clean_abs(source)) { rc = bad(res, "source", "source must be an absolute, clean path"); goto out; }
-    const char *rel;
-    int area = im_area(G.root, source, &rel);
-    if (area == IM_AREA_LOCAL) {
-        rc = fail(res, 409, "source_in_state", "source is inside the library's state, cache, temp, export or backup", NULL, NULL);
-        goto out;
+    const char *role = NULL, *in_folder = "";
+    const char *rel = "";
+    int area = IM_AREA_OUTSIDE;
+    if (G.go) { /* scan.go CheckSource: any readable directory but STATE, CACHE, temp, backup, previews */
+        int c = im_go_check_source(a, source, &role, &go_folder);
+        if (c == 409) {
+            rc = fail(res, 409, "source_in_state", "source is inside STATE, CACHE, the temp directory, the backup root or the previews root",
+                      NULL, NULL);
+            goto out;
+        }
+        if (c < 0) { rc = fs_fail(res, -c, "source"); goto out; }
+        if (go_folder) in_folder = go_folder;
+    } else {
+        area = im_area(G.root, source, &rel);
+        if (area == IM_AREA_LOCAL) {
+            rc = fail(res, 409, "source_in_state", "source is inside the library's state, cache, temp, export or backup", NULL, NULL);
+            goto out;
+        }
+        if (area == IM_AREA_OUTSIDE) {
+            rc = fail(res, 403, "fs_denied", "only the library's inbox and originals can be scanned", NULL, NULL);
+            goto out;
+        }
+        int dfd = im_open_in(G.root, area == IM_AREA_INBOX ? "inbox" : "originals", rel, 'd');
+        if (dfd < 0) { rc = fs_fail(res, -dfd, "source"); goto out; }
+        close(dfd);
     }
-    if (area == IM_AREA_OUTSIDE) {
-        rc = fail(res, 403, "fs_denied", "only the library's inbox and originals can be scanned", NULL, NULL);
-        goto out;
-    }
-    int dfd = im_open_in(G.root, area == IM_AREA_INBOX ? "inbox" : "originals", rel, 'd');
-    if (dfd < 0) { rc = fs_fail(res, -dfd, "source"); goto out; }
-    close(dfd);
     if (!im_valid_folder(dest, 1)) { rc = bad(res, "dest_folder", "dest_folder must be a library folder path"); goto out; }
 
-    const char *role = NULL, *in_folder = "";
     if (area == IM_AREA_ORIGINALS) {
         im_tiers *tiers = malloc(sizeof *tiers);
         if (!tiers) { rc = internal(res); goto out; }
@@ -645,7 +815,9 @@ static int post_scan(app *a, const ok_request *req, ok_response *res) {
     pthread_mutex_unlock(&G.mu);
     im_scan *mine = s;
     s = NULL;
-    long long jid = app_jobs_submit(a->jobs, "import_scan", im_scan_job, mine, im_scan_job_destroy);
+    char refs[64];
+    snprintf(refs, sizeof refs, "{\"scan_id\":\"%s\"}", mine->id); /* sc_NNNN: nothing to escape */
+    long long jid = app_jobs_submit_refs(a->jobs, "import_scan", refs, im_scan_job, mine, im_scan_job_destroy);
     pthread_mutex_lock(&G.mu);
     if (jid <= 0) {
         mine->refs--; /* the job's reference */
@@ -667,6 +839,7 @@ out:
     }
     free(source);
     free(dest);
+    free(go_folder);
     im_body_close(&jb);
     return rc;
 }
@@ -696,8 +869,11 @@ static const char *scan_state_name(int st) {
     return "running";
 }
 
-/* The scan object (G.mu held). */
-static void scan_json(im_jb *b, im_scan *s) {
+/* The scan object (G.mu held). Go builds it as a map (importapi scanObject), which
+ * json.Marshal writes with sorted keys: bytes, counts, dest_folder, folders, ignored, in_root,
+ * scan_id, source, space, state ("bytes" is a map too: to_import before total). min_free: the
+ * inbox high-water mark (Go layout: config.json's, native: IM_MIN_FREE). */
+static void scan_json(im_jb *b, im_scan *s, int64_t min_free) {
     long c[5] = {0};
     int64_t total = 0, to_import = 0;
     fsum *f = calloc(s->n_pub ? s->n_pub : 1, sizeof *f);
@@ -718,23 +894,12 @@ static void scan_json(im_jb *b, im_scan *s) {
         }
     }
     if (nf) qsort(f, nf, sizeof *f, fsum_cmp);
-    im_jb_raw(b, "{\"scan_id\":");
-    im_jb_str(b, s->id);
-    im_jb_fmt(b, ",\"state\":\"%s\",\"source\":", scan_state_name(s->state));
-    im_jb_str(b, s->source);
-    im_jb_raw(b, ",\"dest_folder\":");
-    im_jb_str(b, s->dest);
-    im_jb_raw(b, ",\"in_root\":");
-    in_root_json(b, s->in_root ? s->in_root_role : NULL, s->in_root_folder);
     long all = c[1] + c[2] + c[3] + c[4];
+    im_jb_fmt(b, "{\"bytes\":{\"to_import\":%lld,\"total\":%lld}", (long long)to_import, (long long)total);
     im_jb_fmt(b, ",\"counts\":{\"total\":%ld,\"new\":%ld,\"duplicate\":%ld,\"damaged\":%ld,\"collision\":%ld}", all,
               c[IM_ST_NEW], c[IM_ST_DUPLICATE], c[IM_ST_DAMAGED], c[IM_ST_COLLISION]);
-    im_jb_fmt(b, ",\"ignored\":%ld,\"bytes\":{\"total\":%lld,\"to_import\":%lld}", s->ignored, (long long)total,
-              (long long)to_import);
-    int64_t freeb = im_free_bytes(G.root);
-    if (freeb < 0) freeb = 0;
-    im_jb_fmt(b, ",\"space\":{\"inbox_free\":%lld,\"inbox_min_free\":%lld,\"fits\":%s}", (long long)freeb,
-              (long long)IM_MIN_FREE, freeb - to_import >= IM_MIN_FREE ? "true" : "false");
+    im_jb_raw(b, ",\"dest_folder\":");
+    im_jb_str(b, s->dest);
     im_jb_raw(b, ",\"folders\":[");
     for (size_t i = 0, k = 0; i < nf;) {
         fsum acc = f[i];
@@ -749,8 +914,30 @@ static void scan_json(im_jb *b, im_scan *s) {
                   acc.c[IM_ST_DUPLICATE], acc.c[IM_ST_DAMAGED], acc.c[IM_ST_COLLISION], (long long)acc.bytes);
         i = j;
     }
-    im_jb_raw(b, "]}");
+    im_jb_fmt(b, "],\"ignored\":%ld,\"in_root\":", s->ignored);
+    in_root_json(b, s->in_root ? s->in_root_role : NULL, s->in_root_folder);
+    im_jb_raw(b, ",\"scan_id\":");
+    im_jb_str(b, s->id);
+    im_jb_raw(b, ",\"source\":");
+    im_jb_str(b, s->source);
+    int64_t freeb = im_free_bytes(G.root);
+    if (freeb < 0) freeb = 0;
+    im_jb_fmt(b, ",\"space\":{\"inbox_free\":%lld,\"inbox_min_free\":%lld,\"fits\":%s}", (long long)freeb,
+              (long long)min_free, freeb - to_import >= min_free ? "true" : "false");
+    im_jb_fmt(b, ",\"state\":\"%s\"}", scan_state_name(s->state));
     free(f);
+}
+
+char *im_scan_result(im_scan *s) {
+    im_jb b = {0};
+    int64_t min_free = G.go ? im_go_inbox_min_free(G.a) : IM_MIN_FREE;
+    pthread_mutex_lock(&G.mu);
+    scan_json(&b, s, min_free);
+    pthread_mutex_unlock(&G.mu);
+    const char *t = im_jb_cstr(&b);
+    char *out = t ? im_strdup(t) : NULL;
+    im_jb_free(&b);
+    return out;
 }
 
 static int get_scan(const ok_request *req, ok_response *res, const char *id) {
@@ -759,8 +946,10 @@ static int get_scan(const ok_request *req, ok_response *res, const char *id) {
     im_scan *s = find_scan(id, NULL);
     if (!s) return no_scan(res, id);
     im_jb b = {0};
+    /* Go layout: the high-water mark of config.json (ingest Space), the free space of STATE */
+    int64_t min_free = G.go ? im_go_inbox_min_free(G.a) : IM_MIN_FREE;
     pthread_mutex_lock(&G.mu);
-    scan_json(&b, s);
+    scan_json(&b, s, min_free);
     pthread_mutex_unlock(&G.mu);
     im_scan_unref(s);
     return reply(res, 200, &b);
@@ -871,15 +1060,19 @@ static int scan_thumb(const ok_request *req, ok_response *res, const char *id, c
     const char *srcrel = "";
     pthread_mutex_lock(&G.mu);
     if (parse_uint(index, 1LL << 40, &idx) == 0 && (size_t)idx < s->n_pub && s->items[idx].preview) {
-        area = im_area(G.root, s->source, &srcrel);
-        rel = *srcrel ? im_printf("%s/%s", srcrel, s->items[idx].rel) : im_strdup(s->items[idx].rel);
+        if (G.go) /* the absolute path below the source */
+            rel = strcmp(s->source, "/") == 0 ? im_printf("/%s", s->items[idx].rel) : im_printf("%s/%s", s->source, s->items[idx].rel);
+        else {
+            area = im_area(G.root, s->source, &srcrel);
+            rel = *srcrel ? im_printf("%s/%s", srcrel, s->items[idx].rel) : im_strdup(s->items[idx].rel);
+        }
         fmt = s->items[idx].fmt;
     }
     pthread_mutex_unlock(&G.mu);
     uint8_t *jpg = NULL;
     size_t n = 0;
     if (rel) {
-        int fd = im_open_in(G.root, area == IM_AREA_ORIGINALS ? "originals" : "inbox", rel, 'f');
+        int fd = G.go ? im_go_open(rel, 'f') : im_open_in(G.root, area == IM_AREA_ORIGINALS ? "originals" : "inbox", rel, 'f');
         if (fd >= 0) {
             if (im_scan_thumb(fd, fmt, &jpg, &n) != 0) jpg = NULL;
             close(fd);
@@ -935,19 +1128,21 @@ static int post_import(app *a, const ok_request *req, ok_response *res) {
     long long running = G.import_job;
     pthread_mutex_unlock(&G.mu);
     if (state != IM_SCAN_DONE) { rc = fail(res, 409, "scan_not_ready", "the scan has not finished", NULL, NULL); goto out; }
-    if (running) { rc = job_running(res, running, "an import"); goto out; }
+    if (running) { rc = job_running(res, running, "an import", "import"); goto out; }
     /* The native daemon has no inbox staging (docs/API.md 7 copies to the inbox and stores
      * later): an import copies straight into the working tier root, so that root must be
      * online. Nothing is planned or copied otherwise. */
     char tierdir[PATH_MAX];
-    int tr = im_tier_dir(a, "working", tierdir, sizeof tierdir);
+    /* (Go layout: an offline working root is not an error, docs/API.md 7: the import copies to the
+     * inbox and the store operations wait for the root.) */
+    int tr = G.go ? IM_TIER_ONLINE : im_tier_dir(a, "working", tierdir, sizeof tierdir);
     if (tr != IM_TIER_ONLINE) { rc = root_offline(res, "working", tr); goto out; }
     /* Reserve the import slot before writing the plan, so two requests cannot both plan. */
     pthread_mutex_lock(&G.mu);
     if (G.import_job) {
         running = G.import_job;
         pthread_mutex_unlock(&G.mu);
-        rc = job_running(res, running, "an import");
+        rc = job_running(res, running, "an import", "import");
         goto out;
     }
     unsigned gen = ++G.import_gen;
@@ -959,8 +1154,10 @@ static int post_import(app *a, const ok_request *req, ok_response *res) {
     long long jid = 0;
     if (st == 0) {
         im_jobarg *arg = jobarg(gen, import_id);
-        jid = arg ? app_jobs_submit(a->jobs, "import", im_import_job, arg, im_import_arg_free) : 0;
+        char *refs = import_refs(import_id, s->id);
+        jid = arg && refs ? app_jobs_submit_refs(a->jobs, "import", refs, import_fn(), arg, im_import_arg_free) : 0;
         if (jid <= 0) free(arg);
+        free(refs);
     }
     pthread_mutex_lock(&G.mu);
     if (G.import_gen == gen && G.import_job == -1) G.import_job = jid > 0 ? jid : 0;
@@ -974,7 +1171,7 @@ static int post_import(app *a, const ok_request *req, ok_response *res) {
     else {
         char body[128], jids[32];
         snprintf(jids, sizeof jids, IM_JOB_ID_FMT, jid);
-        snprintf(body, sizeof body, "{\"job_id\":\"%s\",\"import_id\":\"%s\"}", jids, import_id);
+        snprintf(body, sizeof body, "{\"import_id\":\"%s\",\"job_id\":\"%s\"}", import_id, jids); /* Go: a map, keys sorted */
         rc = app_json(res, 202, body) < 0 ? -1 : 0;
     }
 out:
@@ -1008,6 +1205,26 @@ static int post_in_place(app *a, const ok_request *req, ok_response *res) {
         goto out;
     }
     if (reconcile_held(a, res, &rc)) goto out;
+    if (G.go) {
+        /* reconcile validFolder: no segment starting with '.' */
+        for (const char *seg = folder; seg && *seg; seg = strchr(seg, '/') ? strchr(seg, '/') + 1 : NULL)
+            if (*seg == '.') { rc = bad(res, "folder", "folder must be a library folder path"); goto out; }
+        /* postImportInPlace: every asked root (null: both) must be online. An okdisk:// tier root
+         * is online only when its endpoint is authorized (--okdisk) and its marker is this
+         * library's; the job then reads it through the OKDisk client (im_go.c). */
+        static const char *const names[2] = {"working", "picked"};
+        for (int i = 0; i < 2; i++) {
+            if (!(mask & (1 << i))) continue;
+            app_root r;
+            if (app_root_get(a, names[i], &r) != 0) { rc = internal(res); goto out; }
+            if (r.state != APP_ROOT_ONLINE) {
+                char m[96];
+                snprintf(m, sizeof m, "the %s root is not online", names[i]);
+                rc = fail(res, 503, "root_offline", m, "root", names[i]);
+                goto out;
+            }
+        }
+    } else
     /* A named tier must be online; null means every configured tier root, each online. */
     {
         static const char *const names[2] = {"working", "picked"};
@@ -1033,10 +1250,10 @@ static int post_in_place(app *a, const ok_request *req, ok_response *res) {
         G.inplace_job = -1;
     }
     pthread_mutex_unlock(&G.mu);
-    if (running) { free(argtext); rc = job_running(res, running, "an add in place"); goto out; }
+    if (running) { free(argtext); rc = job_running(res, running, "a import_in_place", "import_in_place"); goto out; }
     im_jobarg *arg = jobarg(gen, argtext);
     free(argtext);
-    long long jid = arg ? app_jobs_submit(a->jobs, "import_in_place", im_inplace_job, arg, im_inplace_arg_free) : 0;
+    long long jid = arg ? app_jobs_submit(a->jobs, "import_in_place", G.go ? im_go_inplace_job : im_inplace_job, arg, im_inplace_arg_free) : 0;
     if (jid <= 0) free(arg);
     pthread_mutex_lock(&G.mu);
     if (G.inplace_gen == gen && G.inplace_job == -1) G.inplace_job = jid > 0 ? jid : 0;
@@ -1168,6 +1385,10 @@ int import_handle(app *a, const ok_request *req, ok_response *res) {
         r = R_THUMB;
     }
     if (r == R_NONE) return 1;
+    /* Go layout: okphotosd has no upload route; answered as its router answers an unknown path
+     * (main.c would say 503 for anything below /api/import while another module is gated). */
+    if (r == R_UPLOAD && a->layout == APP_LAYOUT_GO)
+        return fail(res, 404, "not_found", "no such path: /api/import/upload", NULL, NULL);
     if (want_get ? !get : !post) return method_not_allowed(res);
     if (im_init(a) != 0) return internal(res);
     switch (r) {

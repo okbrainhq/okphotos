@@ -6,12 +6,17 @@
 #define _GNU_SOURCE
 #endif
 #include "st_internal.h"
+#include "st_adopt.h"
+#include "policy.h"
+#include "wire_events.h"
+#include "wire_jobs.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <unistd.h>
 
 #define LIVE "('queued','running','retrying','blocked')"
@@ -98,6 +103,71 @@ static void put_loc(sb *b, const char *root, const char *path) {
     sb_puts(b, "}");
 }
 
+/* ---- the Op object (docs/API.md 8.4, storage Op) ---------------------------------------------- */
+
+#define OP_COLS "o.id, o.batch_id, o.kind, o.asset_id, ifnull(a.name, ''), o.src_root, o.src, o.dst_root, o.dst, o.step, " \
+                "o.state, o.attempts, o.next_try_at, o.last_error, o.bytes, o.updated_at"
+
+/* One row of SELECT OP_COLS as the Op object (name "" without an asset, as Go's opCols). */
+static void op_row_json(sb *b, sqlite3_stmt *s) {
+    sb_printf(b, "{\"id\":%lld,\"batch_id\":", (long long)sqlite3_column_int64(s, 0));
+    if (sqlite3_column_type(s, 1) == SQLITE_NULL) sb_puts(b, "null");
+    else sb_printf(b, "%lld", (long long)sqlite3_column_int64(s, 1));
+    sb_printf(b, ",\"kind\":\"%s\",\"asset_id\":", sqlite3_column_text(s, 2));
+    if (sqlite3_column_type(s, 3) == SQLITE_NULL) sb_puts(b, "null");
+    else sb_printf(b, "%lld", (long long)sqlite3_column_int64(s, 3));
+    sb_puts(b, ",\"name\":");
+    sb_jstr(b, (const char *)sqlite3_column_text(s, 4));
+    sb_puts(b, ",\"src\":");
+    put_loc(b, (const char *)sqlite3_column_text(s, 5), (const char *)sqlite3_column_text(s, 6));
+    sb_puts(b, ",\"dst\":");
+    put_loc(b, (const char *)sqlite3_column_text(s, 7), (const char *)sqlite3_column_text(s, 8));
+    sb_printf(b, ",\"step\":\"%s\",\"state\":\"%s\",\"attempts\":%lld,\"next_try_at\":", sqlite3_column_text(s, 9),
+              sqlite3_column_text(s, 10), (long long)sqlite3_column_int64(s, 11));
+    sb_jstr(b, (const char *)sqlite3_column_text(s, 12));
+    const char *le = (const char *)sqlite3_column_text(s, 13);
+    sj *lej = le ? sj_parse(le, strlen(le)) : NULL;
+    sb_puts(b, ",\"last_error\":");
+    sb_puts(b, lej ? le : "null");
+    sj_free(lej);
+    sb_printf(b, ",\"bytes\":%lld,\"updated_at\":", (long long)sqlite3_column_int64(s, 14));
+    sb_jstr(b, (const char *)sqlite3_column_text(s, 15));
+    sb_puts(b, "}");
+}
+
+/* `op` events (storage: every saved change of an operation) for the operations `where` selects
+ * (an SQL condition on o, ?1 = targ, or arg when targ is NULL), at most `max` (the hub sends 10
+ * per second in total and drops the rest). Call without a->mu; the events go out after it. */
+#define OP_EVENTS_MAX 32
+static void publish_ops(st_state *st, const char *where, long long arg, const char *targ, int max) {
+    char *ev[OP_EVENTS_MAX];
+    int n = 0;
+    if (max > OP_EVENTS_MAX) max = OP_EVENTS_MAX;
+    char sql[512];
+    snprintf(sql, sizeof sql, "SELECT " OP_COLS " FROM ops o LEFT JOIN assets a ON a.id = o.asset_id WHERE %s ORDER BY o.id LIMIT %d",
+             where, max);
+    pthread_mutex_lock(&st->a->mu);
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(st->a->db, sql, -1, &s, NULL) == SQLITE_OK) {
+        if (targ) sqlite3_bind_text(s, 1, targ, -1, SQLITE_TRANSIENT);
+        else sqlite3_bind_int64(s, 1, arg);
+        while (n < max && sqlite3_step(s) == SQLITE_ROW) {
+            sb b;
+            sb_init(&b);
+            op_row_json(&b, s);
+            if ((ev[n] = sb_take(&b))) n++;
+        }
+    }
+    sqlite3_finalize(s);
+    pthread_mutex_unlock(&st->a->mu);
+    for (int i = 0; i < n; i++) {
+        wire_ev_op(ev[i]);
+        free(ev[i]);
+    }
+}
+
+static void publish_op(st_state *st, long long id) { publish_ops(st, "o.id = ?1", id, NULL, 1); }
+
 static void digest_loc(st_sha256 *h, const char *root, const char *path) {
     if (!path || !root || !*root) { st_sha256_update(h, "-", 1); return; }
     st_sha256_update(h, root, strlen(root));
@@ -181,6 +251,33 @@ static void plan_finish(st_plan *p) {
 }
 
 /* Computes the sync plan. Returns 0, 1 when a tier root is unset (*unset names it), -1. */
+/* storage planLoop: a `plan` event whenever a computed sync plan has another id than the last
+ * one announced (PlanEvent: the group counts, held demotions, total bytes). */
+static pthread_mutex_t g_plan_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_plan_last[48];
+
+static void plan_note(const st_plan *p) {
+    if (p->repair) return;
+    pthread_mutex_lock(&g_plan_mu);
+    int same = !strcmp(g_plan_last, p->id);
+    if (!same) snprintf(g_plan_last, sizeof g_plan_last, "%s", p->id);
+    pthread_mutex_unlock(&g_plan_mu);
+    if (same) return;
+    wire_plan ev = {.plan_id = p->id, .bytes = p->tbytes};
+    for (int i = 0; i < 5; i++) {
+        const char *k = p->g[i].kind;
+        if (!k) continue;
+        if (!strcmp(k, "promote")) ev.promote = p->g[i].count;
+        else if (!strcmp(k, "demote")) {
+            ev.demote = p->g[i].count;
+            if (p->g[i].held) ev.held_demotions = p->g[i].count;
+        } else if (!strcmp(k, "move")) ev.move = p->g[i].count;
+        else if (!strcmp(k, "sidecar_put")) ev.sidecar_put = p->g[i].count;
+        else if (!strcmp(k, "trash")) ev.trash = p->g[i].count;
+    }
+    wire_ev_plan(&ev);
+}
+
 static int compute_sync(st_state *st, st_plan *p, const char **unset) {
     memset(p, 0, sizeof *p);
     st_root r[2];
@@ -200,7 +297,7 @@ static int compute_sync(st_state *st, st_plan *p, const char **unset) {
     size_t nnoop = 0;
     int err = 0;
     pthread_mutex_lock(&st->a->mu);
-    st_settings_locked(db, &p->set);
+    st_settings_locked(st, &p->set);
     for (int i = 0; i < 5; i++) {
         p->g[i].kind = sync_kinds[i];
         p->g[i].held = !strcmp(sync_kinds[i], "demote") && !p->set.auto_demote;
@@ -287,7 +384,24 @@ static int compute_sync(st_state *st, st_plan *p, const char **unset) {
     if (err) { plan_free(p); return -1; }
     if (p->n) qsort(p->items, p->n, sizeof *p->items, cmp_items);
     plan_finish(p);
+    plan_note(p);
     return 0;
+}
+
+/* Computes the sync plan for its `plan` event only (after operations ran, the trash emptied). */
+static void plan_refresh(st_state *st) {
+    st_plan p;
+    const char *unset = NULL;
+    if (compute_sync(st, &p, &unset) == 0) plan_free(&p);
+}
+
+void storage_publish_plan(app *a) {
+    st_state *st = a && a->db ? st_get(a) : NULL;
+    if (!st) return;
+    pthread_mutex_lock(&st->mu);
+    int usable = !st->unusable[0];
+    pthread_mutex_unlock(&st->mu);
+    if (usable) plan_refresh(st);
 }
 
 /* ---- repair plans (stored by verify) ------------------------------------------------------- */
@@ -297,7 +411,7 @@ static int load_repair(st_state *st, const char *plan_id, st_plan *p) {
     p->repair = 1;
     snprintf(p->id, sizeof p->id, "%s", plan_id);
     pthread_mutex_lock(&st->a->mu);
-    st_settings_locked(st->a->db, &p->set);
+    st_settings_locked(st, &p->set);
     int r = st_repair_load_locked(st->a->db, plan_id, p->applied, &p->items, &p->n, p->roles, p->computed_at);
     pthread_mutex_unlock(&st->a->mu);
     if (r) return r;
@@ -510,57 +624,23 @@ static int insert_op_locked(sqlite3 *db, long long batch, const st_item *it, con
 
 static int apply_fn(ok_job *job, void *arg);
 
-int st_h_apply(st_state *st, const ok_request *req, ok_response *res) {
-    if (st_check_query(req, res, NULL)) return 0;
-    sj *b;
-    if (st_body(req, res, &b)) return 0;
-    static const char *const keys[] = {"plan_id", "kinds", NULL};
-    const char *bad = NULL;
-    const sj *pid = sj_get(b, "plan_id"), *kinds = sj_get(b, "kinds");
-    int rc = 0;
-    st_plan p;
-    int have_plan = 0;
-    if (!sj_has_only(b, keys, &bad)) { rc = st_bad(res, bad, "unknown field"); goto out; }
-    if (!pid || pid->t != SJ_STR || !pid->s[0] || strlen(pid->s) > 60) { rc = st_bad(res, "plan_id", "plan_id is required"); goto out; }
-    if (kinds && kinds->t != SJ_ARR && kinds->t != SJ_NULL) { rc = st_bad(res, "kinds", "kinds must be a list"); goto out; }
-    if (resolve_plan(st, res, pid->s, &p)) goto out;
-    have_plan = 1;
-    int sel[5] = {0};
-    if (kinds && kinds->t == SJ_ARR) {
-        for (size_t i = 0; i < kinds->n; i++) {
-            int gi = kinds->v[i].t == SJ_STR ? kind_index(p.repair, kinds->v[i].s) : -1;
-            if (gi < 0) { rc = st_bad(res, "kinds", "unknown kind"); goto out; }
-            sel[gi] = 1;
-        }
-    } else {
-        for (int i = 0; i < 5; i++) sel[i] = !p.g[i].held && p.g[i].count > 0;
-    }
-    if (p.repair && sel[1] && p.g[1].count > 0) {
-        rc = st_err(res, 501, "not_implemented",
-                    "adopting unknown or misplaced files is not implemented by the native storage engine; nothing was applied",
-                    "\"owner\":\"C4\",\"param\":\"kinds\"");
-        goto out;
-    }
-    long long nsel = 0;
-    for (int i = 0; i < 5; i++)
-        if (sel[i]) nsel += p.g[i].count;
-    if (!nsel) { rc = st_err(res, 409, "plan_empty", "apply selected no operations", NULL); goto out; }
-    long long busy = 0;
-    unsigned tok = st_slot_take(st, 0, "storage_apply", &busy);
-    if (!tok) {
-        char extra[64], jid[32];
-        st_job_id(busy, jid);
-        snprintf(extra, sizeof extra, "\"job_id\":\"%s\"", jid);
-        rc = st_err(res, 409, "job_running", "a storage job is already running", extra);
-        goto out;
-    }
+enum { ST_APPLY_STARTED = 0, ST_APPLY_BUSY = 1, ST_APPLY_HELD = 2, ST_APPLY_ERR = -1 };
+
+/* Records the batch of the selected groups of p and starts its storage_apply job (storage
+ * ApplyJob): ST_APPLY_STARTED (*batch_out, *job_out), ST_APPLY_BUSY (a storage job runs: *busy),
+ * ST_APPLY_HELD (the restore reconcile holds it), ST_APPLY_ERR (*what). Shared by POST
+ * /api/storage/apply and the automatic apply of policy.c (st_auto_apply). */
+static int apply_start(st_state *st, const st_plan *p, const int sel[5], long long *batch_out, long long *job_out,
+                       long long *busy, const char **what) {
+    unsigned tok = st_slot_take(st, 0, "storage_apply", busy);
+    if (!tok) return ST_APPLY_BUSY;
     char now[32];
     st_fmt_time(time(NULL), now);
     sb kj;
     sb_init(&kj);
     sb_puts(&kj, "[");
     for (int i = 0, n = 0; i < 5; i++)
-        if (sel[i]) sb_printf(&kj, "%s\"%s\"", n++ ? "," : "", p.g[i].kind);
+        if (sel[i]) sb_printf(&kj, "%s\"%s\"", n++ ? "," : "", p->g[i].kind);
     sb_puts(&kj, "]");
     char *kjs = sb_take(&kj);
     sqlite3 *db = st->a->db;
@@ -576,13 +656,13 @@ int st_h_apply(st_state *st, const ok_request *req, ok_response *res) {
         if (st_reconcile_locked(db, &rr)) {
             long long run = -1;
             sqlite3_stmt *q = NULL;
-            if (p.repair && rr.baseline &&
+            if (p->repair && rr.baseline &&
                 sqlite3_prepare_v2(db, "SELECT id FROM verify_runs WHERE plan_id = ?", -1, &q, NULL) == SQLITE_OK) {
-                sqlite3_bind_text(q, 1, p.id, -1, SQLITE_STATIC);
+                sqlite3_bind_text(q, 1, p->id, -1, SQLITE_STATIC);
                 if (sqlite3_step(q) == SQLITE_ROW) run = sqlite3_column_int64(q, 0);
             }
             sqlite3_finalize(q);
-            if (!(p.repair && rr.baseline && run > rr.verify_runs)) held = 1;
+            if (!(p->repair && rr.baseline && run > rr.verify_runs)) held = 1;
         }
     }
     if (!err && held) {
@@ -590,15 +670,14 @@ int st_h_apply(st_state *st, const ok_request *req, ok_response *res) {
         pthread_mutex_unlock(&st->a->mu);
         free(kjs);
         st_slot_release(st, 0, tok);
-        rc = st_reconcile_held(res, p.repair ? "a repair plan of a verify from before the restore" : "applying a plan");
-        goto out;
+        return ST_APPLY_HELD;
     }
     if (!err) {
         sqlite3_stmt *s = NULL;
         if (sqlite3_prepare_v2(db, "INSERT INTO batches (plan_id, kind, kinds, created_at, applied_at) VALUES (?,?,?,?,?)", -1, &s, NULL) != SQLITE_OK) err = 1;
         else {
-            sqlite3_bind_text(s, 1, p.id, -1, SQLITE_STATIC);
-            sqlite3_bind_text(s, 2, p.repair ? "repair" : "sync", -1, SQLITE_STATIC);
+            sqlite3_bind_text(s, 1, p->id, -1, SQLITE_STATIC);
+            sqlite3_bind_text(s, 2, p->repair ? "repair" : "sync", -1, SQLITE_STATIC);
             sqlite3_bind_text(s, 3, kjs, -1, SQLITE_STATIC);
             sqlite3_bind_text(s, 4, now, -1, SQLITE_STATIC);
             sqlite3_bind_text(s, 5, now, -1, SQLITE_STATIC);
@@ -606,9 +685,9 @@ int st_h_apply(st_state *st, const ok_request *req, ok_response *res) {
             batch = sqlite3_last_insert_rowid(db);
         }
         sqlite3_finalize(s);
-        for (size_t i = 0; i < p.n && !err; i++) {
-            st_item *it = &p.items[i];
-            if (!sel[kind_index(p.repair, it->kind)]) continue;
+        for (size_t i = 0; i < p->n && !err; i++) {
+            st_item *it = &p->items[i];
+            if (!sel[kind_index(p->repair, it->kind)]) continue;
             /* an asset with a live operation gets no new one (7.3); a repair item may race it */
             if (it->asset_id) {
                 int ok;
@@ -618,7 +697,7 @@ int st_h_apply(st_state *st, const ok_request *req, ok_response *res) {
             }
             if (insert_op_locked(db, batch, it, now, NULL)) err = 1;
         }
-        if (!err && p.repair && st_repair_mark_applied_locked(db, p.id, kjs)) err = 1;
+        if (!err && p->repair && st_repair_mark_applied_locked(db, p->id, kjs)) err = 1;
         if (err) st_rollback_locked(db);
         else if (st_commit_locked(db)) err = 1;
     }
@@ -626,8 +705,8 @@ int st_h_apply(st_state *st, const ok_request *req, ok_response *res) {
     free(kjs);
     if (err) {
         st_slot_release(st, 0, tok);
-        rc = st_internal(res, "apply: recording the batch");
-        goto out;
+        *what = "apply: recording the batch";
+        return ST_APPLY_ERR;
     }
     st_jobarg *ja = calloc(1, sizeof *ja);
     long long jid = 0;
@@ -658,20 +737,125 @@ int st_h_apply(st_state *st, const ok_request *req, ok_response *res) {
         }
         sqlite3_finalize(s);
         pthread_mutex_unlock(&st->a->mu);
-        rc = st_internal(res, "apply: the job could not be started");
-        goto out;
+        *what = "apply: the job could not be started";
+        return ST_APPLY_ERR;
     }
     st_slot_set_job(st, 0, tok, jid);
+    publish_ops(st, "o.batch_id = ?1", batch, NULL, OP_EVENTS_MAX); /* storage Apply: the new operations */
+    *batch_out = batch;
+    *job_out = jid;
+    return ST_APPLY_STARTED;
+}
+
+int st_h_apply(st_state *st, const ok_request *req, ok_response *res) {
+    if (st_check_query(req, res, NULL)) return 0;
+    sj *b;
+    if (st_body(req, res, &b)) return 0;
+    static const char *const keys[] = {"plan_id", "kinds", NULL};
+    const char *bad = NULL;
+    const sj *pid = sj_get(b, "plan_id"), *kinds = sj_get(b, "kinds");
+    int rc = 0;
+    st_plan p;
+    int have_plan = 0;
+    if (!sj_has_only(b, keys, &bad)) { rc = st_bad(res, bad, "unknown field"); goto out; }
+    if (!pid || pid->t != SJ_STR || !pid->s[0] || strlen(pid->s) > 60) { rc = st_bad(res, "plan_id", "plan_id is required"); goto out; }
+    if (kinds && kinds->t != SJ_ARR && kinds->t != SJ_NULL) { rc = st_bad(res, "kinds", "kinds must be a list"); goto out; }
+    if (resolve_plan(st, res, pid->s, &p)) goto out;
+    have_plan = 1;
+    int sel[5] = {0};
+    if (kinds && kinds->t == SJ_ARR) {
+        for (size_t i = 0; i < kinds->n; i++) {
+            int gi = kinds->v[i].t == SJ_STR ? kind_index(p.repair, kinds->v[i].s) : -1;
+            if (gi < 0) { rc = st_bad(res, "kinds", "unknown kind"); goto out; }
+            sel[gi] = 1;
+        }
+    } else {
+        for (int i = 0; i < 5; i++) sel[i] = !p.g[i].held && p.g[i].count > 0;
+    }
+    if (st->go && p.repair && sel[1] && p.g[1].count > 0) {
+        /* Go layout: misplaced photos (an asset whose file was found elsewhere) are re-pointed
+         * here when the file hashes to them (catalog rows only, as okphotosd's repoint); unknown
+         * files would become new photos, which only okphotosd's cataloguer adds: a plan that
+         * adopts any is refused whole (fail closed, nothing applied). */
+        long long unknown = 0;
+        for (size_t i = 0; i < p.n; i++)
+            if (kind_index(p.repair, p.items[i].kind) == 1 && !p.items[i].asset_id) unknown++;
+        if (unknown) {
+            char m[300];
+            snprintf(m, sizeof m,
+                     "this plan adopts %lld unknown file%s as new photos; adding photos to an existing Go library is "
+                     "okphotosd's (native/EXISTING.md); nothing was applied",
+                     unknown, unknown == 1 ? "" : "s");
+            rc = st_err(res, 503, "unavailable", m, "\"owner\":\"okphotosd\",\"param\":\"kinds\"");
+            goto out;
+        }
+    }
+    long long nsel = 0;
+    for (int i = 0; i < 5; i++)
+        if (sel[i]) nsel += p.g[i].count;
+    if (!nsel) { rc = st_err(res, 409, "plan_empty", "apply selected no operations", NULL); goto out; }
+    long long busy = 0, batch = 0, jid = 0;
+    const char *what = "apply";
+    switch (apply_start(st, &p, sel, &batch, &jid, &busy, &what)) {
+    case ST_APPLY_STARTED: break;
+    case ST_APPLY_BUSY: {
+        char extra[64], bj[32];
+        st_job_id(busy, bj);
+        snprintf(extra, sizeof extra, "\"job_id\":\"%s\"", bj);
+        rc = st_err(res, 409, "job_running", "a storage job is already running", extra);
+        goto out;
+    }
+    case ST_APPLY_HELD:
+        rc = st_reconcile_held(res, p.repair ? "a repair plan of a verify from before the restore" : "applying a plan");
+        goto out;
+    default:
+        rc = st_internal(res, what);
+        goto out;
+    }
     char js[32];
     st_job_id(jid, js);
     sb o;
     sb_init(&o);
-    sb_printf(&o, "{\"job_id\":\"%s\",\"batch_id\":%lld}", js, batch);
+    sb_printf(&o, "{\"batch_id\":%lld,\"job_id\":\"%s\"}", batch, js); /* Go: a map, keys sorted */
     rc = st_send(res, 202, &o);
 out:
     if (have_plan) plan_free(&p);
     sj_free(b);
     return rc;
+}
+
+/* policy.c's automatic apply (storage AutoApply, policy.h): the current sync plan with its
+ * default groups, through the same batch and job path as POST /api/storage/apply. */
+int st_auto_apply(app *a, long long *batch, long long *job, char *msg, size_t cap) {
+    st_state *st = a && a->db ? st_get(a) : NULL;
+    if (!st) { snprintf(msg, cap, "no storage engine"); return -1; }
+    pthread_mutex_lock(&st->mu);
+    int usable = !st->unusable[0];
+    if (!usable) snprintf(msg, cap, "storage is not usable: %s", st->unusable);
+    pthread_mutex_unlock(&st->mu);
+    if (!usable) return -1;
+    st_plan p;
+    const char *unset = NULL;
+    int r = compute_sync(st, &p, &unset);
+    if (r == 1) { snprintf(msg, cap, "the tier roots are not configured (%s)", unset ? unset : "working, picked"); return -1; }
+    if (r < 0) { snprintf(msg, cap, "computing the plan failed"); return -1; }
+    int sel[5];
+    long long n = 0;
+    for (int i = 0; i < 5; i++) {
+        sel[i] = !p.g[i].held && p.g[i].count > 0;
+        if (sel[i]) n += p.g[i].count;
+    }
+    if (!n) { plan_free(&p); return 0; } /* ErrPlanEmpty */
+    long long busy = 0;
+    const char *what = "apply";
+    int rc = apply_start(st, &p, sel, batch, job, &busy, &what);
+    plan_free(&p);
+    switch (rc) {
+    case ST_APPLY_STARTED: return 1;
+    case ST_APPLY_BUSY: snprintf(msg, cap, "a storage job is running (j_%05lld)", busy); return 2;
+    case ST_APPLY_HELD: snprintf(msg, cap, "the restore reconcile holds applies"); return 2;
+    default: snprintf(msg, cap, "%s", what); return -1;
+    }
 }
 
 /* ---- the executor -------------------------------------------------------------------------- */
@@ -735,36 +919,108 @@ static int op_update_locked(sqlite3 *db, long long id, const char *set, const ch
     return rc == SQLITE_DONE ? 0 : -1;
 }
 
-/* Runs `sql` on the asset (?1 = asset id, ?2 = now, ?3 = text) and moves the op to `next` (or
- * ends it as done when next is NULL), in one transaction: a commit point. */
-static int commit_step(st_state *st, const st_op *o, const char *asset_sql, const char *text, long long num, const char *next) {
+/* Runs the statements of asset_sql (one or more, ';'-separated; each may use ?1 = asset id,
+ * ?2 = now, ?3 = text or num, ?4 = text4) and moves the op to `next` (or ends it as done when
+ * next is NULL), optionally setting ops.detail, in one transaction: a commit point. */
+static int commit_stepx(st_state *st, const st_op *o, const char *asset_sql, const char *text, long long num,
+                        const char *text4, const char *next, int set_detail, const char *detail) {
     sqlite3 *db = st->a->db;
     char now[32];
     st_fmt_time(time(NULL), now);
     pthread_mutex_lock(&st->a->mu);
     int err = st_begin_locked(db);
-    if (!err && asset_sql) {
+    const char *sql = asset_sql;
+    while (!err && sql && *sql) {
         sqlite3_stmt *s = NULL;
-        if (sqlite3_prepare_v2(db, asset_sql, -1, &s, NULL) != SQLITE_OK) err = -1;
-        else {
-            sqlite3_bind_int64(s, 1, o->asset_id);
-            if (sqlite3_bind_parameter_count(s) >= 2) sqlite3_bind_text(s, 2, now, -1, SQLITE_STATIC);
-            if (sqlite3_bind_parameter_count(s) >= 3) {
-                if (text) sqlite3_bind_text(s, 3, text, -1, SQLITE_STATIC);
-                else sqlite3_bind_int64(s, 3, num);
-            }
-            if (sqlite3_step(s) != SQLITE_DONE) { fprintf(stderr, "storage: commit: %s\n", sqlite3_errmsg(db)); err = -1; }
+        const char *tail = NULL;
+        if (sqlite3_prepare_v2(db, sql, -1, &s, &tail) != SQLITE_OK) { fprintf(stderr, "storage: commit: %s\n", sqlite3_errmsg(db)); err = -1; break; }
+        if (!s) break; /* only whitespace left */
+        int np = sqlite3_bind_parameter_count(s);
+        sqlite3_bind_int64(s, 1, o->asset_id);
+        if (np >= 2) sqlite3_bind_text(s, 2, now, -1, SQLITE_STATIC);
+        if (np >= 3) {
+            if (text) sqlite3_bind_text(s, 3, text, -1, SQLITE_STATIC);
+            else sqlite3_bind_int64(s, 3, num);
         }
+        if (np >= 4 && text4) sqlite3_bind_text(s, 4, text4, -1, SQLITE_STATIC);
+        if (sqlite3_step(s) != SQLITE_DONE) { fprintf(stderr, "storage: commit: %s\n", sqlite3_errmsg(db)); err = -1; }
         sqlite3_finalize(s);
+        sql = tail;
     }
-    if (!err) err = next ? op_update_locked(db, o->id, "step = ?3", next, NULL)
-                         : op_update_locked(db, o->id, "state = 'done', next_try_at = NULL", NULL, NULL);
+    if (!err) {
+        if (set_detail) err = next ? op_update_locked(db, o->id, "step = ?3, detail = ?4", next, detail)
+                                   : op_update_locked(db, o->id, "state = 'done', next_try_at = NULL, detail = ?3", detail, NULL);
+        else err = next ? op_update_locked(db, o->id, "step = ?3", next, NULL)
+                        : op_update_locked(db, o->id, "state = 'done', next_try_at = NULL", NULL, NULL);
+    }
     if (err) st_rollback_locked(db);
     else err = st_commit_locked(db);
     pthread_mutex_unlock(&st->a->mu);
     return err;
 }
 
+static int commit_step(st_state *st, const st_op *o, const char *asset_sql, const char *text, long long num, const char *next) {
+    return commit_stepx(st, o, asset_sql, text, num, NULL, next, 0, NULL);
+}
+
+/* ---- ops.detail (internal/storage opDetail: kind-specific bookkeeping, shared with okphotosd) ---- */
+
+typedef struct opdet {
+    int wrote;     /* the put of this operation wrote the destination (verify may quarantine it) */
+    int renamed;   /* move/trash: the original was renamed and stored_path follows it */
+    long long prev; /* promote/demote: sidecar_rev_stored before the commit point */
+    int committed; /* promote/demote: the commit point is behind (release may remove the source) */
+} opdet;
+
+static int is_repair_kind(const char *k) {
+    return !strcmp(k, "restore") || !strcmp(k, "adopt") || !strcmp(k, "forget") || !strcmp(k, "remove_part") ||
+           !strcmp(k, "release_duplicate");
+}
+
+static void det_parse(const st_op *o, opdet *d) {
+    memset(d, 0, sizeof *d);
+    if (!o->detail || is_repair_kind(o->kind)) return;
+    sj *v = sj_parse(o->detail, strlen(o->detail));
+    if (!v) return;
+    const sj *x;
+    if ((x = sj_get(v, "wrote")) && x->t == SJ_BOOL) d->wrote = x->b;
+    if ((x = sj_get(v, "renamed")) && x->t == SJ_BOOL) d->renamed = x->b;
+    if ((x = sj_get(v, "prev_sidecar_rev")) && x->t == SJ_NUM && x->is_int) d->prev = x->i;
+    if ((x = sj_get(v, "committed")) && x->t == SJ_BOOL) d->committed = x->b;
+    sj_free(v);
+}
+
+/* json.Marshal(opDetail) with omitempty, or NULL for the zero value (Go stores NULL then). */
+static char *det_json(const opdet *d) {
+    if (!d->wrote && !d->renamed && !d->prev && !d->committed) return NULL;
+    sb b;
+    sb_init(&b);
+    int n = 0;
+    sb_puts(&b, "{");
+    if (d->wrote) sb_printf(&b, "%s\"wrote\":true", n++ ? "," : "");
+    if (d->renamed) sb_printf(&b, "%s\"renamed\":true", n++ ? "," : "");
+    if (d->prev) sb_printf(&b, "%s\"prev_sidecar_rev\":%lld", n++ ? "," : "", d->prev);
+    if (d->committed) sb_printf(&b, "%s\"committed\":true", n++ ? "," : "");
+    sb_puts(&b, "}");
+    return sb_take(&b);
+}
+
+/* Records d in ops.detail (and in o). */
+static int det_save(st_state *st, st_op *o, const opdet *d) {
+    char *js = det_json(d);
+    pthread_mutex_lock(&st->a->mu);
+    int e = op_update_locked(st->a->db, o->id, "detail = ?3", js, NULL);
+    pthread_mutex_unlock(&st->a->mu);
+    if (!e) {
+        free(o->detail);
+        o->detail = js;
+    } else {
+        free(js);
+    }
+    return e;
+}
+
+static int retryable(int e);
 
 enum { R_NEXT, R_DONE, R_SKIP, R_PARK, R_ERR };
 typedef struct step_res {
@@ -777,13 +1033,15 @@ typedef struct step_res {
 static step_res ok_next(void) { step_res r = {R_NEXT, 0, NULL, ""}; return r; }
 static step_res fail(int err, const char *code, const char *msg) {
     step_res r = {R_ERR, err, code, ""};
-    snprintf(r.msg, sizeof r.msg, "%s", msg ? msg : st_strerror(err));
+    if (err == ST_E_OFFLINE) r.code = "root_offline"; /* waits for the root (blocked), whatever the step */
+    snprintf(r.msg, sizeof r.msg, "%s", msg ? msg : err == ST_E_OFFLINE ? "the root is not online" : st_strerror(err));
     return r;
 }
 /* A file could not be judged (an I/O or permission error, a symbolic link or another type in
  * the way: anything but "absent"): nothing is removed, replaced, quarantined or forgotten, and
- * the operation is retried later (retrying, io_error). */
+ * the operation is retried later (retrying, io_error), or waits for its root (blocked). */
 static step_res uncertain(int err, const char *what) {
+    if (err == ST_E_OFFLINE) return fail(err, "root_offline", NULL);
     step_res r = fail(-EIO, "io_error", NULL);
     snprintf(r.msg, sizeof r.msg, "%s: %s; nothing was changed", what, st_strerror(err ? err : -EIO));
     return r;
@@ -795,75 +1053,122 @@ typedef struct exctx {
     st_root roots[2];
     int inboxfd, cachefd;
     st_settings set;
+    int tier_held;    /* run_op holds a->tier_mu around the current step */
     long long *stuck; /* operations that ended blocked with their roots online: not picked again */
     size_t nstuck, capstuck;
 } exctx;
 
-/* a->tier_mu (app.h "Tier files"): the executor holds st_state.exec, then tier_mu, then a->mu. */
+/* a->tier_mu (app.h "Tier files"): the executor holds st_state.exec, then tier_mu, then a->mu.
+ * Never across network I/O: steps on an okdisk:// root run without it (no import writes there). */
 static void tier_lock(exctx *x) { pthread_mutex_lock(&x->st->a->tier_mu); }
 static void tier_unlock(exctx *x) { pthread_mutex_unlock(&x->st->a->tier_mu); }
 
-static int rootfd_of(exctx *x, const char *role) {
+static st_root *root_of(exctx *x, const char *role) {
     int i = tier_index(role);
-    if (i < 0 || x->roots[i].state != ST_ONLINE) return -1;
-    return x->roots[i].fd;
+    if (i < 0 || !st_tier_online(&x->roots[i])) return NULL;
+    return &x->roots[i];
+}
+
+/* The local directory of an online root (adopt: a ROOT library's local tiers only); -1 otherwise. */
+static int rootfd_of(exctx *x, const char *role) {
+    st_root *r = root_of(x, role);
+    return r && !r->okdisk ? r->fd : -1;
+}
+
+static int op_remote(exctx *x, const st_op *o) {
+    int i = tier_index(o->src_root), j = tier_index(o->dst_root);
+    return (i >= 0 && x->roots[i].okdisk) || (j >= 0 && x->roots[j].okdisk);
+}
+
+static int dir_part(const char *rel, char *dir, size_t cap) {
+    const char *sl = strrchr(rel, '/');
+    if (!sl) { dir[0] = 0; return 0; }
+    size_t k = (size_t)(sl - rel);
+    if (k >= cap) return -ENAMETOOLONG;
+    memcpy(dir, rel, k);
+    dir[k] = 0;
+    return 0;
 }
 
 static int parent_mkdir(int fd, const char *rel) {
-    const char *sl = strrchr(rel, '/');
-    if (!sl) return 0;
     char dir[4096];
-    size_t k = (size_t)(sl - rel);
-    if (k >= sizeof dir) return -ENAMETOOLONG;
-    memcpy(dir, rel, k);
-    dir[k] = 0;
+    int r = dir_part(rel, dir, sizeof dir);
+    if (r || !dir[0]) return r;
     return st_mkdirall(fd, dir);
 }
 
-/* Moves a bad copy into the root's trash, never deleting it (STORAGE.md 8 and 8.7). */
-static int quarantine(int fd, const char *rel, long long opid) {
+static int t_parent_mkdir(const st_root *t, const char *rel) {
+    char dir[4096];
+    int r = dir_part(rel, dir, sizeof dir);
+    if (r || !dir[0]) return r;
+    return st_t_mkdirall(t, dir);
+}
+
+/* Moves a bad copy into the root's trash, never deleting it (STORAGE.md 8 and 8.7). A copy that
+ * is already gone needs nothing. Takes a->tier_mu itself for a local root. */
+static int quarantine(exctx *x, const st_root *t, const char *rel, long long opid) {
     char date[16];
     st_fmt_date(time(NULL), date);
+    int lock = !st_tier_remote(t) && !x->tier_held;
     for (int n = 1; n < 100; n++) {
         char *dst = NULL;
         if (asprintf(&dst, "%s/%s/%s.bad-%lld-%d", ST_TRASH_DIR, date, rel, opid, n) < 0) return -ENOMEM;
-        int r = parent_mkdir(fd, dst);
-        if (!r) r = st_rename(fd, rel, dst);
+        int r = t_parent_mkdir(t, dst);
+        if (!r) {
+            if (lock) tier_lock(x);
+            r = st_t_rename(t, rel, dst);
+            if (lock) tier_unlock(x);
+        }
         free(dst);
+        if (r == -ENOENT) return 0;
         if (r != -EEXIST) return r;
     }
     return -EEXIST;
 }
 
 /* Copies srcfd (exactly size bytes) to rel and checks the bytes against the asset's hash. A copy
- * that does not match is moved into the trash. */
-static step_res put_checked(exctx *x, int dstfd, const char *rel, int srcfd, const st_asset *a, long long opid) {
+ * that does not match is moved into the trash. Records detail.wrote. */
+static step_res put_checked(exctx *x, const st_root *dst, const char *rel, int srcfd, const st_asset *a, st_op *o) {
     char tag[24];
-    snprintf(tag, sizeof tag, "%lld", opid);
+    snprintf(tag, sizeof tag, "%lld", o->id);
     uint8_t sha[32];
-    int r = st_put_fd(dstfd, rel, srcfd, a->size, tag, sha, NULL, NULL, NULL);
+    int r = st_t_put_fd(dst, rel, srcfd, a->size, tag, sha, NULL, NULL);
     if (r == -EEXIST) return fail(r, "dest_exists", "the destination exists");
     if (r == ST_E_SHORT) return fail(r, "io_error", "the source is shorter or longer than recorded");
     if (r) return fail(r, r == -ENOSPC ? "no_space" : "io_error", NULL);
     if (memcmp(sha, a->sha, 32)) {
-        tier_lock(x);
-        quarantine(dstfd, rel, opid);
-        tier_unlock(x);
+        quarantine(x, dst, rel, o->id);
         return fail(ST_E_HASH, "hash_mismatch", "the source bytes do not match the asset's SHA-256");
+    }
+    opdet d;
+    det_parse(o, &d);
+    d.wrote = 1;
+    if (det_save(x->st, o, &d)) return fail(-EIO, "io_error", "catalog update failed");
+    return ok_next();
+}
+
+/* The `put` step found the destination present with the asset's size: verify decides. */
+static step_res put_found(exctx *x, st_op *o) {
+    opdet d;
+    det_parse(o, &d);
+    if (d.wrote) {
+        d.wrote = 0;
+        if (det_save(x->st, o, &d)) return fail(-EIO, "io_error", "catalog update failed");
     }
     return ok_next();
 }
 
-static step_res verify_copy(exctx *x, int fd, const char *rel, const st_asset *a) {
+static step_res verify_copy(exctx *x, const st_root *t, const char *rel, const st_asset *a) {
     int64_t size;
-    int r = st_stat(fd, rel, &size, NULL);
+    int r = st_t_stat(t, rel, &size);
     if (r == -ENOENT) return fail(r, "source_missing", NULL);
     if (r) return uncertain(r, "the copy cannot be checked");
     if (size != a->size) return fail(ST_E_HASH, "dest_exists", "a different file is at the destination");
     if (x->set.verify_size) return ok_next();
     uint8_t sha[32];
     int64_t n;
-    r = st_fetch(fd, rel, sha, &n, NULL, NULL);
+    r = st_t_hash(t, rel, sha, &n, NULL, NULL);
+    if (r == -ENOENT) return fail(r, "source_missing", NULL);
     if (r) return uncertain(r, "the copy cannot be read");
     if (n != a->size || memcmp(sha, a->sha, 32)) return fail(ST_E_HASH, "dest_exists", "a different file is at the destination");
     return ok_next();
@@ -875,7 +1180,7 @@ enum { ST_DIFFERENT = 0, ST_INTACT = 1, ST_UNKNOWN = -1 };
 
 /* ST_INTACT: size, and the hash unless verify is "size" (force_hash: always the hash).
  * ST_DIFFERENT: absent (-ENOENT only; *why = -ENOENT) or present with another size or hash
- * (*why = 0). ST_UNKNOWN: could not be examined (*why = the error). */
+ * (*why = 0). ST_UNKNOWN: could not be examined (*why = the error). Local directory. */
 static int intact(exctx *x, int fd, const char *rel, const st_asset *a, int force_hash, int *why) {
     int64_t size, n;
     int r = st_stat(fd, rel, &size, NULL);
@@ -892,12 +1197,29 @@ static int intact(exctx *x, int fd, const char *rel, const st_asset *a, int forc
     return n == a->size && !memcmp(sha, a->sha, 32) ? ST_INTACT : ST_DIFFERENT;
 }
 
+/* The same on a tier root (local or okdisk: the server's hash). */
+static int intact_tier(exctx *x, const st_root *t, const char *rel, const st_asset *a, int force_hash, int *why) {
+    int64_t size, n;
+    int r = st_t_stat(t, rel, &size);
+    *why = r;
+    if (r == -ENOENT) return ST_DIFFERENT;
+    if (r) return ST_UNKNOWN;
+    if (size != a->size) return ST_DIFFERENT;
+    if (x->set.verify_size && !force_hash) return ST_INTACT;
+    uint8_t sha[32];
+    r = st_t_hash(t, rel, sha, &n, NULL, NULL);
+    *why = r;
+    if (r == -ENOENT) return ST_DIFFERENT;
+    if (r) return ST_UNKNOWN;
+    return n == a->size && !memcmp(sha, a->sha, 32) ? ST_INTACT : ST_DIFFERENT;
+}
+
 /* Finds an intact local copy (cache, then inbox) and opens it. Returns the fd, -ENOENT when
  * there is definitely none, or another negative error when a copy could not be judged (such a
  * copy is neither used nor dropped). Only a copy that is present and definitely another file
  * is dropped from the cache. */
 static int open_local(exctx *x, const st_asset *a, int check_hash) {
-    char ext[16], rel[256];
+    char ext[17], rel[256];
     int unsure = 0, why = 0;
     st_ext_of(a->name, ext);
     if (x->cachefd >= 0) {
@@ -927,7 +1249,73 @@ static int open_local(exctx *x, const st_asset *a, int check_hash) {
     return unsure ? unsure : -ENOENT;
 }
 
-static step_res do_sidecar(exctx *x, int fd, const char *orig_rel, const st_op *o, long long *rev) {
+/* Copies the file of fd (size bytes, read from its start) into CACHE as rel through a temp name
+ * (st_put_fd: fsync, no-replace rename), checking the bytes against the asset's hash: the
+ * cross-filesystem path of cache.Adopt / cache.Writer. 0, ST_E_HASH (nothing kept), -errno. */
+static int copy_into_cache(exctx *x, int fd, const char *rel, const st_asset *a, long long opid) {
+    if (lseek(fd, 0, SEEK_SET) < 0) return -errno;
+    char tag[32];
+    snprintf(tag, sizeof tag, "c%lld", opid);
+    uint8_t sha[32];
+    int r = parent_mkdir(x->cachefd, rel);
+    if (!r) r = st_put_fd(x->cachefd, rel, fd, a->size, tag, sha, NULL, NULL, NULL);
+    if (!r && memcmp(sha, a->sha, 32)) {
+        st_remove(x->cachefd, rel);
+        r = ST_E_HASH;
+    }
+    return r;
+}
+
+/* An existing cache entry where a new copy should go: kept when intact (0), else dropped so the
+ * new copy can take its place (1), or an error when it cannot be judged. */
+static int cache_existing(exctx *x, const char *rel, const st_asset *a) {
+    int why, v = intact(x, x->cachefd, rel, a, 1, &why);
+    if (v == ST_INTACT) return 0;
+    if (v == ST_UNKNOWN) return why ? why : -EIO;
+    int r = st_remove(x->cachefd, rel);
+    return r ? r : 1;
+}
+
+/* cache.GetOrFetch: the original fetched once from a tier root (local or okdisk) into the temp
+ * directory, its SHA-256 checked against the asset, then renamed into CACHE/originals (copied
+ * when the temp directory is on another filesystem). 0, ST_E_HASH (the source does not match:
+ * nothing is cached), or another error. */
+static int fetch_to_cache(exctx *x, const st_root *src, const char *srel, const st_asset *a, long long opid) {
+    if (x->cachefd < 0) return -ENOENT;
+    char ext[17], rel[256], name[96], rnd[17];
+    st_ext_of(a->name, ext);
+    st_cache_rel("originals", a->shahex, ext, rel, sizeof rel);
+    int tfd = st_dir_fd(x->st, ST_DIR_TEMP, 1);
+    if (tfd < 0) return tfd;
+    st_random_hex(rnd, 8);
+    snprintf(name, sizeof name, "%s%lld-%s", ST_STAGING_PREFIX, opid, rnd);
+    int fd = openat(tfd, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        int e = -errno;
+        close(tfd);
+        return e;
+    }
+    uint8_t sha[32];
+    int64_t n = 0;
+    int r = st_t_fetch_fd(src, srel, fd, sha, &n, st_cancelled_cb, x->job);
+    if (!r && (n != a->size || memcmp(sha, a->sha, 32))) r = ST_E_HASH;
+    if (!r && fsync(fd) != 0) r = -errno;
+    if (!r) r = parent_mkdir(x->cachefd, rel);
+    for (int tries = 0; !r && tries < 2; tries++) {
+        r = st_rename2(tfd, name, x->cachefd, rel);
+        if (r == -EXDEV) r = copy_into_cache(x, fd, rel, a, opid);
+        if (r != -EEXIST) break;
+        r = cache_existing(x, rel, a);
+        if (r == 1) r = 0; /* dropped: rename again */
+        else break;        /* an intact entry is there (0), or it cannot be judged */
+    }
+    close(fd);
+    unlinkat(tfd, name, 0); /* still there after a copy or a failure */
+    close(tfd);
+    return r;
+}
+
+static step_res do_sidecar(exctx *x, const st_root *t, const char *orig_rel, const st_op *o, long long *rev) {
     st_asset a;
     pthread_mutex_lock(&x->st->a->mu);
     int r = st_asset_load_locked(x->st->a->db, o->asset_id, &a);
@@ -940,11 +1328,21 @@ static step_res do_sidecar(exctx *x, int fd, const char *orig_rel, const st_op *
     if (!deflt && !js) return fail(-EINVAL, "io_error", "cannot build the sidecar (stored edit is not JSON)");
     char *rel = NULL;
     if (asprintf(&rel, "%s.okp", orig_rel) < 0) { free(js); return fail(-ENOMEM, "io_error", NULL); }
-    r = st_remove(fd, rel); /* never trusts a sidecar it cannot tie to a recorded revision */
+    r = st_t_remove(t, rel); /* never trusts a sidecar it cannot tie to a recorded revision */
     if (!r && js) {
         char tag[24];
         snprintf(tag, sizeof tag, "%lld", o->id);
-        r = st_put_mem(fd, rel, js, strlen(js), tag);
+        r = st_t_put_mem(t, rel, js, strlen(js), tag);
+        if (!r) { /* a write the mount acknowledged and lost is caught here (putSidecar) */
+            int64_t sz = -1;
+            int sr = st_t_stat(t, rel, &sz);
+            if (sr == -ENOENT || (!sr && sz != (int64_t)strlen(js))) {
+                free(rel);
+                free(js);
+                return fail(-EIO, "hash_mismatch", "the sidecar vanished or changed after a clean write");
+            }
+            if (sr) r = sr;
+        }
     }
     free(rel);
     free(js);
@@ -952,23 +1350,325 @@ static step_res do_sidecar(exctx *x, int fd, const char *orig_rel, const st_op *
     return ok_next();
 }
 
+/* A copy that the verify step found wrong or gone (internal/storage verifyOriginal): gone -> put
+ * again; a copy this operation wrote that reads back wrong -> moved into the trash and written
+ * again from `back`; a different file it did not write is a foreign file: a permanent error. */
+static step_res verify_written(exctx *x, st_op *o, const st_root *t, const st_asset *a, const char *back) {
+    step_res r = verify_copy(x, t, o->dst, a);
+    if (r.kind != R_ERR || (r.err != -ENOENT && r.err != ST_E_HASH)) return r;
+    opdet d;
+    det_parse(o, &d);
+    if (r.err == ST_E_HASH && !d.wrote) return r; /* dest_exists: never overwritten */
+    if (r.err == ST_E_HASH) {
+        int q = quarantine(x, t, o->dst, o->id);
+        if (q) return fail(q, "io_error", "the bad copy cannot be moved into the trash");
+        if (!strcmp(back, "put") && x->inboxfd >= 0 && o->src) {
+            /* store: if the inbox copy itself no longer hashes to the asset, writing it again cannot help */
+            int why, v = intact(x, x->inboxfd, o->src, a, 1, &why);
+            if (v == ST_UNKNOWN) return uncertain(why, "the inbox copy cannot be read");
+            if (v == ST_DIFFERENT && why == 0) return fail(ST_E_HASH, "hash_mismatch", "the inbox copy no longer matches its SHA-256");
+        }
+    }
+    if (!strcmp(back, "local")) { /* do not trust the local copy that fed it either */
+        char ext[17], rel[256];
+        st_ext_of(a->name, ext);
+        st_cache_rel("originals", a->shahex, ext, rel, sizeof rel);
+        if (x->cachefd >= 0) st_remove(x->cachefd, rel);
+    }
+    d.wrote = 0;
+    char *js = det_json(&d);
+    pthread_mutex_lock(&x->st->a->mu);
+    int e = op_update_locked(x->st->a->db, o->id, "step = ?3, detail = ?4", r.err == -ENOENT ? "put" : back, js);
+    pthread_mutex_unlock(&x->st->a->mu);
+    free(js);
+    if (e) return fail(-EIO, "io_error", "catalog update failed");
+    step_res out = fail(-EIO, "hash_mismatch", NULL);
+    snprintf(out.msg, sizeof out.msg, "the copy at %s:%.120s %s; writing it again", o->dst_root, o->dst,
+             r.err == -ENOENT ? "vanished after a clean write" : "does not read back correctly");
+    return out;
+}
+
+/* Go layout: the cap of the cache's originals after an entry was added or released (cache
+ * evictLocked); an evicted entry of this asset leaves it without a local copy. */
+static void cache_settle(exctx *x, const st_asset *a, const char *keep) {
+    if (!x->st->go) return;
+    st_cache_trim_originals(x->st, x->set.cap[3], keep);
+    char ext[17], rel[256];
+    int64_t sz;
+    st_ext_of(a->name, ext);
+    st_cache_rel("originals", a->shahex, ext, rel, sizeof rel);
+    if (x->cachefd >= 0 && st_stat(x->cachefd, rel, &sz, NULL) == -ENOENT) {
+        pthread_mutex_lock(&x->st->a->mu);
+        sqlite3_stmt *s = NULL;
+        if (sqlite3_prepare_v2(x->st->a->db, "UPDATE assets SET local_state = 'none' WHERE id = ? AND local_state = 'cached'", -1, &s,
+                               NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(s, 1, a->id);
+            sqlite3_step(s);
+        }
+        sqlite3_finalize(s);
+        pthread_mutex_unlock(&x->st->a->mu);
+    }
+}
+
+/* store's unpin in a Go layout (internal/storage storeUnpin): the stored copy is looked at once
+ * more; then the inbox copy becomes the cache copy (cache.Adopt: rename, or copy + fsync +
+ * rename + remove across filesystems) when the originals cap has room, else it is removed. */
+static step_res store_unpin_go(exctx *x, st_op *o, const st_asset *a, const st_root *dst) {
+    st_state *st = x->st;
+    char ext[17], rel[256];
+    st_ext_of(a->name, ext);
+    st_cache_rel("originals", a->shahex, ext, rel, sizeof rel);
+    int64_t isz;
+    int ir = x->inboxfd >= 0 && o->src ? st_stat(x->inboxfd, o->src, &isz, NULL) : -ENOENT;
+    if (ir && ir != -ENOENT) return uncertain(ir, "the inbox copy cannot be checked");
+    const char *local = "cached";
+    if (ir == -ENOENT) {
+        int64_t csz;
+        int cr = x->cachefd >= 0 ? st_stat(x->cachefd, rel, &csz, NULL) : -ENOENT;
+        if (cr && cr != -ENOENT) return uncertain(cr, "the cache copy cannot be checked");
+        if (cr) local = "none"; /* moved by an earlier run of this step, or never cached */
+    } else {
+        int64_t size;
+        int sr = st_t_stat(dst, o->dst, &size);
+        if (sr && sr != -ENOENT) return uncertain(sr, "the stored copy cannot be checked");
+        if (sr || size != a->size) {
+            /* lost after it was verified: the commit is taken back, the inbox copy stays */
+            opdet d;
+            det_parse(o, &d);
+            if (!sr && d.wrote) quarantine(x, dst, o->dst, o->id);
+            pthread_mutex_lock(&st->a->mu);
+            sqlite3 *db = st->a->db;
+            int e = st_begin_locked(db);
+            sqlite3_stmt *s = NULL;
+            if (!e && sqlite3_prepare_v2(db, "UPDATE assets SET tier = '', stored_path = '', stored_verified_at = NULL, local_state = 'inbox' "
+                                             "WHERE id = ?1 AND tier = 'working' AND stored_path = ?2", -1, &s, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(s, 1, a->id);
+                sqlite3_bind_text(s, 2, o->dst, -1, SQLITE_STATIC);
+                if (sqlite3_step(s) != SQLITE_DONE) e = -1;
+            } else e = -1;
+            sqlite3_finalize(s);
+            s = NULL;
+            if (!e && sqlite3_prepare_v2(db, "UPDATE assets SET tier = '', local_state = 'inbox' WHERE copy_of = ?", -1, &s, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(s, 1, a->id);
+                if (sqlite3_step(s) != SQLITE_DONE) e = -1;
+            } else if (!e) e = -1;
+            sqlite3_finalize(s);
+            if (!e) e = op_update_locked(db, o->id, "step = 'put', detail = NULL", NULL, NULL);
+            if (e) st_rollback_locked(db);
+            else e = st_commit_locked(db);
+            pthread_mutex_unlock(&st->a->mu);
+            if (e) return fail(-EIO, "io_error", "catalog commit failed");
+            step_res r = fail(-EIO, "hash_mismatch", NULL);
+            snprintf(r.msg, sizeof r.msg, "the stored copy %s:%.60s was lost after it was verified; storing it again from the inbox",
+                     o->dst_root, o->dst);
+            return r;
+        }
+        long long cap = x->set.cap[3];
+        int adopted = 0;
+        if (cap > 0 && a->size <= cap && x->cachefd >= 0 && parent_mkdir(x->cachefd, rel) == 0) {
+            int r = st_rename2(x->inboxfd, o->src, x->cachefd, rel);
+            if (r == -EEXIST) {
+                int c = cache_existing(x, rel, a);
+                if (c < 0) return uncertain(c, "the cache copy cannot be read");
+                if (c == 0) r = st_remove(x->inboxfd, o->src); /* the same bytes are cached already */
+                else r = st_rename2(x->inboxfd, o->src, x->cachefd, rel);
+            }
+            if (r == -EXDEV) { /* another filesystem: copy, verify, then remove the inbox copy */
+                int fd = st_open_file(x->inboxfd, o->src);
+                if (fd < 0) return uncertain(fd, "the inbox copy cannot be read");
+                r = copy_into_cache(x, fd, rel, a, o->id);
+                close(fd);
+                if (r == 0) r = st_remove(x->inboxfd, o->src);
+                else if (r == ST_E_HASH) r = 1; /* went bad after the root copy was verified: removed */
+            }
+            if (r < 0) return fail(r, r == -ENOSPC ? "no_space" : "io_error", NULL);
+            adopted = r == 0;
+        }
+        if (!adopted) {
+            int r = st_remove(x->inboxfd, o->src);
+            if (r) return fail(r, "io_error", NULL);
+            local = "none";
+        } else {
+            st_cache_trim_originals(st, cap, strrchr(rel, '/') + 1);
+        }
+        if (a->import_id && st_rel_ok(a->import_id, 0)) st_rmdir_empty(x->inboxfd, a->import_id);
+    }
+    if (commit_stepx(st, o, "UPDATE assets SET local_state = ?3 WHERE id = ?1 AND tier <> ''; "
+                            "UPDATE assets SET local_state = ?3 WHERE copy_of = ?1",
+                     local, 0, NULL, NULL, 0, NULL))
+        return fail(-EIO, "io_error", "catalog commit failed");
+    step_res r = {R_DONE, 0, NULL, ""};
+    return r;
+}
+
+/* internal/storage takeBack: the recheck of STORAGE.md 8.2 found the verified copy gone or
+ * wrong. The source was never touched, so the catalog goes back to it and the operation stops as
+ * failed at its first step (a retry copies again); the asset loses its verification time. */
+static step_res take_back(exctx *x, st_op *o, const st_asset *a, const st_root *dst, int present) {
+    st_state *st = x->st;
+    opdet d;
+    det_parse(o, &d);
+    if (present && d.wrote) {
+        int q = quarantine(x, dst, o->dst, o->id);
+        if (q) return fail(q, "io_error", "the bad copy cannot be moved into the trash");
+    }
+    char *sc = NULL;
+    if (asprintf(&sc, "%s.okp", o->dst) >= 0) {
+        st_t_remove(dst, sc); /* the sidecar written beside the lost copy is of no use (best effort) */
+        free(sc);
+    }
+    char msg[300], sql[400];
+    snprintf(msg, sizeof msg, "the copy at %s:%.80s %s; the source at %s:%.80s stays", o->dst_root, o->dst,
+             present ? "has another size" : "is missing", o->src_root, o->src);
+    sb e;
+    sb_init(&e);
+    sb_puts(&e, "{\"error\":\"hash_mismatch\",\"message\":");
+    sb_jstr(&e, msg);
+    sb_puts(&e, "}");
+    char *ej = sb_take(&e);
+    snprintf(sql, sizeof sql,
+             "UPDATE assets SET tier = '%s', stored_path = ?3, stored_verified_at = NULL, sidecar_rev_stored = %lld "
+             "WHERE id = ?1 AND tier = '%s' AND stored_path = ?4; UPDATE assets SET tier = '%s' WHERE copy_of = ?1",
+             !strcmp(o->src_root, "picked") ? "picked" : "working", d.prev, !strcmp(o->dst_root, "picked") ? "picked" : "working",
+             !strcmp(o->src_root, "picked") ? "picked" : "working");
+    sqlite3 *db = st->a->db;
+    char now[32];
+    st_fmt_time(time(NULL), now);
+    pthread_mutex_lock(&st->a->mu);
+    int err = st_begin_locked(db);
+    const char *q = sql;
+    while (!err && q && *q) {
+        sqlite3_stmt *s = NULL;
+        const char *tail = NULL;
+        if (sqlite3_prepare_v2(db, q, -1, &s, &tail) != SQLITE_OK) { err = -1; break; }
+        if (!s) break;
+        sqlite3_bind_int64(s, 1, o->asset_id);
+        if (sqlite3_bind_parameter_count(s) >= 3) sqlite3_bind_text(s, 3, o->src, -1, SQLITE_STATIC);
+        if (sqlite3_bind_parameter_count(s) >= 4) sqlite3_bind_text(s, 4, o->dst, -1, SQLITE_STATIC);
+        if (sqlite3_step(s) != SQLITE_DONE) err = -1;
+        sqlite3_finalize(s);
+        q = tail;
+    }
+    if (!err) err = op_update_locked(db, o->id, "step = 'local', state = 'failed', detail = NULL, next_try_at = NULL, last_error = ?3",
+                                     ej ? ej : "{\"error\":\"hash_mismatch\"}", NULL);
+    if (err) st_rollback_locked(db);
+    else err = st_commit_locked(db);
+    pthread_mutex_unlock(&st->a->mu);
+    free(ej);
+    (void)a;
+    if (err) return fail(-EIO, "io_error", "catalog commit failed");
+    fprintf(stderr, "storage: operation %lld (%s): %s\n", o->id, o->kind, msg);
+    step_res r = {R_PARK, 0, NULL, ""}; /* ended as failed above */
+    return r;
+}
+
+/* ---- adopt (STORAGE.md 11; internal/storage/repair.go stepAdopt) ----------------------------------
+ *   check  a misplaced asset (asset and dst set): still recorded at dst, not in the trash, and its
+ *          recorded copy still missing (a copy of its size there again: skipped, nothing moves);
+ *          an unknown file (no asset): nothing to check
+ *   adopt  st_cat_adopt (st_adopt.c): known, re-pointed (hash equal), duplicate (left alone) or
+ *          added in place; the catalog change and the end of the operation are one transaction. */
+
+static int adopt_extra(sqlite3 *db, const st_cat_out *out, void *user) {
+    long long opid = *(long long *)user;
+    if (out->status != ST_CAT_ADDED && out->status != ST_CAT_KNOWN && out->status != ST_CAT_REPOINTED &&
+        out->status != ST_CAT_DUPLICATE)
+        return SQLITE_OK; /* nothing recorded: the executor records why */
+    sqlite3_stmt *s = NULL;
+    char now[32];
+    st_fmt_time(time(NULL), now);
+    int rc = sqlite3_prepare_v2(db, "UPDATE ops SET state = 'done', next_try_at = NULL, last_error = NULL, updated_at = ?3, "
+                                    "asset_id = CASE WHEN ?2 > 0 THEN ifnull(asset_id, ?2) ELSE asset_id END WHERE id = ?1",
+                                -1, &s, NULL);
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_bind_int64(s, 1, opid);
+    sqlite3_bind_int64(s, 2, out->status == ST_CAT_DUPLICATE ? 0 : out->asset_id);
+    sqlite3_bind_text(s, 3, now, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(s) == SQLITE_DONE ? SQLITE_OK : sqlite3_extended_errcode(db);
+    sqlite3_finalize(s);
+    return rc;
+}
+
+static step_res run_adopt(exctx *x, st_op *o, const st_asset *a) {
+    st_state *st = x->st;
+    step_res skip = {R_SKIP, 0, NULL, ""};
+    if (!strcmp(o->step, "check")) {
+        if (!o->asset_id || !o->dst) return ok_next();
+        if (a->trashed_at) return skip;
+        if (strcmp(a->tier, o->dst_root) || strcmp(a->stored_path, o->dst)) return skip; /* moved since the verify */
+        int dstfd = rootfd_of(x, o->dst_root);
+        if (dstfd < 0) return fail(ST_E_OFFLINE, "root_offline", "the root of the recorded copy is not online");
+        int64_t size;
+        int r = st_stat(dstfd, o->dst, &size, NULL);
+        if (r == 0 && size == a->size) return skip; /* the recorded copy is there again: nothing is re-pointed */
+        if (r == 0 || r == -ENOENT) return ok_next();
+        return uncertain(r, "the recorded copy cannot be checked");
+    }
+    if (strcmp(o->step, "adopt")) return fail(-EINVAL, "io_error", "adopt has no such step");
+    if (!o->src || !o->src_root[0]) return fail(-EINVAL, "bad_request", "the operation names no file to adopt");
+    int srcfd = rootfd_of(x, o->src_root);
+    if (srcfd < 0) return fail(ST_E_OFFLINE, "root_offline", "the root of the file is not online");
+    st_cat c = {st->a->db, &st->a->mu, &st->a->tier_mu, st->root, NULL, st->go};
+    st_cat_out out;
+    long long opid = o->id;
+    int r = st_cat_adopt(&c, srcfd, o->src_root, o->src, o->asset_id, &out, adopt_extra, &opid);
+    if (r == -ENOENT) return fail(r, "source_missing", "the file to adopt is no longer there");
+    if (r == ST_E_TYPE || r == -ELOOP) return fail(ST_E_TYPE, "bad_request", "not a regular file (a symbolic link or another type); not adopted");
+    if (r == -EAGAIN) return fail(-EAGAIN, "io_error", "the file changed while it was read; retried later");
+    if (r) return uncertain(r, "the file cannot be read or recorded");
+    char m[200];
+    switch (out.status) {
+    case ST_CAT_ADDED:
+    case ST_CAT_KNOWN:
+    case ST_CAT_REPOINTED:
+    case ST_CAT_DUPLICATE: {
+        if (out.status == ST_CAT_DUPLICATE)
+            fprintf(stderr, "storage: adopt %lld: %s:%s holds the same bytes as asset %lld; it is not catalogued again\n", o->id,
+                    o->src_root, o->src, out.asset_id);
+        step_res d = {R_DONE, 0, NULL, ""};
+        return d;
+    }
+    case ST_CAT_EMPTY:
+        snprintf(m, sizeof m, "%s:%s is empty (damaged: empty); it is not catalogued", o->src_root, o->src);
+        return fail(-EINVAL, "bad_request", m);
+    case ST_CAT_CONFLICT:
+        return fail(-EEXIST, "dest_exists", out.message);
+    case ST_CAT_CHANGED:
+        return fail(-EAGAIN, "io_error", out.message);
+    }
+    /* refused: another file than the asset's (never re-pointed), the asset went, a bad name */
+    if (strstr(out.message, "okphotosd's")) return fail(-EOPNOTSUPP, "not_implemented", out.message);
+    return fail(-EINVAL, strstr(out.message, "not a copy of") ? "hash_mismatch"
+                         : strstr(out.message, "no longer exists") ? "source_missing" : "bad_request", out.message);
+}
+
 /* One step of one operation. Steps with a catalog effect commit it themselves. */
 static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
     st_state *st = x->st;
     const char *k = o->kind, *s = o->step;
-    int srcfd = rootfd_of(x, o->src_root), dstfd = rootfd_of(x, o->dst_root);
+    st_root *src = root_of(x, o->src_root), *dst = root_of(x, o->dst_root);
     int tierop = !strcmp(k, "promote") || !strcmp(k, "demote");
     if (!strcmp(k, "store")) {
-        if (dstfd < 0) return fail(ST_E_OFFLINE, "root_offline", "the working root is not online");
+        if (!dst) return fail(ST_E_OFFLINE, "root_offline", "the working root is not online");
         if (!strcmp(s, "mkdir")) {
-            int r = parent_mkdir(dstfd, o->dst);
+            /* nobody reviewed this destination: it follows the folder if it was renamed meanwhile */
+            if (!a->tier[0] && a->want_path && a->want_path[0] && (!o->dst || strcmp(o->dst, a->want_path))) {
+                pthread_mutex_lock(&st->a->mu);
+                int e = op_update_locked(st->a->db, o->id, "dst = ?3", a->want_path, NULL);
+                pthread_mutex_unlock(&st->a->mu);
+                if (e) return fail(-EIO, "io_error", "catalog update failed");
+                free(o->dst);
+                o->dst = st_dup(a->want_path);
+                if (!o->dst) return fail(-ENOMEM, "io_error", NULL);
+            }
+            int r = t_parent_mkdir(dst, o->dst);
             return r ? fail(r, "io_error", NULL) : ok_next();
         }
         if (!strcmp(s, "put")) {
             int64_t size;
-            int dr = st_stat(dstfd, o->dst, &size, NULL);
+            int dr = st_t_stat(dst, o->dst, &size);
             if (dr == 0) {
-                if (size == a->size) return ok_next(); /* verify decides */
+                if (size == a->size) return put_found(x, o); /* verify decides */
                 return fail(-EEXIST, "dest_exists", "another file is at the destination");
             }
             if (dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
@@ -976,22 +1676,24 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
             int fd = st_open_file(x->inboxfd, o->src);
             if (fd == -ENOENT) return fail(fd, "source_missing", "the inbox copy is missing");
             if (fd < 0) return uncertain(fd, "the inbox copy cannot be read");
-            step_res r = put_checked(x, dstfd, o->dst, fd, a, o->id);
+            step_res r = put_checked(x, dst, o->dst, fd, a, o);
             close(fd);
             return r;
         }
-        if (!strcmp(s, "verify")) return verify_copy(x, dstfd, o->dst, a);
+        if (!strcmp(s, "verify")) return verify_written(x, o, dst, a, "put");
         if (!strcmp(s, "commit")) {
             if (commit_step(st, o, "UPDATE assets SET tier = 'working', stored_path = ?3, stored_verified_at = ?2, "
-                                   "local_state = 'cached' WHERE id = ?1 AND tier = ''", o->dst, 0, "unpin"))
+                                   "local_state = 'cached' WHERE id = ?1 AND tier = ''; "
+                                   "UPDATE assets SET tier = 'working', local_state = 'cached' WHERE copy_of = ?1", o->dst, 0, "unpin"))
                 return fail(-EIO, "io_error", "catalog commit failed");
             snprintf(o->step, sizeof o->step, "unpin");
             return ok_next();
         }
         if (!strcmp(s, "unpin")) {
+            if (st->go) return store_unpin_go(x, o, a, dst);
             /* the inbox copy becomes the cache copy when the originals cap has room, else it goes */
             int adopted = 0;
-            char ext[16], rel[256];
+            char ext[17], rel[256];
             st_ext_of(a->name, ext);
             st_cache_rel("originals", a->shahex, ext, rel, sizeof rel);
             int64_t isz;
@@ -1038,54 +1740,101 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
         }
     }
     if (tierop) {
-        if (srcfd < 0 || dstfd < 0) return fail(ST_E_OFFLINE, "root_offline", "a tier root is not online");
+        if (!src || !dst) return fail(ST_E_OFFLINE, "root_offline", "a tier root is not online");
         if (!strcmp(s, "local")) {
             int fd = open_local(x, a, 0);
             if (fd >= 0) { close(fd); return ok_next(); }
-            int64_t size;
-            int r = st_stat(srcfd, o->src, &size, NULL);
-            if (r == 0 && size == a->size) return ok_next(); /* streamed from the source root at put */
             /* already committed by an earlier attempt? */
             if (!strcmp(a->tier, o->dst_root) && !strcmp(a->stored_path, o->dst)) return ok_next();
-            if (r && r != -ENOENT) return uncertain(r, "the source copy cannot be checked");
             if (fd != -ENOENT) return uncertain(fd, "the local copy cannot be read");
+            if (st->go || st_tier_remote(src)) {
+                /* internal/storage localCopy: fetch the source into the cache, hash checked */
+                int r = fetch_to_cache(x, src, o->src, a, o->id);
+                if (r == ST_E_HASH)
+                    return fail(r, "hash_mismatch", "the copy at the source does not match the asset's SHA-256; it needs verify");
+                if (r == -ENOENT) return fail(r, "source_missing", "no copy of the original to read");
+                if (r == ST_E_CANCEL) return fail(-EINTR, "io_error", "cancelled; resumed later");
+                if (r) return fail(r, r == -ENOSPC ? "no_space" : "io_error", NULL);
+                if (commit_step(st, o, "UPDATE assets SET local_state = 'cached' WHERE id = ?1 AND local_state = 'none'", NULL, 0, "mkdir"))
+                    return fail(-EIO, "io_error", "catalog commit failed");
+                snprintf(o->step, sizeof o->step, "mkdir");
+                return ok_next();
+            }
+            int64_t size;
+            int r = st_t_stat(src, o->src, &size);
+            if (r == 0 && size == a->size) return ok_next(); /* streamed from the source root at put */
+            if (r && r != -ENOENT) return uncertain(r, "the source copy cannot be checked");
             return fail(-ENOENT, "source_missing", "no copy of the original to read");
         }
         if (!strcmp(s, "mkdir")) {
-            int r = parent_mkdir(dstfd, o->dst);
+            int r = t_parent_mkdir(dst, o->dst);
             return r ? fail(r, "io_error", NULL) : ok_next();
         }
         if (!strcmp(s, "put")) {
             int64_t size;
-            int dr = st_stat(dstfd, o->dst, &size, NULL);
+            int dr = st_t_stat(dst, o->dst, &size);
             if (dr == 0) {
-                if (size == a->size) return ok_next();
+                if (size == a->size) return put_found(x, o);
                 return fail(-EEXIST, "dest_exists", "another file is at the destination");
             }
             if (dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
             int fd = open_local(x, a, 0);
-            if (fd < 0) fd = st_open_file(srcfd, o->src);
+            if (fd == -ENOENT && st_tier_remote(src)) {
+                int r = fetch_to_cache(x, src, o->src, a, o->id);
+                if (r == ST_E_HASH) return fail(r, "hash_mismatch", "the copy at the source does not match the asset's SHA-256");
+                if (r) return fail(r == ST_E_CANCEL ? -EINTR : r, r == -ENOENT ? "source_missing" : "io_error", NULL);
+                fd = open_local(x, a, 0);
+            } else if (fd == -ENOENT) {
+                fd = st_t_open_file(src, o->src);
+            }
             if (fd == -ENOENT) return fail(fd, "source_missing", NULL);
             if (fd < 0) return uncertain(fd, "the source cannot be read");
-            step_res r = put_checked(x, dstfd, o->dst, fd, a, o->id);
+            step_res r = put_checked(x, dst, o->dst, fd, a, o);
             close(fd);
             return r;
         }
-        if (!strcmp(s, "verify")) return verify_copy(x, dstfd, o->dst, a);
+        if (!strcmp(s, "verify")) return verify_written(x, o, dst, a, "local");
         if (!strcmp(s, "commit")) {
-            char sql[200];
-            snprintf(sql, sizeof sql, "UPDATE assets SET tier = '%s', stored_path = ?3, stored_verified_at = ?2 WHERE id = ?1",
-                     !strcmp(o->dst_root, "picked") ? "picked" : "working");
-            if (commit_step(st, o, sql, o->dst, 0, "sidecar")) return fail(-EIO, "io_error", "catalog commit failed");
+            /* THE COMMIT POINT (I2): tier = dst, stored_path; the old place stays in ops.src */
+            opdet d;
+            det_parse(o, &d);
+            if (!strcmp(a->tier, o->dst_root) && !strcmp(a->stored_path, o->dst)) {
+                d.committed = 1; /* committed already */
+                char *js = det_json(&d);
+                int e = commit_stepx(st, o, NULL, NULL, 0, NULL, "sidecar", 1, js);
+                free(js);
+                if (e) return fail(-EIO, "io_error", "catalog commit failed");
+                snprintf(o->step, sizeof o->step, "sidecar");
+                return ok_next();
+            }
+            if (strcmp(a->tier, o->src_root) || strcmp(a->stored_path, o->src)) {
+                step_res r = fail(-EINVAL, "internal_error", NULL);
+                snprintf(r.msg, sizeof r.msg, "the asset is at %s:%.40s, not at %s:%.40s where this %s started", a->tier, a->stored_path,
+                         o->src_root, o->src, k);
+                return r;
+            }
+            d.committed = 1;
+            d.prev = a->sidecar_rev_stored;
+            char sql[400];
+            const char *tier = !strcmp(o->dst_root, "picked") ? "picked" : "working";
+            snprintf(sql, sizeof sql,
+                     "UPDATE assets SET tier = '%s', stored_path = ?3, stored_verified_at = ?2, sidecar_rev_stored = %lld WHERE id = ?1; "
+                     "UPDATE assets SET tier = '%s' WHERE copy_of = ?1",
+                     tier, st_asset_meta_default(a) ? a->meta_rev : 0LL, tier);
+            char *js = det_json(&d);
+            int e = commit_stepx(st, o, sql, o->dst, 0, NULL, "sidecar", 1, js);
+            free(js);
+            if (e) return fail(-EIO, "io_error", "catalog commit failed");
             snprintf(o->step, sizeof o->step, "sidecar");
             return ok_next();
         }
         if (!strcmp(s, "sidecar")) {
             long long rev = 0;
-            step_res r = do_sidecar(x, dstfd, o->dst, o, &rev);
+            step_res r = do_sidecar(x, dst, o->dst, o, &rev);
             if (r.kind != R_NEXT) return r;
             if (commit_step(st, o, "UPDATE assets SET sidecar_rev_stored = ?3 WHERE id = ?1", NULL, rev, "recheck"))
                 return fail(-EIO, "io_error", "catalog commit failed");
+            cache_settle(x, a, NULL); /* the copy phase is over: the local copy is no longer pinned */
             pthread_mutex_lock(&st->a->mu);
             op_update_locked(st->a->db, o->id, "state = 'queued'", NULL, NULL);
             pthread_mutex_unlock(&st->a->mu);
@@ -1094,32 +1843,41 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
         }
         if (!strcmp(s, "recheck")) {
             int64_t size;
-            int r = st_stat(dstfd, o->dst, &size, NULL);
+            int r = st_t_stat(dst, o->dst, &size);
             if (r && r != -ENOENT) return uncertain(r, "the new copy cannot be checked; the source stays");
-            if (r || size != a->size) return fail(r ? r : ST_E_HASH, "source_missing", "the new copy is gone or changed; the source stays");
-            return ok_next();
+            if (!r && size == a->size) return ok_next();
+            return take_back(x, o, a, dst, r == 0);
         }
         if (!strcmp(s, "release")) {
             if (!strcmp(o->src_root, o->dst_root) && !strcmp(o->src, o->dst)) return ok_next();
-            int r = st_remove(srcfd, o->src);
+            /* I2: the source goes only when the catalog records the verified copy at dst */
+            if (strcmp(a->tier, o->dst_root) || strcmp(a->stored_path, o->dst)) {
+                step_res r = fail(-EINVAL, "internal_error", NULL);
+                snprintf(r.msg, sizeof r.msg, "refusing to release %s:%.50s: the catalog does not record the copy at %s:%.50s",
+                         o->src_root, o->src, o->dst_root, o->dst);
+                return r;
+            }
+            int r = st_t_remove(src, o->src);
             char *sc = NULL;
-            if (!r && asprintf(&sc, "%s.okp", o->src) >= 0) { r = st_remove(srcfd, sc); free(sc); }
+            if (!r && asprintf(&sc, "%s.okp", o->src) >= 0) { r = st_t_remove(src, sc); free(sc); }
             return r ? fail(r, "io_error", NULL) : ok_next();
         }
         if (!strcmp(s, "done")) { step_res r = {R_DONE, 0, NULL, ""}; return r; }
     }
     if (!strcmp(k, "move") || !strcmp(k, "trash")) {
-        if (srcfd < 0) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
-        int fd = srcfd;
+        st_root *t = src; /* inside one root: src_root = dst_root */
+        if (!t) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
         if (!strcmp(s, "mkdir")) {
-            int r = parent_mkdir(fd, o->dst);
-            if (r) return fail(r, "io_error", NULL);
             if (!strcmp(k, "trash")) {
                 int64_t a1, a2;
-                if (st_stat(fd, o->src, &a1, NULL) == 0 && st_stat(fd, o->dst, &a2, NULL) == 0) {
+                int dr = st_t_stat(t, o->dst, &a2);
+                if (dr && dr != -ENOENT) return uncertain(dr, "the trash place cannot be checked");
+                if (dr == 0 && st_t_stat(t, o->src, &a1) == 0) {
                     /* the trash name is taken: `.<op>` is appended, fixed before the rename */
                     char *nd = NULL;
                     if (asprintf(&nd, "%s.%lld", o->dst, o->id) < 0) return fail(-ENOMEM, "io_error", NULL);
+                    int r = t_parent_mkdir(t, nd);
+                    if (r) { free(nd); return fail(r, "io_error", NULL); }
                     pthread_mutex_lock(&st->a->mu);
                     int e = op_update_locked(st->a->db, o->id, "dst = ?3, step = 'rename'", nd, NULL);
                     pthread_mutex_unlock(&st->a->mu);
@@ -1130,48 +1888,79 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
                     return ok_next();
                 }
             }
+            int r = t_parent_mkdir(t, o->dst);
+            if (r) return fail(r, "io_error", NULL);
             return ok_next();
         }
         if (!strcmp(s, "rename")) {
+            /* internal/storage renameOriginal: already done when the source is absent and the
+             * destination present with the asset's size; a rename that reports a failure may
+             * still have happened behind a network root, so the source is looked at again */
             int64_t sz;
-            int sr = st_stat(fd, o->src, &sz, NULL), dr = st_stat(fd, o->dst, &sz, NULL);
-            if (sr && sr != -ENOENT) return uncertain(sr, "the source cannot be checked");
-            if (dr && dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
-            if (sr == -ENOENT && dr == 0) return ok_next(); /* renamed by an earlier attempt */
-            int r = st_rename(fd, o->src, o->dst);
-            if (r == -EEXIST) return fail(r, "dest_exists", "the destination exists");
-            if (r == -ENOENT) return fail(r, "source_missing", NULL);
-            return r ? fail(r, "rename_refused", NULL) : ok_next();
+            int sr = st_t_stat(t, o->src, &sz), renamed = 0;
+            if (sr == 0) {
+                int r = st_t_rename(t, o->src, o->dst);
+                if (r == 0) renamed = 1;
+                else if (r == -EEXIST) return fail(r, "dest_exists", "the destination exists while the source also exists; nothing is overwritten");
+                else if (r == ST_E_OFFLINE || retryable(r)) return fail(r, "io_error", NULL);
+                else {
+                    int s2 = st_t_stat(t, o->src, &sz);
+                    if (s2 == 0) return fail(r, "rename_refused", NULL);
+                    if (s2 != -ENOENT) return uncertain(s2, "the source cannot be checked");
+                }
+            } else if (sr != -ENOENT) {
+                return uncertain(sr, "the source cannot be checked");
+            }
+            if (!renamed) {
+                int dr = st_t_stat(t, o->dst, &sz);
+                if (dr && dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
+                if (dr == -ENOENT) return fail(-ENOENT, "source_missing", "the source is missing, and so is the destination");
+                if (sz != a->size) return fail(-ENOENT, "source_missing", "the source is missing and the destination is another file");
+            }
+            /* the original is at ops.dst from now on: the catalog says so in the same transaction */
+            opdet d;
+            det_parse(o, &d);
+            d.renamed = 1;
+            char *js = det_json(&d);
+            int e = commit_stepx(st, o, "UPDATE assets SET stored_path = ?3 WHERE id = ?1 AND stored_path = ?4", o->dst, 0, o->src,
+                                 "rename_sidecar", 1, js);
+            free(js);
+            if (e) return fail(-EIO, "io_error", "catalog commit failed");
+            snprintf(o->step, sizeof o->step, "rename_sidecar");
+            return ok_next();
         }
         if (!strcmp(s, "rename_sidecar")) {
+            /* the root is asked (the catalog does not record whether there is a sidecar); a stale
+             * sidecar at the destination cannot be tied to a recorded revision and gives way */
             char *a1 = NULL, *a2 = NULL;
             if (asprintf(&a1, "%s.okp", o->src) < 0 || asprintf(&a2, "%s.okp", o->dst) < 0) { free(a1); return fail(-ENOMEM, "io_error", NULL); }
-            int64_t sz;
-            int r = st_stat(fd, a1, &sz, NULL), unsure = 0;
-            if (r == 0) r = st_rename(fd, a1, a2);
-            else if (r == -ENOENT) r = 0; /* no sidecar, or renamed by an earlier attempt */
-            else unsure = 1;
+            int r = st_t_rename(t, a1, a2);
+            if (r == -EEXIST) {
+                r = st_t_remove(t, a2);
+                if (!r) r = st_t_rename(t, a1, a2);
+            }
+            if (r == -ENOENT) r = 0; /* no sidecar, or renamed by an earlier attempt */
             free(a1);
             free(a2);
-            if (unsure) return uncertain(r, "the sidecar cannot be checked");
-            return r ? fail(r, "rename_refused", NULL) : ok_next();
+            if (r == ST_E_TYPE) return uncertain(r, "the sidecar cannot be checked");
+            return r ? fail(r, r == ST_E_OFFLINE || retryable(r) ? "io_error" : "rename_refused", NULL) : ok_next();
         }
         if (!strcmp(s, "commit")) {
-            if (commit_step(st, o, "UPDATE assets SET stored_path = ?3 WHERE id = ?1", o->dst, 0, NULL))
+            if (commit_stepx(st, o, "UPDATE assets SET stored_path = ?3 WHERE id = ?1 AND stored_path = ?4", o->dst, 0, o->src, NULL, 0, NULL))
                 return fail(-EIO, "io_error", "catalog commit failed");
             step_res r = {R_DONE, 0, NULL, ""};
             return r;
         }
     }
     if (!strcmp(k, "sidecar_put")) {
-        if (dstfd < 0) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
+        if (!dst) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
         if (!strcmp(s, "build") || !strcmp(s, "remove")) return ok_next(); /* built again at put */
         if (!strcmp(s, "put")) {
             size_t n = strlen(o->dst);
             if (n < 5) return fail(ST_E_BADPATH, "io_error", "bad sidecar path");
             char *orig = strndup(o->dst, n - 4);
             long long rev = 0;
-            step_res r = do_sidecar(x, dstfd, orig, o, &rev);
+            step_res r = do_sidecar(x, dst, orig, o, &rev);
             free(orig);
             if (r.kind != R_NEXT) return r;
             char rv[32];
@@ -1198,7 +1987,7 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
         }
     }
     if (!strcmp(k, "restore")) {
-        if (dstfd < 0) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
+        if (!dst) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
         if (!strcmp(s, "local")) {
             int fd = open_local(x, a, 1);
             if (fd == -ENOENT) return fail(-ENOENT, "source_missing", "no intact local copy; forget is the remaining repair");
@@ -1207,7 +1996,7 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
             return ok_next();
         }
         if (!strcmp(s, "check")) {
-            int why, v = intact(x, dstfd, o->dst, a, 1, &why);
+            int why, v = intact_tier(x, dst, o->dst, a, 1, &why);
             if (v == ST_UNKNOWN) return uncertain(why, "the recorded copy cannot be read");
             if (v == ST_DIFFERENT && why == -ENOENT) return ok_next(); /* nothing there to move aside */
             if (v == ST_INTACT) {
@@ -1216,30 +2005,26 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
                 step_res r = {R_SKIP, 0, NULL, ""};
                 return r;
             }
-            tier_lock(x);
-            int r = quarantine(dstfd, o->dst, o->id);
-            tier_unlock(x);
+            int r = quarantine(x, dst, o->dst, o->id);
             return r ? fail(r, "io_error", NULL) : ok_next();
         }
         if (!strcmp(s, "put")) {
             int64_t size;
-            int dr = st_stat(dstfd, o->dst, &size, NULL);
+            int dr = st_t_stat(dst, o->dst, &size);
             if (dr == 0 && size == a->size) return ok_next();
             if (dr && dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
-            if (parent_mkdir(dstfd, o->dst)) return fail(-EIO, "io_error", NULL);
+            if (t_parent_mkdir(dst, o->dst)) return fail(-EIO, "io_error", NULL);
             int fd = open_local(x, a, 0);
             if (fd == -ENOENT) return fail(-ENOENT, "source_missing", NULL);
             if (fd < 0) return uncertain(fd, "the local copy cannot be read");
-            step_res r = put_checked(x, dstfd, o->dst, fd, a, o->id);
+            step_res r = put_checked(x, dst, o->dst, fd, a, o);
             close(fd);
             return r;
         }
         if (!strcmp(s, "verify")) {
-            step_res r = verify_copy(x, dstfd, o->dst, a);
+            step_res r = verify_copy(x, dst, o->dst, a);
             if (r.kind == R_ERR && r.err == ST_E_HASH) {
-                tier_lock(x);
-                quarantine(dstfd, o->dst, o->id); /* written again at the next attempt */
-                tier_unlock(x);
+                quarantine(x, dst, o->dst, o->id); /* written again at the next attempt */
                 pthread_mutex_lock(&st->a->mu);
                 op_update_locked(st->a->db, o->id, "step = 'put'", NULL, NULL);
                 pthread_mutex_unlock(&st->a->mu);
@@ -1256,9 +2041,9 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
         }
     }
     if (!strcmp(k, "forget")) {
-        if (srcfd < 0) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
+        if (!src) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
         if (!strcmp(s, "check")) {
-            int why, v = intact(x, srcfd, o->src, a, 1, &why);
+            int why, v = intact_tier(x, src, o->src, a, 1, &why);
             if (v == ST_UNKNOWN) return uncertain(why, "the recorded copy cannot be read; the asset stays");
             if (v == ST_INTACT) {
                 commit_step(st, o, "UPDATE assets SET stored_verified_at = ?2 WHERE id = ?1", NULL, 0, NULL);
@@ -1282,7 +2067,7 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
         }
     }
     if (!strcmp(k, "remove_part")) {
-        if (srcfd < 0) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
+        if (!src) return fail(ST_E_OFFLINE, "root_offline", "the root is not online");
         const char *p = strstr(o->src, ".part-");
         if (p) {
             char *e;
@@ -1295,29 +2080,29 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
                 if (ok && live) { step_res r = {R_SKIP, 0, NULL, ""}; return r; }
             }
         }
-        int r = st_remove(srcfd, o->src);
+        int r = st_t_remove(src, o->src);
         if (r) return fail(r, "io_error", NULL);
         step_res d = {R_DONE, 0, NULL, ""};
         return d;
     }
     if (!strcmp(k, "release_duplicate")) {
-        if (srcfd < 0 || dstfd < 0) return fail(ST_E_OFFLINE, "root_offline", "a tier root is not online");
+        if (!src || !dst) return fail(ST_E_OFFLINE, "root_offline", "a tier root is not online");
         if (!strcmp(s, "verify")) {
-            int why, v = intact(x, dstfd, o->dst, a, 1, &why);
+            int why, v = intact_tier(x, dst, o->dst, a, 1, &why);
             if (v == ST_UNKNOWN) return uncertain(why, "the kept copy cannot be read; nothing removed");
             return v == ST_INTACT ? ok_next() : fail(ST_E_HASH, "hash_mismatch", "the kept copy does not match; nothing removed");
         }
         if (!strcmp(s, "check")) {
-            int why, v = intact(x, srcfd, o->src, a, 1, &why);
+            int why, v = intact_tier(x, src, o->src, a, 1, &why);
             if (v == ST_UNKNOWN) return uncertain(why, "the extra copy cannot be read; it stays");
             return v == ST_INTACT ? ok_next() : fail(-EEXIST, "dest_exists", "the extra copy is a different file; it stays");
         }
         if (!strcmp(s, "release")) {
-            int r = st_remove(srcfd, o->src);
+            int r = st_t_remove(src, o->src);
             char *sc = NULL;
             if (!r && asprintf(&sc, "%s.okp", o->src) >= 0) {
                 /* the sidecar goes only when the kept copy is not beside it (same root and path) */
-                if (strcmp(o->src_root, o->dst_root) || strcmp(o->src, o->dst)) r = st_remove(srcfd, sc);
+                if (strcmp(o->src_root, o->dst_root) || strcmp(o->src, o->dst)) r = st_t_remove(src, sc);
                 free(sc);
             }
             if (r) return fail(r, "io_error", NULL);
@@ -1325,7 +2110,13 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
             return d;
         }
     }
-    if (!strcmp(k, "adopt")) return fail(-EOPNOTSUPP, "not_implemented", "adopt is not implemented by the native storage engine");
+    if (!strcmp(k, "adopt")) {
+        /* an existing Go library: only a misplaced photo is re-pointed (st_cat no_insert); an
+         * unknown file is okphotosd's cataloguer's */
+        if (x->st->go && !o->asset_id)
+            return fail(-EOPNOTSUPP, "not_implemented", "adopting an unknown file into an existing Go library is okphotosd's; not run by the native engine");
+        return run_adopt(x, o, a);
+    }
     char m[96];
     snprintf(m, sizeof m, "unknown step %s of %s", s, k);
     return fail(-EINVAL, "io_error", m);
@@ -1342,6 +2133,7 @@ static const char *next_step(const char *kind, const char *step) {
         {"restore", "local", "check", "put", "verify", "commit", NULL},
         {"forget", "check", "commit", NULL},
         {"release_duplicate", "verify", "check", "release", NULL},
+        {"adopt", "check", "adopt", NULL},
     };
     if ((!strcmp(kind, "promote") || !strcmp(kind, "demote"))) {
         if (!strcmp(step, "recheck")) return "release";
@@ -1355,23 +2147,40 @@ static const char *next_step(const char *kind, const char *step) {
     return NULL;
 }
 
-/* Is the operation still wanted (STORAGE.md 7.4)? Only asked before its first step. */
-static int still_wanted(const st_op *o, const st_asset *a) {
+/* internal/storage beforeAnyWrite: the operation has at most made directories and fetched a
+ * local copy, so one that is no longer wanted can simply end as skipped. */
+static int before_any_write(const char *kind, const char *step) {
+    if (!strcmp(kind, "store")) return !strcmp(step, "mkdir") || !strcmp(step, "put");
+    if (!strcmp(kind, "promote") || !strcmp(kind, "demote"))
+        return !strcmp(step, "local") || !strcmp(step, "mkdir") || !strcmp(step, "put");
+    if (is_repair_kind(kind)) return 0; /* repair kinds check their own preconditions */
+    return !strcmp(step, first_step(kind));
+}
+
+/* Is the operation still wanted (STORAGE.md 7.4; internal/storage Engine.wanted)? Asked while
+ * nothing has been written; why gets the reason when not. */
+static int still_wanted(const st_op *o, const st_asset *a, const char **why) {
     const char *pk = st_asset_plan_kind(a);
     const char *k = o->kind;
-    if (!strcmp(k, "promote") || !strcmp(k, "demote"))
-        return !strcmp(pk, k) && !strcmp(a->want_tier, o->dst_root) && !strcmp(a->want_path, o->dst) &&
-               !strcmp(a->tier, o->src_root) && !strcmp(a->stored_path, o->src);
-    if (!strcmp(k, "move")) return !strcmp(pk, "move") && !strcmp(a->want_path, o->dst) && !strcmp(a->stored_path, o->src);
-    if (!strcmp(k, "trash")) return !strcmp(pk, "trash") && !strcmp(a->stored_path, o->src);
-    if (!strcmp(k, "sidecar_put")) {
-        char *want = NULL;
-        int ok = asprintf(&want, "%s.okp", a->stored_path) >= 0 && !strcmp(want, o->dst) && !a->trashed_at &&
-                 a->meta_rev != a->sidecar_rev_stored && !strcmp(a->tier, o->dst_root);
-        free(want);
-        return ok;
+    *why = "the desired state no longer asks for this operation";
+    if (!strcmp(k, "store")) {
+        *why = "the asset is already stored";
+        return a->tier[0] == 0;
     }
-    if (!strcmp(k, "store")) return a->tier[0] == 0;
+    if (!strcmp(k, "promote") || !strcmp(k, "demote"))
+        return !strcmp(pk, k) && !strcmp(a->tier, o->src_root) && o->src && !strcmp(a->stored_path, o->src) && o->dst &&
+               !strcmp(a->want_path, o->dst);
+    if (!strcmp(k, "move"))
+        return !strcmp(pk, "move") && !strcmp(a->tier, o->dst_root) && o->src && !strcmp(a->stored_path, o->src) && o->dst &&
+               !strcmp(a->want_path, o->dst);
+    if (!strcmp(k, "trash")) {
+        *why = "the photo is no longer in the trash";
+        return !strcmp(pk, "trash") && o->src && !strcmp(a->stored_path, o->src);
+    }
+    if (!strcmp(k, "sidecar_put")) {
+        *why = "the sidecar is no longer out of date";
+        return a->tier[0] && !a->trashed_at && !strcmp(a->tier, a->want_tier) && a->meta_rev != a->sidecar_rev_stored;
+    }
     return 1; /* repair kinds check their own preconditions */
 }
 
@@ -1417,6 +2226,7 @@ static void record_error(st_state *st, const st_op *o, const step_res *r) {
  * import never sees half of one (app.h "Tier files"). Copies and whole-file hashes (put, verify,
  * the repair checks) run without it and take it themselves for their final change. */
 static int step_locks_tier(const char *kind, const char *step) {
+    if (!strcmp(kind, "adopt")) return 0; /* the cataloguer takes it for its commit only */
     if (!strcmp(step, "local") || !strcmp(step, "verify") || !strcmp(step, "unpin") || !strcmp(step, "done") ||
         !strcmp(step, "check"))
         return 0;
@@ -1453,6 +2263,21 @@ static const char *op_shape_problem(const st_op *o) {
     return NULL;
 }
 
+#ifdef APP_TEST_HOOKS
+/* Tests only (the hooks build): OKPHOTOS_STORAGE_KILL_AT=KIND:STEP:before|after kills the daemon
+ * (SIGKILL, no clean-up) right before or after that step of an operation of that kind. */
+static void kill_point(const st_op *o, const char *step, const char *when) {
+    const char *spec = getenv("OKPHOTOS_STORAGE_KILL_AT");
+    if (!spec || !*spec) return;
+    char want[96];
+    snprintf(want, sizeof want, "%s:%s:%s", o->kind, step, when);
+    if (strcmp(spec, want)) return;
+    fprintf(stderr, "storage: test kill point %s (operation %lld)\n", want, o->id);
+    fflush(stderr);
+    kill(getpid(), SIGKILL);
+}
+#endif
+
 /* Runs one operation as far as it can go now. */
 static void run_op(exctx *x, long long id) {
     st_state *st = x->st;
@@ -1482,23 +2307,62 @@ static void run_op(exctx *x, long long id) {
         free(ej);
         goto out;
     }
-    const char *end = NULL;
-    if (!have_asset && strcmp(o.kind, "remove_part")) end = "skipped"; /* the asset is gone */
-    else if (have_asset && o.attempts == 0 && !strcmp(o.step, first_step(o.kind)) && !still_wanted(&o, &a)) end = "skipped";
-    if (end) op_update_locked(db, id, "state = 'skipped', next_try_at = NULL", NULL, NULL);
-    else op_update_locked(db, id, "state = 'running', attempts = attempts + 1, next_try_at = NULL", NULL, NULL);
+    const char *end = NULL, *why = NULL;
+    if (!have_asset && strcmp(o.kind, "remove_part") && !(o.asset_id == 0 && !strcmp(o.kind, "adopt"))) {
+        end = "skipped"; /* the asset is gone (an adopt of an unknown file has none) */
+        why = "the asset no longer exists";
+    } else if (have_asset && before_any_write(o.kind, o.step) && !still_wanted(&o, &a, &why)) {
+        end = "skipped";
+    }
+    char skip_err[300] = "";
+    if (end) {
+        sb e;
+        sb_init(&e);
+        sb_puts(&e, "{\"error\":\"cancelled\",\"message\":");
+        sb_jstr(&e, why);
+        sb_puts(&e, "}");
+        char *ej = sb_take(&e);
+        snprintf(skip_err, sizeof skip_err, "%s", ej ? ej : "{\"error\":\"cancelled\"}");
+        free(ej);
+        op_update_locked(db, id, "state = 'skipped', next_try_at = NULL, last_error = ?3", skip_err, NULL);
+    } else {
+        op_update_locked(db, id, "state = 'running', attempts = attempts + 1, next_try_at = NULL", NULL, NULL);
+    }
     pthread_mutex_unlock(&st->a->mu);
     if (end) goto out;
+    publish_op(st, id); /* running */
     o.attempts++;
     st_asset empty;
     memset(&empty, 0, sizeof empty);
     for (int guard = 0; guard < 32; guard++) {
         char ran[24];
         snprintf(ran, sizeof ran, "%s", o.step);
-        int locked = step_locks_tier(o.kind, o.step);
+        if (guard > 0 && have_asset && before_any_write(o.kind, o.step) && !still_wanted(&o, &a, &why)) {
+            /* the desired state changed while the operation waited between its first steps */
+            sb e;
+            sb_init(&e);
+            sb_puts(&e, "{\"error\":\"cancelled\",\"message\":");
+            sb_jstr(&e, why);
+            sb_puts(&e, "}");
+            char *ej = sb_take(&e);
+            pthread_mutex_lock(&st->a->mu);
+            op_update_locked(db, id, "state = 'skipped', next_try_at = NULL, last_error = ?3", ej ? ej : "{\"error\":\"cancelled\"}", NULL);
+            pthread_mutex_unlock(&st->a->mu);
+            free(ej);
+            break;
+        }
+        int locked = step_locks_tier(o.kind, o.step) && !op_remote(x, &o);
+#ifdef APP_TEST_HOOKS
+        kill_point(&o, ran, "before");
+#endif
         if (locked) tier_lock(x);
+        x->tier_held = locked;
         step_res sr = run_step(x, &o, have_asset ? &a : &empty);
+        x->tier_held = 0;
         if (locked) tier_unlock(x);
+#ifdef APP_TEST_HOOKS
+        if (sr.kind != R_ERR) kill_point(&o, ran, "after");
+#endif
         if (sr.kind == R_ERR) { record_error(st, &o, &sr); break; }
         if (sr.kind == R_PARK) break;
         if (sr.kind == R_DONE || sr.kind == R_SKIP) {
@@ -1529,6 +2393,9 @@ static void run_op(exctx *x, long long id) {
             free(o.dst);
             o.dst = cur.dst;
             cur.dst = NULL;
+            free(o.detail);
+            o.detail = cur.detail;
+            cur.detail = NULL;
             o.meta_rev = cur.meta_rev;
             if (strcmp(cur.state, "running")) ended = 1;
             op_free(&cur);
@@ -1543,6 +2410,7 @@ static void run_op(exctx *x, long long id) {
 out:
     if (have_asset) st_asset_free(&a);
     op_free(&o);
+    publish_op(st, id); /* as the run left it: done, failed, retrying, blocked, skipped... */
 }
 
 static const char *const phase1 = "('local','mkdir','put','verify','commit','sidecar')";
@@ -1609,7 +2477,7 @@ static long long next_runnable(exctx *x, int *soon) {
     for (int i = 0; i < 2; i++) {
         if (x->roots[i].state == ST_ONLINE) continue;
         sqlite3_stmt *u = NULL;
-        if (sqlite3_prepare_v2(db, "UPDATE ops SET state = 'blocked', updated_at = ?2 WHERE state IN ('queued','retrying') "
+        if (sqlite3_prepare_v2(db, "UPDATE ops SET state = 'blocked', next_try_at = NULL, updated_at = ?2, last_error = '{\"error\":\"root_offline\",\"message\":\"the root this operation needs is not online\"}' WHERE state IN ('queued','retrying') "
                                    "AND (src_root = ?1 OR dst_root = ?1)", -1, &u, NULL) == SQLITE_OK) {
             char ts[32];
             st_fmt_time(now, ts);
@@ -1623,16 +2491,24 @@ static long long next_runnable(exctx *x, int *soon) {
     return pick;
 }
 
-static void batch_summary_locked(sqlite3 *db, long long batch, sb *b, long long *total, long long *ended) {
+/* The counts of a batch (storage batchSummary), its phase (batchPhase) and its summary as Go's
+ * BatchSummary marshals it (same members, same order; by_kind keys sorted). */
+typedef struct bsum {
+    long long c[8]; /* by op_states */
+    long long ops, bytes, bytes_total;
+    char phase[8];
+} bsum;
+
+static void batch_summary_locked(sqlite3 *db, long long batch, sb *b, bsum *u) {
     sqlite3_stmt *s = NULL;
-    long long c[8] = {0}, bytes = 0, all = 0;
+    memset(u, 0, sizeof *u);
     sb_printf(b, "{\"batch_id\":%lld", batch);
     sb by;
     sb_init(&by);
     sb_puts(&by, "{");
     int nk = 0;
-    if (sqlite3_prepare_v2(db, "SELECT kind, state, count(*), ifnull(sum(CASE WHEN state = 'done' THEN bytes ELSE 0 END),0) "
-                               "FROM ops WHERE batch_id = ? GROUP BY kind, state ORDER BY kind", -1, &s, NULL) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT kind, state, count(*), ifnull(sum(CASE WHEN state = 'done' THEN bytes ELSE 0 END),0), "
+                               "ifnull(sum(bytes),0) FROM ops WHERE batch_id = ? GROUP BY kind, state ORDER BY kind", -1, &s, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(s, 1, batch);
         char last[24] = "";
         long long kd = 0, kf = 0;
@@ -1645,11 +2521,12 @@ static void batch_summary_locked(sqlite3 *db, long long batch, sb *b, long long 
                 kd = kf = 0;
             }
             for (int i = 0; op_states[i]; i++)
-                if (!strcmp(op_states[i], state)) c[i] += n;
+                if (!strcmp(op_states[i], state)) u->c[i] += n;
             if (!strcmp(state, "done")) kd += n;
             if (!strcmp(state, "failed")) kf += n;
-            bytes += sqlite3_column_int64(s, 3);
-            all += n;
+            u->bytes += sqlite3_column_int64(s, 3);
+            u->bytes_total += sqlite3_column_int64(s, 4);
+            u->ops += n;
         }
         if (last[0]) sb_printf(&by, "%s\"%s\":{\"done\":%lld,\"failed\":%lld}", nk ? "," : "", last, kd, kf);
     }
@@ -1657,24 +2534,38 @@ static void batch_summary_locked(sqlite3 *db, long long batch, sb *b, long long 
     sb_puts(&by, "}");
     char *bys = sb_take(&by);
     sb_printf(b, ",\"ops\":%lld,\"done\":%lld,\"failed\":%lld,\"blocked\":%lld,\"skipped\":%lld,\"retrying\":%lld,"
-                 "\"cancelled\":%lld,\"bytes\":%lld,\"by_kind\":%s}",
-              all, c[4], c[5], c[3], c[6], c[2], c[7], bytes, bys ? bys : "{}");
+                 "\"cancelled\":%lld,\"queued\":%lld,\"running\":%lld,\"bytes\":%lld,\"by_kind\":%s}",
+              u->ops, u->c[4], u->c[5], u->c[3], u->c[6], u->c[2], u->c[7], u->c[0], u->c[1], u->bytes, bys ? bys : "{}");
     free(bys);
-    if (total) *total = all;
-    if (ended) *ended = c[4] + c[5] + c[6] + c[7];
+    /* batchPhase: done without a live operation, release when every live one is a promote or
+     * demote past its copy, else copy */
+    snprintf(u->phase, sizeof u->phase, "done");
+    s = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT count(*), ifnull(sum(CASE WHEN kind IN ('promote','demote') AND step IN ('recheck','release','done') "
+                               "THEN 0 ELSE 1 END),0) FROM ops WHERE batch_id = ? AND state IN " LIVE, -1, &s, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(s, 1, batch);
+        if (sqlite3_step(s) == SQLITE_ROW && sqlite3_column_int64(s, 0) > 0)
+            snprintf(u->phase, sizeof u->phase, "%s", sqlite3_column_int64(s, 1) > 0 ? "copy" : "release");
+    }
+    sqlite3_finalize(s);
 }
 
-/* Records a batch's summary; closes it when none of its operations is live. */
-static void settle_batch(st_state *st, long long batch, ok_job *job) {
+/* Records a batch's summary; closes it when none of its operations is live; publishes its
+ * `batch` event (storage RunBatch report, settleBatch). With the job (the storage_apply job
+ * following it) and final, the summary is the job's result (RunBatch's return value). */
+static void settle_batch(st_state *st, long long batch, ok_job *job, int final) {
     sqlite3 *db = st->a->db;
     pthread_mutex_lock(&st->a->mu);
     sb b;
     sb_init(&b);
-    long long total = 0, ended = 0;
-    batch_summary_locked(db, batch, &b, &total, &ended);
+    bsum u;
+    batch_summary_locked(db, batch, &b, &u);
     char *sum = sb_take(&b);
-    int ok;
+    int ok, ok2 = 0;
     long long live = st_scalar_locked(db, "SELECT count(*) FROM ops WHERE batch_id = ? AND state IN " LIVE, batch, &ok);
+    /* storage saveSummary: this call closes the batch (Config.AfterBatch, once per closing) */
+    int closing = ok && live == 0 &&
+                  st_scalar_locked(db, "SELECT count(*) FROM batches WHERE id = ? AND finished_at IS NULL", batch, &ok2) > 0 && ok2;
     sqlite3_stmt *s = NULL;
     const char *sql = ok && live == 0 ? "UPDATE batches SET summary = ?2, finished_at = ifnull(finished_at, ?3) WHERE id = ?1"
                                       : "UPDATE batches SET summary = ?2 WHERE id = ?1";
@@ -1688,14 +2579,20 @@ static void settle_batch(st_state *st, long long batch, ok_job *job) {
     }
     sqlite3_finalize(s);
     pthread_mutex_unlock(&st->a->mu);
-    if (job && sum) {
-        /* the final message carries the summary; OkCore keeps 255 bytes of it, so by_kind is
-         * left out (with "truncated":true) when the whole summary does not fit */
-        char msg[512];
-        snprintf(msg, sizeof msg, "result %s", sum);
-        char *bk = strlen(msg) > 255 ? strstr(msg, ",\"by_kind\":") : NULL;
-        if (bk) snprintf(bk, sizeof msg - (size_t)(bk - msg), ",\"truncated\":true}");
-        ok_job_progress(job, (unsigned)ended, (unsigned)total, strlen(msg) <= 255 ? msg : "batch ended");
+    if (closing && sum && policy_after_batch) policy_after_batch(st->a); /* backup after_apply */
+    long long ended = u.c[4] + u.c[5] + u.c[6] + u.c[7];
+    char jid[32] = "";
+    long long seq = job ? wire_job_seq(job) : -1;
+    if (seq > 0) st_job_id(seq, jid);
+    wire_batch ev = {.batch_id = batch, .job_id = jid[0] ? jid : NULL, .total = u.ops, .done = u.c[4], .failed = u.c[5],
+                     .running = u.c[1], .retrying = u.c[2], .blocked = u.c[3], .bytes_done = u.bytes,
+                     .bytes_total = u.bytes_total, .phase = u.phase};
+    wire_ev_batch(&ev);
+    if (job) ok_job_progress(job, (unsigned)ended, (unsigned)u.ops, "");
+    if (job && final && sum) {
+        wire_job_result(job, sum);
+        wire_job_log(job, "info", "batch %lld: %lld of %lld operations done, %lld failed, %lld blocked, %lld retrying, "
+                                  "%lld skipped, %lld cancelled", batch, u.c[4], u.ops, u.c[5], u.c[3], u.c[2], u.c[6], u.c[7]);
     }
     free(sum);
 }
@@ -1710,7 +2607,7 @@ static void settle_open_batches(st_state *st) {
         while (n < 64 && sqlite3_step(s) == SQLITE_ROW) ids[n++] = sqlite3_column_int64(s, 0);
     sqlite3_finalize(s);
     pthread_mutex_unlock(&st->a->mu);
-    for (int i = 0; i < n; i++) settle_batch(st, ids[i], NULL);
+    for (int i = 0; i < n; i++) settle_batch(st, ids[i], NULL, 0);
 }
 
 static void cancel_batch(st_state *st, long long batch) {
@@ -1727,6 +2624,7 @@ static void cancel_batch(st_state *st, long long batch) {
     }
     sqlite3_finalize(s);
     pthread_mutex_unlock(&st->a->mu);
+    publish_ops(st, "o.batch_id = ?1 AND o.state = 'cancelled'", batch, NULL, OP_EVENTS_MAX); /* storage markOps */
 }
 
 /* The executor: runs every operation that can progress until none can (batch: the job's own
@@ -1777,20 +2675,22 @@ static int execute(st_state *st, ok_job *job, long long batch) {
     for (int i = 0; i < 2; i++) x.roots[i].fd = -1;
     x.st = st;
     x.job = job;
-    x.inboxfd = st_sub_dir(st, "inbox", 0);
-    x.cachefd = st_sub_dir(st, "cache", 0);
+    x.inboxfd = st_dir_fd(st, ST_DIR_INBOX, 0);
+    x.cachefd = st_dir_fd(st, ST_DIR_CACHE, 0);
     int cancelled = 0;
     for (int pass = 0;; pass++) {
         if (job && !cancelled && ok_job_cancelled(job)) {
             cancelled = 1;
-            if (batch) cancel_batch(st, batch);
+            /* a stop of the daemon is not a cancel: the batch stays as it is and resumes at the
+             * next start (storage RunBatch) */
+            if (batch && !app_stopping()) cancel_batch(st, batch);
         }
-        /* a cancelled runner (a stop of the daemon) ends between operations: the rest stay queued */
-        if (cancelled && !batch) break;
+        /* a cancelled runner, or a stop of the daemon, ends between operations: the rest stay queued */
+        if (cancelled && (!batch || app_stopping())) break;
         for (int i = 0; i < 2; i++) st_root_close(&x.roots[i]);
         load_tiers(st, x.roots);
         pthread_mutex_lock(&st->a->mu);
-        st_settings_locked(st->a->db, &x.set);
+        st_settings_locked(st, &x.set);
         pthread_mutex_unlock(&st->a->mu);
         int soon = 0;
         long long id = next_runnable(&x, &soon);
@@ -1803,14 +2703,15 @@ static int execute(st_state *st, ok_job *job, long long batch) {
         }
         run_op(&x, id);
         note_stuck(&x, id);
-        if (job && batch && pass % 8 == 0) settle_batch(st, batch, job);
+        if (job && batch && pass % 8 == 0) settle_batch(st, batch, job, 0);
     }
     free(x.stuck);
     for (int i = 0; i < 2; i++) st_root_close(&x.roots[i]);
     if (x.inboxfd >= 0) close(x.inboxfd);
     if (x.cachefd >= 0) close(x.cachefd);
-    if (batch) settle_batch(st, batch, job);
+    if (batch) settle_batch(st, batch, job, 1);
     settle_open_batches(st);
+    plan_refresh(st);
     if (batch) {
         pthread_mutex_lock(&st->mu);
         if (st->current_batch == batch) st->current_batch = 0;
@@ -1820,12 +2721,76 @@ static int execute(st_state *st, ok_job *job, long long batch) {
     return 0;
 }
 
+static void follow_next(st_jobarg *ja);
+
 static int apply_fn(ok_job *job, void *arg) {
     st_jobarg *ja = arg;
+    wire_job_unit(job, "files"); /* storage followBatch, storageapi followBatches */
+    if (ja->follow)
+        wire_job_log(job, "info", "following batch %lld, left unfinished when the daemon or the engine stopped", ja->batch_id);
     execute(ja->st, job, ja->batch_id);
+    /* RunBatch: a cancel ends the job cancelled (the summary stays its result); a stop of the
+     * daemon is reported by the registry (interrupted) */
+    int rc = ok_job_cancelled(job) ? -1 : 0;
+    if (ja->follow && !rc) follow_next(ja);
     /* blocked and retrying operations continue outside the job (API.md 8.3) */
     if (st_live_runnable(ja->st) > 0) storage_kick(ja->st->a);
+    return rc;
+}
+
+/* ---- batches left unfinished (storageapi followBatches) ----------------------------------- */
+
+/* The oldest batch after `after` that is not closed and still has a live operation; 0: none. */
+static long long next_open_batch(st_state *st, long long after) {
+    pthread_mutex_lock(&st->a->mu);
+    int ok;
+    long long id = st_scalar_locked(st->a->db, "SELECT ifnull(min(b.id), 0) FROM batches b WHERE b.finished_at IS NULL AND b.id > ?1 "
+                                               "AND EXISTS (SELECT 1 FROM ops o WHERE o.batch_id = b.id AND o.state IN " LIVE ")",
+                                    after, &ok);
+    pthread_mutex_unlock(&st->a->mu);
+    return ok ? id : 0;
+}
+
+/* Submits the storage_apply job that follows batch with refs {"batch_id"}; tok (slot 0) passes
+ * to it. 0, or -1 (the slot is not released: the caller's). */
+static int follow_submit(st_state *st, long long batch, unsigned tok) {
+    st_jobarg *ja = calloc(1, sizeof *ja);
+    if (!ja) return -1;
+    ja->st = st;
+    ja->token = tok;
+    ja->slot = 0;
+    ja->batch_id = batch;
+    ja->follow = 1;
+    char refs[48];
+    snprintf(refs, sizeof refs, "{\"batch_id\":%lld}", batch);
+    long long id = app_jobs_submit_refs(st->a->jobs, "storage_apply", refs, apply_fn, ja, st_jobarg_destroy);
+    if (id <= 0) {
+        free(ja);
+        return -1;
+    }
+    st_slot_set_job(st, 0, tok, id);
     return 0;
+}
+
+/* At the end of a following job: the next unfinished batch gets its job, one after the other;
+ * the slot passes on without a gap. */
+static void follow_next(st_jobarg *ja) {
+    if (app_stopping()) return;
+    long long next = next_open_batch(ja->st, ja->batch_id);
+    if (next > 0 && follow_submit(ja->st, next, ja->token) == 0) ja->token = 0; /* now the next job's */
+}
+
+void st_follow_batches(st_state *st) {
+    if (!st->a->jobs) return;
+    long long first = next_open_batch(st, 0);
+    if (first <= 0) return;
+    long long busy = 0;
+    unsigned tok = st_slot_take(st, 0, "storage_apply", &busy);
+    if (!tok) return;
+    if (follow_submit(st, first, tok)) {
+        st_slot_release(st, 0, tok);
+        fprintf(stderr, "storage: cannot start the job that follows batch %lld\n", first);
+    }
 }
 
 static int runner_fn(ok_job *job, void *arg) {
@@ -1911,7 +2876,7 @@ int storage_queue_store_locked(app *a, long long asset_id) {
     if (st_asset_load_locked(db, asset_id, &as)) return -1;
     int rc = -1;
     if (!as.tier[0] && !as.copy_of && as.import_id && st_rel_ok(as.import_id, 0) && st_rel_ok(as.want_path, 0)) {
-        char ext[16], now[32];
+        char ext[17], now[32];
         st_ext_of(as.name, ext);
         st_fmt_time(time(NULL), now);
         st_item it;
@@ -1993,8 +2958,7 @@ int st_h_ops(st_state *st, const ok_request *req, ok_response *res) {
     } else if (pr != OK_PARAM_MISSING) return st_bad(res, "limit", "limit must be 1 to 1000");
     sb sql;
     sb_init(&sql);
-    sb_puts(&sql, "SELECT o.id, o.batch_id, o.kind, o.asset_id, a.name, o.src_root, o.src, o.dst_root, o.dst, o.step, o.state, "
-                  "o.attempts, o.next_try_at, o.last_error, o.bytes, o.updated_at FROM ops o LEFT JOIN assets a ON a.id = o.asset_id WHERE 1");
+    sb_puts(&sql, "SELECT " OP_COLS " FROM ops o LEFT JOIN assets a ON a.id = o.asset_id WHERE 1");
     if (states[0]) sb_printf(&sql, " AND o.state IN %s", states);
     if (kinds[0]) sb_printf(&sql, " AND o.kind IN %s", kinds);
     if (nums[0]) sb_printf(&sql, " AND o.batch_id = %lld", nums[0]);
@@ -2019,29 +2983,7 @@ int st_h_ops(st_state *st, const ok_request *req, ok_response *res) {
         if (n == limit) { more = 1; break; }
         if (n++) sb_puts(&b, ",");
         last = sqlite3_column_int64(s, 0);
-        sb_printf(&b, "{\"id\":%lld,\"batch_id\":", last);
-        if (sqlite3_column_type(s, 1) == SQLITE_NULL) sb_puts(&b, "null");
-        else sb_printf(&b, "%lld", (long long)sqlite3_column_int64(s, 1));
-        sb_printf(&b, ",\"kind\":\"%s\",\"asset_id\":", sqlite3_column_text(s, 2));
-        if (sqlite3_column_type(s, 3) == SQLITE_NULL) sb_puts(&b, "null");
-        else sb_printf(&b, "%lld", (long long)sqlite3_column_int64(s, 3));
-        sb_puts(&b, ",\"name\":");
-        sb_jstr(&b, (const char *)sqlite3_column_text(s, 4));
-        sb_puts(&b, ",\"src\":");
-        put_loc(&b, (const char *)sqlite3_column_text(s, 5), (const char *)sqlite3_column_text(s, 6));
-        sb_puts(&b, ",\"dst\":");
-        put_loc(&b, (const char *)sqlite3_column_text(s, 7), (const char *)sqlite3_column_text(s, 8));
-        sb_printf(&b, ",\"step\":\"%s\",\"state\":\"%s\",\"attempts\":%lld,\"next_try_at\":", sqlite3_column_text(s, 9),
-                  sqlite3_column_text(s, 10), (long long)sqlite3_column_int64(s, 11));
-        sb_jstr(&b, (const char *)sqlite3_column_text(s, 12));
-        const char *le = (const char *)sqlite3_column_text(s, 13);
-        sj *lej = le ? sj_parse(le, strlen(le)) : NULL;
-        sb_puts(&b, ",\"last_error\":");
-        sb_puts(&b, lej ? le : "null");
-        sj_free(lej);
-        sb_printf(&b, ",\"bytes\":%lld,\"updated_at\":", (long long)sqlite3_column_int64(s, 14));
-        sb_jstr(&b, (const char *)sqlite3_column_text(s, 15));
-        sb_puts(&b, "}");
+        op_row_json(&b, s);
     }
     sqlite3_finalize(s);
     long long c[5];
@@ -2145,6 +3087,8 @@ int st_h_ops_retry(st_state *st, const ok_request *req, ok_response *res) {
         char o[64];
         snprintf(o, sizeof o, "{\"retried\":%lld}", retried);
         rc = app_json(res, 200, o) < 0 ? -1 : 0;
+        /* storage Retry: an `op` event per retried operation (queued again at `now`) */
+        if (retried) publish_ops(st, "o.state = 'queued' AND o.updated_at = ?1", 0, now, OP_EVENTS_MAX);
         if (retried) storage_kick(st->a);
     }
     sb_free(&conflict);
@@ -2155,61 +3099,125 @@ out:
 
 /* ---- empty trash (STORAGE.md 8.4) ---------------------------------------------------------- */
 
-typedef struct trash_walk { app *a; int fd; long long files, bytes; ok_job *job; int err; } trash_walk;
+typedef struct trash_walk {
+    char **rel;
+    int64_t *size;
+    size_t n, cap;
+    ok_job *job;
+} trash_walk;
 
-static int trash_rm(const char *rel, int64_t size, time_t mtime, void *user) {
+/* collects the files below the trash first: an okdisk walk may not call into its own client */
+static int trash_collect(const char *rel, int64_t size, time_t mtime, void *user) {
     (void)mtime;
     trash_walk *t = user;
     if (t->job && ok_job_cancelled(t->job)) return ST_E_CANCEL;
-    pthread_mutex_lock(&t->a->tier_mu);
-    int r = st_remove(t->fd, rel);
-    pthread_mutex_unlock(&t->a->tier_mu);
-    if (r) { t->err = r; return 0; }
-    t->files++;
-    t->bytes += size;
+    if (t->n == t->cap) {
+        size_t nc = t->cap ? t->cap * 2 : 64;
+        char **nr = realloc(t->rel, nc * sizeof *nr);
+        if (!nr) return -ENOMEM;
+        t->rel = nr;
+        int64_t *ns = realloc(t->size, nc * sizeof *ns);
+        if (!ns) return -ENOMEM;
+        t->size = ns;
+        t->cap = nc;
+    }
+    if (!(t->rel[t->n] = strdup(rel))) return -ENOMEM;
+    t->size[t->n++] = size;
+    return 0;
+}
+
+/* Files in the trash that must stay (internal/storage EmptyTrash): the place of every asset row
+ * that is not removed now (a live operation, a photo restored from the trash whose move back has
+ * not run, a virtual copy) and of every live operation, each with its sidecar. */
+static int trash_protected_locked(sqlite3 *db, const char *role, const char *rel) {
+    static const char *const sql[] = {
+        "SELECT count(*) FROM assets WHERE tier = ?1 AND (stored_path = ?2 OR stored_path || '.okp' = ?2) AND NOT "
+        "(trashed_at IS NOT NULL AND live_ops = 0 AND copy_of IS NULL)",
+        "SELECT count(*) FROM ops WHERE state IN " LIVE " AND ((src_root = ?1 AND (src = ?2 OR src || '.okp' = ?2)) OR "
+        "(dst_root = ?1 AND (dst = ?2 OR dst || '.okp' = ?2)))",
+        NULL};
+    for (int i = 0; sql[i]; i++) {
+        sqlite3_stmt *s = NULL;
+        long long n = 1;
+        if (sqlite3_prepare_v2(db, sql[i], -1, &s, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(s, 1, role, -1, SQLITE_STATIC);
+            sqlite3_bind_text(s, 2, rel, -1, SQLITE_STATIC);
+            if (sqlite3_step(s) == SQLITE_ROW) n = sqlite3_column_int64(s, 0);
+        }
+        sqlite3_finalize(s);
+        if (n) return 1; /* also when it cannot be told: kept */
+    }
     return 0;
 }
 
 static int trash_fn(ok_job *job, void *arg) {
     st_jobarg *ja = arg;
     st_state *st = ja->st;
+    wire_job_unit(job, "files"); /* storage EmptyTrashJob */
     pthread_mutex_lock(&st->exec);
     long long files = 0, bytes = 0, assets = 0;
-    int failed = 0;
+    int failed = 0, nskipped = 0;
+    const char *skipped[2];
+    /* the assets whose rows went, and their folders: the `assets` (trash) event */
+    long long *gone = NULL, *gfolders = NULL;
+    size_t ngone = 0, nfolders = 0;
     for (int i = 0; i < 2; i++) {
         st_root r;
         st_root_load(st, i ? "picked" : "working", &r);
-        if (r.state != ST_ONLINE) { st_root_close(&r); continue; } /* skipped: its assets stay */
-        trash_walk t = {st->a, r.fd, 0, 0, job, 0};
-        int64_t sz;
-        int w = 0;
-        int dfd = st_open_dir(r.fd, ST_TRASH_DIR);
-        if (dfd >= 0) {
-            close(dfd);
-            w = st_walk(r.fd, ST_TRASH_DIR, 0, trash_rm, NULL, &t);
+        if (r.state != ST_ONLINE) { /* skipped: its assets stay */
+            skipped[nskipped++] = i ? "picked" : "working";
+            wire_job_log(job, "warn", "the %s root is not online; its trash is left as it is", i ? "picked" : "working");
+            st_root_close(&r);
+            continue;
         }
-        files += t.files;
-        bytes += t.bytes;
-        if (w == ST_E_CANCEL) { st_root_close(&r); failed = 2; break; }
-        if (w || t.err) failed = 1;
-        /* catalog rows of trashed assets whose trash operation committed and whose file is gone */
+        int lock = !st_tier_remote(&r); /* never a->tier_mu across the network */
+        trash_walk t;
+        memset(&t, 0, sizeof t);
+        t.job = job;
+        int64_t sz;
+        int w = st_t_is_dir(&r, ST_TRASH_DIR);
+        if (w == 1) w = st_t_walk(&r, ST_TRASH_DIR, 0, trash_collect, NULL, &t);
+        else if (w == 0 || w == -ENOENT) w = 0;
         sqlite3 *db = st->a->db;
-        long long *ids = NULL;
+        for (size_t k = 0; k < t.n && w != ST_E_CANCEL; k++) {
+            if (job && ok_job_cancelled(job)) { w = ST_E_CANCEL; break; }
+            if (lock) pthread_mutex_lock(&st->a->tier_mu);
+            pthread_mutex_lock(&st->a->mu);
+            int keep = trash_protected_locked(db, r.role, t.rel[k]);
+            pthread_mutex_unlock(&st->a->mu);
+            int e = keep ? 0 : st_t_remove(&r, t.rel[k]);
+            if (lock) pthread_mutex_unlock(&st->a->tier_mu);
+            if (keep) continue;
+            if (e) { failed = 1; continue; }
+            files++;
+            bytes += t.size[k];
+        }
+        for (size_t k = 0; k < t.n; k++) free(t.rel[k]);
+        free(t.rel);
+        free(t.size);
+        if (w == ST_E_CANCEL) { st_root_close(&r); failed = 2; break; }
+        if (w) failed = 1;
+        /* catalog rows of trashed assets whose trash operation committed and whose file is gone */
+        long long *ids = NULL, *fids = NULL;
         char **paths = NULL;
         size_t n = 0;
         pthread_mutex_lock(&st->a->mu);
         sqlite3_stmt *s = NULL;
-        if (sqlite3_prepare_v2(db, "SELECT id, stored_path FROM assets WHERE trashed_at IS NOT NULL AND tier = ? AND live_ops = 0 "
-                                   "AND substr(stored_path, 1, 16) = '.okphotos/trash/' AND copy_of IS NULL", -1, &s, NULL) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(db, "SELECT id, stored_path, ifnull(folder_id, 0) FROM assets WHERE trashed_at IS NOT NULL AND tier = ? "
+                                   "AND live_ops = 0 AND substr(stored_path, 1, 16) = '.okphotos/trash/' AND copy_of IS NULL",
+                               -1, &s, NULL) == SQLITE_OK) {
             sqlite3_bind_text(s, 1, r.role, -1, SQLITE_STATIC);
             while (sqlite3_step(s) == SQLITE_ROW) {
                 long long *ni = realloc(ids, (n + 1) * sizeof *ni);
-                char **np = realloc(paths, (n + 1) * sizeof *np);
                 if (ni) ids = ni;
+                long long *nf = ni ? realloc(fids, (n + 1) * sizeof *nf) : NULL;
+                if (nf) fids = nf;
+                char **np = nf ? realloc(paths, (n + 1) * sizeof *np) : NULL;
                 if (np) paths = np;
-                if (!ni || !np) break;
+                if (!ni || !nf || !np) break;
                 ids[n] = sqlite3_column_int64(s, 0);
                 paths[n] = st_col_dup(s, 1);
+                fids[n] = sqlite3_column_int64(s, 2);
                 n++;
             }
         }
@@ -2217,31 +3225,58 @@ static int trash_fn(ok_job *job, void *arg) {
         pthread_mutex_unlock(&st->a->mu);
         for (size_t k = 0; k < n; k++) {
             if (!paths[k]) continue;
-            pthread_mutex_lock(&st->a->tier_mu);
-            int sr = st_stat(r.fd, paths[k], &sz, NULL);
+            if (lock) pthread_mutex_lock(&st->a->tier_mu);
+            int sr = st_t_stat(&r, paths[k], &sz);
             if (sr == -ENOENT) { /* only a file that is really gone lets its row go */
                 pthread_mutex_lock(&st->a->mu);
                 int e = st_begin_locked(db);
                 if (!e) e = st_asset_delete_locked(db, ids[k]);
                 if (e) st_rollback_locked(db);
-                else if (!st_commit_locked(db)) assets++;
+                else if (!st_commit_locked(db)) {
+                    assets++;
+                    long long *ng = realloc(gone, (ngone + 1) * sizeof *ng);
+                    if (ng) gone = ng, gone[ngone++] = ids[k];
+                    size_t f = 0;
+                    while (f < nfolders && gfolders[f] != fids[k]) f++;
+                    if (f == nfolders && fids[k] > 0) {
+                        long long *nf = realloc(gfolders, (nfolders + 1) * sizeof *nf);
+                        if (nf) gfolders = nf, gfolders[nfolders++] = fids[k];
+                    }
+                }
                 pthread_mutex_unlock(&st->a->mu);
             } else if (sr) {
                 failed = failed ? failed : 1; /* cannot tell: the row stays */
             }
-            pthread_mutex_unlock(&st->a->tier_mu);
+            if (lock) pthread_mutex_unlock(&st->a->tier_mu);
         }
         for (size_t k = 0; k < n; k++) free(paths[k]);
         free(paths);
         free(ids);
+        free(fids);
         st_root_close(&r);
     }
     pthread_mutex_unlock(&st->exec);
-    char msg[160];
-    snprintf(msg, sizeof msg, "result {\"files\":%lld,\"assets\":%lld,\"bytes\":%lld}%s", files, assets, bytes,
-             failed == 2 ? " (cancelled)" : failed ? " (some files could not be removed)" : "");
-    ok_job_progress(job, 1, 1, msg);
-    fprintf(stderr, "storage: trash_empty: %s\n", msg);
+    /* storage EmptyTrash: the rows that went are announced (assets "trash", folder counts) */
+    if (ngone) plan_refresh(st);
+    if (ngone) {
+        wire_ev_assets("trash", gone, ngone, gfolders, nfolders);
+        wire_ev_folders("counts");
+    }
+    free(gone);
+    free(gfolders);
+    /* the result: storage TrashResult (skipped_roots omitted when empty), also when cancelled
+     * or failed (Go's partial result) */
+    char res[200];
+    int rn = snprintf(res, sizeof res, "{\"files\":%lld,\"assets\":%lld,\"bytes\":%lld", files, assets, bytes);
+    if (nskipped)
+        rn += snprintf(res + rn, sizeof res - (size_t)rn, ",\"skipped_roots\":[\"%s\"%s%s%s]", skipped[0],
+                       nskipped > 1 ? ",\"" : "", nskipped > 1 ? skipped[1] : "", nskipped > 1 ? "\"" : "");
+    snprintf(res + rn, sizeof res - (size_t)rn, "}");
+    wire_job_result(job, res);
+    if (failed == 1) wire_job_fail(job, "internal_error", "some files in the trash could not be removed; see the daemon log");
+    /* No closing progress: Go leaves the last one (the result says the rest). */
+    fprintf(stderr, "storage: trash_empty: %s%s\n", res,
+            failed == 2 ? " (cancelled)" : failed ? " (some files could not be removed)" : "");
     return failed ? -1 : 0;
 }
 

@@ -5,6 +5,8 @@
 #define _GNU_SOURCE
 #endif
 #include "st_internal.h"
+#include "st_sidecar.h"
+#include "wire_jobs.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -107,7 +109,38 @@ typedef struct vrun {
     long long counts[8]; /* missing unknown size_mismatch hash_mismatch leftover_part both_tiers sidecar_stale misplaced */
     long long checked, bytes_hashed;
     long long unreadable; /* originals that could not be examined: no finding, no repair */
+    long long sidecars_applied; /* sidecars newer than the catalog taken over (after a restore) */
+    const char *io_role;        /* the root whose walk failed (the job's io_error), else NULL */
 } vrun;
+
+/* A catalog change the walk decided for an asset's sidecar state (reconcile sidecarFix): applied
+ * at the end of the walk, in one transaction, only to a row still as the walk saw it. */
+typedef struct sfix {
+    long long id, meta_rev, side_rev, new_rev; /* new_rev -1: apply sc */
+    st_sc sc;
+    int apply;
+} sfix;
+typedef struct sfixes { sfix *v; size_t n, cap; } sfixes;
+
+static void sfixes_free(sfixes *f) {
+    for (size_t i = 0; i < f->n; i++)
+        if (f->v[i].apply) st_sc_free(&f->v[i].sc);
+    free(f->v);
+    memset(f, 0, sizeof *f);
+}
+
+static sfix *sfixes_add(sfixes *f) {
+    if (f->n == f->cap) {
+        size_t nc = f->cap ? f->cap * 2 : 32;
+        sfix *nv = realloc(f->v, nc * sizeof *nv);
+        if (!nv) return NULL;
+        f->v = nv;
+        f->cap = nc;
+    }
+    sfix *x = &f->v[f->n++];
+    memset(x, 0, sizeof *x);
+    return x;
+}
 
 static const char *const finding_names[8] = {"missing", "unknown", "size_mismatch", "hash_mismatch",
                                              "leftover_part", "both_tiers", "sidecar_stale", "misplaced"};
@@ -150,10 +183,10 @@ static int add_finding_locked(vrun *v, const char *phase, const char *finding, c
  * 1 yes, 0 definitely not, -1 cannot tell (then no repair is planned: restore and forget both
  * need a definite answer). */
 static int local_copy(st_state *st, const st_asset *a) {
-    char ext[16], rel[256];
+    char ext[17], rel[256];
     int64_t sz;
     st_ext_of(a->name, ext);
-    int fd = st_sub_dir(st, "cache", 0);
+    int fd = st_dir_fd(st, ST_DIR_CACHE, 0);
     int ok = 0, unsure = 0;
     if (fd >= 0) {
         st_cache_rel("originals", a->shahex, ext, rel, sizeof rel);
@@ -164,7 +197,7 @@ static int local_copy(st_state *st, const st_asset *a) {
     } else if (fd != -ENOENT) {
         unsure = 1;
     }
-    if (!ok && a->import_id && st_rel_ok(a->import_id, 0) && (fd = st_sub_dir(st, "inbox", 0)) >= 0) {
+    if (!ok && a->import_id && st_rel_ok(a->import_id, 0) && (fd = st_dir_fd(st, ST_DIR_INBOX, 0)) >= 0) {
         snprintf(rel, sizeof rel, "%s/%s.%s", a->import_id, a->shahex, ext);
         int r = st_stat(fd, rel, &sz, NULL);
         ok = r == 0 && sz == a->size;
@@ -210,9 +243,117 @@ static const char *base_of(const char *rel) {
 }
 
 static int is_part(const char *rel) { return strstr(base_of(rel), ".part-") != NULL && base_of(rel)[0] == '.'; }
-static int is_sidecar(const char *rel) {
-    size_t n = strlen(rel);
-    return n > 4 && !strcmp(rel + n - 4, ".okp");
+
+/* checkSidecar (internal/reconcile/verify.go): the sidecar beside an intact copy against what
+ * the catalog records. When the root is said to reflect meta_rev, a sidecar of that revision is
+ * there exactly when the metadata is not all default; else a sidecar_stale finding (*stale, why
+ * in detail) and a fix that makes the plan rewrite it. After a restore, a sidecar newer than the
+ * catalog is taken over instead (a fix with apply). Returns 0, or -1 when the sidecar could not
+ * be read (the original then counts as unreadable: no finding, the verify is not complete). */
+static int check_sidecar(const st_root *root, fset *set, const st_asset *a, int after_restore, int *stale, char *detail,
+                         size_t cap, sfixes *fixes) {
+    *stale = 0;
+    char *rel = NULL;
+    if (asprintf(&rel, "%s.okp", a->stored_path) < 0) return -ENOMEM;
+    int has = fset_get(set, rel) != NULL;
+    free(rel);
+    int reflects = a->meta_rev == a->sidecar_rev_stored, deflt = st_asset_meta_default(a);
+    if (!reflects && !(after_restore && has)) return 0; /* the plan has a sidecar_put for it already */
+    const char *why = NULL;
+    st_scread sr;
+    memset(&sr, 0, sizeof sr);
+    if (!has) {
+        if (deflt) return 0;
+        why = "no sidecar beside the original";
+    } else {
+        int r = st_sc_read_root(root, a->stored_path, a->sha, &sr);
+        if (r) {
+            fprintf(stderr, "storage: verify: the sidecar of %s/%s cannot be read (%s); not judged\n", a->tier, a->stored_path,
+                    st_strerror(r));
+            return r;
+        }
+        if (!sr.present) {
+            if (deflt) return 0;
+            why = "no sidecar beside the original";
+        } else if (sr.problem && !strcmp(sr.problem, "newer_version")) {
+            return 0; /* reported and skipped, never rewritten */
+        } else if (!sr.usable) {
+            snprintf(detail, cap, "the sidecar is %s", sr.problem ? sr.problem : "invalid");
+            why = detail;
+        } else if (after_restore && sr.sc.meta_rev > a->meta_rev) {
+            sfix *x = sfixes_add(fixes);
+            if (!x) { st_scread_free(&sr); return -ENOMEM; }
+            x->id = a->id;
+            x->meta_rev = a->meta_rev;
+            x->side_rev = a->sidecar_rev_stored;
+            x->new_rev = -1;
+            x->apply = 1;
+            x->sc = sr.sc; /* moved */
+            memset(&sr, 0, sizeof sr);
+            return 0;
+        } else if (deflt) {
+            why = "a sidecar beside an original whose metadata is all default";
+        } else if (sr.sc.meta_rev != a->meta_rev) {
+            snprintf(detail, cap, "the sidecar has revision %lld, the catalog %lld", sr.sc.meta_rev, a->meta_rev);
+            why = detail;
+        }
+        st_scread_free(&sr);
+    }
+    if (!why || !reflects) return 0;
+    if (why != detail) snprintf(detail, cap, "%s", why);
+    sfix *x = sfixes_add(fixes);
+    if (!x) return -ENOMEM;
+    x->id = a->id;
+    x->meta_rev = a->meta_rev;
+    x->side_rev = a->sidecar_rev_stored;
+    x->new_rev = st_stale_sidecar_rev(a->meta_rev, deflt);
+    *stale = 1;
+    return 0;
+}
+
+/* recordWalk's sidecar decisions: each applied only to a row still as the walk saw it. */
+static int apply_fixes(vrun *v, sfixes *fx) {
+    if (!fx->n) return 0;
+    sqlite3 *db = v->st->a->db;
+    char now[32];
+    st_fmt_time(time(NULL), now);
+    long long used = 0;
+    pthread_mutex_lock(&v->st->a->mu);
+    int err = st_begin_locked(db);
+    for (size_t i = 0; i < fx->n && !err; i++) {
+        sfix *x = &fx->v[i];
+        sqlite3_stmt *s = NULL;
+        int same = 0;
+        if (sqlite3_prepare_v2(db, "SELECT meta_rev = ?2 AND sidecar_rev_stored = ?3 AND live_ops = 0 FROM assets WHERE id = ?1",
+                               -1, &s, NULL) != SQLITE_OK) { err = -1; break; }
+        sqlite3_bind_int64(s, 1, x->id);
+        sqlite3_bind_int64(s, 2, x->meta_rev);
+        sqlite3_bind_int64(s, 3, x->side_rev);
+        int rc = sqlite3_step(s);
+        if (rc == SQLITE_ROW) same = sqlite3_column_int(s, 0);
+        else if (rc != SQLITE_DONE) err = -1;
+        sqlite3_finalize(s);
+        if (err || !same) continue;
+        if (x->apply) {
+            if (st_apply_sidecar_locked(db, x->id, &x->sc, now) != SQLITE_OK) err = -1;
+            else used++;
+            continue;
+        }
+        if (sqlite3_prepare_v2(db, "UPDATE assets SET sidecar_rev_stored = ?2 WHERE id = ?1", -1, &s, NULL) != SQLITE_OK) { err = -1; break; }
+        sqlite3_bind_int64(s, 1, x->id);
+        sqlite3_bind_int64(s, 2, x->new_rev);
+        if (sqlite3_step(s) != SQLITE_DONE) err = -1;
+        sqlite3_finalize(s);
+    }
+    if (err) st_rollback_locked(db);
+    else err = st_commit_locked(db);
+    pthread_mutex_unlock(&v->st->a->mu);
+    if (!err) {
+        v->sidecars_applied += used;
+        if (used) fprintf(stderr, "storage: verify %lld: took the newer metadata of %lld sidecars on the roots into the catalog\n", v->id, used);
+        if (used && v->job) wire_job_log(v->job, "info", "took the newer metadata of %lld sidecars on the roots into the catalog", used);
+    }
+    return err ? -EIO : 0;
 }
 
 /* The walk phase: compares the files on the roots with the catalog. Only a file that is
@@ -223,11 +364,18 @@ static int walk_phase(vrun *v, st_root *roots, int nroots, int sel[2]) {
     sqlite3 *db = st->a->db;
     fset sets[2] = {{0}, {0}}, unread[2] = {{0}, {0}};
     int err = 0;
+    sfixes fixes = {0};
+    /* after a restore, a verify of both tier roots takes newer sidecars into the catalog */
+    app_reconcile rr;
+    pthread_mutex_lock(&st->a->mu);
+    int after_restore = sel[0] && sel[1] && st_reconcile_locked(db, &rr) && rr.needed;
+    pthread_mutex_unlock(&st->a->mu);
     for (int i = 0; i < 2 && !err; i++) {
         if (!sel[i]) continue;
         wctx w = {&sets[i], &unread[i], v->job};
-        err = st_walk(roots[i].fd, "", 1, walk_add, walk_bad, &w);
+        err = st_t_walk(&roots[i], "", 1, walk_add, walk_bad, &w);
         if (err == ST_E_CANCEL) break;
+        if (err) v->io_role = i ? "picked" : "working";
     }
     (void)nroots;
     if (err) goto out;
@@ -271,12 +419,14 @@ static int walk_phase(vrun *v, st_root *roots, int nroots, int sel[2]) {
                 v->checked++;
                 if (importing || a.live_ops > 0) { st_asset_free(&a); continue; }
                 if (!e || e->size != a.size) {
-                    /* bad by the walk: judged again under a->tier_mu, on the row as it is now */
-                    pthread_mutex_lock(&st->a->tier_mu);
+                    /* bad by the walk: judged again under a->tier_mu (not across the network: no
+                     * import writes to an okdisk root), on the row as it is now */
+                    int tlock = !st_tier_remote(&roots[i]);
+                    if (tlock) pthread_mutex_lock(&st->a->tier_mu);
                     st_asset cur;
                     if (recheck_row(st, &a, &cur)) {
                         int64_t sz = 0;
-                        int sr = st_stat(roots[i].fd, cur.stored_path, &sz, NULL);
+                        int sr = st_t_stat(&roots[i], cur.stored_path, &sz);
                         const char *repl = NULL;
                         if (sr == 0 && sz == cur.size) {
                             /* there now (linked after the walk): not a finding */
@@ -321,10 +471,22 @@ static int walk_phase(vrun *v, st_root *roots, int nroots, int sel[2]) {
                         }
                         st_asset_free(&cur);
                     }
-                    pthread_mutex_unlock(&st->a->tier_mu);
+                    if (tlock) pthread_mutex_unlock(&st->a->tier_mu);
                 }
                 int oi = !i;
                 fent *dup = sel[oi] ? fset_get(&sets[oi], a.stored_path) : NULL;
+                /* the sidecar of an intact copy (judged on the walk's sizes, as the copy itself) */
+                int stale = 0;
+                char sdetail[96] = "";
+                if (!err && e && e->size == a.size) {
+                    int scr = check_sidecar(&roots[i], &sets[i], &a, after_restore, &stale, sdetail, sizeof sdetail, &fixes);
+                    if (scr == ST_E_CANCEL || scr == -ENOMEM) {
+                        err = scr;
+                    } else if (scr) {
+                        v->unreadable++;
+                        if (v->job) wire_job_log(v->job, "warn", "%s:%s.okp: %s (not judged)", role, a.stored_path, st_strerror(scr));
+                    }
+                }
                 pthread_mutex_lock(&st->a->mu);
                 if (!err && dup && dup->size == a.size && !dup->used) {
                     dup->used = 1;
@@ -337,8 +499,12 @@ static int walk_phase(vrun *v, st_root *roots, int nroots, int sel[2]) {
                     err = add_finding_locked(v, "walk", "both_tiers", "release_duplicate", a.id, a.name, other, a.stored_path, role,
                                              a.stored_path, a.size, NULL);
                 }
-                if (!err && a.meta_rev != a.sidecar_rev_stored)
-                    err = add_finding_locked(v, "walk", "sidecar_stale", NULL, a.id, a.name, NULL, NULL, role, a.stored_path, 0, NULL);
+                if (!err && stale) {
+                    char *srel = NULL;
+                    if (asprintf(&srel, "%s.okp", a.stored_path) < 0) err = -ENOMEM;
+                    else err = add_finding_locked(v, "walk", "sidecar_stale", NULL, a.id, a.name, NULL, NULL, role, srel, 0, sdetail);
+                    free(srel);
+                }
                 pthread_mutex_unlock(&st->a->mu);
                 st_asset_free(&a);
             }
@@ -364,8 +530,28 @@ static int walk_phase(vrun *v, st_root *roots, int nroots, int sel[2]) {
                                                              "('queued','running','retrying','blocked')", owner, &ok) > 0 && ok)
                     continue; /* a live operation owns it */
                 err = add_finding_locked(v, "walk", "leftover_part", "remove_part", 0, base_of(c->rel), role, c->rel, NULL, NULL, c->size, NULL);
-            } else if (is_sidecar(c->rel)) {
-                continue; /* a sidecar travels with its original */
+            } else if (st_ignored_rel(c->rel)) {
+                continue; /* reconcile.ignoredRel: names starting with '.' are not the library's */
+            } else if (st_is_sidecar_rel(c->rel)) {
+                /* a sidecar beside nothing the library has there: reported, left in place */
+                size_t L = strlen(c->rel);
+                char *orig = strndup(c->rel, L - 4);
+                if (!orig) { err = -ENOMEM; break; }
+                long long claimed = fset_get(&sets[i], orig) ? 1 : 0;
+                if (!claimed) {
+                    sqlite3_stmt *s = NULL;
+                    claimed = 1;
+                    if (sqlite3_prepare_v2(db, "SELECT count(*) FROM assets WHERE tier = ?1 AND stored_path = ?2", -1, &s, NULL) == SQLITE_OK) {
+                        sqlite3_bind_text(s, 1, role, -1, SQLITE_STATIC);
+                        sqlite3_bind_text(s, 2, orig, -1, SQLITE_STATIC);
+                        if (sqlite3_step(s) == SQLITE_ROW) claimed = sqlite3_column_int64(s, 0);
+                    }
+                    sqlite3_finalize(s);
+                }
+                free(orig);
+                if (!claimed)
+                    err = add_finding_locked(v, "walk", "unknown", NULL, 0, base_of(c->rel), role, c->rel, NULL, NULL, c->size,
+                                             "a sidecar with no original beside it; left in place");
             } else {
                 sqlite3_stmt *s = NULL;
                 long long claimed = 1;
@@ -376,13 +562,20 @@ static int walk_phase(vrun *v, st_root *roots, int nroots, int sel[2]) {
                 }
                 sqlite3_finalize(s);
                 if (claimed) continue; /* recorded since the walk, or undecidable: not unknown */
-                err = add_finding_locked(v, "walk", "unknown", "adopt", 0, base_of(c->rel), role, c->rel, NULL, NULL, c->size, NULL);
+                /* catalogued in place when the plan is applied; never a file at the top of the root
+                 * or an empty one */
+                const char *repair = "adopt", *detail = NULL;
+                if (!strchr(c->rel, '/')) repair = NULL, detail = "a file at the top of the root; photos live in folders";
+                else if (c->size == 0) repair = NULL, detail = "an empty file (damaged: empty) is never catalogued";
+                err = add_finding_locked(v, "walk", "unknown", repair, 0, base_of(c->rel), role, c->rel, NULL, NULL, c->size, detail);
             }
         }
         pthread_mutex_unlock(&st->a->mu);
         pthread_mutex_unlock(&st->a->tier_mu);
     }
+    if (!err) err = apply_fixes(v, &fixes);
 out:
+    sfixes_free(&fixes);
     fset_free(&sets[0]);
     fset_free(&sets[1]);
     fset_free(&unread[0]);
@@ -414,28 +607,29 @@ static int hash_phase(vrun *v, st_root *roots, int sel[2], long long cursor) {
         if (err || !id) break;
         if (r) { cursor = id; continue; }
         if (v->job && ok_job_cancelled(v->job)) { st_asset_free(&a); err = ST_E_CANCEL; break; }
-        int fd = roots[!strcmp(a.tier, "picked")].fd;
+        const st_root *tr = &roots[!strcmp(a.tier, "picked")];
         uint8_t sha[32];
         int64_t n = 0, sz;
-        int fr = st_stat(fd, a.stored_path, &sz, NULL);
-        if (fr == 0 && sz == a.size) fr = st_fetch(fd, a.stored_path, sha, &n, st_cancelled_cb, v->job);
+        int fr = st_t_stat(tr, a.stored_path, &sz);
+        if (fr == 0 && sz == a.size) fr = st_t_hash(tr, a.stored_path, sha, &n, st_cancelled_cb, v->job); /* okdisk: the server's hash */
         else if (fr == 0 || fr == -ENOENT) fr = 1; /* missing or wrong size: the walk reported it */
         if (fr == ST_E_CANCEL) { st_asset_free(&a); err = fr; break; }
         if (fr < 0 && fr != -ENOENT) {
             v->unreadable++; /* cannot tell: no finding */
             fprintf(stderr, "storage: verify: %s/%s cannot be read (%s); not judged\n", a.tier, a.stored_path, st_strerror(fr));
+            if (v->job) wire_job_log(v->job, "warn", "%s:%s: %s (not judged)", a.tier, a.stored_path, st_strerror(fr));
         }
         /* a mismatch is judged again under a->tier_mu on the row as it is now (same file, same
          * place, still there with its size) before it is recorded */
-        int mismatch = fr == 0 && memcmp(sha, a.sha, 32) != 0, tier_held = mismatch;
+        int mismatch = fr == 0 && memcmp(sha, a.sha, 32) != 0, tier_held = mismatch && !st_tier_remote(tr);
         const char *repl = NULL;
         if (mismatch) {
-            pthread_mutex_lock(&st->a->tier_mu);
+            if (tier_held) pthread_mutex_lock(&st->a->tier_mu);
             st_asset cur;
             mismatch = recheck_row(st, &a, &cur);
             if (mismatch) {
                 int64_t sz2;
-                mismatch = st_stat(fd, cur.stored_path, &sz2, NULL) == 0 && sz2 == cur.size;
+                mismatch = st_t_stat(tr, cur.stored_path, &sz2) == 0 && sz2 == cur.size;
                 st_asset_free(&cur);
             }
             if (mismatch) repl = repair_for(st, &a);
@@ -493,15 +687,21 @@ static int verify_fn(ok_job *job, void *arg) {
     v.id = ja->run_id;
     int sel[2] = {strstr(ja->roles, "working") != NULL, strstr(ja->roles, "picked") != NULL};
     int deep = !strcmp(ja->depth, "deep");
+    wire_job_unit(job, deep ? "bytes" : "assets"); /* reconcile verifier.execute */
     pthread_mutex_lock(&st->exec); /* no operation moves files while the roots are compared */
     st_root roots[2];
     st_root_load(st, "working", &roots[0]);
     st_root_load(st, "picked", &roots[1]);
     int err = 0;
+    const char *off_role = NULL, *off_state = NULL;
     for (int i = 0; i < 2; i++)
-        if (sel[i] && roots[i].state != ST_ONLINE) err = ST_E_OFFLINE;
+        if (sel[i] && roots[i].state != ST_ONLINE && !err) {
+            err = ST_E_OFFLINE;
+            off_role = i ? "picked" : "working";
+            off_state = st_root_state_name(roots[i].state);
+        }
     char phase[8] = "walk";
-    long long cursor = 0;
+    long long cursor = 0, was_checked = 0;
     pthread_mutex_lock(&st->a->mu);
     sqlite3_stmt *s = NULL;
     if (sqlite3_prepare_v2(db, "SELECT phase, cursor, checked, bytes_hashed, (SELECT ifnull(max(seq),0) FROM verify_findings "
@@ -510,6 +710,7 @@ static int verify_fn(ok_job *job, void *arg) {
         if (sqlite3_step(s) == SQLITE_ROW) {
             snprintf(phase, sizeof phase, "%s", sqlite3_column_text(s, 0));
             cursor = sqlite3_column_int64(s, 1);
+            was_checked = sqlite3_column_int64(s, 2);
             v.bytes_hashed = sqlite3_column_int64(s, 3);
             v.seq = sqlite3_column_int64(s, 4);
         }
@@ -526,6 +727,9 @@ static int verify_fn(ok_job *job, void *arg) {
     }
     sqlite3_finalize(s);
     pthread_mutex_unlock(&st->a->mu);
+    if (!err && deep && (strcmp(phase, "walk") || cursor > 0))
+        wire_job_log(job, "info", "continuing deep verify %lld after asset %lld (%lld assets, %lld bytes already hashed)", v.id,
+                     cursor, was_checked, v.bytes_hashed);
     if (!err && !strcmp(phase, "walk")) {
         pthread_mutex_lock(&st->a->mu);
         s = NULL; /* a walk restarts from scratch: its earlier findings go */
@@ -596,6 +800,7 @@ static int verify_fn(ok_job *job, void *arg) {
     if (cleared) {
         fprintf(stderr, "storage: verify %lld: the restore is reconciled (both tier roots verified, nothing found); "
                         "storage actions resume\n", v.id);
+        wire_job_log(job, "info", "the catalog restored from backup is reconciled with the roots");
         storage_kick(st->a);
     } else if (hold && !err) {
         fprintf(stderr, "storage: verify %lld: the restore is NOT reconciled (%s); storage actions stay held\n", v.id,
@@ -603,37 +808,31 @@ static int verify_fn(ok_job *job, void *arg) {
                 : !(sel[0] && sel[1]) ? "both tier roots must be verified" : v.unreadable ? "unreadable originals"
                 : nfind != 0 ? "findings remain: apply the repair plan, then verify again" : "not recorded");
     }
-    /* The result is the job's final message, which OkCore caps at OK_JOBS_MAX_MESSAGE (255)
-     * bytes: the full form when it fits, else zero findings and sidecars_applied are left out
-     * and "truncated":true is added. */
-    char *msg = NULL;
-    for (int compact = 0; compact < 2 && !msg; compact++) {
-        sb b;
-        sb_init(&b);
-        sb_printf(&b, "result {\"depth\":\"%s\",\"checked\":%lld,\"bytes_hashed\":%lld,\"findings\":{", ja->depth, v.checked,
-                  v.bytes_hashed);
-        int nf = 0;
-        for (int i = 0; i < 8; i++)
-            if (!compact || v.counts[i]) sb_printf(&b, "%s\"%s\":%lld", nf++ ? "," : "", finding_names[i], v.counts[i]);
-        sb_puts(&b, "},\"plan_id\":");
-        sb_jstr(&b, plan[0] ? plan : NULL);
-        /* unreadable originals were not judged: such a verify is not complete (no reconcile) */
-        sb_printf(&b, ",\"complete\":%s,%s\"unreadable\":%lld", err || v.unreadable ? "false" : "true",
-                  compact ? "\"truncated\":true," : "\"sidecars_applied\":0,", v.unreadable);
-        if (err == ST_E_OFFLINE) sb_puts(&b, ",\"error\":\"root_offline\"");
-        sb_puts(&b, "}");
-        msg = sb_take(&b);
-        if (msg && strlen(msg) > 255 && !compact) {
-            fprintf(stderr, "storage: verify %lld: %s\n", v.id, msg);
-            free(msg);
-            msg = NULL;
-        }
-    }
+    /* The job's result: reconcile VerifyResult (same members, same order), also as the partial
+     * result of a cancelled or failed run (complete false). "unreadable" (originals that could
+     * not be examined, so the verify is not complete) is the native daemon's own, last. */
+    sb b;
+    sb_init(&b);
+    sb_printf(&b, "{\"depth\":\"%s\",\"checked\":%lld,\"bytes_hashed\":%lld,\"findings\":{", ja->depth, v.checked,
+              v.bytes_hashed);
+    for (int i = 0; i < 8; i++) sb_printf(&b, "%s\"%s\":%lld", i ? "," : "", finding_names[i], v.counts[i]);
+    sb_puts(&b, "},\"plan_id\":");
+    sb_jstr(&b, plan[0] ? plan : NULL);
+    sb_printf(&b, ",\"complete\":%s,\"sidecars_applied\":%lld,\"unreadable\":%lld}", err || v.unreadable ? "false" : "true",
+              v.sidecars_applied, v.unreadable);
+    char *msg = sb_take(&b);
     if (msg) {
-        ok_job_progress(job, 1, 1, msg);
+        wire_job_result(job, msg);
         fprintf(stderr, "storage: verify %lld: %s\n", v.id, msg);
     }
     free(msg);
+    if (err == ST_E_OFFLINE)
+        wire_job_fail(job, "root_offline", "the %s root is %s", off_role ? off_role : "working", off_state ? off_state : "offline");
+    else if (err && err != ST_E_CANCEL && v.io_role)
+        wire_job_fail(job, "io_error", "the %s root: %s", v.io_role, st_strerror(err));
+    else if (err && err != ST_E_CANCEL)
+        wire_job_fail(job, "internal_error", "verify %lld: %s", v.id, st_strerror(err));
+    /* No closing progress: Go leaves the last one (the result says the rest). */
     return err ? -1 : 0;
 }
 

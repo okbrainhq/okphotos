@@ -2,13 +2,21 @@ OkPhotos native daemon for Linux x86_64 (okphotos-native-linux-x86_64)
 =====================================================================
 
 One C program, no Go: bin/okphotos-native (OkCore host, libokphoto with the camera profiles
-compiled in, the web UI embedded). It needs glibc, SQLite 3 (libsqlite3.so.0) and zlib from the
+compiled in, the web UI embedded). It needs glibc, SQLite 3 (libsqlite3.so.0), zlib and libcurl (libcurl.so.4, 7.85+) from the
 system; NOTICES lists them and the licences. Unpack anywhere; the directory may be moved.
 
   bin/okphotos-native-launch [--base DIR] [--port N]
       Creates a NEW root DIR/root-<time>-<pid> (default DIR: roots/ in this directory) and
       serves it on 127.0.0.1:N only (0 = any free port). The first output line is the URL.
       Ctrl-C or SIGTERM stops it (exit 0). Earlier roots are never reused or replaced.
+
+  bin/okphotos-native-launch --state DIR --cache DIR [--temp DIR] [--port N]
+                             [--okdisk okdisk://IP[:PORT]/Share]... [--okdisk-from-config]
+      Serves the library in okphotosd's layout (the same STATE/CACHE a Go
+      `okphotosd --state DIR --cache DIR` uses; run one daemon at a time). A new or empty
+      STATE gets okphotosd's first start: set the storage folders in Settings to create the
+      library. No network connection unless granted (--okdisk, or --okdisk-from-config for
+      the okdisk:// roots config.json already holds).
 
   bin/okphotos-native init --root DIR          create a native root (DIR must not exist)
   bin/okphotos-native --root DIR [--port N]    serve an existing native root on 127.0.0.1

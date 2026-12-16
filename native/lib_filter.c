@@ -1279,3 +1279,51 @@ void cursor_args(const lcursor *c, const char *key, int fscope, largs *args)
     la_sn(args, c->ks, (int)c->ksn);
     la_i(args, c->id);
 }
+
+/* ---- export scopes (internal/develop/export.go: ParseFilterString + Catalog.AssetIDs) ------- */
+
+int lib_filter_ids(sqlite3 *db, lib_arena *ar, const lib_filter *f, long long max, long long **ids, size_t *n, lib_err *e)
+{
+    *ids = NULL;
+    *n = 0;
+    lib_compiled c;
+    if (filter_compile(db, ar, f, &c, e)) {
+        compiled_free(&c);
+        return -1;
+    }
+    largs a = {0};
+    char *sql = sql_ids(ar, f, &c, max, &a);
+    sqlite3_stmt *st = NULL;
+    int rc = sql && !a.err ? db_prep(db, sql, &a, &st) : SQLITE_NOMEM;
+    size_t cap = 0;
+    long long *v = NULL;
+    while (rc == 0) {
+        int s = sqlite3_step(st);
+        if (s == SQLITE_DONE) break;
+        if (s != SQLITE_ROW) {
+            rc = s;
+            break;
+        }
+        if (*n == cap) {
+            size_t nc = cap ? cap * 2 : 256;
+            long long *nv = realloc(v, nc * sizeof *nv);
+            if (!nv) {
+                rc = SQLITE_NOMEM;
+                break;
+            }
+            v = nv, cap = nc;
+        }
+        v[(*n)++] = sqlite3_column_int64(st, 0);
+    }
+    sqlite3_finalize(st);
+    la_free(&a);
+    compiled_free(&c);
+    if (rc) {
+        free(v);
+        *n = 0;
+        err_db(e, db, rc, "export scope");
+        return -1;
+    }
+    *ids = v;
+    return 0;
+}

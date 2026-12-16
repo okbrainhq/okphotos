@@ -24,6 +24,13 @@
 #define _DARWIN_C_SOURCE 1
 
 #include "bk_backup.h"
+#include "bk_restore_go.h"
+#include "go_layout.h"
+#include "od_client.h"
+#include "policy.h"
+#include "pv.h"
+#include "wire_events.h"
+#include "wire_jobs.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -39,6 +46,11 @@
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
+
+/* storage (st_cache.c, st_ops.c), when compiled in: the `cache` and `plan` events after PUT
+ * /api/settings (storageapi settings.go: PlanChanged, publishCache). */
+void storage_publish_cache(app *a) __attribute__((weak));
+void storage_publish_plan(app *a) __attribute__((weak));
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -351,6 +363,13 @@ typedef struct bk_paths {
     char broot[PATH_MAX]; /* backup */
     char bcat[PATH_MAX];  /* backup/catalog */
     char temp[PATH_MAX];  /* temp */
+    /* Go layout: the config.json backup root as configured and its live state. */
+    int go;               /* a served Go library */
+    int rstate;           /* APP_ROOT_* */
+    int okdisk;           /* the root is an okdisk:// URI */
+    int authorized;       /* okdisk: the operator authorized its endpoint (--okdisk) */
+    char rpath[PATH_MAX]; /* as configured ("" when unset) */
+    char why[256];        /* not online: why */
 } bk_paths;
 
 static int bk_join(char *out, const char *a, const char *b)
@@ -359,9 +378,42 @@ static int bk_join(char *out, const char *a, const char *b)
     return n > 0 && n < PATH_MAX ? 0 : -1;
 }
 
+/* The served Go library (app.h "Layouts", native/EXISTING.md "Backup"): the catalog in STATE,
+ * the backup root of config.json (a local directory whose marker is this library's; an
+ * okdisk:// or offline root leaves broot empty, which every caller reports as root_offline),
+ * staging in a private directory below the Go temp directory (never STATE/snapshots, which is
+ * okphotosd's own), and no restore (refused before bk_paths is used). */
+static const app *bk_go_app; /* set while serving a Go layout: bk_settings_load reads config.json */
+
+static int bk_paths_go(const app *a, bk_paths *p)
+{
+    app_root r;
+    if (!a->state_dir || !realpath(a->state_dir, p->root) || !a->catalog_path || !a->temp_dir)
+        return -1;
+    if (bk_join(p->catdir, p->root, "catalog") || snprintf(p->cat, PATH_MAX, "%s", a->catalog_path) >= PATH_MAX ||
+        snprintf(p->temp, PATH_MAX, "%s", a->temp_dir) >= PATH_MAX || bk_join(p->snaps, a->temp_dir, "okphotos-native-backup") ||
+        bk_join(p->journal, p->snaps, BK_JOURNAL))
+        return -1;
+    p->go = 1;
+    if (app_root_get((app *)a, "backup", &r) != 0)
+        return -1;
+    p->rstate = r.state;
+    p->okdisk = r.okdisk;
+    p->authorized = r.authorized;
+    snprintf(p->rpath, sizeof p->rpath, "%s", r.path);
+    snprintf(p->why, sizeof p->why, "%s", r.state == APP_ROOT_UNSET ? "no backup root is configured" : r.why);
+    if (r.state == APP_ROOT_ONLINE && !r.okdisk && r.dir[0]) {
+        if (snprintf(p->broot, PATH_MAX, "%s", r.dir) >= PATH_MAX || bk_join(p->bcat, p->broot, "catalog"))
+            return -1;
+    }
+    return 0;
+}
+
 static int bk_paths_init(const app *a, bk_paths *p)
 {
     memset(p, 0, sizeof *p);
+    if (a && a->layout == APP_LAYOUT_GO)
+        return bk_paths_go(a, p);
     if (!a || !a->root || !realpath(a->root, p->root))
         return -1;
     if (bk_join(p->catdir, p->root, "state/catalog") || bk_join(p->cat, p->catdir, "okphotos.db") ||
@@ -400,6 +452,19 @@ static int bk_mkdir(const char *path, bk_err *e)
     if (mkdir(path, 0700) == 0 || (errno == EEXIST && bk_is_dir(path)))
         return 0;
     return bk_fail_errno(e, "creating", path);
+}
+
+/* The Go temp directory before anything is staged in it: CACHE/tmp (the default) is made as
+ * okphotosd makes it; --temp, OKPHOTOS_TEMP or config.json temp_dir must still be an existing,
+ * local, writable directory (config.CheckTempDir) and is never created. */
+static int bk_go_temp(const app *a, const char *temp, bk_err *e)
+{
+    char why[PATH_MAX + 128];
+    if (!a->temp_source || strcmp(a->temp_source, "default") == 0)
+        return bk_mkdir(temp, e);
+    if (go_temp_check(temp, why, sizeof why) != 0)
+        return bk_fail(e, "io_error", "temp directory (%s): %s; it is not created", a->temp_source, why);
+    return 0;
 }
 
 static int bk_write_all(int fd, const void *buf, size_t n)
@@ -1133,6 +1198,9 @@ static char *bk_merge(sqlite3 *m, const char *base, const char *patch)
 static char *bk_settings_load(sqlite3 *db, sqlite3 *m, const char *root)
 {
     char defaults[1024], param[96];
+    char *go = NULL;
+    if (bk_go_app && app_settings_json((app *)bk_go_app, &go) == 0) /* Go: config.json is the authority */
+        return go;
     bk_settings_defaults(root, defaults, sizeof defaults);
     char *stored = NULL, *merged = NULL;
     if (db && db_text(db, "SELECT value FROM settings WHERE key = 'config'", NULL, NULL, NULL, &stored) == 0 &&
@@ -1197,19 +1265,13 @@ typedef struct bk_manifest {
     long long size, schema, assets;
 } bk_manifest;
 
-/* Returns 1 (valid manifest in *mf), 0 (none), -2 (present but invalid), -1 (I/O error). */
-static int bk_read_manifest(const bk_paths *p, sqlite3 *m, bk_manifest *mf)
+/* The checks of a manifest's text (backup.Manifest.check): 1 valid (in *mf), -2 invalid. */
+static int bk_parse_manifest(sqlite3 *m, const char *raw, bk_manifest *mf)
 {
-    char path[PATH_MAX], *raw = NULL;
-    memset(mf, 0, sizeof *mf);
-    if (bk_join(path, p->bcat, BK_MANIFEST))
-        return -1;
-    int r = bk_read_small(path, BK_MAX_MANIFEST, &raw);
-    if (r <= 0)
-        return r == -2 ? -2 : r;
     int rc = -2;
     char fmt[40], t[16];
     long long ver = 0;
+    memset(mf, 0, sizeof *mf);
     if (jis_object(m, raw) && jget(m, raw, "$.format", NULL, 0, fmt, sizeof fmt, NULL) == 0 &&
         strcmp(fmt, "okphotos-backup") == 0 && jget(m, raw, "$.version", t, sizeof t, NULL, 0, &ver) == 0 &&
         strcmp(t, "integer") == 0 && ver == 1 &&
@@ -1224,10 +1286,24 @@ static int bk_read_manifest(const bk_paths *p, sqlite3 *m, bk_manifest *mf)
         mf->schema > 0 && jget(m, raw, "$.asset_count", t, sizeof t, NULL, 0, &mf->assets) == 0 &&
         strcmp(t, "integer") == 0 && mf->assets >= 0)
         rc = 1;
-    free(raw);
     if (rc != 1)
         memset(mf, 0, sizeof *mf);
     return rc;
+}
+
+/* Returns 1 (valid manifest in *mf), 0 (none), -2 (present but invalid), -1 (I/O error). */
+static int bk_read_manifest(const bk_paths *p, sqlite3 *m, bk_manifest *mf)
+{
+    char path[PATH_MAX], *raw = NULL;
+    memset(mf, 0, sizeof *mf);
+    if (bk_join(path, p->bcat, BK_MANIFEST))
+        return -1;
+    int r = bk_read_small(path, BK_MAX_MANIFEST, &raw);
+    if (r <= 0)
+        return r == -2 ? -2 : r;
+    r = bk_parse_manifest(m, raw, mf);
+    free(raw);
+    return r;
 }
 
 static long long bk_file_size(const char *dir, const char *name)
@@ -1415,10 +1491,13 @@ typedef struct bk_check {
 } bk_check;
 
 /* Checks dir/name: hash (against expect_sha when given), gunzip to staged (kept on success),
- * integrity_check, schema == want_schema (when > 0), library_id == want_lib (when given).
- * Returns 0, -1 I/O error, -2 invalid (e->code snapshot_invalid). */
+ * integrity_check, schema == want_schema (when > 0), library_id == want_lib (when given), no
+ * work in progress; the kept copy is left in journal mode WAL when wal (a Go catalog: okphotosd
+ * and go_catalog_open need it), else DELETE. Returns 0, -1 I/O error, -2 invalid, -3 invalid
+ * for a reason an older snapshot is no answer to (another schema, work in progress) (e->code
+ * snapshot_invalid). */
 static int bk_check_snapshot(const char *dir, const char *name, const char *expect_sha, long long want_schema,
-                             const char *want_lib, const char *staged, bk_check *c, bk_err *e)
+                             const char *want_lib, const char *staged, bk_check *c, bk_err *e, int wal)
 {
     char src[PATH_MAX];
     memset(c, 0, sizeof *c);
@@ -1443,7 +1522,7 @@ static int bk_check_snapshot(const char *dir, const char *name, const char *expe
     } else if (db_int(db, "PRAGMA user_version", &c->schema) || c->schema <= 0) {
         rc = -2, bk_fail(e, "snapshot_invalid", "%s: no schema version", name);
     } else if (want_schema > 0 && c->schema != want_schema) {
-        rc = -2, bk_fail(e, "snapshot_invalid", "%s: schema version %lld, this build uses %lld%s", name, c->schema,
+        rc = -3, bk_fail(e, "snapshot_invalid", "%s: schema version %lld, this build uses %lld%s", name, c->schema,
                          want_schema, c->schema < want_schema ? " (migrating an older snapshot is not supported)" : "");
     } else if (db_int(db, "SELECT count(*) FROM assets", &c->assets)) {
         rc = -2, bk_fail(e, "snapshot_invalid", "%s: no assets table", name);
@@ -1460,10 +1539,10 @@ static int bk_check_snapshot(const char *dir, const char *name, const char *expe
         /* Work the snapshot recorded in progress would be resumed against tier files that have
          * moved on since (app.h "restore reconcile"): such a snapshot is never restored. */
         else if ((lw = app_live_work(db, NULL, why, sizeof why)) != 0)
-            rc = -2, bk_fail(e, "snapshot_invalid", "%s: %s; restoring it would resume that work", name,
+            rc = -3, bk_fail(e, "snapshot_invalid", "%s: %s; restoring it would resume that work", name,
                              lw < 0 ? "its work in progress cannot be read" : why);
         /* A self-contained file for the rename into place: no WAL beside it. */
-        else if (db_exec(db, "PRAGMA journal_mode=DELETE"))
+        else if (db_exec(db, wal ? "PRAGMA journal_mode=WAL" : "PRAGMA journal_mode=DELETE"))
             rc = -1, bk_fail(e, "io_error", "%s: %s", name, sqlite3_errmsg(db));
     }
     free(ic);
@@ -1531,7 +1610,7 @@ static int bk_library_id(app *a, char out[33], bk_err *e)
 }
 
 /* Step 1: what an interrupted run left. Manifest problems remove the manifest (the commit). */
-static int bk_repair(app *a, const bk_paths *p, sqlite3 *m, bk_err *e)
+static int bk_repair(app *a, ok_job *j, const bk_paths *p, sqlite3 *m, bk_err *e)
 {
     if (bk_exists(p->journal)) /* a staged restore: its copy stays until the next start */
         return bk_fail(e, "restore_pending", "a restore is staged; restart the daemon to install it");
@@ -1543,25 +1622,46 @@ static int bk_repair(app *a, const bk_paths *p, sqlite3 *m, bk_err *e)
     int r = bk_read_manifest(p, m, &mf);
     if (r == -1)
         return bk_fail(e, "io_error", "reading %s/" BK_MANIFEST, p->bcat);
-    if (r == -2 || (r == 1 && bk_file_size(p->bcat, mf.snapshot) != mf.size)) {
+    long long fsz = r == 1 ? bk_file_size(p->bcat, mf.snapshot) : 0;
+    if (r == -2 || (r == 1 && fsz != mf.size)) {
         char path[PATH_MAX];
+        /* internal/backup run.go repair: t.Warnf("removing catalog/latest.json: %s", bad) */
+        if (j && r == -2)
+            wire_job_log(j, "warn", "removing catalog/" BK_MANIFEST ": the manifest is not valid");
+        else if (j && fsz < 0)
+            wire_job_log(j, "warn", "removing catalog/" BK_MANIFEST ": snapshot %s named by the manifest is missing",
+                         mf.snapshot);
+        else if (j)
+            wire_job_log(j, "warn", "removing catalog/" BK_MANIFEST ": snapshot %s has %lld bytes, the manifest says %lld",
+                         mf.snapshot, fsz, mf.size);
         if (bk_join(path, p->bcat, BK_MANIFEST) || (unlink(path) && errno != ENOENT) || bk_fsync_dir(p->bcat))
             return bk_fail(e, "io_error", "removing a manifest that names no usable snapshot");
     }
     return 0;
 }
 
-static int bk_write_manifest(const bk_paths *p, const char *lib, const char *name, const char *sha, long long size,
-                             long long schema, long long assets, bk_err *e)
+/* latest.json exactly as json.MarshalIndent(backup.Manifest, "", "  ") + "\n" writes it (every
+ * member is hex, a snapshot name, an integer or a timestamp: nothing to escape). Its length, or
+ * -1 when it does not fit. */
+static int bk_manifest_text(char *buf, size_t cap, const char *lib, const char *name, const char *sha, long long size,
+                            long long schema, long long assets)
 {
-    char now[32], buf[1024];
+    char now[32];
     bk_ts(time(NULL), now);
-    int n = snprintf(buf, sizeof buf,
+    int n = snprintf(buf, cap,
                      "{\n  \"format\": \"okphotos-backup\",\n  \"version\": 1,\n  \"library_id\": \"%s\",\n"
                      "  \"snapshot\": \"%s\",\n  \"sha256\": \"%s\",\n  \"size\": %lld,\n  \"schema_version\": %lld,\n"
                      "  \"asset_count\": %lld,\n  \"created_at\": \"%s\"\n}\n",
                      lib, name, sha, size, schema, assets, now);
-    if (n <= 0 || (size_t)n >= sizeof buf)
+    return n <= 0 || (size_t)n >= cap ? -1 : n;
+}
+
+static int bk_write_manifest(const bk_paths *p, const char *lib, const char *name, const char *sha, long long size,
+                             long long schema, long long assets, bk_err *e)
+{
+    char buf[1024];
+    int n = bk_manifest_text(buf, sizeof buf, lib, name, sha, size, schema, assets);
+    if (n < 0)
         return bk_fail(e, "internal_error", "manifest too long");
     return bk_write_atomic(p->bcat, BK_MANIFEST, buf, (size_t)n, e);
 }
@@ -1649,6 +1749,1087 @@ static void bk_retention(app *a, const bk_paths *p, sqlite3 *m, const char *newe
     pthread_mutex_unlock(&a->mu);
 }
 
+/* Step 3 and the compression of step 4 (both layouts): an SQLite online backup of a->db into
+ * staged (a->mu released between steps, cancellable), integrity_check, schema version and asset
+ * count, journal_mode DELETE; then gzip into gz hashing the compressed bytes. staged stays (the
+ * caller removes it). go_schema: the schema version is max(version) of schema_migrations, as
+ * okphotosd's readMeta reads it; else PRAGMA user_version. */
+static int bk_stage(app *a, ok_job *j, const char *staged, const char *gz, int go_schema, char sha[65],
+                    long long *size, long long *schema, long long *assets, bk_err *e)
+{
+    bk_progress(j, 1, 5, "snapshot");
+    sqlite3 *dst = NULL;
+    if (sqlite3_open_v2(staged, &dst, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK) {
+        sqlite3_close(dst);
+        return bk_fail(e, "io_error", "creating %s", staged);
+    }
+    pthread_mutex_lock(&a->mu);
+    sqlite3_backup *bu = a->db ? sqlite3_backup_init(dst, "main", a->db, "main") : NULL;
+    pthread_mutex_unlock(&a->mu);
+    int br = bu ? SQLITE_OK : SQLITE_ERROR;
+    while (bu && (br == SQLITE_OK || br == SQLITE_BUSY || br == SQLITE_LOCKED)) {
+        if (bk_cancelled(j)) {
+            br = SQLITE_ABORT;
+            break;
+        }
+        pthread_mutex_lock(&a->mu);
+        br = sqlite3_backup_step(bu, BK_STEP_PAGES);
+        pthread_mutex_unlock(&a->mu);
+        if (br == SQLITE_BUSY || br == SQLITE_LOCKED)
+            sqlite3_sleep(20);
+    }
+    if (bu) {
+        pthread_mutex_lock(&a->mu);
+        sqlite3_backup_finish(bu);
+        pthread_mutex_unlock(&a->mu);
+    }
+    if (br != SQLITE_DONE) {
+        sqlite3_close(dst);
+        if (br == SQLITE_ABORT)
+            return bk_fail(e, "cancelled", "the backup was cancelled");
+        return bk_fail(e, br == SQLITE_FULL ? "no_space" : "io_error", "SQLite backup: %s", sqlite3_errstr(br));
+    }
+    char *ic = NULL;
+    int bad = db_text(dst, "PRAGMA integrity_check", NULL, NULL, NULL, &ic) || !ic || strcmp(ic, "ok") != 0 ||
+              db_int(dst, go_schema ? "SELECT ifnull(max(version), 0) FROM schema_migrations" : "PRAGMA user_version",
+                     schema) ||
+              *schema <= 0 || db_int(dst, "SELECT count(*) FROM assets", assets) ||
+              db_exec(dst, "PRAGMA journal_mode=DELETE");
+    free(ic);
+    if (sqlite3_close(dst) != SQLITE_OK || bad)
+        return bk_fail(e, "io_error", "the snapshot copy failed its integrity check");
+    bk_crash_point(10);
+    bk_progress(j, 2, 5, "compress");
+    return bk_gzip(staged, gz, sha, size, e);
+}
+
+/* ---- backup to an okdisk:// root (served Go library) ----------------------------------------
+ *
+ * The same run as okphotosd's backup.Service.backup over an OKDisk backup root, used only when
+ * the operator authorized its endpoint (--okdisk; app_root_okdisk gives a client with this
+ * library's identity, so every call is guarded by the server against the marker): the snapshot
+ * is staged locally as for a local root, then Put to catalog/okphotos-<stamp>.db.gz (no-clobber),
+ * verified by the server's hash, latest.json written last as Remove + Put and checked (read
+ * back by hash, both files listed with their sizes), retention, and a last check. Errors are
+ * classified as backup.classify does (offline -> root_offline, mismatch -> hash_mismatch,
+ * retryable -> io_error, ...). An unauthorized or offline root fails with root_offline before
+ * anything is staged; an unauthorized one is never contacted. */
+
+#define BK_OD_MANIFEST "catalog/" BK_MANIFEST
+
+/* backup.classify of an fsx error over OKDisk, as a job error. */
+static int bk_od_fail(bk_err *e, od_client *c, od_err oe, const char *what)
+{
+    const char *code = "internal_error";
+    if (oe == OD_EMISMATCH)
+        code = "hash_mismatch";
+    else if (oe == OD_ECANCELED)
+        code = "cancelled";
+    else if (oe == OD_ETIMEDOUT)
+        code = "timeout";
+    else if (oe == OD_ELOCAL) {
+        int en = c ? od_last_errno(c) : 0;
+        code = en == ECANCELED ? "cancelled" : (en == ENOSPC || en == EDQUOT) ? "no_space" : "io_error";
+    } else if (od_err_class(oe) == OD_CLASS_OFFLINE)
+        code = "root_offline";
+    else if (od_err_class(oe) == OD_CLASS_RETRYABLE || oe == OD_ENOENT || oe == OD_EEXIST)
+        code = "io_error"; /* on the backup root: a lost write or a leftover; the next run repairs */
+    const char *d = c ? od_last_detail(c) : "";
+    if (strcmp(code, "cancelled") == 0)
+        return bk_fail(e, code, "the backup was cancelled");
+    return bk_fail(e, code, "%s: %s%s%s", what, od_strerror(oe), d && d[0] ? ": " : "", d ? d : "");
+}
+
+/* One file of catalog/ on the root (listRoot: subdirectories are not ours). */
+typedef struct bk_odent {
+    char name[128];
+    long long size;
+} bk_odent;
+
+typedef struct bk_odlist {
+    bk_odent *v;
+    int n, cap, oom;
+} bk_odlist;
+
+static int bk_odl_cb(void *arg, const char *rel, int64_t size, int64_t mtime)
+{
+    bk_odlist *l = arg;
+    (void)mtime;
+    if (strncmp(rel, "catalog/", 8) != 0 || strchr(rel + 8, '/') || strlen(rel + 8) >= sizeof l->v[0].name)
+        return 0;
+    if (l->n == l->cap) {
+        int nc = l->cap ? l->cap * 2 : 64;
+        bk_odent *nv = nc <= 65536 ? realloc(l->v, (size_t)nc * sizeof *nv) : NULL;
+        if (!nv) {
+            l->oom = 1;
+            return 1;
+        }
+        l->v = nv;
+        l->cap = nc;
+    }
+    snprintf(l->v[l->n].name, sizeof l->v[0].name, "%s", rel + 8);
+    l->v[l->n].size = size;
+    l->n++;
+    return 0;
+}
+
+/* listRoot: every file in catalog/ (a missing directory is an empty list). */
+static od_err bk_od_list(od_client *c, bk_odlist *l)
+{
+    memset(l, 0, sizeof *l);
+    od_err oe = od_walk(c, "catalog", bk_odl_cb, l);
+    if (oe == OD_ESTOPPED && l->oom)
+        oe = OD_ENOMEM;
+    if (oe == OD_ENOENT) {
+        l->n = 0;
+        oe = OD_OK;
+    }
+    return oe;
+}
+
+static long long bk_odl_size(const bk_odlist *l, const char *name)
+{
+    for (int i = 0; i < l->n; i++)
+        if (l->v[i].size >= 0 && strcmp(l->v[i].name, name) == 0)
+            return l->v[i].size;
+    return -1;
+}
+
+/* readManifest over OKDisk: 1 valid (*mf), 0 none, -2 present but not a valid manifest, -1 the
+ * root could not be read (*oe). */
+static int bk_od_manifest(od_client *c, sqlite3 *m, bk_manifest *mf, od_err *oe)
+{
+    void *data = NULL;
+    size_t len = 0;
+    memset(mf, 0, sizeof *mf);
+    *oe = od_get_mem(c, BK_OD_MANIFEST, BK_MAX_MANIFEST, &data, &len, NULL);
+    if (*oe == OD_ENOENT || *oe == OD_ETOOLARGE) {
+        int r = *oe == OD_ENOENT ? 0 : -2;
+        *oe = OD_OK;
+        return r;
+    }
+    if (*oe != OD_OK)
+        return -1;
+    char *raw = malloc(len + 1);
+    if (!raw) {
+        free(data);
+        *oe = OD_ENOMEM;
+        return -1;
+    }
+    memcpy(raw, data, len);
+    raw[len] = 0;
+    free(data);
+    int r = memchr(raw, 0, len) ? -2 : bk_parse_manifest(m, raw, mf);
+    free(raw);
+    return r;
+}
+
+/* A row of the backups table (catalogRows: newest first). */
+typedef struct bk_row {
+    char name[128], at[40], sha[72], state[16];
+    long long size, schema, assets;
+} bk_row;
+
+static int bk_rows(app *a, bk_row **out)
+{
+    *out = NULL;
+    int n = 0, cap = 0, rc = 0;
+    pthread_mutex_lock(&a->mu);
+    sqlite3_stmt *st = a->db ? db_prep(a->db,
+                                       "SELECT name, at, ifnull(sha256, ''), ifnull(size, 0), schema_version, asset_count, "
+                                       "state FROM backups ORDER BY at DESC, name DESC",
+                                       NULL, NULL, NULL)
+                             : NULL;
+    if (!st)
+        rc = -1;
+    while (st && rc == 0) {
+        int sr = sqlite3_step(st);
+        if (sr == SQLITE_DONE)
+            break;
+        if (sr != SQLITE_ROW) {
+            rc = -1;
+            break;
+        }
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 32;
+            bk_row *nv = nc <= 65536 ? realloc(*out, (size_t)nc * sizeof *nv) : NULL;
+            if (!nv) {
+                rc = -1;
+                break;
+            }
+            *out = nv;
+            cap = nc;
+        }
+        bk_row *r = &(*out)[n++];
+        memset(r, 0, sizeof *r);
+        const char *t;
+        snprintf(r->name, sizeof r->name, "%s", (t = (const char *)sqlite3_column_text(st, 0)) ? t : "");
+        snprintf(r->at, sizeof r->at, "%s", (t = (const char *)sqlite3_column_text(st, 1)) ? t : "");
+        snprintf(r->sha, sizeof r->sha, "%s", (t = (const char *)sqlite3_column_text(st, 2)) ? t : "");
+        r->size = sqlite3_column_int64(st, 3);
+        r->schema = sqlite3_column_int64(st, 4);
+        r->assets = sqlite3_column_int64(st, 5);
+        snprintf(r->state, sizeof r->state, "%s", (t = (const char *)sqlite3_column_text(st, 6)) ? t : "");
+    }
+    sqlite3_finalize(st);
+    pthread_mutex_unlock(&a->mu);
+    if (rc) {
+        free(*out);
+        *out = NULL;
+        return -1;
+    }
+    return n;
+}
+
+/* The upload's source: the staged file, stopped by a cancel of the job (OD_ELOCAL, ECANCELED). */
+typedef struct bk_src {
+    int fd;
+    ok_job *j;
+} bk_src;
+
+static ssize_t bk_src_read(void *arg, void *buf, size_t len)
+{
+    bk_src *s = arg;
+    if (bk_cancelled(s->j)) {
+        errno = ECANCELED;
+        return -1;
+    }
+    for (;;) {
+        ssize_t r = read(s->fd, buf, len);
+        if (r < 0 && errno == EINTR)
+            continue;
+        return r;
+    }
+}
+
+/* checkCommitted: the manifest reads back by hash and, in one listing of catalog/, the
+ * manifest and the snapshot it names are both there with their sizes. On failure the manifest
+ * is removed (unless the root is offline) so it never names a snapshot that is not there. */
+static int bk_od_committed(od_client *c, const char *mtext, size_t mlen, const char *snap, long long snap_size,
+                           bk_err *e)
+{
+    uint8_t h[32];
+    od_sha256(mtext, mlen, h);
+    od_err oe = od_verify(c, BK_OD_MANIFEST, h, (int64_t)mlen);
+    char what[200];
+    snprintf(what, sizeof what, "checking %s", BK_OD_MANIFEST);
+    if (oe == OD_OK) {
+        bk_odlist l;
+        oe = bk_od_list(c, &l);
+        if (oe == OD_OK) {
+            long long ms = bk_odl_size(&l, BK_MANIFEST), ss = bk_odl_size(&l, snap);
+            if (ms < 0 || ss < 0) {
+                oe = OD_ENOENT;
+                snprintf(what, sizeof what, "catalog/%s is gone after the manifest was written", ms < 0 ? BK_MANIFEST : snap);
+            } else if (ms != (long long)mlen || ss != snap_size) {
+                oe = OD_EMISMATCH;
+                snprintf(what, sizeof what, "catalog/%s has %lld bytes after the manifest was written, want %lld",
+                         ms != (long long)mlen ? BK_MANIFEST : snap, ms != (long long)mlen ? ms : ss,
+                         ms != (long long)mlen ? (long long)mlen : snap_size);
+            }
+        }
+        free(l.v);
+    }
+    if (oe == OD_OK)
+        return 0;
+    if (od_err_class(oe) != OD_CLASS_OFFLINE)
+        od_remove(c, BK_OD_MANIFEST);
+    return bk_od_fail(e, c, oe, what);
+}
+
+/* checkGzipOnRoot: streams a snapshot through a gzip reader to its end (members are read one
+ * after the other, as compress/gzip does). */
+typedef struct bk_gzc {
+    z_stream z;
+    int ended, damaged, any;
+    unsigned char out[65536];
+} bk_gzc;
+
+static int bk_gzc_sink(void *arg, const void *data, size_t len)
+{
+    bk_gzc *g = arg;
+    g->z.next_in = (Bytef *)(uintptr_t)data;
+    g->z.avail_in = (uInt)len;
+    if (len)
+        g->any = 1;
+    while (g->z.avail_in && !g->damaged) {
+        if (g->ended) {
+            inflateReset(&g->z);
+            g->ended = 0;
+        }
+        g->z.next_out = g->out;
+        g->z.avail_out = sizeof g->out;
+        int zr = inflate(&g->z, Z_NO_FLUSH);
+        if (zr == Z_STREAM_END)
+            g->ended = 1;
+        else if (zr != Z_OK && !(zr == Z_BUF_ERROR && g->z.avail_in == 0))
+            g->damaged = 1;
+    }
+    if (g->damaged) {
+        errno = EILSEQ;
+        return -1;
+    }
+    return 0;
+}
+
+/* 0 a whole gzip stream, 1 damaged, -1 the root could not be read (*oe). */
+static int bk_od_gzcheck(od_client *c, const char *rel, od_err *oe)
+{
+    bk_gzc *g = calloc(1, sizeof *g);
+    if (!g || inflateInit2(&g->z, 15 + 16) != Z_OK) {
+        free(g);
+        *oe = OD_ENOMEM;
+        return -1;
+    }
+    *oe = od_get_cb(c, rel, bk_gzc_sink, g, NULL, NULL);
+    int r;
+    if (g->damaged)
+        r = 1, *oe = OD_OK;
+    else if (*oe != OD_OK)
+        r = -1;
+    else
+        r = g->ended && g->any ? 0 : 1;
+    inflateEnd(&g->z);
+    free(g);
+    return r;
+}
+
+static int bk_snap_of(const char *name, long long size, bk_snap *s)
+{
+    time_t t;
+    if (strlen(name) != BK_NAME_LEN || !bk_parse_name(name, &t))
+        return 0;
+    memcpy(s->name, name, BK_NAME_LEN + 1);
+    s->t = t;
+    s->size = size;
+    return 1;
+}
+
+static int bk_name_in(const char *name, const bk_snap *s, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (strcmp(s[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+static int bk_cmp_name_desc(const void *x, const void *y)
+{
+    return strcmp(((const bk_snap *)y)->name, ((const bk_snap *)x)->name);
+}
+
+/* retain over OKDisk (backup.Service.retain): Prune over the snapshot files protecting the one
+ * just committed and the newest verified one; a kept snapshot the catalog does not record as
+ * verified with its size is read through gzip first (a damaged one is removed and the choice
+ * made again); removals newest first; the catalog rows follow the listing. A failure is
+ * reported in warn; the backup stays committed. */
+static void bk_od_retain(app *a, od_client *c, sqlite3 *m, const char *root, const char *current, long long cur_size,
+                         sb *pruned, char *warn, size_t wcap)
+{
+    static bk_snap s[BK_MAX_SNAPS], cand[BK_MAX_SNAPS], uni[BK_MAX_SNAPS], drop[BK_MAX_SNAPS];
+    static int keep[BK_MAX_SNAPS], bad[BK_MAX_SNAPS], checked[BK_MAX_SNAPS], ukeep[BK_MAX_SNAPS];
+    long long lim[3] = {7, 4, 12};
+    bk_err e = {{0}, {0}};
+    bk_row *rows = NULL;
+    bk_odlist l;
+    od_err oe = bk_od_list(c, &l);
+    int nrows = oe == OD_OK ? bk_rows(a, &rows) : 0;
+    if (oe != OD_OK || nrows < 0) {
+        if (oe != OD_OK)
+            bk_od_fail(&e, c, oe, "retention: listing catalog/");
+        snprintf(warn, wcap, "%s", oe != OD_OK ? e.msg : "retention: reading the backups table failed");
+        free(l.v);
+        return;
+    }
+    const char *newest_ok = NULL;
+    for (int i = 0; i < nrows && !newest_ok; i++)
+        if (strcmp(rows[i].state, "ok") == 0)
+            newest_ok = rows[i].name;
+    int n = 0;
+    for (int i = 0; i < l.n && n < BK_MAX_SNAPS; i++)
+        n += bk_snap_of(l.v[i].name, l.v[i].size, &s[n]);
+    int ci = bk_name_in(current, s, n);
+    if (ci < 0 || s[ci].size != cur_size) {
+        snprintf(warn, wcap, "retention: %s is missing or has %lld bytes, want %lld; nothing pruned", current,
+                 ci < 0 ? 0 : s[ci].size, cur_size);
+        goto done;
+    }
+    pthread_mutex_lock(&a->mu);
+    char *cfg = bk_settings_load(a->db, m, root);
+    pthread_mutex_unlock(&a->mu);
+    if (cfg) {
+        jget(m, cfg, "$.backup.retention.daily", NULL, 0, NULL, 0, &lim[0]);
+        jget(m, cfg, "$.backup.retention.weekly", NULL, 0, NULL, 0, &lim[1]);
+        jget(m, cfg, "$.backup.retention.monthly", NULL, 0, NULL, 0, &lim[2]);
+        free(cfg);
+    }
+    memset(bad, 0, sizeof bad);
+    memset(checked, 0, sizeof checked);
+    int nc;
+    for (;;) {
+        nc = 0;
+        for (int i = 0; i < n; i++)
+            if (!bad[i])
+                cand[nc++] = s[i];
+        qsort(cand, (size_t)nc, sizeof *cand, bk_cmp_newest);
+        bk_prune(cand, nc, lim, current, newest_ok, keep);
+        int again = 0;
+        for (int i = 0; i < nc; i++) {
+            int si = bk_name_in(cand[i].name, s, n);
+            if (!keep[i] || strcmp(cand[i].name, current) == 0 || checked[si])
+                continue;
+            int verified = 0;
+            for (int r = 0; r < nrows; r++)
+                verified |= strcmp(rows[r].state, "ok") == 0 && strcmp(rows[r].name, cand[i].name) == 0 &&
+                            rows[r].size == cand[i].size;
+            if (verified)
+                continue;
+            checked[si] = 1;
+            char rel[160];
+            snprintf(rel, sizeof rel, "catalog/%.64s", cand[i].name);
+            int g = bk_od_gzcheck(c, rel, &oe);
+            if (g < 0) {
+                bk_od_fail(&e, c, oe, "retention: checking a kept snapshot");
+                snprintf(warn, wcap, "%s", e.msg);
+                goto done;
+            }
+            if (g == 1) {
+                fprintf(stderr, "backup: snapshot %s is damaged; removing it\n", cand[i].name);
+                bad[si] = again = 1;
+            }
+        }
+        if (!again)
+            break;
+    }
+    int nd = 0;
+    for (int i = 0; i < nc; i++)
+        if (!keep[i])
+            drop[nd++] = cand[i];
+    for (int i = 0; i < n; i++)
+        if (bad[i])
+            drop[nd++] = s[i];
+    qsort(drop, (size_t)nd, sizeof *drop, bk_cmp_name_desc);
+    for (int i = 0; i < nd; i++) {
+        char rel[160];
+        snprintf(rel, sizeof rel, "catalog/%.64s", drop[i].name);
+        oe = od_remove(c, rel);
+        if (oe != OD_OK) {
+            bk_od_fail(&e, c, oe, "retention: removing a snapshot");
+            snprintf(warn, wcap, "%s", e.msg);
+            goto done;
+        }
+        if (pruned->n > 1)
+            sb_s(pruned, ",");
+        sb_q(pruned, drop[i].name);
+        bk_locked_exec(a, "DELETE FROM backups WHERE name = ?1", drop[i].name, NULL);
+    }
+    /* Rows follow the root: a row whose file is not listed is deleted when the rule would have
+     * pruned it anyway, else marked missing; a missing row whose file is back is ok again. */
+    int nu = 0;
+    for (int i = 0; i < nc; i++)
+        if (keep[i])
+            uni[nu++] = cand[i];
+    int nkeep = nu;
+    for (int r = 0; r < nrows && nu < BK_MAX_SNAPS; r++)
+        if (bk_name_in(rows[r].name, uni, nkeep) < 0 && strcmp(rows[r].state, "local") != 0 &&
+            bk_name_in(rows[r].name, uni, nu) < 0)
+            nu += bk_snap_of(rows[r].name, -1, &uni[nu]);
+    qsort(uni, (size_t)nu, sizeof *uni, bk_cmp_newest);
+    bk_prune(uni, nu, lim, current, newest_ok, ukeep);
+    char now[32];
+    bk_ts(time(NULL), now);
+    pthread_mutex_lock(&a->mu);
+    for (int r = 0; r < nrows && a->db; r++) {
+        if (strcmp(rows[r].state, "local") == 0)
+            continue;
+        int k = -1;
+        for (int i = 0; i < nc; i++)
+            if (keep[i] && strcmp(cand[i].name, rows[r].name) == 0)
+                k = i;
+        int ui = bk_name_in(rows[r].name, uni, nu);
+        const char *sql = NULL;
+        if (k < 0 && ui >= 0 && !ukeep[ui])
+            sql = "DELETE FROM backups WHERE name = ?1";
+        else if (k < 0 && strcmp(rows[r].state, "ok") == 0)
+            sql = "UPDATE backups SET state = 'missing', updated_at = ?2 WHERE name = ?1";
+        else if (k >= 0 && strcmp(rows[r].state, "missing") == 0 && cand[k].size == rows[r].size)
+            sql = "UPDATE backups SET state = 'ok', updated_at = ?2 WHERE name = ?1";
+        if (sql) {
+            sqlite3_stmt *st = db_prep(a->db, sql, rows[r].name, now, NULL);
+            if (!st || sqlite3_step(st) != SQLITE_DONE)
+                snprintf(warn, wcap, "retention: updating the backups table failed");
+            sqlite3_finalize(st);
+        }
+    }
+    pthread_mutex_unlock(&a->mu);
+done:
+    free(rows);
+    free(l.v);
+}
+
+/* guardEmptyCatalogBackup: an empty catalog never replaces backups of a non-empty one, nor
+ * snapshots this catalog does not know. 0, or -1 with e set. */
+static int bk_od_guard_empty(app *a, od_client *c, sqlite3 *m, bk_err *e)
+{
+    bk_manifest mf;
+    od_err oe;
+    int r = bk_od_manifest(c, m, &mf, &oe);
+    if (r == -1)
+        return bk_od_fail(e, c, oe, "reading " BK_OD_MANIFEST);
+    if (r == 1 && mf.assets > 0)
+        return bk_fail(e, "conflict", "refusing to back up an empty catalog over existing backups (%lld assets in %s)",
+                       mf.assets, mf.snapshot);
+    bk_odlist l;
+    oe = bk_od_list(c, &l);
+    if (oe != OD_OK) {
+        free(l.v);
+        return bk_od_fail(e, c, oe, "listing catalog/");
+    }
+    const char *first = NULL;
+    bk_snap one;
+    for (int i = 0; i < l.n && !first; i++)
+        if (bk_snap_of(l.v[i].name, 0, &one))
+            first = l.v[i].name;
+    int rc = 0;
+    if (first) {
+        bk_row *rows = NULL;
+        int nr = bk_rows(a, &rows);
+        for (int i = 0; i < nr && !rc; i++)
+            if (rows[i].assets > 0)
+                rc = bk_fail(e, "conflict", "refusing to back up an empty catalog over existing backups (%lld assets in %s)",
+                             rows[i].assets, rows[i].name);
+        if (!rc && nr <= 0)
+            rc = bk_fail(e, "conflict", "refusing to back up an empty catalog over existing backup snapshot %s", first);
+        free(rows);
+    }
+    free(l.v);
+    return rc;
+}
+
+/* repair: leftover temp names are removed, and a manifest that does not parse, names another
+ * library, or names a snapshot that is missing or has another size. *l is the listing after it. */
+static int bk_od_repair(od_client *c, sqlite3 *m, const char *lib, bk_odlist *l, bk_err *e)
+{
+    od_err oe = bk_od_list(c, l);
+    if (oe != OD_OK)
+        return bk_od_fail(e, c, oe, "listing catalog/");
+    for (int i = 0; i < l->n; i++) {
+        char rel[160];
+        snprintf(rel, sizeof rel, "catalog/%s", l->v[i].name);
+        if (!od_is_part_name(rel))
+            continue;
+        if ((oe = od_remove(c, rel)) != OD_OK)
+            return bk_od_fail(e, c, oe, "removing a leftover temp file");
+        fprintf(stderr, "backup: repaired: removed leftover %s\n", l->v[i].name);
+        l->v[i].size = -1; /* gone */
+    }
+    bk_manifest mf;
+    int r = bk_od_manifest(c, m, &mf, &oe);
+    char bad[300] = "";
+    if (r == -1)
+        return bk_od_fail(e, c, oe, "reading " BK_OD_MANIFEST);
+    if (r == -2)
+        snprintf(bad, sizeof bad, "catalog/latest.json is not a valid manifest");
+    else if (r == 1 && strcmp(mf.library_id, lib) != 0)
+        snprintf(bad, sizeof bad, "the manifest names library %s", mf.library_id);
+    else if (r == 1) {
+        long long sz = bk_odl_size(l, mf.snapshot);
+        if (sz < 0)
+            snprintf(bad, sizeof bad, "snapshot %s named by the manifest is missing", mf.snapshot);
+        else if (sz != mf.size)
+            snprintf(bad, sizeof bad, "snapshot %s has %lld bytes, the manifest says %lld", mf.snapshot, sz, mf.size);
+    }
+    if (bad[0]) {
+        fprintf(stderr, "backup: removing catalog/latest.json: %s\n", bad);
+        if ((oe = od_remove(c, BK_OD_MANIFEST)) != OD_OK)
+            return bk_od_fail(e, c, oe, "removing " BK_OD_MANIFEST);
+    }
+    return 0;
+}
+
+static int bk_od_taken(const bk_odlist *l, const bk_row *rows, int nrows, const char *name)
+{
+    if (bk_odl_size(l, name) >= 0)
+        return 1;
+    for (int i = 0; i < nrows; i++)
+        if (strcmp(rows[i].name, name) == 0)
+            return 1;
+    return 0;
+}
+
+static int bk_run_backup_od(app *a, ok_job *j, const bk_paths *p, sb *res, bk_err *e)
+{
+    char err[256] = "", lib[33] = "", name[BK_NAME_LEN + 1] = "", at[32], sha[65], staged[PATH_MAX] = "",
+         gz[PATH_MAX] = "", rel[96], mtext[1024], warn[400] = "";
+    long long size = 0, schema = 0, assets = 0;
+    int rc = -1, row_local = 0, mlen = 0;
+    bk_odlist l = {0};
+    bk_row *rows = NULL;
+    sb pruned = {0};
+    sqlite3 *m = jmem();
+    od_client *c = app_root_okdisk(a, "backup", err, sizeof err);
+    od_err oe;
+    if (!m) {
+        bk_fail(e, "internal_error", "no in-memory SQLite");
+        goto out;
+    }
+    if (!c) {
+        bk_fail(e, "root_offline", "the backup root is not online: %s", err);
+        goto out;
+    }
+    bk_clean_dir(p->snaps, BK_CLEAN_STAGING);
+    if (bk_locked_exec(a, "DELETE FROM backups WHERE state = 'local'", NULL, NULL)) {
+        bk_fail(e, "io_error", "clearing local backup rows");
+        goto out;
+    }
+    /* Offline: nothing is staged, nothing is written. */
+    if ((oe = od_online(c)) != OD_OK) {
+        bk_od_fail(e, c, oe, "the backup root is not online");
+        goto out;
+    }
+    if (bk_cancelled(j)) {
+        bk_fail(e, "cancelled", "the backup was cancelled");
+        goto out;
+    }
+    if (bk_library_id(a, lib, e))
+        goto out;
+    if (a->library_id[0] && strcmp(lib, a->library_id) != 0) {
+        bk_fail(e, "root_foreign", "the catalog belongs to library %s, the backup root to %s", lib, a->library_id);
+        goto out;
+    }
+    long long live_assets = -1;
+    pthread_mutex_lock(&a->mu);
+    if (a->db)
+        db_int(a->db, "SELECT count(*) FROM assets", &live_assets);
+    pthread_mutex_unlock(&a->mu);
+    if (live_assets < 0) {
+        bk_fail(e, "io_error", "counting assets");
+        goto out;
+    }
+    if (live_assets == 0 && bk_od_guard_empty(a, c, m, e))
+        goto out;
+    bk_progress(j, 0, 6, "repairing");
+    if (bk_od_repair(c, m, lib, &l, e))
+        goto out;
+    int nrows = bk_rows(a, &rows);
+    if (nrows < 0) {
+        bk_fail(e, "io_error", "reading the backups table");
+        goto out;
+    }
+    time_t t = time(NULL);
+    for (bk_snapshot_name(t, name); bk_od_taken(&l, rows, nrows, name); bk_snapshot_name(++t, name)) {
+    }
+    bk_ts(t, at);
+    snprintf(rel, sizeof rel, "catalog/%s", name);
+
+    if (bk_mkdir(p->temp, e) || bk_mkdir(p->snaps, e))
+        goto out;
+    char sname[64];
+    snprintf(sname, sizeof sname, "backup-%.16s.db", name + 9);
+    if (bk_join(staged, p->snaps, sname)) {
+        bk_fail(e, "internal_error", "path too long");
+        goto out;
+    }
+    snprintf(sname, sizeof sname, "backup-%.16s.db.gz", name + 9);
+    if (bk_join(gz, p->snaps, sname)) {
+        bk_fail(e, "internal_error", "path too long");
+        goto out;
+    }
+    unlink(staged);
+    unlink(gz);
+    /* 1-2: snapshot, integrity, gzip and hash (staged locally). */
+    if (bk_stage(a, j, staged, gz, 1, sha, &size, &schema, &assets, e))
+        goto out;
+    unlink(staged);
+    pthread_mutex_lock(&a->mu);
+    int pr = a->db ? bk_put_row(a->db, name, at, gz, sha, size, schema, assets, "local") : -1;
+    pthread_mutex_unlock(&a->mu);
+    if (pr) {
+        bk_fail(e, "io_error", "recording the snapshot");
+        goto out;
+    }
+    row_local = 1;
+    if (bk_cancelled(j)) {
+        bk_fail(e, "cancelled", "the backup was cancelled");
+        goto out;
+    }
+
+    /* 3: Put (no-clobber). */
+    bk_progress(j, 2, 6, "upload");
+    if ((oe = od_mkdir(c, "catalog")) != OD_OK) {
+        bk_od_fail(e, c, oe, "creating catalog/");
+        goto out;
+    }
+    bk_src src = {open(gz, O_RDONLY | O_CLOEXEC), j};
+    if (src.fd < 0) {
+        bk_fail_errno(e, "opening", gz);
+        goto out;
+    }
+    oe = od_put_cb(c, rel, bk_src_read, &src, size);
+    close(src.fd);
+    if (oe != OD_OK) {
+        bk_od_fail(e, c, oe, "uploading the snapshot");
+        goto out;
+    }
+
+    /* 4: verify what landed by the server's hash; a damaged copy never stays under the name. */
+    bk_progress(j, 3, 6, "verify");
+    uint8_t shab[32];
+    for (int i = 0; i < 32; i++) {
+        unsigned v;
+        sscanf(sha + 2 * i, "%2x", &v);
+        shab[i] = (uint8_t)v;
+    }
+    if ((oe = od_verify(c, rel, shab, size)) != OD_OK) {
+        if (oe == OD_EMISMATCH)
+            od_remove(c, rel);
+        bk_od_fail(e, c, oe, "verifying the snapshot");
+        goto out;
+    }
+    pthread_mutex_lock(&a->mu);
+    pr = a->db ? bk_put_row(a->db, name, at, "", sha, size, schema, assets, "ok") : -1;
+    pthread_mutex_unlock(&a->mu);
+    if (pr) {
+        bk_fail(e, "io_error", "recording the snapshot");
+        goto out;
+    }
+    row_local = 0;
+
+    /* 5: the manifest, the commit: Remove + Put, then checked. */
+    bk_progress(j, 4, 6, "manifest");
+    mlen = bk_manifest_text(mtext, sizeof mtext, lib, name, sha, size, schema, assets);
+    if (mlen < 0) {
+        bk_fail(e, "internal_error", "manifest too long");
+        goto out;
+    }
+    if ((oe = od_remove(c, BK_OD_MANIFEST)) != OD_OK || (oe = od_put_mem(c, BK_OD_MANIFEST, mtext, (size_t)mlen)) != OD_OK) {
+        bk_od_fail(e, c, oe, "writing " BK_OD_MANIFEST);
+        goto out;
+    }
+    if (bk_od_committed(c, mtext, (size_t)mlen, name, size, e))
+        goto out;
+
+    /* 6: retention (the backup is committed; a failure is reported and retried next run). */
+    bk_progress(j, 5, 6, "retention");
+    sb_s(&pruned, "[");
+    bk_od_retain(a, c, m, p->root, name, size, &pruned, warn, sizeof warn);
+    sb_s(&pruned, "]");
+    if (warn[0])
+        fprintf(stderr, "backup: %s (retried at the next backup)\n", warn);
+    /* A last look: the manifest and its snapshot are still there. */
+    if (bk_od_committed(c, mtext, (size_t)mlen, name, size, e))
+        goto out;
+    sb_s(res, "{\"snapshot\":{\"name\":");
+    sb_q(res, name);
+    sb_s(res, ",\"at\":");
+    sb_q(res, at);
+    sb_f(res, ",\"size\":%lld,\"sha256\":\"%s\",\"schema\":%lld,\"assets\":%lld,\"state\":\"ok\",\"latest\":true}",
+         size, sha, schema, assets);
+    sb_s(res, ",\"pruned\":");
+    sb_s(res, pruned.p ? pruned.p : "[]");
+    if (warn[0]) {
+        sb_s(res, ",\"retention_error\":");
+        sb_q(res, warn);
+    }
+    sb_s(res, "}");
+    rc = res->bad ? bk_fail(e, "internal_error", "out of memory") : 0;
+    bk_progress(j, 6, 6, "done");
+out:
+    if (staged[0]) {
+        char side[PATH_MAX + 16];
+        unlink(staged);
+        snprintf(side, sizeof side, "%s-journal", staged);
+        unlink(side);
+    }
+    if (gz[0])
+        unlink(gz);
+    if (rc && row_local) /* not on the root (or not verified): no row for a removed staged file */
+        bk_locked_exec(a, "DELETE FROM backups WHERE name = ?1", name, NULL);
+    sb_free(&pruned);
+    free(rows);
+    free(l.v);
+    od_close(c);
+    sqlite3_close(m);
+    return rc;
+}
+
+/* GET /api/backup/snapshots of an okdisk:// backup root (backup.ListRoot and ValidateRoot):
+ * the root's own listing of catalog/ and its manifest, with the catalog's rows. */
+typedef struct bk_lent {
+    char name[128], at[40], sha[72], err[480];
+    long long size, schema, assets;
+    int has_sha, has_meta, latest, valid; /* valid: -1 not validated */
+    const char *state;
+} bk_lent;
+
+static int bk_cmp_lent(const void *x, const void *y)
+{
+    const bk_lent *a = x, *b = y;
+    int c = strcmp(b->at, a->at); /* the same fixed format: text order is time order */
+    return c ? c : strcmp(b->name, a->name);
+}
+
+/* validateSnapshotFile: 0 valid (sha, schema, assets set), 1 invalid (why), -1 the root or the
+ * temp directory failed (e). */
+static int bk_od_validate_one(od_client *c, const char *dir, bk_lent *s, const char *want_sha, long long want_size,
+                              long long know, const char *lib, bk_err *e)
+{
+    char gzp[PATH_MAX], dbp[PATH_MAX], rel[160], side[PATH_MAX + 16];
+    if (bk_join(gzp, dir, s->name) || snprintf(dbp, sizeof dbp, "%.*s", (int)(strlen(gzp) - 3), gzp) >= (int)sizeof dbp)
+        return bk_fail(e, "internal_error", "path too long");
+    snprintf(rel, sizeof rel, "catalog/%s", s->name);
+    int fd = open(gzp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return bk_fail_errno(e, "creating", gzp);
+    uint8_t h[32];
+    int64_t n = 0;
+    od_err oe = od_get_fd(c, rel, fd, h, &n);
+    close(fd);
+    int rc = 0;
+    char hex[65];
+    if (oe != OD_OK) {
+        rc = bk_od_fail(e, c, oe, "reading a snapshot");
+        goto done;
+    }
+    od_hex(h, hex);
+    if (want_sha && (strcmp(want_sha, hex) != 0 || want_size != n)) {
+        snprintf(s->err, sizeof s->err, "%s: hash mismatch (%lld bytes, expected %lld)", s->name, (long long)n,
+                 want_size);
+        rc = 1;
+        goto done;
+    }
+    char gsha[65];
+    bk_err ge = {{0}, {0}};
+    int gr = bk_gunzip(gzp, dbp, gsha, NULL, &ge);
+    if (gr == -2) {
+        snprintf(s->err, sizeof s->err, "%s: the gzip stream is damaged: %s", s->name, ge.msg);
+        rc = 1;
+        goto done;
+    }
+    if (gr) {
+        rc = bk_fail(e, ge.code, "%s", ge.msg);
+        goto done;
+    }
+    unlink(gzp);
+    sqlite3 *db = NULL;
+    char *ic = NULL, *dlib = NULL;
+    long long schema = 0, assets = 0;
+    if (sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
+        db_text(db, "PRAGMA integrity_check", NULL, NULL, NULL, &ic) || !ic || strcmp(ic, "ok") != 0)
+        snprintf(s->err, sizeof s->err, "%s: the database fails its integrity check: %s", s->name, ic ? ic : "not a database");
+    else if (db_int(db, "SELECT ifnull(max(version), 0) FROM schema_migrations", &schema))
+        snprintf(s->err, sizeof s->err, "%s: not a valid catalog: schema_migrations: %s", s->name, sqlite3_errmsg(db));
+    else if (schema > know)
+        snprintf(s->err, sizeof s->err, "%s was written by a newer OKPhotos (catalog schema %lld; this program knows up to %lld)",
+                 s->name, schema, know);
+    else if (db_int(db, "SELECT count(*) FROM assets", &assets) ||
+             db_text(db, "SELECT value FROM settings WHERE key = 'library_id'", NULL, NULL, NULL, &dlib))
+        snprintf(s->err, sizeof s->err, "%s: not a valid catalog: %s", s->name, sqlite3_errmsg(db));
+    else if (schema < 1)
+        snprintf(s->err, sizeof s->err, "%s: not a catalog (no schema version)", s->name);
+    else if (dlib && dlib[0] && strcmp(dlib, lib) != 0)
+        snprintf(s->err, sizeof s->err, "%s: the snapshot belongs to library %s, the backup root to %s", s->name, dlib, lib);
+    else {
+        snprintf(s->sha, sizeof s->sha, "%s", hex);
+        s->has_sha = s->has_meta = 1;
+        s->schema = schema;
+        s->assets = assets;
+    }
+    rc = s->err[0] ? 1 : 0;
+    free(ic);
+    free(dlib);
+    sqlite3_close(db);
+done:
+    unlink(gzp);
+    unlink(dbp);
+    static const char *const sfx[] = {"-journal", "-wal", "-shm"};
+    for (int i = 0; i < 3; i++) {
+        snprintf(side, sizeof side, "%s%s", dbp, sfx[i]);
+        unlink(side);
+    }
+    return rc;
+}
+
+static int bk_get_snapshots_od(app *a, const bk_paths *p, int validate, ok_response *res)
+{
+    char err[256] = "", lib[33];
+    bk_err e = {{0}, {0}};
+    bk_odlist l = {0};
+    bk_row *rows = NULL;
+    bk_lent *v = NULL;
+    sb b = {0};
+    int rc = -1, nv = 0;
+    char work[PATH_MAX] = "";
+    sqlite3 *m = jmem();
+    od_client *c = app_root_okdisk(a, "backup", err, sizeof err);
+    if (!m)
+        goto out;
+    if (!c) {
+        rc = app_json(res, 503, "{\"error\":\"root_offline\",\"message\":\"the backup root is not online\",\"root\":\"backup\"}");
+        goto out;
+    }
+    snprintf(lib, sizeof lib, "%s", a->library_id);
+    od_err oe = od_online(c);
+    bk_manifest mf;
+    int have_mf = 0;
+    if (oe == OD_OK) {
+        int r = bk_od_manifest(c, m, &mf, &oe);
+        have_mf = r == 1;
+        if (r != -1)
+            oe = bk_od_list(c, &l);
+    }
+    if (oe != OD_OK) {
+        bk_od_fail(&e, c, oe, "reading the backup root");
+        if (strcmp(e.code, "root_offline") == 0) {
+            sb_s(&b, "{\"error\":\"root_offline\",\"message\":");
+            sb_q(&b, e.msg);
+            sb_s(&b, ",\"root\":\"backup\"}");
+            rc = b.bad ? -1 : app_json(res, 503, b.p);
+        } else {
+            rc = app_error(res, 500, "internal_error", e.msg);
+        }
+        goto out;
+    }
+    int nrows = bk_rows(a, &rows);
+    if (nrows < 0)
+        goto out;
+    v = calloc((size_t)l.n + (size_t)nrows + 1, sizeof *v);
+    if (!v)
+        goto out;
+    for (int i = 0; i < l.n; i++) {
+        bk_snap sn;
+        if (!bk_snap_of(l.v[i].name, l.v[i].size, &sn))
+            continue;
+        bk_lent *s = &v[nv++];
+        snprintf(s->name, sizeof s->name, "%s", sn.name);
+        bk_ts(sn.t, s->at);
+        s->size = sn.size;
+        s->state = "unverified";
+        s->valid = -1;
+        const bk_row *r = NULL;
+        for (int k = 0; k < nrows && !r; k++)
+            if ((strcmp(rows[k].state, "ok") == 0 || strcmp(rows[k].state, "missing") == 0) &&
+                strcmp(rows[k].name, sn.name) == 0)
+                r = &rows[k];
+        if (r && r->size == sn.size) {
+            snprintf(s->at, sizeof s->at, "%s", r->at);
+            s->has_sha = r->sha[0] != 0;
+            snprintf(s->sha, sizeof s->sha, "%s", r->sha);
+            s->has_meta = 1;
+            s->schema = r->schema;
+            s->assets = r->assets;
+            s->state = "ok";
+        } else if (have_mf && strcmp(mf.snapshot, sn.name) == 0 && mf.size == sn.size) {
+            s->has_sha = s->has_meta = 1;
+            snprintf(s->sha, sizeof s->sha, "%s", mf.sha256);
+            s->schema = mf.schema;
+            s->assets = mf.assets;
+        }
+        s->latest = have_mf && strcmp(mf.snapshot, sn.name) == 0;
+    }
+    for (int k = 0; k < nrows; k++) {
+        if (strcmp(rows[k].state, "ok") != 0 && strcmp(rows[k].state, "missing") != 0)
+            continue;
+        if (bk_odl_size(&l, rows[k].name) >= 0 && bk_parse_name(rows[k].name, NULL))
+            continue;
+        bk_lent *s = &v[nv++];
+        snprintf(s->name, sizeof s->name, "%s", rows[k].name);
+        snprintf(s->at, sizeof s->at, "%s", rows[k].at);
+        s->size = rows[k].size;
+        s->has_sha = rows[k].sha[0] != 0;
+        snprintf(s->sha, sizeof s->sha, "%s", rows[k].sha);
+        s->has_meta = 1;
+        s->schema = rows[k].schema;
+        s->assets = rows[k].assets;
+        s->state = "missing";
+        s->valid = -1;
+    }
+    qsort(v, (size_t)nv, sizeof *v, bk_cmp_lent);
+    if (validate) {
+        long long know = 0;
+        pthread_mutex_lock(&a->mu);
+        if (a->db)
+            db_int(a->db, "SELECT ifnull(max(version), 0) FROM schema_migrations", &know);
+        pthread_mutex_unlock(&a->mu);
+        if (bk_mkdir(p->temp, &e) || bk_join(work, p->temp, "okphotos-validate-XXXXXX") || !mkdtemp(work)) {
+            work[0] = 0;
+            rc = app_error(res, 500, "internal_error", "cannot make a temporary directory for the validation");
+            goto out;
+        }
+        int marked = 0;
+        for (int i = 0; i < nv; i++) {
+            bk_lent *s = &v[i];
+            s->latest = 0;
+            s->valid = 0;
+            if (strcmp(s->state, "missing") == 0) {
+                snprintf(s->err, sizeof s->err, "snapshot file is missing from the backup root");
+                continue;
+            }
+            const char *want = NULL;
+            long long wsize = 0;
+            if (have_mf && strcmp(mf.snapshot, s->name) == 0)
+                want = mf.sha256, wsize = mf.size;
+            else
+                for (int k = 0; k < nrows && !want; k++)
+                    if (rows[k].sha[0] && (strcmp(rows[k].state, "ok") == 0 || strcmp(rows[k].state, "missing") == 0) &&
+                        strcmp(rows[k].name, s->name) == 0)
+                        want = rows[k].sha, wsize = rows[k].size;
+            int r = bk_od_validate_one(c, work, s, want, wsize, know, lib, &e);
+            if (r < 0) {
+                rc = strcmp(e.code, "root_offline") == 0
+                         ? app_json(res, 503, "{\"error\":\"root_offline\",\"message\":\"the backup root is not online\",\"root\":\"backup\"}")
+                         : app_error(res, 500, "internal_error", e.msg);
+                goto out;
+            }
+            if (r == 0) {
+                s->valid = 1;
+                s->err[0] = 0;
+                if (!marked)
+                    s->latest = marked = 1;
+            }
+        }
+    }
+    sb_s(&b, "{\"root\":");
+    sb_q(&b, p->rpath);
+    sb_s(&b, ",\"library_id\":");
+    sb_q(&b, lib);
+    sb_s(&b, ",\"snapshots\":[");
+    for (int i = 0; i < nv; i++) {
+        bk_lent *s = &v[i];
+        sb_s(&b, i ? ",{\"name\":" : "{\"name\":");
+        sb_q(&b, s->name);
+        sb_s(&b, ",\"at\":");
+        sb_q(&b, s->at);
+        sb_f(&b, ",\"size\":%lld,\"sha256\":", s->size);
+        sb_q(&b, s->has_sha ? s->sha : NULL);
+        if (s->has_meta)
+            sb_f(&b, ",\"schema\":%lld,\"assets\":%lld", s->schema, s->assets);
+        else
+            sb_s(&b, ",\"schema\":null,\"assets\":null");
+        sb_f(&b, ",\"state\":\"%s\",\"latest\":%s", s->state, s->latest ? "true" : "false");
+        if (s->valid >= 0) {
+            sb_f(&b, ",\"valid\":%s", s->valid ? "true" : "false");
+            if (!s->valid) {
+                sb_s(&b, ",\"error\":");
+                sb_q(&b, s->err);
+            }
+        }
+        sb_s(&b, "}");
+    }
+    sb_s(&b, "]}");
+    rc = b.bad ? -1 : app_json(res, 200, b.p);
+out:
+    if (work[0])
+        rmdir(work);
+    sb_free(&b);
+    free(v);
+    free(rows);
+    free(l.v);
+    od_close(c);
+    sqlite3_close(m);
+    return rc;
+}
+
 /* One backup. On success res holds {"snapshot":…,"pruned":[…]}. */
 static int bk_run_backup(app *a, ok_job *j, sb *res, bk_err *e)
 {
@@ -1671,15 +2852,25 @@ static int bk_run_backup(app *a, ok_job *j, sb *res, bk_err *e)
         bk_fail(e, "no_library", "no catalog to back up");
         goto out;
     }
+    /* A served Go library's okdisk:// backup root, authorized and online (its marker was read
+     * just now): okphotosd's run over OKDisk. Unauthorized ones were never contacted. */
+    if (p.go && p.okdisk && p.authorized && p.rstate == APP_ROOT_ONLINE) {
+        rc = bk_run_backup_od(a, j, &p, res, e);
+        goto out;
+    }
     /* 2: the backup root (backup/ inside the root) must exist; nothing is staged otherwise. */
+    if (p.go && !p.broot[0]) {
+        bk_fail(e, "root_offline", "the backup root is not online: %s", p.why);
+        goto out;
+    }
     if (!bk_is_dir(p.broot)) {
         bk_fail(e, "root_offline", "the backup root %s is missing", p.broot);
         goto out;
     }
-    if (bk_mkdir(p.bcat, e) || bk_mkdir(p.snaps, e))
+    if ((a->layout == APP_LAYOUT_GO && bk_go_temp(a, p.temp, e)) || bk_mkdir(p.bcat, e) || bk_mkdir(p.snaps, e))
         goto out;
     bk_progress(j, 0, 5, "repairing");
-    if (bk_repair(a, &p, m, e) || bk_library_id(a, lib, e))
+    if (bk_repair(a, j, &p, m, e) || bk_library_id(a, lib, e))
         goto out;
     /* An empty catalog never replaces a backup of a non-empty one. */
     bk_manifest mf;
@@ -1745,58 +2936,14 @@ static int bk_run_backup(app *a, ok_job *j, sb *res, bk_err *e)
     unlink(staged);
     unlink(gz);
 
-    /* 3: SQLite online backup in steps; a->mu is released between steps. */
-    bk_progress(j, 1, 5, "snapshot");
-    sqlite3 *dst = NULL;
-    if (sqlite3_open_v2(staged, &dst, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK) {
-        sqlite3_close(dst);
-        bk_fail(e, "io_error", "creating %s", staged);
+    /* 3: SQLite online backup, then gzip and SHA-256; a local row records the staged snapshot. */
+    if (bk_stage(a, j, staged, gz, 0, sha, &size, &schema, &assets, e))
         goto out;
-    }
-    pthread_mutex_lock(&a->mu);
-    sqlite3_backup *bu = a->db ? sqlite3_backup_init(dst, "main", a->db, "main") : NULL;
-    pthread_mutex_unlock(&a->mu);
-    int br = bu ? SQLITE_OK : SQLITE_ERROR;
-    while (bu && (br == SQLITE_OK || br == SQLITE_BUSY || br == SQLITE_LOCKED)) {
-        if (bk_cancelled(j)) {
-            br = SQLITE_ABORT;
-            break;
-        }
-        pthread_mutex_lock(&a->mu);
-        br = sqlite3_backup_step(bu, BK_STEP_PAGES);
-        pthread_mutex_unlock(&a->mu);
-        if (br == SQLITE_BUSY || br == SQLITE_LOCKED)
-            sqlite3_sleep(20);
-    }
-    if (bu) {
-        pthread_mutex_lock(&a->mu);
-        sqlite3_backup_finish(bu);
-        pthread_mutex_unlock(&a->mu);
-    }
-    if (br != SQLITE_DONE) {
-        sqlite3_close(dst);
-        if (br == SQLITE_ABORT)
-            bk_fail(e, "cancelled", "the backup was cancelled");
-        else
-            bk_fail(e, br == SQLITE_FULL ? "no_space" : "io_error", "SQLite backup: %s", sqlite3_errstr(br));
-        goto out;
-    }
-    char *ic = NULL;
-    int bad = db_text(dst, "PRAGMA integrity_check", NULL, NULL, NULL, &ic) || !ic || strcmp(ic, "ok") != 0 ||
-              db_int(dst, "PRAGMA user_version", &schema) || schema <= 0 ||
-              db_int(dst, "SELECT count(*) FROM assets", &assets) || db_exec(dst, "PRAGMA journal_mode=DELETE");
-    free(ic);
-    if (sqlite3_close(dst) != SQLITE_OK || bad) {
-        bk_fail(e, "io_error", "the snapshot copy failed its integrity check");
-        goto out;
-    }
-    bk_crash_point(10);
-
-    /* gzip and SHA-256 in one pass; a local row records the staged snapshot. */
-    bk_progress(j, 2, 5, "compress");
-    if (bk_gzip(staged, gz, sha, &size, e))
-        goto out;
+    struct stat dbst;
+    long long db_bytes = stat(staged, &dbst) == 0 ? (long long)dbst.st_size : 0;
     unlink(staged);
+    if (j) /* internal/backup run.go: t.Infof("snapshot %s: %d bytes, %d compressed, sha256 %s") */
+        wire_job_log(j, "info", "snapshot %s: %lld bytes, %lld compressed, sha256 %s", name, db_bytes, size, sha);
     pthread_mutex_lock(&a->mu);
     int pr = a->db ? bk_put_row(a->db, name, at, p.broot, sha, size, schema, assets, "local") : -1;
     pthread_mutex_unlock(&a->mu);
@@ -1853,22 +3000,29 @@ static int bk_run_backup(app *a, ok_job *j, sb *res, bk_err *e)
     sb_s(&pruned, "[");
     bk_retention(a, &p, m, name, &pruned, warn, sizeof warn);
     sb_s(&pruned, "]");
+    int npruned = 0; /* names have no commas: one more than the commas of a non-empty list */
+    for (size_t k = 0; pruned.p && k < pruned.n; k++)
+        npruned += pruned.p[k] == ',';
+    if (pruned.p && pruned.n > 2)
+        npruned++;
     sb_s(res, "{\"snapshot\":{\"name\":");
     sb_q(res, name);
     sb_s(res, ",\"at\":");
     sb_q(res, at);
     sb_f(res, ",\"size\":%lld,\"sha256\":\"%s\",\"schema\":%lld,\"assets\":%lld,\"state\":\"ok\",\"latest\":true}",
          size, sha, schema, assets);
+    /* Go's Result {"snapshot","pruned"}: Pruned is a nil slice when nothing was pruned (null);
+     * a retention error is logged, not part of the result (run.go). */
     sb_s(res, ",\"pruned\":");
-    sb_s(res, pruned.p ? pruned.p : "[]");
-    if (warn[0]) {
-        sb_s(res, ",\"retention_error\":");
-        sb_q(res, warn);
-    }
+    sb_s(res, pruned.p && pruned.n > 2 ? pruned.p : "null");
     sb_s(res, "}");
     sb_free(&pruned);
+    if (warn[0] && j)
+        wire_job_log(j, "warn", "%s (retried at the next backup)", warn);
     rc = res->bad ? bk_fail(e, "internal_error", "out of memory") : 0;
     bk_progress(j, 5, 5, "done");
+    if (!rc && j)
+        wire_job_log(j, "info", "backup %s committed; pruned %d", name, npruned);
 out:
     if (staged[0])
         unlink(staged);
@@ -2226,8 +3380,12 @@ static int bk_pick_replaced(const bk_paths *p, const char *stamp, char *rel, siz
 
 /* The restore job: fetch and check a snapshot into state/snapshots, then stage it for the next
  * start (journal phase "staged"). a->db is only read; the catalog is never closed or moved. */
+static int bk_run_restore_go(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *e);
+
 static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *e)
 {
+    if (a->layout == APP_LAYOUT_GO)
+        return bk_run_restore_go(a, j, bj, res, e);
     bk_paths p;
     sqlite3 *m = jmem();
     char staged_rel[64], staged[PATH_MAX], stamp[24];
@@ -2328,14 +3486,19 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
         }
         bk_err ce = {{0}, {0}};
         /* library_id: the root marker's, whatever the backup root says. */
-        int r = bk_check_snapshot(p.bcat, cands[i], expect, live_schema, a->library_id, staged, &c, &ce);
+        int r = bk_check_snapshot(p.bcat, cands[i], expect, live_schema, a->library_id, staged, &c, &ce, 0);
         if (r == 0) {
             chosen = cands[i];
         } else if (r == -1 || bj->snapshot[0]) {
             *e = ce;
             goto out;
-        } else if (!e->code[0]) {
-            *e = ce; /* reported when no candidate passes */
+        } else {
+            /* internal/backup restore.go: an invalid candidate is skipped with
+             * t.Warnf("skipping %s") */
+            if (j)
+                wire_job_log(j, "warn", "skipping %s", ce.msg);
+            if (!e->code[0])
+                *e = ce; /* reported when no candidate passes */
         }
     }
     if (!chosen)
@@ -2403,14 +3566,22 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
     staged[0] = 0; /* the staged copy stays for the next start */
     fprintf(stderr, "backup: restore of %s staged (%lld assets); restart the daemon to install it\n", jn.snapshot,
             jn.assets);
+    if (j)
+        wire_job_log(j, "info", "restore of %s staged (%lld assets, library %s); restart the daemon to install it",
+                     jn.snapshot, jn.assets, jn.library_id);
     bk_crash_point(19);
 
-    /* The result fits ok/jobs.h's 255-byte progress message. */
+    /* Go's restoreResult (storageapi/backupapi.go): the full Snapshot (row.snapshot(), latest
+     * when the manifest names it), library_id, assets, verify_job_id; restart_required is the
+     * native staged restore's (native/RECONCILE.md). */
     sb_s(res, "{\"snapshot\":{\"name\":");
     sb_q(res, jn.snapshot);
     sb_s(res, ",\"at\":");
     sb_q(res, jn.at);
-    sb_f(res, ",\"assets\":%lld},\"library_id\":", jn.assets);
+    sb_f(res, ",\"size\":%lld,\"sha256\":", jn.size);
+    sb_q(res, jn.sha256);
+    sb_f(res, ",\"schema\":%lld,\"assets\":%lld,\"state\":\"ok\",\"latest\":%s},\"library_id\":", jn.schema,
+         jn.assets, have_mf && strcmp(mf.snapshot, jn.snapshot) == 0 ? "true" : "false");
     sb_q(res, jn.library_id);
     sb_f(res, ",\"assets\":%lld,\"verify_job_id\":null,\"restart_required\":true}", jn.assets);
     bk_progress(j, 3, 3, "staged");
@@ -2426,6 +3597,299 @@ out:
     sqlite3_close(m);
     return rc;
 }
+
+/* ---- restore of a served Go library (bk_restore_go.h) -------------------------------------- */
+
+/* schema_migrations as one text (version:sha256,...), the identity of the shipped schema. */
+static char *bk_migrations(sqlite3 *db)
+{
+    char *v = NULL;
+    db_text(db, "SELECT group_concat(version || ':' || sha256, ',') FROM (SELECT version, sha256 FROM schema_migrations "
+                "ORDER BY version)",
+            NULL, NULL, NULL, &v);
+    return v;
+}
+
+/* The restore job of a Go library: okphotosd's Restore up to the swap, which waits for the next
+ * start (backup_go_recover). Candidates as restore.go (the manifest's snapshot, then the others
+ * newest first; a named one only), each fetched and checked into STATE/snapshots/restore-<name
+ * without .gz> (okphotosd's staging path): hash against the manifest or the catalog's row, gunzip
+ * (CRC, length), integrity_check, the library of the root marker = this catalog's (catalog
+ * identity), exactly this catalog's schema_migrations (never migrated here), no work in
+ * progress, WAL. Then the writer gate as for a native root, the name for the previous catalog,
+ * and okphotosd's journal with the "native" member; nothing is swapped while this daemon runs. */
+static int bk_run_restore_go(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *e)
+{
+    bk_paths p;
+    sqlite3 *m = jmem();
+    static bk_snap s[BK_MAX_SNAPS];
+    char staged[PATH_MAX] = "", jpath[PATH_MAX + 16], err[600];
+    const char *snaps = a->backup_dir; /* STATE/snapshots (go_prepare) */
+    bk_check c;
+    bkg_journal *jn = calloc(1, sizeof *jn);
+    char *live_mig = NULL;
+    int rc = -1, gated = 0;
+    if (!m || !jn) {
+        bk_fail(e, "internal_error", "out of memory");
+        goto out;
+    }
+    if (bk_paths_init(a, &p) || !snaps || !a->catalog_path) {
+        bk_fail(e, "internal_error", "paths");
+        goto out;
+    }
+    if (!p.broot[0]) {
+        bk_fail(e, "root_offline", "the backup root is not online: %s", p.why);
+        goto out;
+    }
+    if (!bk_valid_hex(a->library_id, 32)) {
+        bk_fail(e, "internal_error", "the catalog has no library_id");
+        goto out;
+    }
+    /* restore.go: MkdirAll(STATE/snapshots, 0700); an earlier journal is never overwritten. */
+    if (bk_mkdir(snaps, e))
+        goto out;
+    if (bk_private_dir(snaps) != 1) {
+        bk_fail(e, "io_error", "%s is not a private directory of this user", snaps);
+        goto out;
+    }
+    snprintf(jpath, sizeof jpath, "%s/restore.json", snaps);
+    if (bk_exists(jpath)) {
+        bk_fail(e, "restore_pending", "a restore journal exists (%s); restart the daemon so that it is completed", jpath);
+        goto out;
+    }
+    bkg_clean_staging(snaps);
+    long long live_schema = 0;
+    pthread_mutex_lock(&a->mu);
+    if (a->db) {
+        db_int(a->db, "PRAGMA user_version", &live_schema);
+        live_mig = bk_migrations(a->db);
+    }
+    pthread_mutex_unlock(&a->mu);
+    if (live_schema <= 0 || !live_mig) {
+        bk_fail(e, "io_error", "reading the current catalog");
+        goto out;
+    }
+
+    bk_manifest mf;
+    int have_mf = bk_read_manifest(&p, m, &mf) == 1;
+    if (have_mf && strcmp(mf.library_id, a->library_id) != 0)
+        have_mf = 0; /* a manifest of another library names nothing here (restore.go checks each file) */
+    int n = bk_list_root(&p, s, BK_MAX_SNAPS);
+    if (n < 0) {
+        bk_fail(e, "root_offline", "listing %s", p.bcat);
+        goto out;
+    }
+    const char *cands[BK_MAX_SNAPS + 1];
+    int nc = 0;
+    if (bj->snapshot[0]) {
+        cands[nc++] = bj->snapshot;
+    } else {
+        if (have_mf && bk_file_size(p.bcat, mf.snapshot) >= 0)
+            cands[nc++] = mf.snapshot;
+        for (int i = 0; i < n; i++)
+            if (!(have_mf && strcmp(s[i].name, mf.snapshot) == 0))
+                cands[nc++] = s[i].name;
+    }
+    if (nc == 0) {
+        bk_fail(e, "snapshot_not_found", "the backup root holds no snapshot");
+        goto out;
+    }
+    const char *chosen = NULL;
+    for (int i = 0; i < nc && !chosen; i++) {
+        bk_progress(j, (unsigned)i, (unsigned)nc, cands[i]);
+        if (bk_cancelled(j)) {
+            bk_fail(e, "cancelled", "the restore was cancelled");
+            goto out;
+        }
+        if (bk_file_size(p.bcat, cands[i]) < 0) {
+            bk_fail(e, "snapshot_not_found", "snapshot \"%s\" is not on the backup root", cands[i]);
+            goto out;
+        }
+        char expect[65] = "", *row = NULL;
+        if (have_mf && strcmp(mf.snapshot, cands[i]) == 0) {
+            snprintf(expect, sizeof expect, "%s", mf.sha256);
+        } else {
+            pthread_mutex_lock(&a->mu);
+            if (a->db)
+                db_text(a->db, "SELECT sha256 FROM backups WHERE name = ?1 AND state IN ('ok', 'missing') AND sha256 <> ''",
+                        cands[i], NULL, NULL, &row);
+            pthread_mutex_unlock(&a->mu);
+            if (row && bk_valid_hex(row, 64))
+                snprintf(expect, sizeof expect, "%s", row);
+            free(row);
+        }
+        /* restorePrefix + name without .gz, in STATE/snapshots (as stagedForSwap) */
+        if (snprintf(staged, sizeof staged, "%s/restore-%.*s", snaps, (int)(strlen(cands[i]) - 3), cands[i]) >=
+            (int)sizeof staged) {
+            staged[0] = 0;
+            bk_fail(e, "internal_error", "path too long");
+            goto out;
+        }
+        bk_err ce = {{0}, {0}};
+        int r = bk_check_snapshot(p.bcat, cands[i], expect, live_schema, a->library_id, staged, &c, &ce, 1);
+        if (r == 0) {
+            sqlite3 *sdb = NULL;
+            char *mig = NULL;
+            /* read-write: the last connection's close removes the -wal/-shm it made (a
+             * read-only one would leave them beside the staged copy) */
+            if (sqlite3_open_v2(staged, &sdb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK)
+                mig = bk_migrations(sdb);
+            if (sqlite3_close(sdb) != SQLITE_OK) {
+                free(mig);
+                mig = NULL;
+            }
+            if (!mig || strcmp(mig, live_mig) != 0) {
+                r = -3;
+                bk_fail(&ce, "snapshot_invalid",
+                        "%s: its schema_migrations are not this catalog's (the native daemon never migrates a Go catalog; "
+                        "restore it with okphotosd)", cands[i]);
+                unlink(staged);
+            } else if (!c.library_id[0]) {
+                r = -2;
+                bk_fail(&ce, "snapshot_invalid", "%s records no library_id", cands[i]);
+                unlink(staged);
+            }
+            free(mig);
+        }
+        if (r == 0) {
+            chosen = cands[i];
+            break;
+        }
+        staged[0] = 0;
+        if (r == -1 || r == -3 || bj->snapshot[0]) {
+            *e = ce;
+            goto out;
+        }
+        if (j)
+            wire_job_log(j, "warn", "skipping %s", ce.msg);
+        if (!e->code[0])
+            *e = ce;
+    }
+    if (!chosen) {
+        char last[400];
+        snprintf(last, sizeof last, "%s", e->msg);
+        bk_fail(e, "snapshot_invalid", "no snapshot on the backup root passes its checks (last: %.300s)", last);
+        goto out;
+    }
+    memset(e, 0, sizeof *e);
+    if (bk_cancelled(j)) {
+        bk_fail(e, "cancelled", "the restore was cancelled");
+        goto out;
+    }
+
+    /* The writer gate, as for a native root (bk_run_restore step 2). */
+    bk_hold_point(30);
+    if (app_writes_quiesce(bk_drain_ms())) {
+        bk_fail(e, "job_running", errno == ETIMEDOUT ? "write requests did not finish in time; try again"
+                                                     : "another restore is being staged");
+        goto out;
+    }
+    gated = 1;
+    bk_hold_point(31);
+    int active = app_jobs_active(a, app_writer_kinds);
+    if (active != 0) {
+        bk_fail(e, active < 0 ? "io_error" : "job_running",
+                active < 0 ? "cannot read the job runner" : "an import, storage or backup job is queued or running; try again when it ends");
+        goto out;
+    }
+
+    /* The journal, as restore.go writes it before Detach (plus "native"). */
+    time_t at;
+    bk_parse_name(chosen, &at);
+    snprintf(jn->staged, sizeof jn->staged, "%s", staged);
+    snprintf(jn->catalog, sizeof jn->catalog, "%s", a->catalog_path);
+    char stamp[24];
+    bkg_stamp((long long)time(NULL), stamp);
+    if (snprintf(jn->replaced, sizeof jn->replaced, "%s.replaced-%s", a->catalog_path, stamp) >= (int)sizeof jn->replaced - 8) {
+        bk_fail(e, "internal_error", "path too long");
+        goto out;
+    }
+    for (;;) {
+        char wal[PATH_MAX + 16];
+        snprintf(wal, sizeof wal, "%s-wal", jn->replaced);
+        if (!bk_exists(jn->replaced) && !bk_exists(wal))
+            break;
+        size_t l = strlen(jn->replaced);
+        if (l + 2 >= sizeof jn->replaced) {
+            bk_fail(e, "internal_error", "no free name for the previous catalog");
+            goto out;
+        }
+        jn->replaced[l] = 'x', jn->replaced[l + 1] = 0; /* restore.go: j.Replaced += "x" */
+    }
+    snprintf(jn->name, sizeof jn->name, "%s", chosen);
+    bk_ts(at, jn->at);
+    snprintf(jn->sha256, sizeof jn->sha256, "%s", c.sha256);
+    snprintf(jn->state, sizeof jn->state, "ok");
+    jn->size = c.size, jn->schema = c.schema, jn->assets = c.assets;
+    snprintf(jn->library_id, sizeof jn->library_id, "%s", a->library_id);
+    jn->keep_settings = bj->keep_settings;
+    jn->native = 1;
+    if (bk_hash_file(staged, jn->staged_sha256, &jn->staged_size)) {
+        bk_fail_errno(e, "reading", staged);
+        goto out;
+    }
+    bk_ts(time(NULL), jn->staged_at);
+    pthread_mutex_lock(&bk.mu);
+    int already = bk.pending;
+    pthread_mutex_unlock(&bk.mu);
+    if (already || bk_exists(jpath)) {
+        bk_fail(e, "restore_pending", "a restore is already staged; restart the daemon to install it");
+        goto out;
+    }
+    bk_crash_point(40);
+    if (bkg_journal_write(snaps, jn, err, sizeof err)) {
+        bk_fail(e, "io_error", "%s", err);
+        goto out;
+    }
+    pthread_mutex_lock(&bk.mu);
+    bk.pending = 1;
+    gated = 0; /* staged: the gate stays closed until the restart */
+    snprintf(bk.pend_snapshot, sizeof bk.pend_snapshot, "%.*s", BK_NAME_LEN, jn->name);
+    snprintf(bk.pend_at, sizeof bk.pend_at, "%s", jn->at);
+    snprintf(bk.pend_staged_at, sizeof bk.pend_staged_at, "%s", jn->staged_at);
+    bk.pend_assets = jn->assets;
+    pthread_mutex_unlock(&bk.mu);
+    staged[0] = 0; /* the staged copy stays for the next start */
+    fprintf(stderr, "backup: restore of %s staged in okphotosd's journal (%lld assets); restart to install it\n", jn->name,
+            jn->assets);
+    if (j)
+        wire_job_log(j, "info",
+                     "restore of %s staged (%lld assets, library %s); restart the daemon to install it (okphotosd started "
+                     "instead discards it and keeps the current catalog)",
+                     jn->name, jn->assets, jn->library_id);
+    bk_crash_point(41);
+    bk_progress(j, 3, 3, "staged");
+    /* Not a success, and never reported as one: the catalog this daemon serves is not swapped
+     * while it runs, so nothing is installed until THIS daemon starts again (okphotosd started
+     * instead undoes the staging and keeps the current catalog). The job therefore ends failed
+     * with `restart_required` and no result (the shared UI shows "Catalog restored" for any
+     * `done` restore job); GET /api/backup carries restore_pending until the restart and
+     * last_restore (installed / rejected / failed) after it. */
+    (void)res;
+    rc = bk_fail(e, "restart_required",
+                 "%s is staged, NOT installed: restart OkPhotos on the C backend to install it. Nothing is replaced or "
+                 "written until then; starting the Go backend instead discards it",
+                 jn->name);
+out:
+    if (staged[0])
+        unlink(staged);
+    if (gated) {
+        app_writes_reopen(a);
+        fprintf(stderr, "backup: restore not staged (%s); writes resume\n", e->code[0] ? e->code : "failed");
+    }
+    free(live_mig);
+    free(jn);
+    sqlite3_close(m);
+    return rc;
+}
+
+/* What the start did with a staged restore of a Go library (bk_restore_go.c). */
+void backup_note_restore(const char *state, const char *snapshot, const char *msg)
+{
+    bk_note_restore(state, snapshot, "%s", msg ? msg : "");
+}
+
+const int backup_go_restore = 1; /* main.c: backup_go_recover at start */
 
 /* ---- recovery at start --------------------------------------------------------------------- */
 
@@ -2718,6 +4182,39 @@ int backup_restore_pending(app *a)
 
 /* ---- jobs ---------------------------------------------------------------------------------- */
 
+/* The `backup` event (internal/backup Service.publish): the state of GET /api/backup with its
+ * newest ok snapshot as "last"; next_at the scheduler's (policy.c; null without one). Call with
+ * no lock held, after the change is recorded. */
+static void bk_publish(app *a)
+{
+    time_t next_at = 0;
+    if (policy_backup_times && !policy_backup_times(NULL, &next_at))
+        next_at = 0;
+    int busy, failed;
+    char code[40], msg[400];
+    pthread_mutex_lock(&bk.mu);
+    busy = bk.busy == BK_BACKUP;
+    failed = bk.failed;
+    snprintf(code, sizeof code, "%s", bk.err_code);
+    snprintf(msg, sizeof msg, "%s", bk.err_msg);
+    pthread_mutex_unlock(&bk.mu);
+    sb last = {0};
+    pthread_mutex_lock(&a->mu);
+    sqlite3_stmt *st = a->db ? db_prep(a->db,
+                                       "SELECT name, at, size, sha256, schema_version, asset_count, state FROM backups "
+                                       "WHERE state = 'ok' ORDER BY at DESC, name DESC LIMIT 1",
+                                       NULL, NULL, NULL)
+                             : NULL;
+    if (st && sqlite3_step(st) == SQLITE_ROW)
+        bk_snapshot_json(&last, st, 1);
+    sqlite3_finalize(st);
+    pthread_mutex_unlock(&a->mu);
+    int err = failed && !busy;
+    if (!last.bad)
+        wire_ev_backup(busy ? "running" : failed ? "failed" : "idle", last.p, next_at, err ? code : NULL, err ? msg : NULL);
+    sb_free(&last);
+}
+
 static void bk_release(bk_job *bj)
 {
     pthread_mutex_lock(&bk.mu);
@@ -2735,11 +4232,15 @@ static int bk_job_fn(ok_job *j, void *arg)
     sb res = {0};
     char now[32];
     bj->ran = 1;
+    wire_job_unit(j, "steps"); /* run.go / restore.go: t.SetUnit("steps") */
     bk_ts(time(NULL), now);
     if (bj->kind == BK_BACKUP) {
         pthread_mutex_lock(&bk.mu);
         snprintf(bk.last_attempt, sizeof bk.last_attempt, "%s", now);
         pthread_mutex_unlock(&bk.mu);
+        if (policy_backup_begin)
+            policy_backup_begin(); /* beginRun: a pending after_apply backup is this one */
+        bk_publish(bj->a); /* run.go beginRun: state running */
     }
     int rc = bj->kind == BK_BACKUP ? bk_run_backup(bj->a, j, &res, &e) : bk_run_restore(bj->a, j, bj, &res, &e);
     if (bj->kind == BK_BACKUP) {
@@ -2750,29 +4251,28 @@ static int bk_job_fn(ok_job *j, void *arg)
         pthread_mutex_unlock(&bk.mu);
     }
     if (rc) {
+        /* internal/backup *Error: the job's error is its code (docs/API.md 11) and message */
+        const char *code = e.code[0] ? e.code : "internal_error";
+        wire_job_fail(j, code, "%s", e.msg);
         char msg[480];
-        snprintf(msg, sizeof msg, "%s: %s", e.code[0] ? e.code : "internal_error", e.msg);
+        snprintf(msg, sizeof msg, "%s: %s", code, e.msg);
         bk_progress(j, 0, 0, msg);
-        fprintf(stderr, "backup: %s job failed: %s\n", bj->kind == BK_BACKUP ? "backup" : "restore", msg);
+        if (strcmp(code, "restart_required") == 0)
+            fprintf(stderr, "backup: restore job ended without a success claim: %s\n", msg);
+        else
+            fprintf(stderr, "backup: %s job failed: %s\n", bj->kind == BK_BACKUP ? "backup" : "restore", msg);
     } else {
-        /* The final progress message is the result; ok/jobs.h keeps OK_JOBS_MAX_MESSAGE bytes,
-         * so a longer one is summarised (still JSON, "truncated": true). */
-        char *shortr = NULL;
-        if (res.p && strlen(res.p) > OK_JOBS_MAX_MESSAGE) {
-            sqlite3 *m = jmem();
-            if (m)
-                db_text(m,
-                        "SELECT json_object('snapshot', json_object('name', json_extract(?1, '$.snapshot.name'),"
-                        " 'assets', json_extract(?1, '$.snapshot.assets'), 'state', json_extract(?1, '$.snapshot.state')),"
-                        " 'pruned', json_array_length(?1, '$.pruned'), 'truncated', json('true'))",
-                        res.p, NULL, NULL, &shortr);
-            sqlite3_close(m);
-        }
-        bk_progress(j, 1, 1, shortr ? shortr : res.p ? res.p : "done");
-        free(shortr);
+        /* The whole result object (Go's Result / restoreResult); the final message stays short. */
+        if (!res.p || wire_job_result(j, res.p) != 0)
+            fprintf(stderr, "backup: %s job: cannot record the result\n", bj->kind == BK_BACKUP ? "backup" : "restore");
+        bk_progress(j, 1, 1, bj->kind == BK_BACKUP ? "done" : "staged");
     }
     sb_free(&res);
     bk_release(bj);
+    if (bj->kind == BK_BACKUP && policy_backup_end) /* endRun: last attempt, retry, generation */
+        policy_backup_end(bj->a, rc == 0, rc ? (e.code[0] ? e.code : "internal_error") : NULL);
+    if (bj->kind == BK_BACKUP)
+        bk_publish(bj->a); /* run.go endRun: idle or failed */
     return rc ? -1 : 0;
 }
 
@@ -2803,9 +4303,14 @@ static int bk_job_running(ok_response *res)
 {
     char buf[160];
     pthread_mutex_lock(&bk.mu);
-    snprintf(buf, sizeof buf, "{\"error\":\"job_running\",\"message\":\"a backup or restore is running\",\"job_id\":\"j_%05lld\"}",
-             bk.job_id);
+    long long id = bk.job_id;
+    int kind = bk.busy;
     pthread_mutex_unlock(&bk.mu);
+    /* between the reservation and the submission's return the number is not recorded yet */
+    if (id <= 0)
+        id = wire_jobs_unfinished(kind == BK_RESTORE ? "restore" : "backup");
+    snprintf(buf, sizeof buf, "{\"error\":\"job_running\",\"message\":\"a backup or restore is running\",\"job_id\":\"j_%05lld\"}",
+             id);
     return app_json(res, 409, buf);
 }
 
@@ -2833,13 +4338,15 @@ static int bk_root_offline(ok_response *res)
                     "{\"error\":\"root_offline\",\"message\":\"the backup root is missing\",\"root\":\"backup\"}");
 }
 
-static int bk_submit(app *a, ok_response *res, bk_job *bj)
+/* Reserves the module for bj and submits its job (bj is the job's, or freed): the job id, 0 when
+ * a backup or restore is reserved or runs, -1 when the job could not be started. */
+static long long bk_start(app *a, bk_job *bj)
 {
     pthread_mutex_lock(&bk.mu);
     if (bk.busy) {
         pthread_mutex_unlock(&bk.mu);
         free(bj);
-        return bk_job_running(res);
+        return 0;
     }
     bk.busy = bj->kind;
     bk.job_id = 0;
@@ -2851,12 +4358,22 @@ static int bk_submit(app *a, ok_response *res, bk_job *bj)
         bj->ran = 1;
         bk_release(bj);
         free(bj);
-        return app_error(res, 503, "unavailable", "the job could not be started");
+        return -1;
     }
     pthread_mutex_lock(&bk.mu);
     if (bk.busy == bj->kind && bk.job_id == 0)
         bk.job_id = id;
     pthread_mutex_unlock(&bk.mu);
+    return id;
+}
+
+static int bk_submit(app *a, ok_response *res, bk_job *bj)
+{
+    long long id = bk_start(a, bj);
+    if (id == 0)
+        return bk_job_running(res);
+    if (id < 0)
+        return app_error(res, 503, "unavailable", "the job could not be started");
     char buf[64];
     snprintf(buf, sizeof buf, "{\"job_id\":\"j_%05lld\"}", id); /* docs/API.md 2.3 */
     return app_json(res, 202, buf);
@@ -2913,8 +4430,21 @@ static int bk_put_settings(app *a, const ok_request *req, ok_response *res)
             rc = bk_bad_request(res, param, "invalid value");
         else if (!saved)
             rc = a->db ? -1 : app_error(res, 409, "no_library", "no catalog yet");
-        else
+        else {
+            /* storageapi/settings.go: backup.Reload publishes `backup` when the backup settings
+             * changed, then `settings` always (the `cache` event is storage's). */
+            char *ob = NULL, *nb = NULL;
+            db_text(m, "SELECT json_extract(?1, '$.backup')", cur, NULL, NULL, &ob);
+            db_text(m, "SELECT json_extract(?1, '$.backup')", merged, NULL, NULL, &nb);
+            if (!ob || !nb || strcmp(ob, nb) != 0)
+                bk_publish(a);
+            free(ob);
+            free(nb);
+            if (storage_publish_plan) storage_publish_plan(a); /* settings.go PlanChanged (auto_demote) */
+            wire_ev_settings();
+            if (storage_publish_cache) storage_publish_cache(a); /* settings.go publishCache (the caps) */
             rc = app_json(res, 200, merged);
+        }
         free(cur);
         free(merged);
     }
@@ -2941,6 +4471,14 @@ static int bk_get_status(app *a, ok_response *res)
     snprintf(msg, sizeof msg, "%s", bk.err_msg);
     snprintf(attempt, sizeof attempt, "%s", bk.last_attempt);
     pthread_mutex_unlock(&bk.mu);
+    /* With the scheduler (policy.c): its last attempt (Service.lastTry: the newest backups row at
+     * start, then every run or skip) and its next due time, as okphotosd reports them. */
+    time_t sched_last = 0, sched_next = 0;
+    if (policy_backup_times && policy_backup_times(&sched_last, &sched_next)) {
+        attempt[0] = 0;
+        if (sched_last > 0)
+            bk_ts(sched_last, attempt);
+    }
     sb_s(&b, busy ? "{\"state\":\"running\"" : failed ? "{\"state\":\"failed\"" : "{\"state\":\"idle\"");
     if (failed && !busy) {
         sb_s(&b, ",\"error\":{\"error\":");
@@ -2980,8 +4518,14 @@ static int bk_get_status(app *a, ok_response *res)
     }
     pthread_mutex_unlock(&bk.mu);
     sb_s(&b, ",\"root\":{\"role\":\"backup\",\"path\":");
-    sb_q(&b, p.broot);
-    sb_f(&b, ",\"state\":\"%s\"}", bk_is_dir(p.broot) ? "online" : "offline");
+    if (p.go) { /* the configured root (null when unset) and its live state */
+        static const char *const st[] = {"unset", "online", "offline", "foreign"};
+        sb_q(&b, p.rpath[0] ? p.rpath : NULL);
+        sb_f(&b, ",\"state\":\"%s\"}", p.rstate >= 0 && p.rstate <= 3 ? st[p.rstate] : "offline");
+    } else {
+        sb_q(&b, p.broot);
+        sb_f(&b, ",\"state\":\"%s\"}", bk_is_dir(p.broot) ? "online" : "offline");
+    }
 
     pthread_mutex_lock(&a->mu);
     char *cur = bk_settings_load(a->db, m, p.root);
@@ -3022,7 +4566,12 @@ static int bk_get_status(app *a, ok_response *res)
     sqlite3_finalize(st);
     sb_s(&b, ",\"last_attempt_at\":");
     sb_q(&b, attempt[0] ? attempt : NULL);
-    sb_s(&b, ",\"next_at\":null,\"snapshots\":[");
+    sb_s(&b, ",\"next_at\":");
+    char next[32] = "";
+    if (sched_next > 0)
+        bk_ts(sched_next, next);
+    sb_q(&b, next[0] ? next : NULL);
+    sb_s(&b, ",\"snapshots\":[");
     snprintf(sql, sizeof sql, "%sORDER BY at DESC, name DESC LIMIT %d", cols, BK_MAX_SNAPS);
     st = a->db ? db_prep(a->db, sql, NULL, NULL, NULL) : NULL;
     for (int i = 0; st && sqlite3_step(st) == SQLITE_ROW; i++) {
@@ -3044,7 +4593,7 @@ static int bk_get_status(app *a, ok_response *res)
 /* ?root= may only name the configured backup root (no arbitrary paths over HTTP). */
 static int bk_check_root_param(const char *v, const bk_paths *p)
 {
-    return v[0] == 0 || strcmp(v, p->broot) == 0;
+    return v[0] == 0 || (p->broot[0] && strcmp(v, p->broot) == 0) || (p->go && p->rpath[0] && strcmp(v, p->rpath) == 0);
 }
 
 static int bk_get_snapshots(app *a, const ok_request *req, ok_response *res)
@@ -3061,6 +4610,8 @@ static int bk_get_snapshots(app *a, const ok_request *req, ok_response *res)
         (vr == OK_PARAM_OK && strcmp(val, "0") && strcmp(val, "1") && strcmp(val, "true") && strcmp(val, "false")))
         return bk_bad_request(res, "validate", "validate must be 0 or 1");
     int validate = vr == OK_PARAM_OK && (strcmp(val, "1") == 0 || strcmp(val, "true") == 0);
+    if (p.go && p.okdisk && p.authorized && p.rstate == APP_ROOT_ONLINE)
+        return bk_get_snapshots_od(a, &p, validate, res);
     if (!bk_is_dir(p.broot))
         return bk_root_offline(res);
     sqlite3 *m = jmem();
@@ -3117,9 +4668,10 @@ static int bk_get_snapshots(app *a, const ok_request *req, ok_response *res)
             char tmpn[64], tmpp[PATH_MAX];
             bk_check c;
             snprintf(tmpn, sizeof tmpn, "validate-%ld-%d.db", (long)getpid(), i);
-            if (bk_mkdir(p.temp, &ve) == 0 && bk_join(tmpp, p.temp, tmpn) == 0) {
+            if ((a->layout == APP_LAYOUT_GO ? bk_go_temp(a, p.temp, &ve) : bk_mkdir(p.temp, &ve)) == 0 &&
+                bk_join(tmpp, p.temp, tmpn) == 0) {
                 int r = bk_check_snapshot(p.bcat, s[i].name, sha, live_schema, have_mf ? mf.library_id : NULL,
-                                          tmpp, &c, &ve);
+                                          tmpp, &c, &ve, 0);
                 unlink(tmpp);
                 valid = r == 0;
                 if (r == 0) {
@@ -3195,6 +4747,63 @@ static int bk_get_snapshots(app *a, const ok_request *req, ok_response *res)
     return rc;
 }
 
+/* A Go library's restore naming a root path other than the configured backup root
+ * (storageapi backupRootFor: backup.OpenRoot(path, library_id)): its marker decides the answer;
+ * another backup root of this library is refused too (only the configured root is read). */
+static int bk_go_other_root(app *a, ok_response *res, const char *path)
+{
+    char real[PATH_MAX], why[256], msg[PATH_MAX + 200];
+    go_marker mk;
+    if (path[0] != '/') {
+        return app_error(res, 400, "bad_request",
+                         strncmp(path, "okdisk://", 9) == 0 ? "only the configured backup root can be restored from"
+                                                            : "root must be a clean absolute path or an okdisk://host/Share URI");
+    }
+    int r = go_inspect_local(path, a->library_id, "backup", real, &mk, why, sizeof why);
+    sb b = {0};
+    int status = 400;
+    const char *code = "bad_request";
+    switch (r) {
+    case GO_INSPECT_NODIR:
+        status = 404, code = "fs_not_found";
+        snprintf(msg, sizeof msg, "the backup root %.4000s does not exist", path);
+        break;
+    case GO_INSPECT_MISSING:
+        status = 409, code = "marker_missing";
+        snprintf(msg, sizeof msg, "%.4000s has no OKPhotos marker", path);
+        break;
+    case GO_INSPECT_FOREIGN:
+        status = 409, code = "root_foreign";
+        if (strcmp(mk.role, "backup") != 0)
+            snprintf(msg, sizeof msg, "%.4000s is a %s root, not a backup root", path, mk.role);
+        else
+            snprintf(msg, sizeof msg, "%.4000s belongs to library %s", path, mk.library_id);
+        break;
+    case GO_INSPECT_BAD:
+        status = 503, code = "root_offline";
+        snprintf(msg, sizeof msg, "the marker of %.4000s cannot be read: %s", path, why);
+        break;
+    default:
+        snprintf(msg, sizeof msg, "%.4000s is a backup root of this library, but only the configured backup root can be "
+                                  "restored from here (set it as the backup root first)", path);
+        break;
+    }
+    sb_s(&b, "{\"error\":");
+    sb_q(&b, code);
+    sb_s(&b, ",\"message\":");
+    sb_q(&b, msg);
+    if (status == 400)
+        sb_s(&b, ",\"param\":\"root\"");
+    else if (status == 503)
+        sb_s(&b, ",\"root\":\"backup\"");
+    else if (status == 409)
+        sb_s(&b, ",\"roles\":[\"backup\"]");
+    sb_s(&b, "}");
+    int rc = b.bad ? -1 : app_json(res, status, b.p);
+    sb_free(&b);
+    return rc;
+}
+
 static int bk_post_restore(app *a, const ok_request *req, ok_response *res)
 {
     char *body = NULL, t[16], v[PATH_MAX], param[96];
@@ -3233,6 +4842,10 @@ static int bk_post_restore(app *a, const ok_request *req, ok_response *res)
         goto done;
     }
     jget(m, body, "$.root", t, sizeof t, v, sizeof v, NULL);
+    if (p.go && strcmp(t, "text") == 0 && !bk_check_root_param(v, &p)) {
+        rc = bk_go_other_root(a, res, v);
+        goto done;
+    }
     if (!(t[0] == 0 || strcmp(t, "null") == 0 || (strcmp(t, "text") == 0 && bk_check_root_param(v, &p)))) {
         rc = bk_bad_request(res, "root", "only the configured backup root can be restored from");
         goto done;
@@ -3240,7 +4853,9 @@ static int bk_post_restore(app *a, const ok_request *req, ok_response *res)
     jget(m, body, "$.snapshot", t, sizeof t, v, sizeof v, NULL);
     if (strcmp(t, "text") == 0) {
         if (!bk_parse_name(v, NULL)) {
-            rc = bk_bad_request(res, "snapshot", "not a snapshot name");
+            /* storageapi postRestore: a name that is not a snapshot's is not on the root */
+            rc = p.go ? app_error(res, 404, "snapshot_not_found", "no snapshot with that name")
+                      : bk_bad_request(res, "snapshot", "not a snapshot name");
             goto done;
         }
         memcpy(bj->snapshot, v, BK_NAME_LEN + 1); /* length checked by bk_parse_name */
@@ -3297,7 +4912,12 @@ static int bk_post_restore(app *a, const ok_request *req, ok_response *res)
         rc = app_error(res, 409, "library_exists", "a library exists; send \"replace\": true to replace its catalog");
         goto done;
     }
-    if (!bk_is_dir(p.broot)) {
+    if (p.go && p.okdisk && p.rstate == APP_ROOT_ONLINE) {
+        rc = app_error(res, 501, "not_implemented",
+                       "restore from an okdisk:// backup root is okphotosd's; this daemon restores from a local backup root");
+        goto done;
+    }
+    if (!p.broot[0] || !bk_is_dir(p.broot)) {
         rc = bk_root_offline(res);
         goto done;
     }
@@ -3322,12 +4942,74 @@ done:
     return rc;
 }
 
+/* ---- the scheduler's calls (policy.h) ------------------------------------------------------ */
+
+long long backup_auto_start(app *a, char *why, size_t cap)
+{
+    bk_paths p;
+    if (!a)
+        return -1;
+    if (a->layout == APP_LAYOUT_GO)
+        bk_go_app = a; /* bk_settings_load reads config.json (retention) */
+    if (backup_restore_pending(a) || backup_busy())
+        return 0;
+    if (bk_paths_init(a, &p)) {
+        snprintf(why, cap, "cannot resolve the backup paths");
+        return -1;
+    }
+    int online = p.go ? p.rstate == APP_ROOT_ONLINE && (p.broot[0] || (p.okdisk && p.authorized)) : bk_is_dir(p.broot);
+    if (!online) {
+        /* schedule.go trigger: no job, nothing staged; the status and event say why */
+        snprintf(why, cap, "%s", p.go ? (p.why[0] ? p.why : "the backup root is offline") : "the backup root is missing");
+        pthread_mutex_lock(&bk.mu);
+        bk.failed = 1;
+        snprintf(bk.err_code, sizeof bk.err_code, "root_offline");
+        snprintf(bk.err_msg, sizeof bk.err_msg, "skipped: the backup root is not online: %.300s", why);
+        pthread_mutex_unlock(&bk.mu);
+        return -2;
+    }
+    bk_job *bj = calloc(1, sizeof *bj);
+    if (!bj) {
+        snprintf(why, cap, "out of memory");
+        return -1;
+    }
+    bj->a = a;
+    bj->kind = BK_BACKUP;
+    long long id = bk_start(a, bj);
+    if (id < 0)
+        snprintf(why, cap, "the job could not be started");
+    return id;
+}
+
+int backup_busy(void)
+{
+    pthread_mutex_lock(&bk.mu);
+    int b = bk.busy != BK_IDLE;
+    pthread_mutex_unlock(&bk.mu);
+    return b;
+}
+
+void backup_publish(app *a) { bk_publish(a); }
+
+/* app.h "Layouts": backups and restores of a served Go library (bk_paths_go, bk_run_restore_go). */
+const int backup_go_layout = 1;
+
 int backup_handle(app *a, const ok_request *req, ok_response *res)
 {
     const char *path = ok_req_path(req), *method = ok_req_method(req);
     if (!a || !path || !method)
         return -1;
     int get = strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0;
+    if (a->layout == APP_LAYOUT_GO) {
+        bk_go_app = a;
+        /* Shared previews of the previews root (pv_publish.c): served here for a Go library. */
+        if (strncmp(path, "/api/storage/previews/", 22) == 0)
+            return pv_handle(a, req, res);
+        /* Settings are go_api.c's (config.json). A restore is staged with okphotosd's journal
+         * and installed at the next start (bk_run_restore_go, bk_restore_go.h). */
+        if (strcmp(path, "/api/settings") == 0)
+            return 1;
+    }
     if (strcmp(path, "/api/settings") == 0) {
         if (get)
             return bk_get_settings(a, res);

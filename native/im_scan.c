@@ -308,7 +308,7 @@ static int decide(decider *d, sqlite3 *db, const char *source, im_item *items, s
         }
         if ((rc = import_match(db, f->sha, &id)) != SQLITE_OK) return rc;
     } else {
-        char *abs = im_printf("%s/%s", source, f->rel);
+        char *abs = strcmp(source, "/") == 0 ? im_printf("/%s", f->rel) : im_printf("%s/%s", source, f->rel);
         if (!abs) return SQLITE_NOMEM;
         rc = quick_duplicate(db, abs, f->size, f->mtime_ns, &id);
         free(abs);
@@ -362,11 +362,19 @@ typedef struct walk {
     ok_job *job;
     int err; /* errno of the source itself */
     const char *skip[2]; /* tier roots below the source, relative to it (docs/API.md 7) */
+    im_devino skip_di[8]; /* Go layout: STATE, CACHE, temp and storage roots, by device and inode */
+    int n_skip_di;
 } walk;
 
 static int is_skipped(const walk *w, const char *rel) {
     for (int i = 0; i < 2; i++)
         if (w->skip[i] && strcmp(w->skip[i], rel) == 0) return 1;
+    return 0;
+}
+
+static int skipped_di(const walk *w, const struct stat *st) {
+    for (int i = 0; i < w->n_skip_di; i++)
+        if (w->skip_di[i].dev == st->st_dev && w->skip_di[i].ino == st->st_ino) return 1;
     return 0;
 }
 
@@ -388,7 +396,7 @@ static int walk_dir(walk *w, int dfd, const char *rel) {
         char *r = *rel ? im_printf("%s/%s", rel, name) : im_strdup(name);
         if (!r) { rc = -1; break; }
         if (S_ISDIR(st.st_mode)) {
-            if (is_skipped(w, r)) { /* a storage root below the source is never scanned */
+            if (is_skipped(w, r) || skipped_di(w, &st)) { /* a storage root below the source is never scanned */
                 w->skipped++;
                 free(r);
                 continue;
@@ -431,19 +439,26 @@ static int by_rel(const void *a, const void *b) {
 }
 
 /* Hashes and probes one file (scan.go probeFile). */
-static void probe(im_scan *s, const char *areadir, const char *srcrel, im_item *f, ok_job *job) {
+static void probe(im_scan *s, const char *areadir, const char *srcrel, im_item *f, ok_job *job, int hash) {
     if (f->size == 0) {
         f->damaged = IM_DMG_EMPTY;
         return;
     }
     f->preview = f->fmt == IM_FMT_JPEG;
-    char *rel = *srcrel ? im_printf("%s/%s", srcrel, f->rel) : im_strdup(f->rel);
-    if (!rel) return;
-    int fd = im_open_in(G.root, areadir, rel, 'f');
-    free(rel);
+    int fd;
+    if (G.go) { /* any local directory: opened from "/", no symlink followed */
+        char *abs = strcmp(s->source, "/") == 0 ? im_printf("/%s", f->rel) : im_printf("%s/%s", s->source, f->rel);
+        fd = abs ? im_go_open(abs, 'f') : -IM_E_IO;
+        free(abs);
+    } else {
+        char *rel = *srcrel ? im_printf("%s/%s", srcrel, f->rel) : im_strdup(f->rel);
+        if (!rel) return;
+        fd = im_open_in(G.root, areadir, rel, 'f');
+        free(rel);
+    }
     if (fd < 0) return;
     int64_t n = 0;
-    if (im_hash_fd(fd, f->sha, &n, job) == 0 && n == f->size) f->has_sha = 1;
+    if (hash && im_hash_fd(fd, f->sha, &n, job) == 0 && n == f->size) f->has_sha = 1;
     if ((f->fmt == IM_FMT_RAW || f->fmt == IM_FMT_TIFF) && !s->in_root && !ok_job_cancelled(job)) {
         im_meta m;
         uint8_t *pv, *th;
@@ -476,25 +491,41 @@ static void scan_end(im_scan *s, int state) {
     pthread_mutex_unlock(&G.mu);
 }
 
+/* The scan object as the job's result, also when it failed or was cancelled (Go's importapi
+ * returns it with the error). */
+static void scan_result(ok_job *job, im_scan *s) {
+    char *obj = im_scan_result(s);
+    if (!obj || wire_job_result(job, obj) != 0) im_log("scan %s: the job result could not be recorded", s->id);
+    free(obj);
+}
+
 int im_scan_job(ok_job *job, void *arg) {
     im_scan *s = arg;
     app *a = G.a;
-    const char *srcrel;
-    int area = im_area(G.root, s->source, &srcrel);
+    const char *srcrel = "";
+    int area = G.go ? IM_AREA_OUTSIDE : im_area(G.root, s->source, &srcrel);
     const char *areadir = area == IM_AREA_ORIGINALS ? "originals" : "inbox";
+    wire_job_unit(job, "files"); /* ingest RunScan: p.SetUnit("files") */
     ok_job_progress(job, 0, 0, "walking the source");
-    int dfd = im_open_in(G.root, areadir, srcrel, 'd');
+    int dfd = G.go ? im_go_open(s->source, 'd') : im_open_in(G.root, areadir, srcrel, 'd');
     if (dfd < 0) {
         im_log("scan %s: cannot open %s", s->id, s->source);
         scan_end(s, IM_SCAN_FAILED);
+        scan_result(job, s);
+        /* Go: a *SourceError (no code) is internal_error with its text */
+        wire_job_fail(job, "internal_error", "ingest: source: %s cannot be read", s->source);
         ok_job_progress(job, 0, 0, "the source cannot be read");
         return -1;
     }
     walk w = {.job = job};
+    /* Go layout (scan.go walk): STATE, CACHE (and temp) are never entered, nor, unless the
+     * source is inside a root, any storage root below it. */
+    if (G.go) w.n_skip_di = im_go_skip_set(a, s->in_root, w.skip_di, 8);
     /* Tier roots strictly below a source in originals are skipped; the working root's folders
      * hold the names a destination already has. */
     im_tiers tiers;
-    im_tiers_load(a, &tiers);
+    if (G.go) memset(&tiers, 0, sizeof tiers);
+    else im_tiers_load(a, &tiers);
     for (int i = 0; i < 2 && area == IM_AREA_ORIGINALS; i++) {
         if (!tiers.set[i]) continue;
         const char *sub = tiers.rel[i] + 10; /* after "originals/" */
@@ -506,6 +537,8 @@ int im_scan_job(ok_job *job, void *arg) {
     if (rc != 0) {
         im_items_free(w.v, w.n);
         scan_end(s, rc == -2 ? IM_SCAN_CANCELLED : IM_SCAN_FAILED);
+        scan_result(job, s);
+        if (rc != -2) wire_job_fail(job, "internal_error", "ingest: source: %s cannot be read", s->source);
         ok_job_progress(job, 0, 0, rc == -2 ? "cancelled" : "the source cannot be read");
         return rc == -2 ? 1 : -1;
     }
@@ -518,16 +551,25 @@ int im_scan_job(ok_job *job, void *arg) {
     pthread_mutex_unlock(&G.mu);
 
     decider d = {.dest = s->dest, .tierdir = tiers.set[0] ? tiers.rel[0] : NULL};
+    /* Go layout: HashAuto, files are hashed when they total at most 4 GiB (AutoHashLimit);
+     * a larger source relies on the quick check and on the hash taken while copying. */
+    int hash = 1;
+    if (G.go) {
+        int64_t total = 0;
+        for (size_t i = 0; i < w.n; i++) total += w.v[i].size;
+        hash = total <= (4LL << 30);
+    }
     int state = IM_SCAN_DONE;
     for (size_t i = 0; i < w.n; i++) {
         if (ok_job_cancelled(job)) { state = IM_SCAN_CANCELLED; break; }
-        probe(s, areadir, srcrel, &w.v[i], job);
+        probe(s, areadir, srcrel, &w.v[i], job, hash);
         if (ok_job_cancelled(job)) { state = IM_SCAN_CANCELLED; break; }
         pthread_mutex_lock(&a->mu);
         int drc = decide(&d, a->db, s->source, w.v, i, 0);
         pthread_mutex_unlock(&a->mu);
         if (drc != SQLITE_OK) {
             im_log("scan %s: catalog error %d", s->id, drc);
+            wire_job_fail(job, "internal_error", "scan %s: catalog error %d (%s)", s->id, drc, sqlite3_errstr(drc));
             state = IM_SCAN_FAILED;
             break;
         }
@@ -538,6 +580,17 @@ int im_scan_job(ok_job *job, void *arg) {
     }
     decider_free(&d);
     scan_end(s, state);
+    scan_result(job, s);
+    if (state == IM_SCAN_DONE) {
+        /* importapi: t.Infof after a scan that ended well */
+        long c[5] = {0};
+        pthread_mutex_lock(&G.mu);
+        for (size_t i = 0; i < s->n_pub; i++) c[s->items[i].status]++;
+        pthread_mutex_unlock(&G.mu);
+        wire_job_log(job, "info", "scan of %s: %ld files, %ld new, %ld duplicates, %ld damaged, %ld collisions, %ld ignored",
+                     s->source, c[1] + c[2] + c[3] + c[4], c[IM_ST_NEW], c[IM_ST_DUPLICATE], c[IM_ST_DAMAGED],
+                     c[IM_ST_COLLISION], w.ignored);
+    }
     char msg[160];
     snprintf(msg, sizeof msg, "{\"scan_id\":\"%s\",\"state\":\"%s\",\"total\":%zu,\"ignored\":%ld}", s->id,
              state == IM_SCAN_DONE ? "done" : state == IM_SCAN_CANCELLED ? "cancelled" : "failed",

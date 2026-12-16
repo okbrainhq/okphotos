@@ -104,4 +104,10 @@ int cursor_decode(sqlite3 *db, lib_arena *ar, const char *s, size_t n, const cha
 /* The cursor's values in the order of the sort columns. */
 void cursor_args(const lcursor *c, const char *key, int folder_scope, largs *args);
 
+/* The ids a filter matches in its sort order, at most max (Catalog.AssetIDs without the count of
+ * a truncated list): the export scope of POST /api/export {"filter"}. The caller holds app.mu.
+ * *ids is malloc'd (NULL when none). 0, or -1 with e set (bad_filter from compile, or a catalog
+ * error through err_db). */
+int lib_filter_ids(sqlite3 *db, lib_arena *ar, const lib_filter *f, long long max, long long **ids, size_t *n, lib_err *e);
+
 #endif

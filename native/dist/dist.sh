@@ -30,7 +30,7 @@ got=$("$bin" --version | sed -n '1s/^okphotos-native \([^ ]*\) .*/\1/p')
 # The binary: glibc, SQLite and zlib from the system, nothing else (no Go runtime, no libgo).
 needed=$(LC_ALL=C readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort)
 for l in $needed; do
-  case "$l" in libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|libsqlite3.so.0|libz.so.1) ;;
+  case "$l" in libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|libsqlite3.so.0|libz.so.1|libcurl.so.4) ;;
     *) die "unexpected shared library $l" ;; esac
 done
 if LC_ALL=C readelf -n "$bin" | grep -q 'Go BuildID' || LC_ALL=C grep -aq 'runtime.goexit' "$bin"; then

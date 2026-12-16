@@ -73,7 +73,7 @@ ok
 v=$("$pkg/bin/okphotos-native" --version)
 case "$v" in "okphotos-native $version "*) ;; *) fail "--version: $v" ;; esac
 for l in $(LC_ALL=C readelf -d "$pkg/bin/okphotos-native" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
-  case "$l" in libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|libsqlite3.so.0|libz.so.1) ;; *) fail "needs $l" ;; esac
+  case "$l" in libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|libsqlite3.so.0|libz.so.1|libcurl.so.4) ;; *) fail "needs $l" ;; esac
   grep -qF "  $l" "$pkg/NOTICES" || fail "NOTICES does not list $l"
 done
 ! LC_ALL=C readelf -n "$pkg/bin/okphotos-native" | grep -q 'Go BuildID' || fail "Go build id in the binary"

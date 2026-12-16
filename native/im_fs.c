@@ -124,7 +124,9 @@ int im_open_in(const char *root, const char *areadir, const char *rel, int want)
     return rc < 0 ? rc : dfd;
 }
 
-int im_mkdirs_in(const char *root, const char *areadir, const char *rel) {
+int im_mkdirs_in(const char *root, const char *areadir, const char *rel) { return im_mkdirs_in_mode(root, areadir, rel, 0755); }
+
+int im_mkdirs_in_mode(const char *root, const char *areadir, const char *rel, mode_t mode) {
     int dfd = open_area(root, areadir);
     if (dfd < 0 || *rel == 0) return dfd;
     char *dup = im_strdup(rel);
@@ -134,7 +136,7 @@ int im_mkdirs_in(const char *root, const char *areadir, const char *rel) {
         next = strchr(seg, '/');
         if (next) *next++ = 0;
         int created = 0;
-        if (mkdirat(dfd, seg, 0755) == 0) created = 1;
+        if (mkdirat(dfd, seg, mode) == 0) created = 1;
         else if (errno != EEXIST) { rc = -errno_code(errno); break; }
         int fd = openat(dfd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) { rc = -errno_code(errno); break; }

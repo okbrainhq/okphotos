@@ -7,6 +7,10 @@
  * is not there is 503 root_offline, an unreadable one 503 io_error: never a stand-in image.
  * Only a stub core (no decode or base capability) develops every asset as the synthetic chart
  * at its catalog size, as the Go daemon's developSource does. Nothing outside ROOT is read.
+ * An existing Go library (--state, app.h "Layouts") reads the same way through app_open_original
+ * (the config.json tier roots, then CACHE/originals) and, for an asset not stored yet, first
+ * okphotosd's inbox copy STATE/inbox/<import_id>/<sha>.<ext> (develop.CacheSource.Inbox);
+ * an offline, foreign or okdisk:// root without an SSD copy is 503 root_offline.
  *
  * Caches. Sources (opened images) are shared by key and live while referenced. Bases are keyed
  * by (source, scale, lens flags), built once on a builder thread inside a worker slot, and
@@ -20,6 +24,7 @@
 #define _GNU_SOURCE
 #endif
 #include "dev_internal.h"
+#include "wire_events.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -100,7 +105,6 @@ static struct {
     int             init;
     app            *a;
     okp_ctx        *ctx;
-    char            root[PATH_MAX];
     dv_src         *srcs;
     dv_base        *bases;
     dv_sess        *sess;
@@ -116,10 +120,6 @@ okp_ctx *dv_core(void)
     return M.ctx;
 }
 
-const char *dv_root(void)
-{
-    return M.root;
-}
 
 int dv_core_init(app *a)
 {
@@ -134,7 +134,7 @@ int dv_core_init(app *a)
         okp_ctx_opts o = {0};
         o.tile_cache_bytes = (uint64_t)TILE_CACHE;
         M.ctx = okp_ctx_new(&o);
-        if (!M.ctx || !a->root || !realpath(a->root, M.root)) {
+        if (!M.ctx) {
             okp_ctx_free(M.ctx);
             M.ctx = NULL;
             rc    = -1;
@@ -266,11 +266,55 @@ static int real_bases(void)
     return (okp_capabilities() & want) == want;
 }
 
-/* The asset's original opened for reading (app_open_original: its tier root, else the SSD
- * copy; no symlink followed), or a negated errno. */
+/* storage.OriginalExt: the lower-case extension of name, "bin" unless it is [a-z0-9]{1,16}. */
+static void original_ext(const char *name, char ext[17])
+{
+    const char *dot = name ? strrchr(name, '.') : NULL;
+    size_t      n   = dot ? strlen(dot + 1) : 0;
+    strcpy(ext, "bin");
+    if (!dot || n == 0 || n > 16) return;
+    char e[17];
+    for (size_t i = 0; i < n; i++) {
+        char c = dot[1 + i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return;
+        e[i] = c;
+    }
+    e[n] = '\0';
+    memcpy(ext, e, n + 1);
+}
+
+/* Go layout: an asset not stored on a root yet (file tier '') still has its original in
+ * okphotosd's inbox, STATE/inbox/<import_id>/<sha>.<ext> (storageapi InboxOriginal: a regular
+ * file of the catalogued size, else none). Opened below STATE/inbox without following a
+ * symlink. An fd, or -ENOENT. */
+static int inbox_fd(const dv_asset *x)
+{
+    const char *id = x->import_id;
+    if (!M.a || M.a->layout != APP_LAYOUT_GO || x->tier[0] || !id[0] || strchr(id, '/') || !strcmp(id, ".") ||
+        !strcmp(id, ".."))
+        return -ENOENT;
+    char ext[17], rel[160];
+    original_ext(x->file_name, ext);
+    if (snprintf(rel, sizeof rel, "%s/%s.%s", id, x->file_sha, ext) >= (int)sizeof rel) return -ENOENT;
+    int fd = app_open_in(M.a, APP_DIR_INBOX, rel, 'f');
+    if (fd < 0) return -ENOENT;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != x->size) {
+        close(fd);
+        return -ENOENT;
+    }
+    return fd;
+}
+
+/* The asset's original opened for reading, or a negated errno: in a Go layout first the inbox
+ * copy of an asset not stored yet (as develop.CacheSource), then app_open_original (its tier
+ * root, else the SSD copy; no symlink followed) in either layout. */
 static int original_fd(const dv_asset *x)
 {
     if (strlen(x->file_sha) != 64 || !M.a) return -ENOENT;
+    int fd = inbox_fd(x);
+    if (fd >= 0) return fd;
     return app_open_original(M.a, x->tier, x->stored_path, x->file_sha, x->file_name);
 }
 
@@ -280,10 +324,17 @@ static void original_fail(dv_fail *f, const dv_asset *x, int err)
 {
     memset(f, 0, sizeof *f);
     f->status = 503;
-    if (err == -ENOENT) {
+    /* app_open_original: -ENOENT missing everywhere; Go layout -EHOSTDOWN (the tier root is
+     * offline or not this library's) and -ENOTSUP (an okdisk:// tier not fetched here, no SSD
+     * copy): all three are develop.RootOfflineError (503 root_offline with the role). */
+    if (err == -ENOENT || err == -EHOSTDOWN || err == -ENOTSUP) {
         snprintf(f->code, sizeof f->code, "root_offline");
-        snprintf(f->msg, sizeof f->msg, "the original of %s is not available (not in its %s root and not on the SSD)",
-                 x->name ? x->name : "the asset", x->tier[0] ? x->tier : "tier");
+        if (M.a && M.a->layout == APP_LAYOUT_GO) /* RootOfflineError.Error() */
+            snprintf(f->msg, sizeof f->msg, "the original is not cached and root %s is offline",
+                     x->tier[0] ? x->tier : "working");
+        else
+            snprintf(f->msg, sizeof f->msg, "the original of %s is not available (not in its %s root and not on the SSD)",
+                     x->name ? x->name : "the asset", x->tier[0] ? x->tier : "tier");
         snprintf(f->root, sizeof f->root, "%s", x->tier[0] ? x->tier : "working");
     } else {
         snprintf(f->code, sizeof f->code, "io_error");
@@ -764,12 +815,15 @@ static int sess_closed(void *arg)
 static void sess_fail(dv_sess *s, const dv_fail *f)
 {
     pthread_mutex_lock(&M.mu);
-    if (!s->closed) {
+    int pub = !s->closed;
+    if (pub) {
         s->state = ST_FAILED;
         s->fail  = *f;
         pthread_cond_broadcast(&M.cv);
     }
     pthread_mutex_unlock(&M.mu);
+    /* session.go fail: a `develop` event, after the lock, unless the session was closed */
+    if (pub) wire_ev_develop(s->id, "failed", f->msg, 0);
 }
 
 /* Opens the original and builds the preview base (session.go warm). Holds a session ref. */
@@ -796,9 +850,12 @@ static void *warm(void *arg)
         goto out;
     }
     pthread_mutex_lock(&M.mu);
-    if (!s->closed && s->state == ST_FETCHING) s->state = ST_DECODING;
+    int decoding = !s->closed && s->state == ST_FETCHING;
+    if (decoding) s->state = ST_DECODING;
     pthread_cond_broadcast(&M.cv);
     pthread_mutex_unlock(&M.mu);
+    /* session.go setState: sessions open from the original here, so full_res is true */
+    if (decoding) wire_ev_develop(s->id, "decoding", NULL, 1);
     uint32_t lens  = lens_of(s->init_params ? s->init_params : src->defaults);
     int      first = first_preview_scale(src);
     dv_base *be    = NULL;
@@ -820,7 +877,8 @@ static void *warm(void *arg)
         if (closed) goto out;
     }
     pthread_mutex_lock(&M.mu);
-    if (s->closed) {
+    int ready = !s->closed;
+    if (!ready) {
         base_unref_locked(be);
     } else {
         s->preview = be;
@@ -828,6 +886,7 @@ static void *warm(void *arg)
         pthread_cond_broadcast(&M.cv);
     }
     pthread_mutex_unlock(&M.mu);
+    if (ready) wire_ev_develop(s->id, "ready", NULL, 1); /* session.go finishWarm */
 out:
     dv_src_release(src);
     sess_unref(s);
@@ -906,6 +965,7 @@ static dv_sess *sess_open(const dv_asset *x, const char *params)
         sess_close_locked(lru);
     }
     pthread_mutex_unlock(&M.mu);
+    wire_ev_develop(s->id, "fetching", NULL, 1); /* session.go open, before warm starts */
     if (spawn(warm, s) != 0) {
         dv_fail f;
         set_fail(&f, 503, "unavailable", "cannot start a thread");
@@ -965,11 +1025,19 @@ static void size_obj(ds *d, const char *name, uint32_t w, uint32_t h)
 int dv_open(app *a, const ok_request *req, ok_response *res, const dv_asset *x, const dv_edit *e)
 {
     (void)a;
-    ds d = {0};
-    ds_printf(&d, "{\"id\":%lld,\"sha\":\"%s\",\"edit_rev\":%lld,\"params\":", x->id, x->sha, e->edit_rev);
-    ds_puts(&d, e->params ? e->params : "null");
+    /* openJSON's member order: session first, then id, sha, edit_rev, params, ... */
+    ds d = {0}, head = {0};
+    ds_printf(&head, ",\"id\":%lld,\"sha\":\"%s\",\"edit_rev\":%lld,\"params\":", x->id, x->sha, e->edit_rev);
+    ds_puts(&head, e->params ? e->params : "null");
+    if (!ds_cstr(&head)) {
+        ds_free(&head);
+        return dv_internal(res);
+    }
     if (x->reason[0]) {
-        ds_puts(&d, ",\"session\":null,\"defaults\":null,\"size\":null,\"full\":null,\"base\":null,"
+        ds_puts(&d, "{\"session\":null");
+        ds_puts(&d, head.p);
+        ds_free(&head);
+        ds_puts(&d, ",\"defaults\":null,\"size\":null,\"full\":null,\"base\":null,"
                     "\"capabilities\":{\"develop\":false,\"reason\":");
         ds_jstrz(&d, x->reason);
         ds_puts(&d, ",\"lens\":null,\"wb_as_shot\":null,\"full_res\":false}}");
@@ -977,7 +1045,7 @@ int dv_open(app *a, const ok_request *req, ok_response *res, const dv_asset *x, 
     }
     dv_sess *s = sess_open(x, e->params);
     if (!s) {
-        ds_free(&d);
+        ds_free(&head);
         return dv_error(res, 503, "unavailable", "cannot open a Develop session", NULL);
     }
     double t0 = dv_mono();
@@ -993,11 +1061,13 @@ int dv_open(app *a, const ok_request *req, ok_response *res, const dv_asset *x, 
         dv_close(s->id);
         sess_unref(s);
         dv_src_release(src);
-        ds_free(&d);
+        ds_free(&head);
         return send_fail(res, &fail);
     }
-    ds_puts(&d, ",\"session\":");
+    ds_puts(&d, "{\"session\":");
     ds_jstrz(&d, s->id);
+    ds_puts(&d, head.p);
+    ds_free(&head);
     okp_image_info info;
     char          *defaults = NULL;
     int            full_res = (okp_capabilities() & OKP_CAP_BASE) != 0;
@@ -1247,13 +1317,16 @@ static int jbuf_write(void *user, const uint8_t *data, size_t len)
 }
 
 /* Sends a binary body: in memory when the host takes it, else through a temporary file in
- * ROOT/temp (ok_res_file), which is how frames over the host's in-memory limit go out. */
+ * a->temp_dir (ROOT/temp; ok_res_file), which is how frames over the host's in-memory limit go out. */
 static int send_bytes(const ok_request *req, ok_response *res, const char *mime, const void *data, size_t n)
 {
     if (ok_res_bytes(res, 200, mime, data, n) == 0) return 0;
-    char dir[PATH_MAX + 8];
-    snprintf(dir, sizeof dir, "%s/temp", M.root);
-    int fd = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (!M.a || !M.a->temp_dir) return -1;
+    int fd = open(M.a->temp_dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    /* Go layout: the temp directory may not exist yet (okphotosd makes CACHE/tmp on demand); an
+     * unnamed file in CACHE itself leaves nothing behind either. */
+    if (fd < 0 && M.a->layout == APP_LAYOUT_GO && M.a->cache_dir)
+        fd = open(M.a->cache_dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     const uint8_t *p = data;
     size_t         left = n;
@@ -1351,14 +1424,15 @@ int dv_render(app *a, const ok_request *req, ok_response *res, const char *sid, 
         rc = dv_internal(res);
         goto out;
     }
-    /* OkCore 0.3 sends at most OK_MAX_RES_HEADERS (4) X- headers per response: the four the UI
-     * reads (static/api.js, modules/develop.js). X-OKPhotos-Seq, which only repeats the
-     * request's own seq, does not fit (native/README.md "Gaps"). */
+    /* The four headers the UI reads (static/api.js, modules/develop.js) first, then
+     * X-OKPhotos-Seq (render.go), which only repeats the request's seq: an SDK with
+     * OK_MAX_RES_HEADERS 4 (OkCore 0.3) refuses the fifth line (ENOSPC) and the response goes
+     * without it; a newer SDK with room sends all five, as the Go daemon does. */
     header(res, "X-OKPhotos-Width", v->out_w);
     header(res, "X-OKPhotos-Height", v->out_h);
     ok_res_header(res, "X-OKPhotos-Format", jpeg ? "jpeg" : "rgba8");
     header(res, "X-OKPhotos-Scale", be->scale);
-    (void)seq;
+    header(res, "X-OKPhotos-Seq", seq);
 out:
     okp_pixels_free(px);
     free(jb.p);
@@ -1422,15 +1496,21 @@ int dv_histogram(app *a, const ok_request *req, ok_response *res, const char *si
     }
     unsigned long long pixels = 0;
     for (int i = 0; i < 256; i++) pixels += hist[3][i];
+    /* developapi writes a map: its keys in byte order (b, bins, g, luma, pixels, r, seq). */
     ds d = {0};
-    ds_printf(&d, "{\"seq\":%lld,\"bins\":256,\"pixels\":%llu", seq, pixels);
-    static const char *const names[4] = {"r", "g", "b", "luma"};
-    for (int c = 0; c < 4; c++) {
-        ds_printf(&d, ",\"%s\":[", names[c]);
-        for (int i = 0; i < 256; i++) ds_printf(&d, i ? ",%u" : "%u", hist[c][i]);
+    static const int chan[4] = {2, -1, 1, 3}; /* b, (bins), g, luma; hist[] is r, g, b, luma */
+    for (int k = 0; k < 4; k++) {
+        if (chan[k] < 0) {
+            ds_puts(&d, ",\"bins\":256");
+            continue;
+        }
+        ds_printf(&d, "%s\"%s\":[", k ? "," : "{", chan[k] == 2 ? "b" : chan[k] == 1 ? "g" : "luma");
+        for (int i = 0; i < 256; i++) ds_printf(&d, i ? ",%u" : "%u", hist[chan[k]][i]);
         ds_putc(&d, ']');
     }
-    ds_putc(&d, '}');
+    ds_printf(&d, ",\"pixels\":%llu,\"r\":[", pixels);
+    for (int i = 0; i < 256; i++) ds_printf(&d, i ? ",%u" : "%u", hist[0][i]);
+    ds_printf(&d, "],\"seq\":%lld}", seq);
     rc = dv_send(req, res, 200, &d);
 out:
     free(hist);

@@ -28,13 +28,14 @@
 #include <string.h>
 #include <signal.h>
 #include <sys/random.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef APP_TEST_HOOKS
 /* Crash tests only (the hooks build of native-check, never build/okphotos-native):
  * OKPHOTOS_IMPORT_KILL_AT=POINT:IDX kills the process with SIGKILL when the import reaches POINT
  * (copied, inserted, linked) for the file IDX. */
-static void kill_point(const char *point, int64_t idx) {
+void im_kill_point(const char *point, int64_t idx) {
     const char *spec = getenv("OKPHOTOS_IMPORT_KILL_AT");
     if (!spec || !*spec) return;
     size_t n = strlen(point);
@@ -43,16 +44,14 @@ static void kill_point(const char *point, int64_t idx) {
         raise(SIGKILL);
     }
 }
-#else
-#define kill_point(point, idx) ((void)0)
 #endif
 
 /* ---- catalog helpers (caller holds a->mu) ------------------------------------------------------ */
 
-static int q_exec(sqlite3 *db, const char *sql) { return sqlite3_exec(db, sql, NULL, NULL, NULL); }
+int im_q_exec(sqlite3 *db, const char *sql) { return sqlite3_exec(db, sql, NULL, NULL, NULL); }
 
-static void rollback(sqlite3 *db) {
-    if (!sqlite3_get_autocommit(db)) q_exec(db, "ROLLBACK");
+void im_rollback(sqlite3 *db) {
+    if (!sqlite3_get_autocommit(db)) im_q_exec(db, "ROLLBACK");
 }
 
 /* Binds a list of values described by fmt: i (int64), t (text, NULL -> null), b (32-byte blob,
@@ -81,7 +80,7 @@ static int bindv(sqlite3_stmt *st, const char *fmt, va_list ap) {
 }
 
 /* Runs a statement that returns no rows. */
-static int q_run(sqlite3 *db, const char *sql, const char *fmt, ...) {
+int im_q_run(sqlite3 *db, const char *sql, const char *fmt, ...) {
     sqlite3_stmt *st = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
     if (rc == SQLITE_OK) {
@@ -99,7 +98,7 @@ static int q_run(sqlite3 *db, const char *sql, const char *fmt, ...) {
 }
 
 /* Runs a query whose first column of the first row is an integer; *found = 0 without rows. */
-static int q_int(sqlite3 *db, int64_t *out, int *found, const char *sql, const char *fmt, ...) {
+int im_q_int(sqlite3 *db, int64_t *out, int *found, const char *sql, const char *fmt, ...) {
     sqlite3_stmt *st = NULL;
     *out = 0;
     if (found) *found = 0;
@@ -123,7 +122,7 @@ static int q_int(sqlite3 *db, int64_t *out, int *found, const char *sql, const c
 }
 
 /* catalog.ImportMatch; *trash_only when only a trashed asset has the bytes. */
-static int match_sha(sqlite3 *db, const uint8_t sha[32], int64_t *id, int *trash_only) {
+int im_match_sha(sqlite3 *db, const uint8_t sha[32], int64_t *id, int *trash_only) {
     sqlite3_stmt *st = NULL;
     *id = 0;
     *trash_only = 0;
@@ -143,7 +142,7 @@ static int match_sha(sqlite3 *db, const uint8_t sha[32], int64_t *id, int *trash
 }
 
 /* copies.go newDerivedSHA: the rendition key of a re-import of bytes that are only in Trash. */
-static int derived_sha(const uint8_t sha[32], uint8_t out[32]) {
+int im_derived_sha(const uint8_t sha[32], uint8_t out[32]) {
     uint8_t nonce[16];
     if (getrandom(nonce, sizeof nonce, 0) != (ssize_t)sizeof nonce) return -1;
     im_sha256 h;
@@ -159,7 +158,7 @@ static int derived_sha(const uint8_t sha[32], uint8_t out[32]) {
 
 /* catalog EnsureFolderPath: the folder at path (segments matched case-insensitively), created
  * with its missing parents. *real receives the catalog path (malloc'd). */
-static int ensure_folder(sqlite3 *db, const char *path, int64_t *id, char **real) {
+int im_ensure_folder(sqlite3 *db, const char *path, int64_t *id, char **real) {
     char *dup = im_strdup(path), *now = im_now_text();
     int64_t cur = 0;
     int rc = (dup && now) ? SQLITE_OK : SQLITE_NOMEM;
@@ -172,9 +171,9 @@ static int ensure_folder(sqlite3 *db, const char *path, int64_t *id, char **real
         int64_t fid = 0;
         if (!fold) { rc = SQLITE_NOMEM; break; }
         if (cur == 0)
-            rc = q_int(db, &fid, &found, "SELECT id FROM folders WHERE parent_id IS NULL AND name_fold = ?1", "t", fold);
+            rc = im_q_int(db, &fid, &found, "SELECT id FROM folders WHERE parent_id IS NULL AND name_fold = ?1", "t", fold);
         else
-            rc = q_int(db, &fid, &found, "SELECT id FROM folders WHERE parent_id = ?1 AND name_fold = ?2", "it", cur, fold);
+            rc = im_q_int(db, &fid, &found, "SELECT id FROM folders WHERE parent_id = ?1 AND name_fold = ?2", "it", cur, fold);
         if (rc == SQLITE_OK && !found) {
             char *ppath = NULL;
             if (cur) {
@@ -192,10 +191,10 @@ static int ensure_folder(sqlite3 *db, const char *path, int64_t *id, char **real
             if (rc == SQLITE_OK && (!fpath || !pfold)) rc = SQLITE_NOMEM;
             if (rc == SQLITE_OK) {
                 if (cur)
-                    rc = q_run(db, "INSERT INTO folders(parent_id, name, name_fold, path, path_fold, created_at)"
+                    rc = im_q_run(db, "INSERT INTO folders(parent_id, name, name_fold, path, path_fold, created_at)"
                                    " VALUES(?1,?2,?3,?4,?5,?6)", "itttt" "t", cur, seg, fold, fpath, pfold, now);
                 else
-                    rc = q_run(db, "INSERT INTO folders(parent_id, name, name_fold, path, path_fold, created_at)"
+                    rc = im_q_run(db, "INSERT INTO folders(parent_id, name, name_fold, path, path_fold, created_at)"
                                    " VALUES(NULL,?1,?2,?3,?4,?5)", "ttttt", seg, fold, fpath, pfold, now);
                 fid = sqlite3_last_insert_rowid(db);
             }
@@ -223,7 +222,7 @@ static int ensure_folder(sqlite3 *db, const char *path, int64_t *id, char **real
     return rc;
 }
 
-static void normalise(char *s) {
+void im_normalise(char *s) {
     size_t n = strlen(s), a = 0;
     while (a < n && (s[a] == ' ' || s[a] == '\t')) a++;
     while (n > a && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
@@ -262,9 +261,9 @@ static const char *develop_reason(const newasset *n) {
 static int insert_asset(sqlite3 *db, const newasset *n, int64_t folder_id, const char *name,
                         const char *want_path, const char *stored_path, int64_t *id) {
     im_meta *m = n->m;
-    normalise(m->make);
-    normalise(m->model);
-    normalise(m->lens);
+    im_normalise(m->make);
+    im_normalise(m->model);
+    im_normalise(m->lens);
     char *fold = im_fold(name), *now = im_now_text();
     if (!fold || !now) { free(fold); free(now); return SQLITE_NOMEM; }
     double iso = round(m->iso > 1e9 ? 1e9 : m->iso);
@@ -333,7 +332,7 @@ static int taken_at(sqlite3 *db, int64_t folder_id, int dfd, const char *name, i
     if (!fold) return SQLITE_NOMEM;
     int64_t v;
     int found = 0;
-    int rc = q_int(db, &v, &found, "SELECT 1 FROM assets WHERE folder_id = ?1 AND name_fold = ?2", "it", folder_id, fold);
+    int rc = im_q_int(db, &v, &found, "SELECT 1 FROM assets WHERE folder_id = ?1 AND name_fold = ?2", "it", folder_id, fold);
     free(fold);
     struct stat st;
     *taken = found || (dfd >= 0 && fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0);
@@ -341,7 +340,7 @@ static int taken_at(sqlite3 *db, int64_t folder_id, int dfd, const char *name, i
 }
 
 /* run.go insert: the next free name from want (then orig-2, orig-3, ...). */
-static int free_name(sqlite3 *db, int64_t folder_id, int dfd, const char *want, const char *orig, char **out) {
+int im_free_name(sqlite3 *db, int64_t folder_id, int dfd, const char *want, const char *orig, char **out) {
     char *cand = im_strdup(want);
     char *want_fold = im_fold(want);
     int rc = (cand && want_fold) ? SQLITE_OK : SQLITE_NOMEM;
@@ -410,7 +409,7 @@ int im_prepare(app *a, im_scan *s, char **exclude, size_t n_exclude, char *impor
         sqlite3 *db = a->db;
         char tierdir[PATH_MAX];
         if (app_tier_rel_locked(a, "working", tierdir, sizeof tierdir) != 0) tierdir[0] = 0;
-        int rc = q_exec(db, "BEGIN IMMEDIATE");
+        int rc = im_q_exec(db, "BEGIN IMMEDIATE");
         if (rc == SQLITE_OK) rc = im_decide_all(db, source, dest, items, n, excluded, tierdir);
         for (size_t i = 0; rc == SQLITE_OK && !status && i < n; i++) {
             if (items[i].import && !items[i].dest_folder[0]) {
@@ -421,10 +420,10 @@ int im_prepare(app *a, im_scan *s, char **exclude, size_t n_exclude, char *impor
         }
         int64_t seq = 0;
         char *now = im_now_text();
-        if (rc == SQLITE_OK && !status) rc = q_int(db, &seq, NULL, "SELECT ifnull(max(seq), 0) + 1 FROM imports", "");
+        if (rc == SQLITE_OK && !status) rc = im_q_int(db, &seq, NULL, "SELECT ifnull(max(seq), 0) + 1 FROM imports", "");
         if (rc == SQLITE_OK && !status) {
             snprintf(import_id, 24, "i_%05lld", (long long)seq);
-            rc = q_run(db, "INSERT INTO imports(seq, import_id, source, dest_folder, created_at) VALUES(?1,?2,?3,?4,?5)",
+            rc = im_q_run(db, "INSERT INTO imports(seq, import_id, source, dest_folder, created_at) VALUES(?1,?2,?3,?4,?5)",
                        "itttt", seq, import_id, source, dest, now);
         }
         for (size_t i = 0; rc == SQLITE_OK && !status && i < n; i++) {
@@ -433,7 +432,8 @@ int im_prepare(app *a, im_scan *s, char **exclude, size_t n_exclude, char *impor
             if (it->damaged == IM_DMG_EMPTY) state = "empty";
             else if (it->status == IM_ST_DUPLICATE) state = "duplicate";
             else if (excluded[i]) state = "excluded", st = "excluded";
-            char *sp = im_printf("%s/%s", source, it->rel);
+            /* filepath.Join(source, rel): a source of "/" has no double slash */
+            char *sp = strcmp(source, "/") == 0 ? im_printf("/%s", it->rel) : im_printf("%s/%s", source, it->rel);
             if (!sp) { rc = SQLITE_NOMEM; break; }
             sqlite3_stmt *q = NULL;
             rc = sqlite3_prepare_v2(db, "INSERT INTO import_files(import_id, idx, rel, source_path, size, mtime_ns,"
@@ -460,8 +460,8 @@ int im_prepare(app *a, im_scan *s, char **exclude, size_t n_exclude, char *impor
             sqlite3_finalize(q);
             free(sp);
         }
-        if (rc == SQLITE_OK && !status) rc = q_exec(db, "COMMIT");
-        if (rc != SQLITE_OK || status) rollback(db);
+        if (rc == SQLITE_OK && !status) rc = im_q_exec(db, "COMMIT");
+        if (rc != SQLITE_OK || status) im_rollback(db);
         pthread_mutex_unlock(&a->mu);
         free(now);
         if (rc != SQLITE_OK && !status) {
@@ -478,29 +478,11 @@ int im_prepare(app *a, im_scan *s, char **exclude, size_t n_exclude, char *impor
 
 /* ---- the import job ---------------------------------------------------------------------------- */
 
-typedef struct row {
-    int64_t idx, size, mtime_ns, asset_id, dup_of;
-    char *rel, *source_path, *folder, *dest_name, *state, *damaged, *error, *message;
-    int fmt, has_scan_sha, has_sha;
-    uint8_t scan_sha[32], sha[32];
-} row;
+/* im_row and im_run: im.h */
 
-typedef struct run {
-    app *a;
-    ok_job *job;
-    const char *id;
-    char *source, *dest, *state;
-    row *rows;
-    size_t n;
-    int tmp; /* ROOT/temp/import-<id> */
-    char tmpname[64];
-    unsigned done;
-    char tier[PATH_MAX]; /* the working tier root, "originals/<sub>" (checked online at the start) */
-} run;
-
-static void rows_free(run *r) {
+void im_rows_free(im_run *r) {
     for (size_t i = 0; i < r->n; i++) {
-        row *f = &r->rows[i];
+        im_row *f = &r->rows[i];
         free(f->rel); free(f->source_path); free(f->folder); free(f->dest_name);
         free(f->state); free(f->damaged); free(f->error); free(f->message);
     }
@@ -509,19 +491,19 @@ static void rows_free(run *r) {
     r->n = 0;
 }
 
-static char *col_dup(sqlite3_stmt *st, int i) {
+char *im_col_dup(sqlite3_stmt *st, int i) {
     const unsigned char *t = sqlite3_column_text(st, i);
     return t ? im_strdup((const char *)t) : NULL;
 }
 
-static int fmt_by_name(const char *s) {
+int im_fmt_by_name(const char *s) {
     for (int f = IM_FMT_RAW; f <= IM_FMT_OTHER; f++)
         if (s && strcmp(s, im_format_name(f)) == 0) return f;
     return IM_FMT_OTHER;
 }
 
-static int load(run *r) {
-    rows_free(r);
+int im_load(im_run *r) {
+    im_rows_free(r);
     free(r->source); free(r->dest); free(r->state);
     r->source = r->dest = r->state = NULL;
     sqlite3 *db = r->a->db;
@@ -531,17 +513,18 @@ static int load(run *r) {
     if (rc == SQLITE_OK) {
         sqlite3_bind_text(st, 1, r->id, -1, SQLITE_STATIC);
         if (sqlite3_step(st) == SQLITE_ROW) {
-            r->source = col_dup(st, 0);
-            r->dest = col_dup(st, 1);
-            r->state = col_dup(st, 2);
+            r->source = im_col_dup(st, 0);
+            r->dest = im_col_dup(st, 1);
+            r->state = im_col_dup(st, 2);
         } else rc = SQLITE_NOTFOUND;
     }
     sqlite3_finalize(st);
     st = NULL;
     if (rc == SQLITE_OK)
         rc = sqlite3_prepare_v2(db, "SELECT idx, rel, source_path, size, mtime_ns, format, folder, dest_name, damaged,"
-                                    " scan_sha, sha, state, ifnull(asset_id, 0), ifnull(dup_of, 0), error, message"
-                                    " FROM import_files WHERE import_id = ?1 ORDER BY idx", -1, &st, NULL);
+                                    " scan_sha, sha, state, ifnull(asset_id, 0), ifnull(dup_of, 0), error, message,"
+                                    " ifnull(status, '') = 'duplicate' FROM import_files WHERE import_id = ?1 ORDER BY idx",
+                                -1, &st, NULL);
     if (rc == SQLITE_OK) {
         sqlite3_bind_text(st, 1, r->id, -1, SQLITE_STATIC);
         size_t cap = 0;
@@ -549,28 +532,29 @@ static int load(run *r) {
         while ((s = sqlite3_step(st)) == SQLITE_ROW) {
             if (r->n == cap) {
                 cap = cap ? cap * 2 : 64;
-                row *nr = realloc(r->rows, cap * sizeof *nr);
+                im_row *nr = realloc(r->rows, cap * sizeof *nr);
                 if (!nr) { rc = SQLITE_NOMEM; break; }
                 r->rows = nr;
             }
-            row *f = &r->rows[r->n++];
+            im_row *f = &r->rows[r->n++];
             memset(f, 0, sizeof *f);
             f->idx = sqlite3_column_int64(st, 0);
-            f->rel = col_dup(st, 1);
-            f->source_path = col_dup(st, 2);
+            f->rel = im_col_dup(st, 1);
+            f->source_path = im_col_dup(st, 2);
             f->size = sqlite3_column_int64(st, 3);
             f->mtime_ns = sqlite3_column_int64(st, 4);
-            f->fmt = fmt_by_name((const char *)sqlite3_column_text(st, 5));
-            f->folder = col_dup(st, 6);
-            f->dest_name = col_dup(st, 7);
-            f->damaged = col_dup(st, 8);
+            f->fmt = im_fmt_by_name((const char *)sqlite3_column_text(st, 5));
+            f->folder = im_col_dup(st, 6);
+            f->dest_name = im_col_dup(st, 7);
+            f->damaged = im_col_dup(st, 8);
             if (sqlite3_column_bytes(st, 9) == 32) { memcpy(f->scan_sha, sqlite3_column_blob(st, 9), 32); f->has_scan_sha = 1; }
             if (sqlite3_column_bytes(st, 10) == 32) { memcpy(f->sha, sqlite3_column_blob(st, 10), 32); f->has_sha = 1; }
-            f->state = col_dup(st, 11);
+            f->state = im_col_dup(st, 11);
             f->asset_id = sqlite3_column_int64(st, 12);
             f->dup_of = sqlite3_column_int64(st, 13);
-            f->error = col_dup(st, 14);
-            f->message = col_dup(st, 15);
+            f->error = im_col_dup(st, 14);
+            f->message = im_col_dup(st, 15);
+            f->scan_dup = sqlite3_column_int(st, 16);
             if (!f->rel || !f->source_path || !f->folder || !f->dest_name || !f->state) { rc = SQLITE_NOMEM; break; }
         }
         if (rc == SQLITE_OK && s != SQLITE_DONE) rc = s;
@@ -580,28 +564,58 @@ static int load(run *r) {
     return rc;
 }
 
-static void set_state(row *f, const char *state) {
+void im_set_state(im_row *f, const char *state) {
     char *s = im_strdup(state);
     if (s) { free(f->state); f->state = s; }
 }
 
-static int fail_file(run *r, row *f, const char *code, const char *msg) {
+int im_fail_file(im_run *r, im_row *f, const char *code, const char *msg) {
     pthread_mutex_lock(&r->a->mu);
-    int rc = q_run(r->a->db, "UPDATE import_files SET state = 'failed', error = ?1, message = ?2 WHERE import_id = ?3 AND idx = ?4",
+    int rc = im_q_run(r->a->db, "UPDATE import_files SET state = 'failed', error = ?1, message = ?2 WHERE import_id = ?3 AND idx = ?4",
                    "ttti", code, msg, r->id, f->idx);
     pthread_mutex_unlock(&r->a->mu);
-    set_state(f, "failed");
+    im_set_state(f, "failed");
     free(f->error); free(f->message);
     f->error = im_strdup(code);
     f->message = im_strdup(msg);
     im_log("import %s: %s: %s", r->id, f->rel, msg);
+    wire_job_log(r->job, "warn", "%s: %s: %s", f->rel, code, msg); /* run.go failFile */
     return rc;
 }
 
-static void part_name(const row *f, char *out, size_t cap) { snprintf(out, cap, "%lld.part", (long long)f->idx); }
+static int64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* run.go publishImport: the `import` event of this run (phase copy, store or done; the hub
+ * throttles it to 2/s per import and always sends store and done). `stored` is re-read for a
+ * final phase or after a second. Nothing is sent outside a registered job (no job id). */
+static void publish(im_run *r, const char *phase, int final) {
+    long long seq = wire_job_seq(r->job);
+    if (seq <= 0) return;
+    int64_t now = mono_ms();
+    if (final || r->stored_at == 0 || now - r->stored_at >= 1000) {
+        int64_t n = 0;
+        pthread_mutex_lock(&r->a->mu);
+        int rc = im_q_int(r->a->db, &n, NULL, "SELECT count(*) FROM assets WHERE import_id = ?1 AND tier <> ''", "t", r->id);
+        pthread_mutex_unlock(&r->a->mu);
+        if (rc == SQLITE_OK) r->stored = n;
+        r->stored_at = now;
+    }
+    char jid[32];
+    snprintf(jid, sizeof jid, IM_JOB_ID_FMT, seq);
+    wire_import d = {.import_id = r->id, .job_id = jid, .phase = phase, .files_done = r->done, .files_total = r->total,
+                     .bytes_done = r->bytes_done, .bytes_total = r->bytes_total, .stored = r->stored,
+                     .inbox_paused = 0 /* no inbox staging: copying never pauses */};
+    if (wire_ev_import(&d) != 0 && errno != ECANCELED) im_log("import %s: the import event was not sent (%s)", r->id, strerror(errno));
+}
+
+static void part_name(const im_row *f, char *out, size_t cap) { snprintf(out, cap, "%lld.part", (long long)f->idx); }
 
 /* Opens the planned source file: it must still be inside ROOT/inbox or ROOT/originals. */
-static int open_source(const row *f) {
+static int open_source(const im_row *f) {
     const char *rel;
     int area = im_area(G.root, f->source_path, &rel);
     if (!im_clean_abs(f->source_path) || (area != IM_AREA_INBOX && area != IM_AREA_ORIGINALS) || !*rel)
@@ -610,15 +624,17 @@ static int open_source(const row *f) {
 }
 
 /* Writes the renditions of a stored file (best effort: a file without them is still imported). */
-static void renditions(int fd, int fmt, im_meta *m, const uint8_t rend[32], int render) {
+static void renditions(ok_job *job, const char *rel, int fd, int fmt, im_meta *m, const uint8_t rend[32], int render) {
     uint8_t *pv = NULL, *th = NULL;
     size_t pn = 0, tn = 0;
     im_describe(fd, fmt, render, m, &pv, &pn, &th, &tn);
     if (th && pv) {
         char hex[65];
         im_hex(rend, 32, hex);
-        if (im_put_rendition(G.root, "previews", hex, pv, pn) != 0 || im_put_rendition(G.root, "thumbs", hex, th, tn) != 0)
+        if (im_put_rendition(G.root, "previews", hex, pv, pn) != 0 || im_put_rendition(G.root, "thumbs", hex, th, tn) != 0) {
             im_log("renditions of %s could not be written", hex);
+            wire_job_log(job, "warn", "%s: thumbnail not cached: the cache could not be written", rel); /* run.go describe */
+        }
     }
     free(pv);
     free(th);
@@ -627,7 +643,7 @@ static void renditions(int fd, int fmt, im_meta *m, const uint8_t rend[32], int 
 /* Links the part of an inserted row to its final name in the working tier root, renaming the
  * asset when a file of that name appeared meanwhile. Returns 0, 1 (no part), or -1. The caller
  * holds a->tier_mu (not a->mu). */
-static int link_part(run *r, row *f, const char *folder_path) {
+static int link_part(im_run *r, im_row *f, const char *folder_path) {
     char part[32];
     part_name(f, part, sizeof part);
     int dfd = im_mkdirs_in(G.root, r->tier, folder_path);
@@ -642,18 +658,18 @@ static int link_part(run *r, row *f, const char *folder_path) {
         sqlite3 *db = r->a->db;
         char *orig = im_clean_name(strrchr(f->rel, '/') ? strrchr(f->rel, '/') + 1 : f->rel), *name = NULL;
         int64_t folder_id = 0;
-        int s = q_int(db, &folder_id, NULL, "SELECT folder_id FROM assets WHERE id = ?1", "i", f->asset_id);
-        if (s == SQLITE_OK && orig) s = q_exec(db, "BEGIN IMMEDIATE");
-        if (s == SQLITE_OK) s = free_name(db, folder_id, dfd, f->dest_name, orig, &name);
+        int s = im_q_int(db, &folder_id, NULL, "SELECT folder_id FROM assets WHERE id = ?1", "i", f->asset_id);
+        if (s == SQLITE_OK && orig) s = im_q_exec(db, "BEGIN IMMEDIATE");
+        if (s == SQLITE_OK) s = im_free_name(db, folder_id, dfd, f->dest_name, orig, &name);
         char *fold = name ? im_fold(name) : NULL, *wp = name ? im_printf("%s/%s", folder_path, name) : NULL;
         if (s == SQLITE_OK && (!fold || !wp)) s = SQLITE_NOMEM;
         if (s == SQLITE_OK)
-            s = q_run(db, "UPDATE assets SET name = ?1, name_fold = ?2, want_path = ?3, stored_path = ?3 WHERE id = ?4",
+            s = im_q_run(db, "UPDATE assets SET name = ?1, name_fold = ?2, want_path = ?3, stored_path = ?3 WHERE id = ?4",
                       "ttti", name, fold, wp, f->asset_id);
         if (s == SQLITE_OK)
-            s = q_run(db, "UPDATE import_files SET dest_name = ?1 WHERE import_id = ?2 AND idx = ?3", "tti", name, r->id, f->idx);
-        if (s == SQLITE_OK) s = q_exec(db, "COMMIT");
-        if (s != SQLITE_OK) rollback(db);
+            s = im_q_run(db, "UPDATE import_files SET dest_name = ?1 WHERE import_id = ?2 AND idx = ?3", "tti", name, r->id, f->idx);
+        if (s == SQLITE_OK) s = im_q_exec(db, "COMMIT");
+        if (s != SQLITE_OK) im_rollback(db);
         pthread_mutex_unlock(&r->a->mu);
         free(orig); free(fold); free(wp);
         if (s != SQLITE_OK) { free(name); break; }
@@ -669,16 +685,16 @@ static int link_part(run *r, row *f, const char *folder_path) {
     return rc;
 }
 
-static int mark_stored(run *r, row *f) {
+static int mark_stored(im_run *r, im_row *f) {
     pthread_mutex_lock(&r->a->mu);
-    int rc = q_run(r->a->db, "UPDATE import_files SET state = 'stored' WHERE import_id = ?1 AND idx = ?2", "ti", r->id, f->idx);
+    int rc = im_q_run(r->a->db, "UPDATE import_files SET state = 'stored' WHERE import_id = ?1 AND idx = ?2", "ti", r->id, f->idx);
     pthread_mutex_unlock(&r->a->mu);
-    if (rc == SQLITE_OK) set_state(f, "stored");
+    if (rc == SQLITE_OK) im_set_state(f, "stored");
     return rc;
 }
 
 /* The asset's folder path, name and rendition key. */
-static int asset_place(run *r, int64_t id, char **path, char **name, uint8_t rend[32]) {
+static int asset_place(im_run *r, int64_t id, char **path, char **name, uint8_t rend[32]) {
     pthread_mutex_lock(&r->a->mu);
     sqlite3_stmt *st = NULL;
     int rc = sqlite3_prepare_v2(r->a->db, "SELECT f.path, a.name, a.sha256 FROM assets a JOIN folders f ON f.id = a.folder_id"
@@ -687,8 +703,8 @@ static int asset_place(run *r, int64_t id, char **path, char **name, uint8_t ren
     if (rc == SQLITE_OK) {
         sqlite3_bind_int64(st, 1, id);
         if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_bytes(st, 2) == 32) {
-            *path = col_dup(st, 0);
-            *name = col_dup(st, 1);
+            *path = im_col_dup(st, 0);
+            *name = im_col_dup(st, 1);
             memcpy(rend, sqlite3_column_blob(st, 2), 32);
         } else rc = SQLITE_NOTFOUND;
     }
@@ -700,7 +716,7 @@ static int asset_place(run *r, int64_t id, char **path, char **name, uint8_t ren
 
 /* Finishes an inserted row after a restart (see the top of the file). The final file is hashed
  * without a->tier_mu; the link of the part and the roll back of the row are made under it. */
-static int recover_row(run *r, row *f) {
+static int recover_row(im_run *r, im_row *f) {
     char *path = NULL, *name = NULL;
     uint8_t rend[32];
     int rc = asset_place(r, f->asset_id, &path, &name, rend);
@@ -728,7 +744,7 @@ static int recover_row(run *r, row *f) {
         }
         if (ok) {
             im_meta m;
-            renditions(fd, f->fmt, &m, rend, 1);
+            renditions(r->job, f->rel, fd, f->fmt, &m, rend, 1);
         }
         if (fd >= 0) close(fd);
     }
@@ -744,18 +760,18 @@ static int recover_row(run *r, row *f) {
     pthread_mutex_lock(&r->a->tier_mu);
     pthread_mutex_lock(&r->a->mu);
     sqlite3 *db = r->a->db;
-    int s = q_exec(db, "BEGIN IMMEDIATE");
-    if (s == SQLITE_OK) s = q_run(db, "DELETE FROM assets WHERE id = ?1 AND import_id = ?2", "it", f->asset_id, r->id);
+    int s = im_q_exec(db, "BEGIN IMMEDIATE");
+    if (s == SQLITE_OK) s = im_q_run(db, "DELETE FROM assets WHERE id = ?1 AND import_id = ?2", "it", f->asset_id, r->id);
     if (s == SQLITE_OK)
-        s = q_run(db, "UPDATE import_files SET state = 'pending', asset_id = NULL, sha = NULL WHERE import_id = ?1 AND idx = ?2",
+        s = im_q_run(db, "UPDATE import_files SET state = 'pending', asset_id = NULL, sha = NULL WHERE import_id = ?1 AND idx = ?2",
                   "ti", r->id, f->idx);
-    if (s == SQLITE_OK) s = q_exec(db, "COMMIT");
-    if (s != SQLITE_OK) rollback(db);
+    if (s == SQLITE_OK) s = im_q_exec(db, "COMMIT");
+    if (s != SQLITE_OK) im_rollback(db);
     pthread_mutex_unlock(&r->a->mu);
     pthread_mutex_unlock(&r->a->tier_mu);
     if (s == SQLITE_OK) {
         im_log("import %s: %s: rolled back after an interruption; copying it again", r->id, f->rel);
-        set_state(f, "pending");
+        im_set_state(f, "pending");
         f->asset_id = 0;
         f->has_sha = 0;
     }
@@ -763,21 +779,21 @@ static int recover_row(run *r, row *f) {
 }
 
 /* Copies, catalogues and stores one pending row. Returns SQLITE_OK unless the catalog failed. */
-static int process(run *r, row *f) {
+static int process(im_run *r, im_row *f) {
     int src = open_source(f);
     if (src < 0) {
-        return fail_file(r, f, src == -IM_E_NOTFOUND ? "source_missing" : "read_error",
+        return im_fail_file(r, f, src == -IM_E_NOTFOUND ? "source_missing" : "read_error",
                          src == -IM_E_NOTFOUND ? "the source file is gone" : "the source file cannot be read");
     }
     struct stat st;
     if (fstat(src, &st) != 0 || st.st_size != f->size || im_mtime_ns(&st) != f->mtime_ns) {
         close(src);
-        return fail_file(r, f, "source_changed", "the file changed since the scan");
+        return im_fail_file(r, f, "source_changed", "the file changed since the scan");
     }
     int64_t free_b = im_free_bytes(G.root);
     if (free_b >= 0 && free_b - f->size < IM_MIN_FREE) {
         close(src);
-        return fail_file(r, f, "no_space", "not enough free space for this file");
+        return im_fail_file(r, f, "no_space", "not enough free space for this file");
     }
     char part[32];
     part_name(f, part, sizeof part);
@@ -786,16 +802,17 @@ static int process(run *r, row *f) {
     int64_t copied = 0;
     int c = im_copy_hash(src, r->tmp, part, f->size, sha, &copied, r->job);
     close(src);
+    r->bytes_done += copied < f->size ? copied : f->size; /* run.go copyOne: chunks written, never past the size */
     if (c != 0) {
         if (ok_job_cancelled(r->job)) return SQLITE_OK; /* stays pending: cancelled below */
-        return fail_file(r, f, c == -IM_E_SPACE ? "no_space" : "read_error", "the file could not be copied");
+        return im_fail_file(r, f, c == -IM_E_SPACE ? "no_space" : "read_error", "the file could not be copied");
     }
     if (copied != f->size || (f->has_scan_sha && memcmp(sha, f->scan_sha, 32) != 0)) {
         unlinkat(r->tmp, part, 0);
-        return fail_file(r, f, "source_changed", "the file changed since the scan");
+        return im_fail_file(r, f, "source_changed", "the file changed since the scan");
     }
     im_fsync_dir(r->tmp);
-    kill_point("copied", f->idx);
+    im_kill_point("copied", f->idx);
     /* First decode (metadata) from the private copy. */
     int pfd = openat(r->tmp, part, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     im_meta m;
@@ -819,36 +836,36 @@ static int process(run *r, row *f) {
     int64_t dup = 0, folder_id = 0, asset_id = 0;
     int trash_only = 0, dfd = -1;
     char *fpath = NULL, *name = NULL, *orig = NULL, *wp = NULL;
-    int rc = q_exec(db, "BEGIN IMMEDIATE");
-    if (rc == SQLITE_OK) rc = match_sha(db, sha, &dup, &trash_only);
+    int rc = im_q_exec(db, "BEGIN IMMEDIATE");
+    if (rc == SQLITE_OK) rc = im_match_sha(db, sha, &dup, &trash_only);
     if (rc == SQLITE_OK && dup) {
-        rc = q_run(db, "UPDATE import_files SET state = 'duplicate', dup_of = ?1, sha = ?2 WHERE import_id = ?3 AND idx = ?4",
+        rc = im_q_run(db, "UPDATE import_files SET state = 'duplicate', dup_of = ?1, sha = ?2 WHERE import_id = ?3 AND idx = ?4",
                    "ibti", dup, sha, r->id, f->idx);
     } else if (rc == SQLITE_OK) {
         if (trash_only) {
-            if (derived_sha(sha, na.rend) == 0) na.derived = 1;
+            if (im_derived_sha(sha, na.rend) == 0) na.derived = 1;
             else rc = SQLITE_ERROR;
         }
-        if (rc == SQLITE_OK) rc = ensure_folder(db, f->folder, &folder_id, &fpath);
+        if (rc == SQLITE_OK) rc = im_ensure_folder(db, f->folder, &folder_id, &fpath);
         if (rc == SQLITE_OK) {
             int d = im_open_in(G.root, r->tier, fpath, 'd');
             dfd = d >= 0 ? d : -1;
             const char *slash = strrchr(f->rel, '/');
             orig = im_clean_name(slash ? slash + 1 : f->rel);
-            rc = orig ? free_name(db, folder_id, dfd, f->dest_name, orig, &name) : SQLITE_NOMEM;
+            rc = orig ? im_free_name(db, folder_id, dfd, f->dest_name, orig, &name) : SQLITE_NOMEM;
         }
         if (rc == SQLITE_OK) rc = (wp = im_printf("%s/%s", fpath, name)) ? SQLITE_OK : SQLITE_NOMEM;
         if (rc == SQLITE_OK) rc = insert_asset(db, &na, folder_id, name, wp, wp, &asset_id);
         if (rc == SQLITE_OK) {
             const char *code = m.problem[0] ? m.problem : NULL;
-            rc = q_run(db, "UPDATE import_files SET state = 'inserted', asset_id = ?1, dest_name = ?2, sha = ?3, damaged = ?4,"
+            rc = im_q_run(db, "UPDATE import_files SET state = 'inserted', asset_id = ?1, dest_name = ?2, sha = ?3, damaged = ?4,"
                            " error = ?5, message = ?6 WHERE import_id = ?7 AND idx = ?8", "itbttt" "ti",
                        asset_id, name, sha, truncated ? "truncated" : (f->damaged ? f->damaged : NULL), code,
                        code ? "the first decode reported a problem" : NULL, r->id, f->idx);
         }
     }
-    if (rc == SQLITE_OK) rc = q_exec(db, "COMMIT");
-    if (rc != SQLITE_OK) rollback(db);
+    if (rc == SQLITE_OK) rc = im_q_exec(db, "COMMIT");
+    if (rc != SQLITE_OK) im_rollback(db);
     pthread_mutex_unlock(&r->a->mu);
     if (dfd >= 0) close(dfd);
     free(orig);
@@ -860,39 +877,41 @@ static int process(run *r, row *f) {
         free(fpath);
         free(name);
         im_log("import %s: %s: catalog error %d", r->id, f->rel, rc);
-        return fail_file(r, f, "internal_error", "the catalog refused the file");
+        return im_fail_file(r, f, "internal_error", "the catalog refused the file");
     }
     if (dup) {
         if (pfd >= 0) close(pfd);
         unlinkat(r->tmp, part, 0);
-        set_state(f, "duplicate");
+        im_set_state(f, "duplicate");
         f->dup_of = dup;
         memcpy(f->sha, sha, 32);
         f->has_sha = 1;
         return SQLITE_OK;
     }
-    set_state(f, "inserted");
+    if (m.problem[0] && strcmp(m.problem, "no_preview") != 0) /* run.go describe */
+        wire_job_log(r->job, "warn", "%s: imported without metadata or preview: the first decode reported %s", f->rel, m.problem);
+    im_set_state(f, "inserted");
     f->asset_id = asset_id;
     memcpy(f->sha, sha, 32);
     f->has_sha = 1;
     free(f->dest_name);
     f->dest_name = name;
     if (truncated) { free(f->damaged); f->damaged = im_strdup("truncated"); }
-    kill_point("inserted", f->idx);
+    im_kill_point("inserted", f->idx);
     int linked = link_part(r, f, fpath);
     pthread_mutex_unlock(&r->a->tier_mu);
     if (linked != 0) {
         if (pfd >= 0) close(pfd);
         free(fpath);
         return recover_row(r, f) == SQLITE_OK && strcmp(f->state, "pending") == 0
-                   ? fail_file(r, f, "write_error", "the file could not be stored")
+                   ? im_fail_file(r, f, "write_error", "the file could not be stored")
                    : SQLITE_OK;
     }
     free(fpath);
-    kill_point("linked", f->idx);
+    im_kill_point("linked", f->idx);
     if (pfd >= 0) {
         im_meta m2;
-        renditions(pfd, f->fmt, &m2, na.rend, 1);
+        renditions(r->job, f->rel, pfd, f->fmt, &m2, na.rend, 1);
         close(pfd);
     }
     return mark_stored(r, f);
@@ -900,11 +919,11 @@ static int process(run *r, row *f) {
 
 /* run.go stack: RAW+JPEG pairs of this import (same folder, same final base name) become one
  * stack, RAW on top, unless one of them is stacked already. */
-static int stack(run *r) {
+int im_stack(im_run *r) {
     pthread_mutex_lock(&r->a->mu);
     sqlite3 *db = r->a->db;
     sqlite3_stmt *st = NULL;
-    int rc = q_exec(db, "BEGIN IMMEDIATE");
+    int rc = im_q_exec(db, "BEGIN IMMEDIATE");
     if (rc == SQLITE_OK)
         rc = sqlite3_prepare_v2(db, "SELECT id, folder_id, name, kind, stack_id IS NOT NULL, ifnull(import_id, '') = ?1 FROM assets"
                                     " WHERE trashed_at IS NULL AND copy_of IS NULL AND kind IN ('raw', 'jpeg') AND folder_id IN"
@@ -950,52 +969,52 @@ static int stack(run *r) {
             if (!v[j].raw && !jpg) jpg = &v[j];
         }
         if (raw && jpg && (raw->mine || jpg->mine))
-            rc = q_run(db, "UPDATE assets SET stack_id = ?1, stack_top = (id = ?1) WHERE id IN (?1, ?2)", "ii", raw->id, jpg->id);
+            rc = im_q_run(db, "UPDATE assets SET stack_id = ?1, stack_top = (id = ?1) WHERE id IN (?1, ?2)", "ii", raw->id, jpg->id);
     }
     for (size_t i = 0; i < n; i++) free(v[i].key);
     free(v);
-    if (rc == SQLITE_OK) rc = q_exec(db, "COMMIT");
-    if (rc != SQLITE_OK) rollback(db);
+    if (rc == SQLITE_OK) rc = im_q_exec(db, "COMMIT");
+    if (rc != SQLITE_OK) im_rollback(db);
     pthread_mutex_unlock(&r->a->mu);
     return rc;
 }
 
-static int finish(run *r, int cancelled) {
+static int finish(im_run *r, int cancelled) {
     pthread_mutex_lock(&r->a->mu);
     sqlite3 *db = r->a->db;
     char *now = im_now_text();
-    int rc = q_exec(db, "BEGIN IMMEDIATE");
+    int rc = im_q_exec(db, "BEGIN IMMEDIATE");
     if (rc == SQLITE_OK && cancelled)
-        rc = q_run(db, "UPDATE import_files SET state = 'cancelled' WHERE import_id = ?1 AND state IN ('pending', 'copied')", "t", r->id);
+        rc = im_q_run(db, "UPDATE import_files SET state = 'cancelled' WHERE import_id = ?1 AND state IN ('pending', 'copied')", "t", r->id);
     if (rc == SQLITE_OK)
-        rc = q_run(db, "UPDATE import_files SET dup_of = (SELECT id FROM assets WHERE copy_of IS NULL AND trashed_at IS NULL"
+        rc = im_q_run(db, "UPDATE import_files SET dup_of = (SELECT id FROM assets WHERE copy_of IS NULL AND trashed_at IS NULL"
                        " AND ((file_sha256 IS NULL AND sha256 = import_files.sha) OR file_sha256 = import_files.sha) ORDER BY id LIMIT 1)"
                        " WHERE import_id = ?1 AND state = 'duplicate' AND dup_of IS NULL AND sha IS NOT NULL", "t", r->id);
     if (rc == SQLITE_OK)
-        rc = q_run(db, "UPDATE imports SET state = ?1, finished_at = ?2 WHERE import_id = ?3", "ttt",
+        rc = im_q_run(db, "UPDATE imports SET state = ?1, finished_at = ?2 WHERE import_id = ?3", "ttt",
                    cancelled ? "cancelled" : "done", now, r->id);
-    if (rc == SQLITE_OK) rc = q_exec(db, "COMMIT");
-    if (rc != SQLITE_OK) rollback(db);
+    if (rc == SQLITE_OK) rc = im_q_exec(db, "COMMIT");
+    if (rc != SQLITE_OK) im_rollback(db);
     pthread_mutex_unlock(&r->a->mu);
     free(now);
     return rc;
 }
 
 /* plan.go Result, as JSON. */
-static char *result_json(run *r) {
+char *im_result_json(im_run *r) {
     int64_t folder_id = 0;
     int found = 0;
     if (r->dest && *r->dest) {
         char *fold = im_fold(r->dest);
         pthread_mutex_lock(&r->a->mu);
-        if (fold) q_int(r->a->db, &folder_id, &found, "SELECT id FROM folders WHERE path_fold = ?1", "t", fold);
+        if (fold) im_q_int(r->a->db, &folder_id, &found, "SELECT id FROM folders WHERE path_fold = ?1", "t", fold);
         pthread_mutex_unlock(&r->a->mu);
         free(fold);
     }
     long imported = 0, dups = 0, excl = 0;
     im_jb dmg = {0}, col = {0}, fl = {0};
     for (size_t i = 0; i < r->n; i++) {
-        row *f = &r->rows[i];
+        im_row *f = &r->rows[i];
         int imp = strcmp(f->state, "inserted") == 0 || strcmp(f->state, "stored") == 0;
         if (imp) imported++;
         else if (strcmp(f->state, "duplicate") == 0) dups++;
@@ -1054,7 +1073,7 @@ static char *result_json(run *r) {
 }
 
 /* Removes the parts no inserted row needs. */
-static void clean_parts(run *r) {
+static void clean_parts(im_run *r) {
     int d = dup(r->tmp);
     DIR *dir = d >= 0 ? fdopendir(d) : NULL;
     if (!dir) { if (d >= 0) close(d); return; }
@@ -1072,21 +1091,55 @@ static void clean_parts(run *r) {
     closedir(dir);
 }
 
-static void report(run *r) {
-    char *res = result_json(r);
-    long imported = 0, dups = 0, excl = 0, failed = 0;
+/* The job's result (plan.go Result). With logged (the end of run.go Run) also Go's log line:
+ * "cancelled" for an import the user cancelled, else "done". Progress is r->done of r->total. */
+void im_report(im_run *r, int logged, int cancelled) {
+    char *res = im_result_json(r);
+    long imported = 0, dups = 0, excl = 0, failed = 0, damaged = 0;
     for (size_t i = 0; i < r->n; i++) {
-        const char *st = r->rows[i].state;
-        if (!strcmp(st, "inserted") || !strcmp(st, "stored")) imported++;
+        const im_row *f = &r->rows[i];
+        const char *st = f->state;
+        int imp = !strcmp(st, "inserted") || !strcmp(st, "stored");
+        if (imp) imported++;
         else if (!strcmp(st, "duplicate")) dups++;
         else if (!strcmp(st, "excluded") || !strcmp(st, "cancelled")) excl++;
         else if (!strcmp(st, "failed")) failed++;
+        if (f->damaged && (!strcmp(f->damaged, "empty") || (imp && !strcmp(f->damaged, "truncated")))) damaged++;
     }
+    if (logged && cancelled) wire_job_log(r->job, "info", "import %s cancelled: %ld imported", r->id, imported);
+    else if (logged)
+        wire_job_log(r->job, "info", "import %s done: %ld imported, %ld duplicates, %ld damaged, %ld failed", r->id, imported,
+                     dups, damaged, failed);
     char counts[200];
     snprintf(counts, sizeof counts, "{\"import_id\":\"%s\",\"imported\":%ld,\"duplicates\":%ld,\"excluded\":%ld,"
              "\"failed_count\":%ld,\"truncated\":true}", r->id, imported, dups, excl, failed);
-    im_job_result(r->job, r->done, (unsigned)r->n, res, counts);
+    im_job_result(r->job, r->done, r->total, res, counts);
     free(res);
+}
+
+/* run.go run: what this run has to do (after recovery: rows rolled back are pending again). */
+static void count_work(im_run *r) {
+    r->done = r->total = 0;
+    r->bytes_done = r->bytes_total = 0;
+    for (size_t i = 0; i < r->n; i++) {
+        const im_row *f = &r->rows[i];
+        if (!strcmp(f->state, "pending")) {
+            r->total++;
+            r->bytes_total += f->size;
+        } else if (!strcmp(f->state, "inserted")) {
+            r->total++;
+        } else if (!strcmp(f->state, "stored") || !strcmp(f->state, "failed") ||
+                   (!strcmp(f->state, "duplicate") && !f->scan_dup)) {
+            r->total++;
+            r->done++;
+        }
+    }
+}
+
+/* The base name of a rel path (path.Base). */
+static const char *base_name(const char *rel) {
+    const char *slash = strrchr(rel, '/');
+    return slash ? slash + 1 : rel;
 }
 
 void im_import_arg_free(void *arg) {
@@ -1104,24 +1157,26 @@ void im_inplace_arg_free(void *arg) {
 int im_import_job(ok_job *job, void *arg) {
     const im_jobarg *ja = arg;
     const char *id = ja->text;
-    run r = {.a = G.a, .job = job, .id = id, .tmp = -1};
-    int rc = load(&r), cancelled = 0, failed = 0, resume_next = 1;
+    im_run r = {.a = G.a, .job = job, .id = id, .tmp = -1};
+    if (ja->resumed) wire_job_log(job, "info", "import %s: resuming after a restart", id); /* importapi importJob */
+    int rc = im_load(&r), cancelled = 0, failed = 0, resume_next = 1;
     if (rc != SQLITE_OK) {
         im_log("import %s: cannot load the plan (%d)", id, rc);
+        wire_job_fail(job, "internal_error", "import %s: cannot load the plan (%s)", id, sqlite3_errstr(rc));
         failed = 1;
         goto out;
     }
-    if (strcmp(r.state, "running") != 0) { /* finished already: report it */
-        r.done = (unsigned)r.n;
-        report(&r);
+    if (strcmp(r.state, "running") != 0) { /* finished already: report it (Go: Result, no progress) */
+        im_report(&r, 0, 0);
         goto out;
     }
     /* The files land in the working tier root; without it nothing is copied and the import stays
      * running, so the next start (or a later resume) continues it. */
     int tr = im_tier_dir(r.a, "working", r.tier, sizeof r.tier);
     if (tr != IM_TIER_ONLINE) {
-        im_log("import %s: the working root is %s; the import resumes with the next start", id,
-               tr == IM_TIER_UNSET ? "not set" : tr == IM_TIER_INVALID ? "not below ROOT/originals" : "offline");
+        const char *why = tr == IM_TIER_UNSET ? "not set" : tr == IM_TIER_INVALID ? "not below ROOT/originals" : "offline";
+        im_log("import %s: the working root is %s; the import resumes with the next start", id, why);
+        wire_job_fail(job, "root_offline", "the working root is %s; the import resumes with the next start", why);
         ok_job_progress(job, 0, (unsigned)r.n, "the working root is offline; the import resumes with the next start");
         failed = 1;
         goto out;
@@ -1130,54 +1185,75 @@ int im_import_job(ok_job *job, void *arg) {
     r.tmp = im_mkdirs_in(G.root, "temp", r.tmpname);
     if (r.tmp < 0) {
         im_log("import %s: cannot create its temp directory", id);
+        wire_job_fail(job, "internal_error", "import %s: cannot create its temp directory", id);
         failed = 1;
         goto out;
     }
+    wire_job_unit(job, "files"); /* run.go Run: p.SetUnit("files") once the inbox is prepared */
     clean_parts(&r);
     for (size_t i = 0; i < r.n; i++) {
-        row *f = &r.rows[i];
-        if (strcmp(f->state, "copied") == 0) set_state(f, "pending");
+        im_row *f = &r.rows[i];
+        if (strcmp(f->state, "copied") == 0) im_set_state(f, "pending");
         if (strcmp(f->state, "inserted") == 0 && recover_row(&r, f) != SQLITE_OK) failed = 1;
     }
-    unsigned total = (unsigned)r.n;
-    for (size_t i = 0; i < r.n; i++)
-        if (strcmp(r.rows[i].state, "pending") != 0) r.done++;
-    ok_job_progress(job, r.done, total, "importing");
+    count_work(&r);
+    ok_job_progress(job, r.done, r.total, "");
+    publish(&r, "copy", 0);
     for (size_t i = 0; i < r.n && !failed; i++) {
-        row *f = &r.rows[i];
+        im_row *f = &r.rows[i];
         if (strcmp(f->state, "pending") != 0) continue;
         if (ok_job_cancelled(job)) { cancelled = 1; break; }
         if (process(&r, f) != SQLITE_OK) failed = 1;
-        if (strcmp(f->state, "pending") == 0 && ok_job_cancelled(job)) { cancelled = 1; break; }
+        if (strcmp(f->state, "pending") == 0) {
+            if (ok_job_cancelled(job)) { cancelled = 1; break; }
+            continue;
+        }
         r.done++;
-        ok_job_progress(job, r.done, total, f->rel);
+        ok_job_progress(job, r.done, r.total, base_name(f->rel));
+        publish(&r, "copy", 0);
     }
     if (ok_job_cancelled(job)) cancelled = 1;
     if (cancelled && !failed && app_stopping()) {
         /* The daemon stops (it cancels every job): not the user's cancel. The import stays
          * running with its pending rows and resumes with the next start, as after a crash. */
-        ok_job_progress(job, r.done, total, "the daemon stopped; the import resumes with the next start");
+        publish(&r, "copy", 1);
+        ok_job_progress(job, r.done, r.total, "the daemon stopped; the import resumes with the next start");
         im_log("import %s: interrupted by the stop; it resumes with the next start", id);
         resume_next = 0;
         goto out;
     }
+    if (cancelled && !failed)
+        wire_job_log(job, "info", "import %s cancelled: files not copied yet are left out; files already in the inbox are finished",
+                     id);
     if (!failed) {
-        if (stack(&r) != SQLITE_OK) im_log("import %s: stacking failed", id);
+        publish(&r, "store", 1);
+        if (im_stack(&r) != SQLITE_OK) {
+            im_log("import %s: stacking failed", id);
+            wire_job_log(job, "warn", "import %s: RAW+JPEG pairs could not be stacked", id);
+        }
         if (finish(&r, cancelled) != SQLITE_OK) failed = 1;
     }
     if (!failed) {
-        if (load(&r) == SQLITE_OK) report(&r);
+        rc = im_load(&r); /* the rows as finished (the counts stay) */
+        if (rc == SQLITE_OK) {
+            publish(&r, "done", 1);
+            im_report(&r, 1, cancelled);
+        } else {
+            im_log("import %s: cannot read its result (%d)", id, rc);
+        }
         int t = im_open_in(G.root, "temp", "", 'd');
         if (t >= 0) {
             unlinkat(t, r.tmpname, AT_REMOVEDIR); /* only when empty */
             close(t);
         }
     } else {
-        ok_job_progress(job, r.done, (unsigned)r.n, "the import stopped on a catalog error; it resumes with the next start");
+        publish(&r, "copy", 1);
+        wire_job_fail(job, "internal_error", "import %s stopped on a catalog error; it resumes with the next start", id);
+        ok_job_progress(job, r.done, r.total, "the import stopped on a catalog error; it resumes with the next start");
     }
 out:
     if (r.tmp >= 0) close(r.tmp);
-    rows_free(&r);
+    im_rows_free(&r);
     free(r.source); free(r.dest); free(r.state);
     im_job_done_import(ja->gen, resume_next);
     return failed ? -1 : cancelled ? 1 : 0;
@@ -1233,7 +1309,9 @@ static int ip_walk(ipwalk *w, int dfd, const char *rel) {
 
 static int by_iprel(const void *a, const void *b) { return strcmp(((const ipfile *)a)->rel, ((const ipfile *)b)->rel); }
 
-static void ip_fail(im_jb *fl, const char *rel, const char *tier, const char *code, const char *msg) {
+/* A file of the failed list; logged as Go's AddInPlace does (not a name conflict). */
+static void ip_fail(ok_job *job, im_jb *fl, const char *rel, const char *tier, const char *code, const char *msg) {
+    if (strcmp(code, "dest_exists") != 0) wire_job_log(job, "warn", "%s:%s: %s", tier, rel, msg);
     im_jb_raw(fl, fl->n ? ",{\"rel\":" : "{\"rel\":");
     im_jb_str(fl, rel);
     im_jb_raw(fl, ",\"root\":");
@@ -1253,19 +1331,19 @@ static int same_file(const struct stat *x, const struct stat *y) {
 /* One file of add in place: rel is below the root of tier (tierdir relative to ROOT).
  * 0 added, 1 known, 2 empty, or a failure written to fl. The file is hashed and decoded without
  * a->tier_mu; under it the file is checked to be the same one and its row inserted. */
-static int ip_one(app *a, const char *tier, const char *tierdir, const char *rel, im_jb *fl, int64_t *asset_id,
+static int ip_one(ok_job *job, app *a, const char *tier, const char *tierdir, const char *rel, im_jb *fl, int64_t *asset_id,
                   int *truncated) {
     const char *slash = strrchr(rel, '/');
     *truncated = 0;
     if (!slash) {
-        ip_fail(fl, rel, tier, "bad_request", "top of the root: photos live in folders");
+        ip_fail(job, fl, rel, tier, "bad_request", "top of the root: photos live in folders");
         return -1;
     }
     char *dir = strndup(rel, (size_t)(slash - rel));
     const char *name = slash + 1;
     int fd = dir ? im_open_in(G.root, tierdir, rel, 'f') : -1;
     if (fd < 0) {
-        ip_fail(fl, rel, tier, fd == -IM_E_NOTFOUND ? "source_missing" : "read_error", "cannot be read");
+        ip_fail(job, fl, rel, tier, fd == -IM_E_NOTFOUND ? "source_missing" : "read_error", "cannot be read");
         free(dir);
         return -1;
     }
@@ -1273,7 +1351,7 @@ static int ip_one(app *a, const char *tier, const char *tierdir, const char *rel
     uint8_t sha[32];
     int64_t n = 0;
     if (fstat(fd, &st) != 0 || im_hash_fd(fd, sha, &n, NULL) != 0 || n != st.st_size) {
-        ip_fail(fl, rel, tier, "read_error", "cannot be read");
+        ip_fail(job, fl, rel, tier, "read_error", "cannot be read");
         close(fd);
         free(dir);
         return -1;
@@ -1297,7 +1375,7 @@ static int ip_one(app *a, const char *tier, const char *tierdir, const char *rel
     if (cfd >= 0) close(cfd);
     if (!same) {
         pthread_mutex_unlock(&a->tier_mu);
-        ip_fail(fl, rel, tier, cfd == -IM_E_NOTFOUND ? "source_missing" : "source_changed", "the file changed while it was read");
+        ip_fail(job, fl, rel, tier, cfd == -IM_E_NOTFOUND ? "source_missing" : "source_changed", "the file changed while it was read");
         free(pv); free(th); free(dir);
         return -1;
     }
@@ -1306,27 +1384,27 @@ static int ip_one(app *a, const char *tier, const char *tierdir, const char *rel
     int64_t dup = 0, known = 0, folder_id = 0, taken = 0;
     int trash_only = 0, found = 0;
     char *fpath = NULL, *wp = NULL;
-    int rc = q_exec(db, "BEGIN IMMEDIATE");
+    int rc = im_q_exec(db, "BEGIN IMMEDIATE");
     if (rc == SQLITE_OK)
-        rc = q_int(db, &known, &found, "SELECT id FROM assets WHERE copy_of IS NULL AND tier = ?1 AND stored_path = ?2", "tt",
+        rc = im_q_int(db, &known, &found, "SELECT id FROM assets WHERE copy_of IS NULL AND tier = ?1 AND stored_path = ?2", "tt",
                    tier, rel);
-    if (rc == SQLITE_OK && !found) rc = match_sha(db, sha, &dup, &trash_only);
+    if (rc == SQLITE_OK && !found) rc = im_match_sha(db, sha, &dup, &trash_only);
     if (rc == SQLITE_OK && (found || dup)) out = 1;
     else if (rc == SQLITE_OK) {
         if (trash_only) {
-            if (derived_sha(sha, na.rend) == 0) na.derived = 1;
+            if (im_derived_sha(sha, na.rend) == 0) na.derived = 1;
             else rc = SQLITE_ERROR;
         }
         char *fold = im_fold(name);
         if (rc == SQLITE_OK && (!im_valid_name(name) || !im_valid_folder(dir, 0))) {
-            ip_fail(fl, rel, tier, "bad_request", "not a valid library name");
+            ip_fail(job, fl, rel, tier, "bad_request", "not a valid library name");
         } else if (rc == SQLITE_OK && fold) {
-            rc = ensure_folder(db, dir, &folder_id, &fpath);
+            rc = im_ensure_folder(db, dir, &folder_id, &fpath);
             int tf = 0;
             if (rc == SQLITE_OK)
-                rc = q_int(db, &taken, &tf, "SELECT id FROM assets WHERE folder_id = ?1 AND name_fold = ?2", "it", folder_id, fold);
+                rc = im_q_int(db, &taken, &tf, "SELECT id FROM assets WHERE folder_id = ?1 AND name_fold = ?2", "it", folder_id, fold);
             if (rc == SQLITE_OK && tf) {
-                ip_fail(fl, rel, tier, "dest_exists", "the folder has an asset of that name");
+                ip_fail(job, fl, rel, tier, "dest_exists", "the folder has an asset of that name");
             } else if (rc == SQLITE_OK) {
                 wp = im_printf("%s/%s", fpath, name);
                 rc = wp ? insert_asset(db, &na, folder_id, name, wp, rel, asset_id) : SQLITE_NOMEM;
@@ -1335,13 +1413,13 @@ static int ip_one(app *a, const char *tier, const char *tierdir, const char *rel
         } else if (rc == SQLITE_OK) rc = SQLITE_NOMEM;
         free(fold);
     }
-    if (rc == SQLITE_OK) rc = q_exec(db, "COMMIT");
-    if (rc != SQLITE_OK) rollback(db);
+    if (rc == SQLITE_OK) rc = im_q_exec(db, "COMMIT");
+    if (rc != SQLITE_OK) im_rollback(db);
     pthread_mutex_unlock(&a->mu);
     pthread_mutex_unlock(&a->tier_mu);
     if (rc != SQLITE_OK) {
         out = -1;
-        ip_fail(fl, rel, tier, "internal_error", "the catalog refused the file");
+        ip_fail(job, fl, rel, tier, "internal_error", "the catalog refused the file");
     }
     if (out == 0 && pv && th) {
         char hex[65];
@@ -1362,19 +1440,21 @@ int im_inplace_job(ok_job *job, void *arg) {
     const char *folder = ja->text[0] ? ja->text + 1 : "";
     app *a = G.a;
     long added = 0, known = 0, n_dmg = 0, n_fail = 0;
-    int cancelled = 0;
+    int cancelled = 0, failed = 0;
     unsigned seen = 0;
     im_jb dmg = {0}, fl = {0};
     static const char *const tiers[2] = {"working", "picked"};
-    for (int t = 0; t < 2 && !cancelled; t++) {
+    wire_job_unit(job, "files"); /* AddInPlace: p.SetUnit(jobs.UnitFiles) */
+    for (int t = 0; t < 2 && !cancelled && !failed; t++) {
         if (!(mask & (1 << t))) continue;
         const char *tier = tiers[t];
         char tierdir[PATH_MAX];
         if (im_tier_dir(a, tier, tierdir, sizeof tierdir) != IM_TIER_ONLINE) {
-            /* Checked when the job was asked for; the root went away since. */
-            ip_fail(&fl, folder, tier, "root_offline", "the root is offline");
-            n_fail++;
-            continue;
+            /* Checked when the job was asked for; the root went away since. Go (rootErr): the
+             * job fails root_offline with the result so far. */
+            wire_job_fail(job, "root_offline", "the %s root is offline", tier);
+            failed = 1;
+            break;
         }
         ipwalk w = {.job = job};
         ok_job_progress(job, seen, 0, "walking the folder");
@@ -1382,6 +1462,11 @@ int im_inplace_job(ok_job *job, void *arg) {
         if (dfd >= 0) {
             int rc = ip_walk(&w, dfd, folder);
             if (rc == -2) cancelled = 1;
+        } else if (dfd == -IM_E_NOTFOUND && *folder) {
+            wire_job_log(job, "info", "the %s root has no folder \"%s\"", tier, folder);
+        } else {
+            wire_job_fail(job, "io_error", "the %s root: %s cannot be read", tier, *folder ? folder : "its top level");
+            failed = 1;
         }
         if (w.n) qsort(w.v, w.n, sizeof *w.v, by_iprel);
         for (size_t i = 0; i < w.n && !cancelled; i++) {
@@ -1389,7 +1474,7 @@ int im_inplace_job(ok_job *job, void *arg) {
             ok_job_progress(job, seen + (unsigned)i, seen + (unsigned)w.n, w.v[i].rel);
             int64_t id = 0;
             int trunc = 0;
-            int k = ip_one(a, tier, tierdir, w.v[i].rel, &fl, &id, &trunc);
+            int k = ip_one(job, a, tier, tierdir, w.v[i].rel, &fl, &id, &trunc);
             if (k == 0) {
                 added++;
                 if (trunc) {
@@ -1421,10 +1506,12 @@ int im_inplace_job(ok_job *job, void *arg) {
     char counts[160];
     snprintf(counts, sizeof counts, "{\"added\":%ld,\"known\":%ld,\"damaged_count\":%ld,\"failed_count\":%ld,\"truncated\":true}",
              added, known, n_dmg, n_fail);
+    if (!cancelled && !failed)
+        wire_job_log(job, "info", "add in place: %ld added, %ld known, %ld damaged, %ld failed", added, known, n_dmg, n_fail);
     im_job_result(job, seen, seen, res, counts);
     im_jb_free(&b);
     im_jb_free(&dmg);
     im_jb_free(&fl);
     im_job_done_inplace(ja->gen);
-    return cancelled ? 1 : 0;
+    return failed ? -1 : cancelled ? 1 : 0;
 }
