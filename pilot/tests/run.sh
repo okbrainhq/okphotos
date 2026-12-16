@@ -73,11 +73,12 @@ cache_ok() {
 }
 
 # expect_json STATUS PATH JQ: status, JSON content type and a jq predicate on the body.
-expect_json() {
-  s=$(status GET "$2")
-  [ "$s" = "$1" ] || { fail "GET $2: status $s, want $1: $(head -c 300 "$T/body")"; return; }
-  [ "$(header content-type)" = application/json ] || fail "GET $2: content-type $(header content-type)"
-  jq -e "$3" "$T/body" >/dev/null 2>&1 || fail "GET $2: body $(head -c 300 "$T/body") does not satisfy $3"
+expect_json() { # STATUS PATH JQ [CURL ARGS]
+  ej_w=$1 ej_p=$2 ej_q=$3; shift 3
+  s=$(status GET "$ej_p" "$@")
+  [ "$s" = "$ej_w" ] || { fail "GET $ej_p $*: status $s, want $ej_w: $(head -c 300 "$T/body")"; return; }
+  [ "$(header content-type)" = application/json ] || fail "GET $ej_p $*: content-type $(header content-type)"
+  jq -e "$ej_q" "$T/body" >/dev/null 2>&1 || fail "GET $ej_p $*: body $(head -c 300 "$T/body") does not satisfy $ej_q"
 }
 
 # ---- refusals: never serve a directory that is not a pilot root ----
@@ -209,7 +210,14 @@ expect_json 404 /state/catalog/okphotos.db '.error == "not_found"'
 # Only GET and HEAD; only this host (the OkCore host's guards).
 [ "$(c -o /dev/null -w '%{http_code}' -X POST "${URL}api/status")" = 405 ] || fail "POST was not 405"
 [ "$(c -o /dev/null -w '%{http_code}' -X DELETE "${URL}img/thumb/$sha/0")" = 405 ] || fail "DELETE was not 405"
-[ "$(c -o /dev/null -w '%{http_code}' -H 'Host: example.com' "${URL}api/status")" != 200 ] || fail "foreign Host served"
+for h in example.com "example.com:$PORT" "127.0.0.1:$((PORT + 1))" "localhost:$((PORT + 1))" "127.0.0.1.example.com:$PORT"; do
+  for p in /api/status "/img/thumb/$sha/0" /; do
+    expect_json 403 "$p" '.error == "forbidden"' -H "Host: $h"
+  done
+done
+for h in "127.0.0.1:$PORT" "localhost:$PORT"; do
+  [ "$(status GET /api/status -H "Host: $h")" = 200 ] || fail "Host $h refused"
+done
 # Cross-site browser requests: refused by OkCore (Origin) or by the grid (Sec-Fetch-Site).
 for p in /api/status "/api/assets?limit=1" "/img/thumb/$sha/0" /nope; do
   for h in 'Origin: http://evil.example' "Origin: http://localhost:$((PORT + 1))" 'Sec-Fetch-Site: cross-site' 'Sec-Fetch-Site: same-site'; do

@@ -391,15 +391,17 @@ static void test_concurrency(void)
     for (size_t i = 0; i < 12; i++) pthread_join(t[i], NULL);
 }
 
-static void expect_refused(const char *root, const char *what)
+static void expect_refused_n(const char *root, unsigned conns, const char *what)
 {
     char err[512] = "";
-    grid_info info = {"test", "test", 0, 1};
+    grid_info info = {"test", "test", 0, conns};
     grid *g = grid_open(root, &info, err, sizeof err);
     CHECK(g == NULL, "%s: opened", root);
     CHECK(strstr(err, what) != NULL, "%s: error \"%s\" lacks \"%s\"", root, err, what);
     grid_close(g);
 }
+
+static void expect_refused(const char *root, const char *what) { expect_refused_n(root, 1, what); }
 
 static void mkdir_p(const char *base, const char *rel)
 {
@@ -419,6 +421,16 @@ static void test_refusals(const char *scratch)
     char a[4096], b[8192];
     size_t len;
     expect_refused("/nonexistent-okphotos-pilot-root", "No such file");
+    /* one connection over the pool: refused before any is touched (closing must not walk 65) */
+    expect_refused_n(ROOT, 65, "too many connections");
+    expect_refused_n("/nonexistent-okphotos-pilot-root", 65, "too many connections");
+    {
+        char err[512];
+        grid_info info = {"test", "test", 0, 64};
+        grid *g = grid_open(ROOT, &info, err, sizeof err);
+        CHECK(g != NULL, "64 connections: %s", err);
+        grid_close(g);
+    }
     /* the root itself a symlink */
     snprintf(a, sizeof a, "%s/link", scratch);
     CHECK(symlink(ROOT, a) == 0, "symlink");

@@ -26,6 +26,8 @@ PILOT_ROOT   := $(PILOT_OUT)/root
 PILOT_MIG    := $(sort $(wildcard internal/catalog/migrations/*.sql))
 PILOT_WEB    := pilot/web/index.html pilot/web/app.js pilot/web/app.css
 PILOT_SRC    := pilot/src/grid.c pilot/src/grid.h
+GRID_MARKER_NAME := OKCORE-PILOT-ROOT
+GRID_MARKER_LINE := okphotos-okcore-pilot-root v1
 PILOT_CC      = $(CC) -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow \
                 $(OKCORE_CFLAGS) -I$(OKCORE_SDK)/include -Ipilot/src
 PILOT_LIBS    = $(OKCORE_SDK)/lib/libokcore.a -lsqlite3 -pthread
@@ -69,10 +71,18 @@ $(PILOT_OUT)/unit: $(PILOT_OUT)/build.stamp $(PILOT_OUT)/tests.stamp
 	$(PILOT_CC) -o $@ pilot/tests/unit.c pilot/src/grid.c $(PILOT_LIBS)
 
 # The managed fixture (40 assets: several /api/assets pages in the tests), reseeded from scratch
-# whenever the seeder, the schema or okphotoctl change.
-$(PILOT_OUT)/root.stamp: $(PILOT_OUT)/fixture.stamp
-	rm -rf $(PILOT_ROOT) $@
-	sh pilot/fixture/seed.sh $(CORE_CLI) internal/catalog/migrations $(PILOT_ROOT) 40
+# whenever the seeder, the schema or okphotoctl change, or when the root (its marker, catalog or
+# fixture.tsv) is gone, so a deleted fixture never keeps an old check.stamp. Only a real directory
+# whose marker starts with the pilot line is removed; anything else at PILOT_ROOT stops the build.
+PILOT_ROOT_FILES := OKCORE-PILOT-ROOT fixture.tsv state/catalog/okphotos.db
+$(PILOT_OUT)/root.stamp: $(PILOT_OUT)/fixture.stamp $(if $(filter $(words $(PILOT_ROOT_FILES)),$(words \
+    $(wildcard $(addprefix $(PILOT_ROOT)/,$(PILOT_ROOT_FILES))))),,FORCE)
+	@r=$(call pilot_sq,$(PILOT_ROOT)); rm -f $@; \
+	if [ -L "$$r" ] || { [ -e "$$r" ] && ! { [ -d "$$r" ] && [ -f "$$r/$(GRID_MARKER_NAME)" ] && \
+	  [ ! -L "$$r/$(GRID_MARKER_NAME)" ] && [ "$$(head -n 1 "$$r/$(GRID_MARKER_NAME)")" = '$(GRID_MARKER_LINE)' ]; }; }; then \
+	  echo "okcore: $$r is not a managed pilot root; not removing it (move it away to reseed)" >&2; exit 1; fi; \
+	rm -rf "$$r"
+	sh pilot/fixture/seed.sh $(CORE_CLI) internal/catalog/migrations $(call pilot_sq,$(PILOT_ROOT)) 40
 	@touch $@
 
 okcore-run: $(PILOT_GRID) $(if $(OKCORE_ROOT),,$(PILOT_OUT)/root.stamp)

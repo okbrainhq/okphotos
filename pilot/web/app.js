@@ -82,10 +82,13 @@ function mount(root) {
   const retry = $("[data-okg-retry]");
   const sentinel = $("[data-okg-sentinel]");
   const more = $("[data-okg-more]");
+  const loadMore = $("[data-okg-load-more]");
   const dialog = $("[data-okg-dialog]");
   const store = storage();
 
-  const state = { items: [], next: null, total: null, loading: false, focus: 0, open: -1 };
+  // failed: the last page failed; automatic loads wait for Retry. abort: the running page's
+  // AbortController (start() cancels it, so a stale page never lands in a new list).
+  const state = { items: [], next: null, total: null, loading: false, failed: false, abort: null, focus: 0, open: -1 };
 
   createThemeController({ root, storage: store, storageKey: "okphotos.grid.theme" })
     .bindButtons(root.querySelectorAll("[data-ok-theme-choice]"));
@@ -98,7 +101,7 @@ function mount(root) {
     for (const b of sizeButtons) b.setAttribute("aria-pressed", String(b.dataset.okgSize === next));
     try { store?.setItem("okphotos.grid.size", next); } catch { /* private mode */ }
   }
-  for (const b of sizeButtons) b.addEventListener("click", () => applySize(b.dataset.okgSize));
+  for (const b of sizeButtons) b.addEventListener("click", () => { applySize(b.dataset.okgSize); recheck(); });
   let savedSize = null;
   try { savedSize = store?.getItem("okphotos.grid.size"); } catch { /* private mode */ }
   applySize(savedSize);
@@ -200,7 +203,7 @@ function mount(root) {
     state.focus = i;
     all[i].setAttribute("tabindex", "0");
     all[i].focus();
-    if (i >= all.length - columns() * 2 && state.next) loadPage();
+    if (i >= all.length - columns() * 2 && state.next && !state.failed) loadPage();
   }
 
   grid.addEventListener("keydown", (e) => {
@@ -225,13 +228,19 @@ function mount(root) {
   // ---- pages ----
   async function loadPage({ first = false } = {}) {
     if (state.loading || (!first && !state.next)) return;
+    const ctl = new AbortController();
+    state.abort = ctl;
     state.loading = true;
+    state.failed = false;
+    loadMore.hidden = true;
     grid.setAttribute("aria-busy", "true");
     more.hidden = first;
     try {
       const page = await client.get("/api/assets", {
         query: first ? { limit: PAGE } : { limit: PAGE, after: state.next },
+        signal: ctl.signal,
       });
+      if (ctl.signal.aborted) return;
       if (first) {
         state.total = page.total;
         grid.replaceChildren();
@@ -250,13 +259,30 @@ function mount(root) {
         showMessage("No photos yet", "This library has no photos outside the trash.");
       }
     } catch (err) {
+      if (ctl.signal.aborted) return;
+      state.failed = true;
       if (first) grid.replaceChildren();
       showMessage("Could not load the library", safeErrorMessage(err), { canRetry: true });
     } finally {
-      state.loading = false;
-      grid.setAttribute("aria-busy", "false");
-      more.hidden = true;
+      if (state.abort === ctl) {
+        state.abort = null;
+        state.loading = false;
+        grid.setAttribute("aria-busy", "false");
+        more.hidden = true;
+        // Without an IntersectionObserver a button pages (keyboard paging works either way).
+        loadMore.hidden = Boolean(observer) || state.failed || !state.next;
+        recheck();
+      }
     }
+  }
+
+  // The observer reports only changes, so a sentinel still inside the margin after a page (a tall
+  // viewport, small tiles) would never load the next one: observing it again reports it afresh.
+  let observer = null;
+  function recheck() {
+    if (!observer || state.loading || state.failed || !state.next) return;
+    observer.unobserve(sentinel);
+    observer.observe(sentinel);
   }
 
   function skeleton() {
@@ -270,16 +296,20 @@ function mount(root) {
     grid.replaceChildren(frag);
   }
 
+  loadMore.addEventListener("click", () => loadPage());
   retry.addEventListener("click", () => {
     message.hidden = true;
+    state.failed = false;
     if (state.items.length) loadPage();
     else start();
   });
 
   if ("IntersectionObserver" in globalThis) {
-    new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting) && state.items.length) loadPage();
-    }, { rootMargin: "800px 0px" }).observe(sentinel);
+    observer = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting) && state.items.length && !state.failed) loadPage();
+    }, { rootMargin: "800px 0px" });
+    observer.observe(sentinel);
+    globalThis.addEventListener("resize", recheck);
   }
 
   // ---- detail dialog ----
@@ -343,6 +373,10 @@ function mount(root) {
   });
 
   function start() {
+    state.abort?.abort();
+    state.abort = null;
+    state.loading = false;
+    state.failed = false;
     state.items = [];
     state.next = null;
     state.focus = 0;
