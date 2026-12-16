@@ -9,25 +9,34 @@
 #   1. Real generated older schemas (v1, v2, v3 from internal/catalog/migrations/*.sql) populated
 #      with folders, assets, marks, edits, keywords, collections, edit_history, presets, filters,
 #      batches, done ops, backups, cache_entries, imports/import_files (v2+), verify_runs/findings
-#      (v3+) upgrade cleanly under --state startup with all data, foreign keys, and triggers intact.
+#      (v3+) upgrade cleanly under --state startup with all data, foreign keys, triggers, and
+#      a secure durable 0600 pre-upgrade rollback copy (.replaced-v<ver>-<stamp>) intact without
+#      clobbering unexpected files, plus rollback restoration checks.
 #   2. Current-schema catalog without WAL is a strict no-op (byte-for-byte, inode and mtime
-#      unchanged); current-schema catalogs WITH uncheckpointed WAL (both normal writes in -wal and
-#      first-open crash where all tables/migrations/library_id live only in -wal, with and without
-#      -shm) open cleanly without rejecting or losing WAL data.
-#   3. Direct C hook test of go_catalog_upgrade(path, err, errcap) on staged older backup files,
-#      current no-op (with and without WAL), and refused files.
-#   4. Fail-closed refusals leave every tree byte-for-byte untouched: future/newer schema, gaps,
-#      edited migration name/sha256, user_version mismatch, missing/bad library_id, empty
-#      schema_migrations, corrupt DB, broken foreign key, non-WAL, forged schema, read-only older
-#      DB, interrupted work (live ops, running imports, running/paused verify_runs, unstored
-#      imported assets, older -wal/-shm including real uncheckpointed v2 WAL, -journal, leftover
-#      .pre-upgrade/.pre-upgrade.tmp, suspicious/tampered upgrade scratch entries), held state
-#      lock (exit 3), and pending restore.json journal.
-#   5. Fault & crash safety (HOOKS_BIN): injected failure leaves original byte-for-byte/inode
-#      untouched with zero leftovers and clean retry; crashes at after_copy/mid_tx/after_commit
-#      leave original untouched and next start cleans private scratch and upgrades cleanly; crash
-#      at after_install leaves durably upgraded catalog and next start cleans empty scratch.
-#   6. Real Go okphotosd reopen of upgraded v1, v2, v3 catalogs (when OKPHOTOSD is set).
+#      unchanged, no extra rollback copy); current-schema catalogs WITH uncheckpointed WAL (both
+#      normal writes in -wal and first-open crash where all tables/migrations/library_id live only
+#      in -wal, with and without -shm) open cleanly WITHOUT full-size scratch copies (verified in
+#      a 0500 read-only dir) and clean owned abandoned scratch dirs first.
+#   3. Direct C hook test of explicit go_catalog_upgrade (live, keeps durable rollback copy) vs
+#      go_catalog_upgrade_staged (staged snapshots, never creates/accumulates rollback copies in
+#      restore workspace, refuses -wal/-shm).
+#   4. Fail-closed refusals leave every tree byte-for-byte untouched: future/newer schema (incl.
+#      in active WAL), gaps, edited migration name/sha256, user_version mismatch, missing/bad
+#      library_id, empty schema_migrations, corrupt DB, corrupt WAL header, broken foreign key,
+#      non-WAL, forged schema, read-only older DB, interrupted work (live ops, running imports,
+#      running/paused verify_runs, unstored imported assets, older -wal/-shm including real
+#      uncheckpointed v2 WAL and first-open v2 WAL, -journal, leftover .pre-upgrade/.pre-upgrade.tmp,
+#      suspicious/tampered/hard-linked scratch entries), held state lock (exit 3), and pending
+#      restore.json journal.
+#   5. Fault & crash safety (HOOKS_BIN): injected migration failure and post-upgrade row-count loss
+#      leave original byte-for-byte/inode untouched with zero rollback copy/leftovers and clean
+#      retry; crashes at after_copy/mid_tx/after_commit leave original untouched with no rollback
+#      copy; crash at after_rollback leaves original untouched (nlink=1) AND durable 0600 rollback
+#      copy (separate inode, nlink=1) safe for both native retry (never clobbering) and Go reopen;
+#      crash at after_install leaves durably upgraded catalog + rollback copy and cleans scratch.
+#   6. Real Go okphotosd reopen of upgraded v1, v2, v3 catalogs (verifying rollback copy stays
+#      untouched), Go reopen right after after_rollback crash (zero stale hard link risk), and
+#      Go SIGKILL WAL recovery (both first-open and normal current-schema active WAL).
 set -u
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
@@ -311,6 +320,38 @@ no_leftovers() { # LABEL DB
   [ -z "$scratch" ] && pass || fail "$label: leftover scratch [$scratch]"
 }
 
+count_rollbacks() { # DB [VER]
+  local d b ver=${2:-}
+  d=$(dirname "$1")
+  b=$(basename "$1")
+  if [ -n "$ver" ]; then
+    find "$d" -maxdepth 1 -name "${b}.replaced-v${ver}-*" | wc -l
+  else
+    find "$d" -maxdepth 1 -name "${b}.replaced-*" | wc -l
+  fi
+}
+
+verify_rollback_copy() { # LABEL DB VER ORIG_SHA [WANT_COUNT]
+  local label=$1 db=$2 ver=$3 orig_sha=$4 want_n=${5:-1}
+  local d b rb rbs cnt
+  d=$(dirname "$db")
+  b=$(basename "$db")
+  cnt=$(count_rollbacks "$db" "$ver")
+  eq "$label: rollback copy count" "$cnt" "$want_n"
+  rb=$(find "$d" -maxdepth 1 -name "${b}.replaced-v${ver}-*" | LC_ALL=C sort | head -n 1)
+  [ -f "$rb" ] && pass || { fail "$label: missing rollback copy"; return; }
+  eq "$label: rollback mode 600" "$(stat -c '%a' "$rb")" 600
+  eq "$label: rollback nlink 1" "$(stat -c '%h' "$rb")" 1
+  eq "$label: live db nlink 1" "$(stat -c '%h' "$db")" 1
+  [ "$(stat -c '%i' "$rb")" != "$(stat -c '%i' "$db")" ] && pass || fail "$label: rollback shares inode with live db"
+  eq "$label: rollback sha matches pre-upgrade" "$(sha256sum <"$rb" | cut -c1-64)" "$orig_sha"
+  eq "$label: rollback user_version" "$(sqlite3 "file:$rb?immutable=1" 'PRAGMA user_version;')" "$ver"
+  eq "$label: rollback integrity_check" "$(sqlite3 "file:$rb?immutable=1" 'PRAGMA integrity_check;')" ok
+  for sfx in -wal -shm -journal; do
+    [ ! -e "${rb}${sfx}" ] && pass || fail "$label: unexpected rollback sidecar ${rb}${sfx}"
+  done
+}
+
 verify_upgraded_db() { # LABEL DB VER
   local label=$1 db=$2 orig_ver=$3
   eq "$label: integrity_check" "$(sqlite3 "$db" 'PRAGMA integrity_check;')" ok
@@ -350,11 +391,14 @@ verify_upgraded_db() { # LABEL DB VER
 }
 
 # ---- 1. Real generated older schemas (v1, v2, v3) upgrade on --state startup -------------------
+declare -A UP_ORIG_SHA
 for ver in 1 2 3; do
   T="$S/up_v$ver"
   mkgo_ver "$T" "$ver"
+  ORIG_SHA=$(sha256sum <"$T/state/catalog/okphotos.db" | cut -c1-64)
+  UP_ORIG_SHA[$ver]=$ORIG_SHA
   start_bin native "$BIN" --state "$T/state" --cache "$T/cache" || { fail "v$ver: start failed: $(cat "$S/d.err")"; continue; }
-  grep -q "upgraded catalog .* from schema $ver to $LAST" "$S/d.err" && pass || fail "v$ver: missing upgrade log: $(cat "$S/d.err")"
+  grep -q "upgraded catalog .* from schema $ver to $LAST (rollback copy: okphotos.db.replaced-v$ver-" "$S/d.err" && pass || fail "v$ver: missing upgrade/rollback log: $(cat "$S/d.err")"
   req GET /api/status
   eq "v$ver: status" "$ST" 200
   eq "v$ver: status schema" "$(jq -r .library.schema "$S/body")" "$LAST"
@@ -371,6 +415,7 @@ for ver in 1 2 3; do
   eq "v$ver: collections API" "$ST/$(jq -r '.collections[0].name' "$S/body")" 200/Best
   stop_srv
   verify_upgraded_db "v$ver" "$T/state/catalog/okphotos.db" "$ver"
+  verify_rollback_copy "v$ver" "$T/state/catalog/okphotos.db" "$ver" "$ORIG_SHA" 1
   # Verify v4 ops_live_* triggers work after the assets table rebuild.
   eq "v$ver: ops_live trigger" "$(sqlite3 "$T/state/catalog/okphotos.db" "
     BEGIN;
@@ -379,11 +424,48 @@ for ver in 1 2 3; do
     ROLLBACK;")" 1
 done
 
-# ---- 2a. Current schema WITHOUT WAL is a strict no-op ------------------------------------------
+# ---- 1b. Rollback copy restoration & never-clobber unexpected files ----------------------------
+TRB="$S/rollback_restore_v2"
+mkgo_ver "$TRB" 2
+RB_ORIG_SHA=$(sha256sum <"$TRB/state/catalog/okphotos.db" | cut -c1-64)
+# Pre-populate unexpected files/symlinks for the current & next few seconds to prove non-clobbering.
+NOW_S=$(date -u +%s)
+CLOBBER_FILES=()
+for dt in 0 1 2 3; do
+  stmp=$(date -u -d "@$((NOW_S + dt))" +%Y%m%dT%H%M%SZ)
+  cf="$TRB/state/catalog/okphotos.db.replaced-v2-$stmp"
+  if [ "$dt" -eq 0 ]; then
+    ln -s /nonexistent-sentinel "$cf"
+  else
+    printf 'sentinel-%d\n' "$dt" >"$cf" && chmod 600 "$cf"
+  fi
+  CLOBBER_FILES+=("$cf")
+done
+start_bin native "$BIN" --state "$TRB/state" --cache "$TRB/cache" || fail "rollback non-clobber: start failed: $(cat "$S/d.err")"
+stop_srv
+verify_upgraded_db "rollback non-clobber" "$TRB/state/catalog/okphotos.db" 2
+[ -L "${CLOBBER_FILES[0]}" ] && eq "rollback non-clobber: symlink target intact" "$(readlink "${CLOBBER_FILES[0]}")" /nonexistent-sentinel || fail "rollback non-clobber: symlink clobbered"
+for dt in 1 2 3; do
+  eq "rollback non-clobber: file $dt intact" "$(cat "${CLOBBER_FILES[$dt]}")" "sentinel-$dt"
+done
+REAL_RB=$(find "$TRB/state/catalog" -maxdepth 1 -name 'okphotos.db.replaced-v2-*-1' | head -n 1)
+[ -f "$REAL_RB" ] && pass || fail "rollback non-clobber: expected non-colliding -1 rollback copy"
+if [ -f "$REAL_RB" ]; then
+  eq "rollback non-clobber: sha matches pre-upgrade" "$(sha256sum <"$REAL_RB" | cut -c1-64)" "$RB_ORIG_SHA"
+  eq "rollback non-clobber: mode 600" "$(stat -c '%a' "$REAL_RB")" 600
+  # Perform actual rollback by moving the preserved copy back to okphotos.db.
+  mv -f "$REAL_RB" "$TRB/state/catalog/okphotos.db"
+  eq "rollback restore: sha matches original v2" "$(sha256sum <"$TRB/state/catalog/okphotos.db" | cut -c1-64)" "$RB_ORIG_SHA"
+  eq "rollback restore: user_version back to 2" "$(sqlite3 "$TRB/state/catalog/okphotos.db" 'PRAGMA user_version;')" 2
+  eq "rollback restore: integrity_check" "$(sqlite3 "$TRB/state/catalog/okphotos.db" 'PRAGMA integrity_check;')" ok
+fi
+
+# ---- 2a. Current schema WITHOUT WAL is a strict no-op (and keeps existing rollback copy) -------
 CUR="$S/up_v3"
 DB="$CUR/state/catalog/okphotos.db"
 B_SUM=$(sha256sum <"$DB" | cut -c1-64)
 B_STAT=$(stat -c '%i %s %Y' "$DB")
+B_RB_CNT=$(count_rollbacks "$DB" 3)
 start_bin native "$BIN" --state "$CUR/state" --cache "$CUR/cache" || fail "current no-op: start: $(cat "$S/d.err")"
 req GET /api/status
 eq "current no-op: status" "$ST/$(jq -r .library.schema "$S/body")" "200/$LAST"
@@ -391,6 +473,7 @@ grep -q "upgraded catalog" "$S/d.err" && fail "current no-op: unexpectedly logge
 stop_srv
 eq "current no-op: sha256 unchanged" "$(sha256sum <"$DB" | cut -c1-64)" "$B_SUM"
 eq "current no-op: inode/size/mtime unchanged" "$(stat -c '%i %s %Y' "$DB")" "$B_STAT"
+eq "current no-op: rollback count unchanged" "$(count_rollbacks "$DB" 3)" "$B_RB_CNT"
 no_leftovers "current no-op" "$DB"
 
 # ---- 2b. Current schema WITH uncheckpointed WAL (with and without -shm) ------------------------
@@ -405,8 +488,13 @@ for shm_mode in with_shm no_shm; do
   # Confirm immutable read does NOT see WalFresh (only in -wal).
   eq "cur_wal $shm_mode: WalFresh only in -wal" \
     "$(sqlite3 "file:$WDB?immutable=1" "SELECT count(*) FROM folders WHERE name='WalFresh';")" 0
+  # Seed a verified owned abandoned scratch dir beside the active WAL DB: must be cleaned first.
+  ABAND="$TW/state/catalog/.okphotos.db.upgrade-ab1234"
+  mkdir -m 700 "$ABAND"
+  printf 'stale' >"$ABAND/upgrade.db" && chmod 600 "$ABAND/upgrade.db"
   start_bin native "$BIN" --state "$TW/state" --cache "$TW/cache" || { fail "cur_wal $shm_mode: start failed: $(cat "$S/d.err")"; continue; }
   grep -q "upgraded catalog" "$S/d.err" && fail "cur_wal $shm_mode: unexpectedly logged upgrade" || pass
+  [ ! -e "$ABAND" ] && pass || fail "cur_wal $shm_mode: owned abandoned scratch dir not cleaned"
   req GET /api/status
   eq "cur_wal $shm_mode: status" "$ST/$(jq -r .library.schema "$S/body")/$(jq -r .library.library_id "$S/body")" "200/$LAST/$LIB"
   req GET /api/folders
@@ -414,6 +502,7 @@ for shm_mode in with_shm no_shm; do
   stop_srv
   eq "cur_wal $shm_mode: integrity_check" "$(sqlite3 "$WDB" 'PRAGMA integrity_check;')" ok
   eq "cur_wal $shm_mode: foreign_key_check" "$(sqlite3 "$WDB" 'PRAGMA foreign_key_check;' | wc -l)" 0
+  eq "cur_wal $shm_mode: no rollback copy created" "$(count_rollbacks "$WDB")" 0
   no_leftovers "cur_wal $shm_mode" "$WDB"
 done
 
@@ -439,19 +528,30 @@ for shm_mode in with_shm no_shm; do
   eq "first_open $shm_mode: folders" "$ST/$(jq '[.folders[]] | length' "$S/body")" 200/2
   stop_srv
   verify_upgraded_db "first_open $shm_mode" "$FDB" "$LAST"
+  eq "first_open $shm_mode: no rollback copy created" "$(count_rollbacks "$FDB")" 0
 done
 
-# ---- 3. Direct C hook test: go_catalog_upgrade(path, err, errcap) on staged backups ------------
+# ---- 3. Direct C hook test: go_catalog_upgrade (live) vs go_catalog_upgrade_staged -------------
 MIG_OBJ=$(dirname "$BIN")/native/obj/go_migrate.o
 [ -f "$MIG_OBJ" ] || MIG_OBJ=build/native/obj/go_migrate.o
 if command -v cc >/dev/null && [ -f "$MIG_OBJ" ]; then
   cat >"$S/hook_test.c" <<'EOF'
 #include "go_layout.h"
 #include <stdio.h>
+#include <string.h>
+int go_catalog_upgrade_staged(const char *path, char *err, size_t errcap);
 int main(int argc, char **argv) {
     char err[1024] = "";
-    if (argc != 2) return 2;
-    int rc = go_catalog_upgrade(argv[1], err, sizeof err);
+    int rc;
+    if (argc == 2) {
+        rc = go_catalog_upgrade(argv[1], err, sizeof err);
+    } else if (argc == 3 && strcmp(argv[1], "live") == 0) {
+        rc = go_catalog_upgrade(argv[2], err, sizeof err);
+    } else if (argc == 3 && strcmp(argv[1], "staged") == 0) {
+        rc = go_catalog_upgrade_staged(argv[2], err, sizeof err);
+    } else {
+        return 2;
+    }
     if (rc != 0) fprintf(stderr, "%s\n", err);
     return rc == 0 ? 0 : 1;
 }
@@ -459,39 +559,82 @@ EOF
   cc -std=c11 -D_GNU_SOURCE -Inative -o "$S/hook_test" "$S/hook_test.c" "$MIG_OBJ" -lsqlite3 ||
     { fail "hook_test compile failed"; }
   if [ -x "$S/hook_test" ]; then
+    # 3a. Staged snapshot upgrades in a dedicated restore workspace must NOT accumulate rollback copies.
+    RWS="$S/restore_ws"
+    mkdir -m 700 "$RWS"
     for ver in 1 2 3; do
-      STG="$S/staged-v$ver.db"
-      build_db "$STG" "$ver" "$S/staged"
-      "$S/hook_test" "$STG" 2>"$S/h.err"
+      STG="$RWS/staged-v$ver.db"
+      build_db "$STG" "$ver" "$RWS"
+      "$S/hook_test" staged "$STG" 2>"$S/h.err"
       eq "hook staged v$ver: rc" "$?" 0
       verify_upgraded_db "hook staged v$ver" "$STG" "$ver"
     done
+    # Repeated staged upgrade into the same workspace still leaves ZERO .replaced-* files.
+    STG_REP="$RWS/staged-v2.db"
+    build_db "$STG_REP" 2 "$RWS"
+    "$S/hook_test" staged "$STG_REP" 2>"$S/h.err"
+    eq "hook staged repeat v2: rc" "$?" 0
+    eq "hook staged workspace: zero rollback copies" "$(find "$RWS" -maxdepth 1 -name '*.replaced-*' | wc -l)" 0
     # Current staged backup without WAL: strict no-op (bytes, inode, mtime unchanged)
-    STGC="$S/staged-v3.db"
+    STGC="$RWS/staged-v3.db"
     HS=$(sha256sum <"$STGC" | cut -c1-64)
     HSTAT=$(stat -c '%i %s %Y' "$STGC")
-    "$S/hook_test" "$STGC" 2>"$S/h.err"
+    "$S/hook_test" staged "$STGC" 2>"$S/h.err"
     eq "hook staged current: rc" "$?" 0
     eq "hook staged current: sha unchanged" "$(sha256sum <"$STGC" | cut -c1-64)" "$HS"
     eq "hook staged current: stat unchanged" "$(stat -c '%i %s %Y' "$STGC")" "$HSTAT"
-    # Current first-open WAL DB via hook: returns 0 and leaves BOTH db and db-wal untouched
-    STGW="$S/staged-first-open.db"
-    build_first_open_wal_db "$STGW" "$LAST" "$S/staged"
-    WS1=$(sha256sum <"$STGW" | cut -c1-64)
-    WS2=$(sha256sum <"$STGW-wal" | cut -c1-64)
-    "$S/hook_test" "$STGW" 2>"$S/h.err"
-    eq "hook first-open WAL: rc" "$?" 0
-    eq "hook first-open WAL: db untouched" "$(sha256sum <"$STGW" | cut -c1-64)" "$WS1"
-    eq "hook first-open WAL: wal untouched" "$(sha256sum <"$STGW-wal" | cut -c1-64)" "$WS2"
+    # Staged snapshot with -wal is refused outright.
+    STGW_REF="$RWS/staged-with-wal.db"
+    build_first_open_wal_db "$STGW_REF" "$LAST" "$RWS"
+    WS_R1=$(sha256sum <"$STGW_REF" | cut -c1-64)
+    "$S/hook_test" staged "$STGW_REF" 2>"$S/h.err"
+    eq "hook staged with WAL: refused" "$?" 1
+    grep -q "staged catalog has -wal/-shm" "$S/h.err" && pass || fail "hook staged with WAL err: $(cat "$S/h.err")"
+    eq "hook staged with WAL: untouched" "$(sha256sum <"$STGW_REF" | cut -c1-64)" "$WS_R1"
     # Refused staged backup (edited name): returns -1, untouched
-    STGB="$S/staged-bad.db"
-    build_db "$STGB" 2 "$S/staged"
+    STGB="$RWS/staged-bad.db"
+    build_db "$STGB" 2 "$RWS"
     sqlite3 "$STGB" "UPDATE schema_migrations SET name='0001_bad.sql' WHERE version=1; PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null
     BS=$(sha256sum <"$STGB" | cut -c1-64)
-    "$S/hook_test" "$STGB" 2>"$S/h.err"
+    "$S/hook_test" staged "$STGB" 2>"$S/h.err"
     eq "hook staged bad name: rc" "$?" 1
     grep -q "was recorded with name" "$S/h.err" && pass || fail "hook staged bad name err: $(cat "$S/h.err")"
     eq "hook staged bad name: untouched" "$(sha256sum <"$STGB" | cut -c1-64)" "$BS"
+
+    # 3b. Live go_catalog_upgrade on older DB preserves durable 0600 rollback copy.
+    LIVE_D="$S/live_hook_dir"
+    mkdir -m 700 "$LIVE_D"
+    LIVE_DB="$LIVE_D/okphotos.db"
+    build_db "$LIVE_DB" 2 "$LIVE_D"
+    LIVE_ORIG_SHA=$(sha256sum <"$LIVE_DB" | cut -c1-64)
+    "$S/hook_test" live "$LIVE_DB" 2>"$S/h.err"
+    eq "hook live v2: rc" "$?" 0
+    verify_upgraded_db "hook live v2" "$LIVE_DB" 2
+    verify_rollback_copy "hook live v2" "$LIVE_DB" 2 "$LIVE_ORIG_SHA" 1
+
+    # 3c. Zero-copy proof for active WAL (normal current WAL AND first-open crash WAL):
+    # Making the catalog directory read-only (0500) guarantees NO scratch dir or DB copy can be created.
+    for wcase in cur_wal first_open; do
+      ZDIR="$S/zerocopy_$wcase"
+      mkdir -m 700 "$ZDIR"
+      ZDB="$ZDIR/okphotos.db"
+      if [ "$wcase" = cur_wal ]; then
+        build_db "$ZDB" "$LAST" "$ZDIR"
+        append_uncheckpointed_wal "$ZDB" \
+          "INSERT INTO folders(id, parent_id, name, name_fold, path, path_fold, created_at) VALUES(5, 1, 'ZeroCopyWal', 'zerocopywal', '2026/ZeroCopyWal', '2026/zerocopywal', '2026-01-05T00:00:00Z');"
+      else
+        build_first_open_wal_db "$ZDB" "$LAST" "$ZDIR"
+      fi
+      ZS1=$(sha256sum <"$ZDB" | cut -c1-64)
+      ZS2=$(sha256sum <"$ZDB-wal" | cut -c1-64)
+      chmod 500 "$ZDIR"
+      "$S/hook_test" live "$ZDB" 2>"$S/h.err"
+      ZRC=$?
+      chmod 700 "$ZDIR"
+      eq "hook zero-copy $wcase (0500 dir): rc" "$ZRC" 0
+      eq "hook zero-copy $wcase: db untouched" "$(sha256sum <"$ZDB" | cut -c1-64)" "$ZS1"
+      eq "hook zero-copy $wcase: wal untouched" "$(sha256sum <"$ZDB-wal" | cut -c1-64)" "$ZS2"
+    done
   fi
 fi
 
@@ -579,12 +722,32 @@ refuse_ver "suspicious scratch mode on older db" 2 1 "not a private 0700 directo
   'mkdir -m 755 "$t/state/catalog/.okphotos.db.upgrade-bad456"'
 refuse_ver "unknown file inside scratch dir on older db" 2 1 "unknown file" - \
   'mkdir -m 700 "$t/state/catalog/.okphotos.db.upgrade-bad789" && printf "x" >"$t/state/catalog/.okphotos.db.upgrade-bad789/stray.txt" && chmod 600 "$t/state/catalog/.okphotos.db.upgrade-bad789/stray.txt"'
+refuse_ver "hard-linked file inside scratch dir on current db" 4 1 "unexpected file" - \
+  'mkdir -m 700 "$t/state/catalog/.okphotos.db.upgrade-hl1234" && ln "$db" "$t/state/catalog/.okphotos.db.upgrade-hl1234/upgrade.db"'
+refuse_ver "current db with future schema v5 in active WAL" 4 1 "newer than this program knows" - \
+  "append_uncheckpointed_wal \"\$db\" \"INSERT INTO schema_migrations VALUES($((LAST + 1)), '0005_future.sql', 'abc', '2026-12-16T00:00:00Z'); PRAGMA user_version = $((LAST + 1));\""
+refuse_ver "current db with corrupt non-zero -wal header" 4 1 "invalid or unsupported WAL header" - \
+  'printf "not-a-valid-sqlite-wal-header-bytes!!" >"$db-wal" && chmod 600 "$db-wal"'
+refuse_ver "first-open crash of older v2 db in WAL" 4 1 "has -wal/-shm files" - \
+  'build_first_open_wal_db "$db" 2 "$t"'
 refuse_ver "pending restore.json before upgrade" 2 1 "restore" - \
   'echo "{}" >"$t/state/snapshots/restore.json" && chmod 600 "$t/state/snapshots/restore.json"'
 refuse_ver "simultaneous restore + rebuild journals before upgrade" 2 1 "both a restore" - \
   'mkdir -m 700 -p "$t/state/catalog/rebuild" && echo "{}" >"$t/state/snapshots/restore.json" && echo "{}" >"$t/state/catalog/rebuild/install.json" && chmod 600 "$t/state/snapshots/restore.json" "$t/state/catalog/rebuild/install.json"'
 refuse_ver "unsupported config version before upgrade" 2 1 "version must be from 1 to 1" - \
   'sed -i "s/\"version\": 1,/\"version\": 2,/" "$t/state/config.json"'
+
+# Current v4 DB with tampered schema_migrations in active WAL (user_version still 4):
+# go_catalog_upgrade defers without copying; go_catalog_open validates WAL and refuses startup.
+TTW="$S/ref_tampered_wal"
+mkgo_ver "$TTW" "$LAST"
+append_uncheckpointed_wal "$TTW/state/catalog/okphotos.db" \
+  "UPDATE schema_migrations SET sha256 = 'deadbeef' WHERE version = 1;"
+timeout 20 "$BIN" --state "$TTW/state" --cache "$TTW/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
+eq "tampered WAL schema_migrations: exit 1" "$?" 1
+grep -q "was recorded with sha256" "$S/r.err" && pass || fail "tampered WAL err: $(cat "$S/r.err")"
+[ ! -s "$S/r.out" ] && pass || fail "tampered WAL: printed URL"
+rm -rf "$TTW"
 
 # Unsupported/invalid --okdisk grant on an older v2 catalog must never modify the catalog.
 TOD="$S/ref_okdisk_v2"
@@ -613,26 +776,44 @@ eq "lock order: still schema 2" "$(sqlite3 "$TL/state/catalog/okphotos.db" 'PRAG
 
 # ---- 5. Transactional fault & crash safety + clean retry (HOOKS_BIN) ---------------------------
 if [ -n "$HBIN" ]; then
-  # 5a. Injected failure during migration 4 on a real v1 DB: original untouched, zero leftovers, retry succeeds.
+  # 5a. Injected failure during migration 4 on a real v1 DB: original untouched, zero rollback/leftovers, retry succeeds.
   TF="$S/fault_v1"
   mkgo_ver "$TF" 1
   BF=$(manifest "$TF")
   FSTAT=$(stat -c '%i %s %Y' "$TF/state/catalog/okphotos.db")
+  F_ORIG_SHA=$(sha256sum <"$TF/state/catalog/okphotos.db" | cut -c1-64)
   OKPHOTOS_MIGRATE_FAIL_AT=4 timeout 20 "$HBIN" --state "$TF/state" --cache "$TF/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
   eq "fault fail_at=4: exit 1" "$?" 1
   grep -q "injected failure" "$S/r.err" && pass || fail "fault fail_at=4: err: $(cat "$S/r.err")"
   eq "fault fail_at=4: tree byte-for-byte untouched" "$(manifest "$TF")" "$BF"
   eq "fault fail_at=4: inode/size/mtime untouched" "$(stat -c '%i %s %Y' "$TF/state/catalog/okphotos.db")" "$FSTAT"
   eq "fault fail_at=4: still v1" "$(sqlite3 "$TF/state/catalog/okphotos.db" 'PRAGMA user_version;')" 1
+  eq "fault fail_at=4: zero rollback copies" "$(count_rollbacks "$TF/state/catalog/okphotos.db")" 0
   no_leftovers "fault fail_at=4" "$TF/state/catalog/okphotos.db"
-  # Normal retry start after failed upgrade succeeds cleanly.
+  # Normal retry start after failed upgrade succeeds cleanly and preserves rollback copy.
   start_bin native "$BIN" --state "$TF/state" --cache "$TF/cache" || fail "fault recovery start: $(cat "$S/d.err")"
   stop_srv
   verify_upgraded_db "fault recovery v1" "$TF/state/catalog/okphotos.db" 1
+  verify_rollback_copy "fault recovery v1" "$TF/state/catalog/okphotos.db" 1 "$F_ORIG_SHA" 1
 
-  # 5b. Crash points BEFORE atomic install: after_copy, mid_tx, after_commit.
-  # Original okphotos.db is NEVER modified (sha/inode/mtime unchanged, no sidecars); only private
-  # 0700 scratch dir remains; next start safely cleans scratch and completes the upgrade.
+  # 5a2. Injected post-upgrade row loss: row-count guard aborts before rollback/install, original untouched.
+  TD="$S/fault_drop_row"
+  mkgo_ver "$TD" 2
+  BD=$(manifest "$TD")
+  D_ORIG_SHA=$(sha256sum <"$TD/state/catalog/okphotos.db" | cut -c1-64)
+  OKPHOTOS_MIGRATE_DROP_ROW=1 timeout 20 "$HBIN" --state "$TD/state" --cache "$TD/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
+  eq "fault drop_row: exit 1" "$?" 1
+  grep -q "row count mismatch in saved_filters" "$S/r.err" && pass || fail "fault drop_row: err: $(cat "$S/r.err")"
+  eq "fault drop_row: tree byte-for-byte untouched" "$(manifest "$TD")" "$BD"
+  eq "fault drop_row: zero rollback copies" "$(count_rollbacks "$TD/state/catalog/okphotos.db")" 0
+  start_bin native "$BIN" --state "$TD/state" --cache "$TD/cache" || fail "fault drop_row retry: $(cat "$S/d.err")"
+  stop_srv
+  verify_upgraded_db "fault drop_row retry" "$TD/state/catalog/okphotos.db" 2
+  verify_rollback_copy "fault drop_row retry" "$TD/state/catalog/okphotos.db" 2 "$D_ORIG_SHA" 1
+
+  # 5b. Crash points BEFORE rollback/install: after_copy, mid_tx, after_commit.
+  # Original okphotos.db is NEVER modified (sha/inode/mtime unchanged, no sidecars, no rollback copy);
+  # only private 0700 scratch dir remains; next start safely cleans scratch and completes the upgrade.
   for stage in after_copy mid_tx after_commit; do
     TC="$S/crash_$stage"
     mkgo_ver "$TC" 1
@@ -644,41 +825,74 @@ if [ -n "$HBIN" ]; then
     eq "crash $stage: original sha unchanged" "$(sha256sum <"$CDB" | cut -c1-64)" "$ORIG_SHA"
     eq "crash $stage: original inode/size/mtime unchanged" "$(stat -c '%i %s %Y' "$CDB")" "$ORIG_STAT"
     eq "crash $stage: still v1" "$(sqlite3 "$CDB" 'PRAGMA user_version;')" 1
+    eq "crash $stage: zero rollback copies before install" "$(count_rollbacks "$CDB")" 0
     for sfx in .pre-upgrade .pre-upgrade.tmp -wal -shm -journal; do
       [ ! -e "${CDB}${sfx}" ] && pass || fail "crash $stage: unexpected ${CDB}${sfx}"
     done
     SDIR=$(find "$TC/state/catalog" -maxdepth 1 -name ".okphotos.db.upgrade-*" | head -1)
     [ -d "$SDIR" ] && pass || fail "crash $stage: expected private scratch dir"
     [ -n "$SDIR" ] && eq "crash $stage: scratch dir mode 700" "$(stat -c '%a' "$SDIR")" 700
-    # Clean retry succeeds and removes abandoned scratch dir.
+    # Clean retry succeeds, removes abandoned scratch dir, and creates rollback copy.
     start_bin native "$BIN" --state "$TC/state" --cache "$TC/cache" || { fail "crash $stage retry: start failed: $(cat "$S/d.err")"; continue; }
     req GET /api/status
     eq "crash $stage retry: status" "$ST/$(jq -r .library.schema "$S/body")/$(jq -r .library.library_id "$S/body")" "200/$LAST/$LIB"
     stop_srv
     verify_upgraded_db "crash $stage retry" "$CDB" 1
+    verify_rollback_copy "crash $stage retry" "$CDB" 1 "$ORIG_SHA" 1
   done
 
-  # 5b2. Crash at after_commit on a 0644 older catalog: retry cleans 0644 scratch copy and preserves mode.
+  # 5b2. Crash at after_commit on a 0644 older catalog: retry cleans 0644 scratch copy, preserves mode,
+  # and creates private 0600 rollback copy.
   T644="$S/crash_after_commit_644"
   mkgo_ver "$T644" 2
   DB644="$T644/state/catalog/okphotos.db"
   chmod 644 "$DB644"
+  SHA644=$(sha256sum <"$DB644" | cut -c1-64)
   OKPHOTOS_MIGRATE_CRASH_AT=after_commit timeout 20 "$HBIN" --state "$T644/state" --cache "$T644/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
   eq "crash after_commit 0644: exit 77" "$?" 77
   start_bin native "$BIN" --state "$T644/state" --cache "$T644/cache" || fail "crash after_commit 0644 retry: $(cat "$S/d.err")"
   stop_srv
   eq "crash after_commit 0644 retry: mode preserved" "$(stat -c '%a' "$DB644")" 644
   verify_upgraded_db "crash after_commit 0644 retry" "$DB644" 2
+  verify_rollback_copy "crash after_commit 0644 retry" "$DB644" 2 "$SHA644" 1
+
+  # 5b3. Crash point AFTER durable rollback copy, BEFORE atomic install (after_rollback):
+  # Original okphotos.db is still untouched v1 (nlink=1, no sidecars); rollback copy is already
+  # durable (0600, separate inode, nlink=1, exact orig sha); native retry never clobbers it.
+  TR="$S/crash_after_rollback"
+  mkgo_ver "$TR" 1
+  RDB="$TR/state/catalog/okphotos.db"
+  R_ORIG_SHA=$(sha256sum <"$RDB" | cut -c1-64)
+  R_ORIG_STAT=$(stat -c '%i %s %Y' "$RDB")
+  OKPHOTOS_MIGRATE_CRASH_AT=after_rollback timeout 20 "$HBIN" --state "$TR/state" --cache "$TR/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
+  eq "crash after_rollback: exit 77" "$?" 77
+  eq "crash after_rollback: original sha unchanged" "$(sha256sum <"$RDB" | cut -c1-64)" "$R_ORIG_SHA"
+  eq "crash after_rollback: original inode/size/mtime unchanged" "$(stat -c '%i %s %Y' "$RDB")" "$R_ORIG_STAT"
+  eq "crash after_rollback: still v1" "$(sqlite3 "$RDB" 'PRAGMA user_version;')" 1
+  verify_rollback_copy "crash after_rollback" "$RDB" 1 "$R_ORIG_SHA" 1
+  FIRST_RB=$(find "$TR/state/catalog" -maxdepth 1 -name 'okphotos.db.replaced-v1-*' | head -n 1)
+  FIRST_RB_STAT=$(stat -c '%i %s %Y' "$FIRST_RB")
+  start_bin native "$BIN" --state "$TR/state" --cache "$TR/cache" || fail "crash after_rollback retry: $(cat "$S/d.err")"
+  req GET /api/status
+  eq "crash after_rollback retry: status" "$ST/$(jq -r .library.schema "$S/body")/$(jq -r .library.library_id "$S/body")" "200/$LAST/$LIB"
+  stop_srv
+  verify_upgraded_db "crash after_rollback retry" "$RDB" 1
+  eq "crash after_rollback retry: first rollback untouched" "$(stat -c '%i %s %Y' "$FIRST_RB")" "$FIRST_RB_STAT"
+  eq "crash after_rollback retry: first rollback sha intact" "$(sha256sum <"$FIRST_RB" | cut -c1-64)" "$R_ORIG_SHA"
+  eq "crash after_rollback retry: non-clobbering second rollback" "$(count_rollbacks "$RDB" 1)" 2
 
   # 5c. Crash point AFTER atomic install (after_install): catalog is already durably upgraded to
-  # schema LAST, only empty private 0700 scratch dir remains; next start cleans it cleanly.
+  # schema LAST with durable rollback copy preserved; only empty private 0700 scratch dir remains;
+  # next start cleans it cleanly without re-upgrading or creating another rollback copy.
   TI="$S/crash_after_install"
   mkgo_ver "$TI" 1
   IDB="$TI/state/catalog/okphotos.db"
+  I_ORIG_SHA=$(sha256sum <"$IDB" | cut -c1-64)
   OKPHOTOS_MIGRATE_CRASH_AT=after_install timeout 20 "$HBIN" --state "$TI/state" --cache "$TI/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
   eq "crash after_install: exit 77" "$?" 77
   eq "crash after_install: already schema $LAST" "$(sqlite3 "$IDB" 'PRAGMA user_version;')" "$LAST"
   eq "crash after_install: integrity_check" "$(sqlite3 "$IDB" 'PRAGMA integrity_check;')" ok
+  verify_rollback_copy "crash after_install" "$IDB" 1 "$I_ORIG_SHA" 1
   SDIR=$(find "$TI/state/catalog" -maxdepth 1 -name ".okphotos.db.upgrade-*" | head -1)
   [ -d "$SDIR" ] && pass || fail "crash after_install: expected empty scratch dir"
   [ -n "$SDIR" ] && eq "crash after_install: scratch dir mode 700" "$(stat -c '%a' "$SDIR")" 700
@@ -688,6 +902,7 @@ if [ -n "$HBIN" ]; then
   eq "crash after_install retry: status" "$ST/$(jq -r .library.schema "$S/body")/$(jq -r .library.library_id "$S/body")" "200/$LAST/$LIB"
   stop_srv
   verify_upgraded_db "crash after_install retry" "$IDB" 1
+  verify_rollback_copy "crash after_install retry" "$IDB" 1 "$I_ORIG_SHA" 1
 else
   echo "go_migrate.sh: HOOKS_BIN not set; fault/crash rollback hooks skipped"
 fi
@@ -713,7 +928,40 @@ if [ -n "$GOD" ]; then
     stop_srv
     eq "go reopen v$ver: integrity_check" "$(sqlite3 "$TG/state/catalog/okphotos.db" 'PRAGMA integrity_check;')" ok
     eq "go reopen v$ver: foreign_key_check" "$(sqlite3 "$TG/state/catalog/okphotos.db" 'PRAGMA foreign_key_check;' | wc -l)" 0
+    # Verify rollback copy remained completely untouched (no stale hard link / sidecar risk).
+    verify_rollback_copy "go reopen v$ver" "$TG/state/catalog/okphotos.db" "$ver" "${UP_ORIG_SHA[$ver]}" 1
   done
+
+  # Real Go okphotosd reopen right after native crashes at after_rollback: proves zero stale hard
+  # link risk because Go mutates okphotos.db in place while the preserved rollback copy stays intact.
+  if [ -n "$HBIN" ]; then
+    TGR="$S/go_after_rollback_crash"
+    mkgo_ver "$TGR" 2
+    GRDB="$TGR/state/catalog/okphotos.db"
+    GR_ORIG_SHA=$(sha256sum <"$GRDB" | cut -c1-64)
+    OKPHOTOS_MIGRATE_CRASH_AT=after_rollback timeout 20 "$HBIN" --state "$TGR/state" --cache "$TGR/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
+    eq "go after_rollback: crash exit 77" "$?" 77
+    if start_bin go "$GOD" --state "$TGR/state" --cache "$TGR/cache"; then
+      req GET /api/status
+      eq "go after_rollback: Go opened & upgraded" "$ST/$(jq -r '.library.schema | tostring' "$S/body")" "200/$LAST"
+      req POST /api/folders '{"op":"create","parent_id":null,"name":"GoAfterRollbackCrash"}'
+      eq "go after_rollback: Go write" "$ST" 200
+      stop_srv
+      verify_rollback_copy "go after_rollback" "$GRDB" 2 "$GR_ORIG_SHA" 1
+      # Native reopen cleans abandoned scratch dir and serves Go's folder cleanly.
+      if start_bin native "$BIN" --state "$TGR/state" --cache "$TGR/cache"; then
+        req GET /api/folders
+        eq "go after_rollback native: folder served" "$ST/$(jq '[.folders[] | select(.name=="GoAfterRollbackCrash")] | length' "$S/body")" 200/1
+        stop_srv
+        no_leftovers "go after_rollback native" "$GRDB"
+        verify_rollback_copy "go after_rollback native" "$GRDB" 2 "$GR_ORIG_SHA" 1
+      else
+        fail "go after_rollback native: start failed: $(cat "$S/d.err")"
+      fi
+    else
+      fail "go after_rollback: Go start failed: $(tail -5 "$S/d.err")"
+    fi
+  fi
 
   # Real Go okphotosd first-open SIGKILL crash: main okphotos.db has 0 tables/user_version=0 while
   # all schema/library_id/folder data live only in okphotos.db-wal; native must open it cleanly.
@@ -746,6 +994,39 @@ if [ -n "$GOD" ]; then
     fi
   else
     fail "go sigkill: okphotosd start failed: $(tail -5 "$S/d.err")"
+  fi
+
+  # Real Go okphotosd normal current-schema SIGKILL crash (main okphotos.db already at schema LAST
+  # with uncheckpointed folder write in -wal): native opens cleanly without copying or upgrading,
+  # then Go reopens cleanly.
+  TK2="$S/go_current_wal_kill"
+  mkgo_ver "$TK2" "$LAST"
+  if start_bin go "$GOD" --state "$TK2/state" --cache "$TK2/cache"; then
+    req POST /api/folders '{"op":"create","parent_id":null,"name":"GoCurrentWal"}'
+    eq "go current wal kill: create folder" "$ST" 200
+    kill -KILL "$SERVER" 2>/dev/null
+    wait "$SERVER" 2>/dev/null || true
+    SERVER=
+    GK2DB="$TK2/state/catalog/okphotos.db"
+    [ -s "$GK2DB-wal" ] && pass || fail "go current wal kill: expected non-empty -wal"
+    if start_bin native "$BIN" --state "$TK2/state" --cache "$TK2/cache"; then
+      grep -q "upgraded catalog" "$S/d.err" && fail "go current wal kill: unexpectedly logged upgrade" || pass
+      req GET /api/folders
+      eq "go current wal kill native: WAL folder served" "$ST/$(jq '[.folders[] | select(.name=="GoCurrentWal")] | length' "$S/body")" 200/1
+      stop_srv
+      no_leftovers "go current wal kill native" "$GK2DB"
+      if start_bin go "$GOD" --state "$TK2/state" --cache "$TK2/cache"; then
+        req GET /api/folders
+        eq "go current wal kill reopen: folder served" "$ST/$(jq '[.folders[] | select(.name=="GoCurrentWal")] | length' "$S/body")" 200/1
+        stop_srv
+      else
+        fail "go current wal kill: Go reopen failed: $(tail -5 "$S/d.err")"
+      fi
+    else
+      fail "go current wal kill: native start failed: $(cat "$S/d.err")"
+    fi
+  else
+    fail "go current wal kill: Go start failed: $(tail -5 "$S/d.err")"
   fi
 else
   echo "go_migrate.sh: OKPHOTOSD not set; real Go okphotosd reopen skipped"
