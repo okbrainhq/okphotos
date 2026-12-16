@@ -1,4 +1,5 @@
 /* grid: see grid.h and pilot/README.md. */
+#define _DEFAULT_SOURCE /* syscall(2) for openat2 */
 #include "grid.h"
 
 #include <ok/ok.h>
@@ -6,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/openat2.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -13,7 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -58,6 +62,7 @@ static const char *const QUERIES[Q_COUNT_ALL] = {
 typedef struct conn {
     sqlite3 *db;
     sqlite3_stmt *st[Q_COUNT_ALL];
+    unsigned used; /* bit i: st[i] stepped or bound since conn_get (conn_put resets only those) */
     int busy;
 } conn;
 
@@ -99,6 +104,13 @@ static int conn_open(conn *c, int db_fd, char *err, size_t errcap)
     return 0;
 }
 
+/* Statement q of c for this request; conn_put resets it. */
+static sqlite3_stmt *conn_st(conn *c, int q)
+{
+    c->used |= 1u << q;
+    return c->st[q];
+}
+
 static conn *conn_get(grid *g)
 {
     pthread_mutex_lock(&g->mu);
@@ -117,9 +129,11 @@ static conn *conn_get(grid *g)
 static void conn_put(grid *g, conn *c)
 {
     for (int i = 0; i < Q_COUNT_ALL; i++) {
+        if (!(c->used & 1u << i)) continue;
         sqlite3_reset(c->st[i]);
         sqlite3_clear_bindings(c->st[i]);
     }
+    c->used = 0;
     pthread_mutex_lock(&g->mu);
     c->busy = 0;
     pthread_cond_signal(&g->cv);
@@ -533,7 +547,7 @@ static int serve_status(grid *g, const char *query, grid_reply *out)
     int r = reject_unknown(out, query, NONE);
     if (r) return r < 0 ? -1 : 0;
     conn *c = conn_get(g);
-    sqlite3_stmt *st = c->st[Q_STATUS];
+    sqlite3_stmt *st = conn_st(c, Q_STATUS);
     if (sqlite3_step(st) != SQLITE_ROW) {
         r = reply_db_error(out, c);
         conn_put(g, c);
@@ -624,11 +638,11 @@ static int serve_assets(grid *g, const char *query, grid_reply *out)
         return reply_error(out, 400, "bad_request", "after is not a cursor of this endpoint, filter and sort", "param", "after");
 
     conn *c = conn_get(g);
-    sqlite3_stmt *page = c->st[Q_PAGE_FIRST];
+    sqlite3_stmt *page = conn_st(c, Q_PAGE_FIRST);
     jbuf b = {0};
     long long matched = -1;
     if (after) {
-        sqlite3_stmt *cur = c->st[Q_CURSOR];
+        sqlite3_stmt *cur = conn_st(c, Q_CURSOR);
         sqlite3_bind_int64(cur, 1, after);
         int rc = sqlite3_step(cur);
         if (rc != SQLITE_ROW) {
@@ -638,12 +652,12 @@ static int serve_assets(grid *g, const char *query, grid_reply *out)
             conn_put(g, c);
             return r;
         }
-        page = c->st[Q_PAGE_AFTER];
+        page = conn_st(c, Q_PAGE_AFTER);
         sqlite3_bind_value(page, 1, sqlite3_column_value(cur, 0));
         sqlite3_bind_value(page, 2, sqlite3_column_value(cur, 1));
         sqlite3_bind_int64(page, 3, after);
     } else {
-        sqlite3_stmt *cnt = c->st[Q_COUNT];
+        sqlite3_stmt *cnt = conn_st(c, Q_COUNT);
         if (sqlite3_step(cnt) != SQLITE_ROW) {
             r = reply_db_error(out, c);
             conn_put(g, c);
@@ -680,24 +694,100 @@ static int serve_assets(grid *g, const char *query, grid_reply *out)
 
 /* ---- GET /img/thumb/{sha}/{rev} --------------------------------------------------------- */
 
+/* v as "%lld" into out, without a terminator; returns the length (at most 20). */
+static size_t put_dec(char *out, long long v)
+{
+    char tmp[20];
+    size_t n = 0, k = 0;
+    unsigned long long u = v < 0 ? 0ull - (unsigned long long)v : (unsigned long long)v;
+    do {
+        tmp[n++] = (char)('0' + u % 10);
+        u /= 10;
+    } while (u);
+    if (v < 0) out[k++] = '-';
+    while (n) out[k++] = tmp[--n];
+    return k;
+}
+
+/* The column text as snprintf("%s") would copy it into dst[cap] (truncated, terminated). */
+static void copy_col(char *dst, size_t cap, sqlite3_stmt *st, int i)
+{
+    size_t n;
+    const char *s = col_text(st, i, &n);
+    n = strnlen(s, n); /* snprintf stops at an embedded NUL too */
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, s, n);
+    dst[n] = 0;
+}
+
+/* openat2(2) availability: 0 unknown, 1 works, -1 not in this kernel or refused by a filter
+ * (the component walk is used instead). grid_test_resolve may force the walk. */
+static atomic_int resolve_state;
+
+int grid_test_resolve(int walk) { return atomic_exchange(&resolve_state, walk ? -1 : 0); }
+
+/* Open rel ("ab/cd/name") below thumbs_fd without following any symlink: one openat2 with
+ * RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH where the kernel has it, otherwise open_path's walk
+ * (O_NOFOLLOW per component). Both refuse a symlink anywhere (ELOOP), a non-directory on the
+ * way (ENOTDIR) and anything but a regular file at the end (EINVAL), and fstat the result. */
+static int open_thumb(int thumbs_fd, const char *rel, struct stat *st, int *out)
+{
+    if (atomic_load_explicit(&resolve_state, memory_order_relaxed) >= 0) {
+        struct open_how how = {
+            .flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY,
+            .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+        };
+        long fd = syscall(SYS_openat2, thumbs_fd, rel, &how, sizeof how);
+        if (fd >= 0) {
+            atomic_store_explicit(&resolve_state, 1, memory_order_relaxed);
+            int e = fstat((int)fd, st) != 0 ? errno : !S_ISREG(st->st_mode) ? EINVAL : 0;
+            if (e) {
+                close((int)fd);
+                errno = e;
+                return -1;
+            }
+            *out = (int)fd;
+            return 0;
+        }
+        /* ENOSYS: an older kernel; EPERM: a seccomp filter (as in some containers). Only
+         * before openat2 ever worked; after that EPERM is a real answer. E2BIG/EINVAL would
+         * mean an unknown open_how: also fall back. */
+        int e = errno;
+        if (!((e == ENOSYS || e == EPERM || e == E2BIG || e == EINVAL) &&
+              atomic_load_explicit(&resolve_state, memory_order_relaxed) == 0))
+            return -1;
+        atomic_store_explicit(&resolve_state, -1, memory_order_relaxed);
+    }
+    if (open_path(thumbs_fd, rel, 0, out) != 0) return -1;
+    if (fstat(*out, st) != 0) {
+        int e = errno;
+        close(*out);
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
+
 /* Read thumbs/ab/cd/<sha>-<rev>.jpg below the thumbs directory. The name is built from the
  * catalog's sha and edit_rev only, never from the request. Returns 1 with the bytes, 0 on a
  * cache miss (absent, a symlink or not a regular file: the Go cache does not index those
  * either), -1 when the entry exists but cannot be served (read error, over GRID_MAX_BODY). */
 static int read_thumb(grid *g, const char sha[65], long long rev, char **data, size_t *len)
 {
-    char dir[6], name[96];
-    int fd = -1, dfd;
+    char rel[6 + 64 + 1 + 20 + 4 + 1]; /* ab/cd/<sha>-<rev>.jpg */
+    int fd = -1;
     struct stat st;
-    snprintf(dir, sizeof dir, "%.2s/%.2s", sha, sha + 2);
-    snprintf(name, sizeof name, "%s-%lld.jpg", sha, rev);
-    if (open_path(g->thumbs_fd, dir, 1, &dfd) != 0)
-        return errno == ENOENT || errno == ELOOP || errno == ENOTDIR ? 0 : -1;
-    int rc = open_below(dfd, name, 0, &fd);
-    int e = errno;
-    close(dfd);
-    if (rc != 0) return e == ENOENT || e == ELOOP || e == EINVAL || e == ENOTDIR ? 0 : -1;
-    if (fstat(fd, &st) != 0 || st.st_size < 0 || (unsigned long long)st.st_size > GRID_MAX_BODY) {
+    memcpy(rel, sha, 2);
+    rel[2] = '/';
+    memcpy(rel + 3, sha + 2, 2);
+    rel[5] = '/';
+    memcpy(rel + 6, sha, 64);
+    rel[70] = '-';
+    size_t n = 71 + put_dec(rel + 71, rev);
+    memcpy(rel + n, ".jpg", 5);
+    if (open_thumb(g->thumbs_fd, rel, &st, &fd) != 0)
+        return errno == ENOENT || errno == ELOOP || errno == EINVAL || errno == ENOTDIR ? 0 : -1;
+    if (st.st_size < 0 || (unsigned long long)st.st_size > GRID_MAX_BODY) {
         close(fd);
         return -1;
     }
@@ -708,10 +798,10 @@ static int read_thumb(grid *g, const char sha[65], long long rev, char **data, s
         return -1;
     }
     while (got < size) {
-        ssize_t n = pread(fd, p + got, size - got, (off_t)got);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        got += (size_t)n;
+        ssize_t r = pread(fd, p + got, size - got, (off_t)got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
     }
     close(fd);
     if (got != size) {
@@ -772,7 +862,7 @@ static int serve_thumb(grid *g, const grid_request *req, const char *rest, grid_
         return reply_error(out, 400, "bad_request", "rev must be a non-negative integer", "param", "rev");
 
     conn *c = conn_get(g);
-    sqlite3_stmt *st = c->st[Q_BY_SHA];
+    sqlite3_stmt *st = conn_st(c, Q_BY_SHA);
     sqlite3_bind_blob(st, 1, sum, 32, SQLITE_STATIC);
     int rc = sqlite3_step(st);
     if (rc != SQLITE_ROW) {
@@ -781,21 +871,24 @@ static int serve_thumb(grid *g, const grid_request *req, const char *rest, grid_
         conn_put(g, c);
         return r;
     }
-    size_t n;
-    snprintf(kind, sizeof kind, "%s", col_text(st, 0, &n));
-    snprintf(reason, sizeof reason, "%s", col_text(st, 1, &n));
+    copy_col(kind, sizeof kind, st, 0);
+    copy_col(reason, sizeof reason, st, 1);
     long long cur = sqlite3_column_int64(st, 2);
-    snprintf(tier, sizeof tier, "%s", col_text(st, 3, &n));
+    copy_col(tier, sizeof tier, st, 3);
     conn_put(g, c);
 
     /* As in Go (README "Revisions"): the URL of the current rev is immutable under the tag
      * t-<sha>-<rev> and answers a matching If-None-Match with 304 without touching the cache;
      * any other rev gets the current rendition, no-store, with X-OKPhotos-Rev. */
-    char tag[GRID_ETAG_MAX + 1];
-    snprintf(tag, sizeof tag, "t-%s-%lld", sha, cur);
+    char tag[67 + 20 + 1]; /* t-<sha>-<cur>, as snprintf "t-%s-%lld" into GRID_ETAG_MAX + 1 */
+    memcpy(tag, "t-", 2);
+    memcpy(tag + 2, sha, 64);
+    tag[66] = '-';
+    size_t tl = 67 + put_dec(tag + 67, cur);
+    tag[tl < GRID_ETAG_MAX ? tl : GRID_ETAG_MAX] = 0;
     if (rev == cur && not_modified(req->if_none_match, tag)) {
         *out = (grid_reply){.status = 304, .immutable = 1};
-        memcpy(out->etag, tag, sizeof tag);
+        memcpy(out->etag, tag, sizeof out->etag);
         return 0;
     }
     char *data = NULL;
@@ -803,8 +896,8 @@ static int serve_thumb(grid *g, const grid_request *req, const char *rest, grid_
     switch (read_thumb(g, sha, cur, &data, &len)) {
     case 1:
         *out = (grid_reply){.status = 200, .mime = JPEG_MIME, .body = data, .len = len, .immutable = rev == cur};
-        memcpy(out->etag, tag, sizeof tag);
-        if (rev != cur) snprintf(out->cur_rev, sizeof out->cur_rev, "%lld", cur);
+        memcpy(out->etag, tag, sizeof out->etag);
+        if (rev != cur) out->cur_rev[put_dec(out->cur_rev, cur)] = 0;
         return 0;
     case 0:
         break;

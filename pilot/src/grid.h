@@ -78,4 +78,9 @@ void grid_reply_free(grid_reply *r);
 /* Not while any grid_serve is running. NULL is a no-op. */
 void grid_close(grid *g);
 
+/* Tests only, process-wide, not while any grid_serve is running: walk 1 opens thumbnails by the
+ * per-component O_NOFOLLOW walk (as on kernels without openat2), 0 tries openat2 first again.
+ * Returns the previous state: 1 openat2 was used, -1 the walk, 0 no thumbnail opened yet. */
+int grid_test_resolve(int walk);
+
 #endif
