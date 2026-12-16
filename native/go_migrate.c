@@ -1590,6 +1590,9 @@ static int upgrade_catalog_impl(const char *path, int keep_rollback, char *err, 
     sqlite3_extended_result_codes(ro, 1);
 
     if (inspect_catalog_meta(ro, path, &cur, lib_id, err, errcap) != 0) {
+        char qc[256] = "";
+        if (query_text(ro, "PRAGMA quick_check(1)", NULL, qc, sizeof qc, NULL) != 0 || strcmp(qc, "ok") != 0)
+            set_err(err, errcap, "%s is damaged (quick_check: %s); refusing", path, qc[0] ? qc : sqlite3_errmsg(ro));
         sqlite3_close(ro);
         close(dirfd);
         return -1;
