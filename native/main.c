@@ -1591,6 +1591,20 @@ static void on_signal(int sig)
     atomic_fetch_sub(&g_in_handler, 1);
 }
 
+/* A crash says so on stderr (async-signal-safe), then takes its default action (core dump). */
+static void on_fatal(int sig)
+{
+    char msg[64] = "okphotos-native: fatal signal ";
+    size_t n = strlen(msg);
+    if (sig >= 10) msg[n++] = (char)('0' + sig / 10);
+    msg[n++] = (char)('0' + sig % 10);
+    msg[n++] = '\n';
+    ssize_t w = write(2, msg, n);
+    (void)w;
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 static int usage(void)
 {
     fprintf(stderr,
@@ -1771,6 +1785,15 @@ int main(int argc, char **argv)
     int init = 0, version = 0;
     umask(077);
     signal(SIGPIPE, SIG_IGN);
+    {
+        struct sigaction fa;
+        memset(&fa, 0, sizeof fa);
+        fa.sa_handler = on_fatal;
+        sigemptyset(&fa.sa_mask);
+        fa.sa_flags = SA_RESETHAND;
+        static const int fatal[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT};
+        for (size_t k = 0; k < OK_COUNTOF(fatal); k++) sigaction(fatal[k], &fa, NULL);
+    }
     int i = 1;
     if (argc > 1 && strcmp(argv[1], "init") == 0) init = 1, i = 2;
     for (; i < argc; i++) {

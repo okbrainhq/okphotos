@@ -4,8 +4,8 @@
 #
 #   BIN=/path/to/daemon native/tests/library.sh
 #
-# Makes a fresh synthetic root with `make native-init ROOT=...` (run from the repository root;
-# MAKE overrides the make command), seeds generated data into its catalog with the sqlite3 CLI
+# Makes a fresh synthetic root with `"$BIN" init --root ...` (run from the repository root),
+# seeds generated data into its catalog with the sqlite3 CLI
 # (no photos, no user state, nothing outside the temporary root), starts
 # `"$BIN" --root ROOT --port 0`, reads the URL from its first stdout line and checks answers
 # against the contract and against oracle queries on the same catalog. Needs bash, sqlite3, curl,
@@ -30,8 +30,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-${MAKE:-make} -s native-init ROOT="$ROOT"
-test -f "$DB" || { echo "library.sh: native-init made no catalog at $DB" >&2; exit 1; }
+"$BIN" init --root "$ROOT" >/dev/null
+test -f "$DB" || { echo "library.sh: init made no catalog at $DB" >&2; exit 1; }
 
 PASS=0 FAIL=0
 fail() { FAIL=$((FAIL + 1)); echo "FAIL: $*" >&2; }
