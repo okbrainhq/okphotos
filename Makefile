@@ -2,6 +2,9 @@
 #
 #   make build             C core (build/libokphoto.a, build/okphotoctl), daemon (build/okphotosd),
 #                          tools (build/goldendiff), and on macOS the signed app (build/OKPhotos.app)
+#   make build BACKEND=go  the same (the default). Linux: build/selected/okphotosd -> ../okphotosd
+#   make build BACKEND=c   Linux: C core + `make native` (build/okphotos-native; OKCORE_SDK=DIR, no
+#                          Go), then build/selected/okphotosd -> ../okphotos-native (README.md)
 #   make test              QUICK BASELINE: C unit tests + `go vet` + `go test ./...` with scratch
 #                          directories. Passing it does NOT mean the gates below pass.
 #   make run               build, then start the daemon on 127.0.0.1:$(PORT) with state in var/
@@ -19,6 +22,8 @@
 #   make storage-gate      crash and fault matrices, invariants I1-I8 (PLAN 6.12)      [WP-B4, E1]
 #   make test-roots        storage flows on the real mounts; needs OKPHOTOS_TEST_ROOTS  [WP-B2, E1]
 #   make test-ui           browser pass over the web UI; opt-in                         [WP-D1, E2]
+#   make test-backend      opt-in: go -> c -> go -> default switch test of build/selected (tests/backend)
+#                          (alias: make test-backend-switch)
 #   make test-import-drive import from the read-only sample drive; needs OKPHOTOS_DRIVE [WP-B5]
 #   make ci                build, test, storage-gate, bench-gate, test-ui (and test-roots,
 #                          test-samples when configured) with one summary (tests/ci.sh) [WP-E1]
@@ -81,6 +86,47 @@ ifeq ($(filter Darwin Linux,$(HOST_OS)),)
 $(error Unsupported OS: $(HOST_OS) (supported: Darwin, Linux))
 endif
 
+# ---- backend selection: make build BACKEND=go|c -------------------------------------------
+# Unset means go, the unchanged default. Anything other than exactly `go` or `c` (also empty) is
+# an error before anything is built. BACKEND=c is Linux only and applies to `make build` only: it
+# builds the C core and the existing `native` target (NATIVE_SDK, or OKCORE_SDK=DIR given on the
+# command line or in the environment) and never runs Go. On Linux every build then points
+# $(BUILD)/selected/okphotosd at the backend just built: a relative symlink, replaced atomically
+# (rename) and only after the whole backend built; a failed build exits non-zero and leaves the
+# previous selection as it was. Both backends keep their own outputs ($(BUILD)/okphotosd,
+# $(BUILD)/okphotos-native); nothing here runs a daemon or touches var/ or a native root.
+ifeq ($(origin BACKEND),undefined)
+BACKEND_SEL := go
+else ifeq ($(BACKEND),)
+$(error BACKEND is empty: use BACKEND=go (the default) or BACKEND=c, or leave it unset)
+else ifeq ($(BACKEND),go)
+BACKEND_SEL := go
+else ifeq ($(BACKEND),c)
+BACKEND_SEL := c
+else
+$(error BACKEND='$(BACKEND)' is not valid: use BACKEND=go (the default) or BACKEND=c)
+endif
+ifeq ($(BACKEND_SEL),c)
+ifneq ($(HOST_OS),Linux)
+$(error BACKEND=c is Linux only; on $(HOST_OS) use BACKEND=go (the default))
+endif
+ifneq ($(filter-out build all,$(or $(MAKECMDGOALS),build)),)
+$(error BACKEND=c applies to `make build` only, not to: $(filter-out build all,$(MAKECMDGOALS)) (native targets: native/README.md))
+endif
+# OKCORE_SDK given by the user picks the SDK of the native build (NATIVE_SDK, native/native.mk).
+ifneq ($(filter-out undefined default file override automatic,$(origin OKCORE_SDK)),)
+ifneq ($(filter-out undefined default file override automatic,$(origin NATIVE_SDK)),)
+ifneq ($(abspath $(NATIVE_SDK)),$(abspath $(OKCORE_SDK)))
+$(error BACKEND=c: OKCORE_SDK=$(OKCORE_SDK) and NATIVE_SDK=$(NATIVE_SDK) differ; give one of them)
+endif
+endif
+NATIVE_SDK := $(abspath $(OKCORE_SDK))
+endif
+endif
+SELECTED_LINK := $(BUILD)/selected/okphotosd
+SELECTED_BIN  := $(if $(filter c,$(BACKEND_SEL)),okphotos-native,okphotosd)
+SELECTED_REL  := ../$(SELECTED_BIN)
+
 # cgo: the header comes from core/include, the library from $(BUILD). The stamp changes whenever
 # libokphoto.a changes; Go's build cache keys on flags, not on the contents of a linked archive,
 # so without it a rebuilt core would not be relinked into the daemon or the tests.
@@ -93,14 +139,44 @@ GO_CHECK = @test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go
 GO_SRC := $(shell find cmd internal tools -type f \( -name '*.go' -o -path '*/static/*' \) -not -path 'tools/corpus/*' 2>/dev/null) go.mod
 
 .PHONY: all build daemon tools test test-go run bench core-asan-go fuzz test-samples \
-        storage-gate test-roots test-ui test-import-drive clean bench-gate ci
+        storage-gate test-roots test-ui test-import-drive clean bench-gate ci build-selected \
+        test-backend test-backend-switch
 
 all: build
 
-build: core daemon tools
+ifeq ($(BACKEND_SEL),c)
+BACKEND_PARTS := core native
+else
+BACKEND_PARTS := core daemon tools
+endif
+build: $(BACKEND_PARTS)
 ifeq ($(HOST_OS),Darwin)
 build: macos-app
+else
+build: build-selected
 endif
+
+# After every part of the backend built (so never after a failure, also under -j or -k).
+# ln to a temporary name in the same directory, then rename(2) over the link (mv -T): a reader
+# sees the old or the new link, never none. Unchanged when it already points there.
+build-selected: $(BACKEND_PARTS)
+	@bin="$(BUILD)/$(SELECTED_BIN)"; [ -f "$$bin" ] && [ -x "$$bin" ] || { \
+	  echo "build: BACKEND=$(BACKEND_SEL): $$bin is missing; $(SELECTED_LINK) left as it was" >&2; exit 1; }
+	@sel="$(BUILD)/selected"; \
+	if [ -L "$$sel" ] || { [ -e "$$sel" ] && [ ! -d "$$sel" ]; }; then \
+	  echo "build: $$sel is a symlink or not a directory; refusing to write through it (remove it)" >&2; exit 1; fi; \
+	if [ -e "$(SELECTED_LINK)" -o -L "$(SELECTED_LINK)" ] && [ ! -L "$(SELECTED_LINK)" ]; then \
+	  echo "build: $(SELECTED_LINK) exists and is not a symlink; refusing to replace it (remove it)" >&2; exit 1; fi; \
+	mkdir -p "$$sel"; want='$(SELECTED_REL)'; \
+	if [ "$$(readlink "$(SELECTED_LINK)" 2>/dev/null)" != "$$want" ]; then \
+	  tmp="$(BUILD)/selected/.okphotosd.tmp.$$$$"; rm -f "$$tmp"; \
+	  ln -s "$$want" "$$tmp" && mv -fT "$$tmp" "$(SELECTED_LINK)" || { rm -f "$$tmp"; exit 1; }; \
+	fi; echo "build: BACKEND=$(BACKEND_SEL): $(SELECTED_LINK) -> $$want"
+
+# Opt-in (not in test or ci): the switch test, tests/backend/switch.sh. Needs Go and the SDK.
+test-backend:
+	@MAKE="$(MAKE)" sh tests/backend/switch.sh
+test-backend-switch: test-backend
 
 daemon: $(BUILD)/okphotosd
 tools: $(BUILD)/goldendiff
