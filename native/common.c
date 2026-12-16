@@ -2,10 +2,13 @@
 #include "app.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Strict UTF-8 (no overlongs, no surrogates, at most U+10FFFF) and no NUL byte. */
@@ -199,4 +202,150 @@ int app_json(ok_response *res, int status, const char *json)
         return -1;
     }
     return ok_res_bytes(res, status, "application/json", json, strlen(json));
+}
+
+/* ---- tier files (app.h "Tier files") --------------------------------------------------------- */
+
+int app_open_beneath(const char *root, const char *rel, int want)
+{
+    if (!root || !rel || rel[0] == '/' || (want != 'd' && want != 'f')) return -EINVAL;
+    int dfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -errno;
+    if (!rel[0]) {
+        if (want == 'd') return dfd;
+        close(dfd);
+        return -EISDIR;
+    }
+    const char *p = rel;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        size_t n = slash ? (size_t)(slash - p) : strlen(p);
+        char comp[NAME_MAX + 1];
+        if (n == 0 || n > NAME_MAX || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) {
+            close(dfd);
+            return -EINVAL;
+        }
+        memcpy(comp, p, n);
+        comp[n] = '\0';
+        int last = slash == NULL;
+        int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | ((last && want == 'f') ? O_NONBLOCK : O_DIRECTORY);
+        int fd = openat(dfd, comp, flags);
+        int e = errno;
+        if (fd < 0 && (e == ENOTDIR || e == ELOOP)) {
+            struct stat lst;
+            if (fstatat(dfd, comp, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode)) e = ELOOP;
+        }
+        close(dfd);
+        if (fd < 0) return -e;
+        dfd = fd;
+        if (last) break;
+        p = slash + 1;
+    }
+    if (want == 'f') {
+        struct stat st;
+        if (fstat(dfd, &st) != 0) {
+            int e = errno;
+            close(dfd);
+            return -e;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            close(dfd);
+            return S_ISDIR(st.st_mode) ? -EISDIR : -EINVAL;
+        }
+        int fl = fcntl(dfd, F_GETFL);
+        if (fl >= 0) fcntl(dfd, F_SETFL, fl & ~O_NONBLOCK);
+    }
+    return dfd;
+}
+
+/* A clean relative path: no "", "." or ".." component, no leading or trailing '/'. */
+static int rel_clean(const char *s)
+{
+    if (!s || !s[0] || s[0] == '/') return 0;
+    for (const char *p = s;;) {
+        const char *slash = strchr(p, '/');
+        size_t n = slash ? (size_t)(slash - p) : strlen(p);
+        if (n == 0 || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) return 0;
+        if (!slash) return 1;
+        p = slash + 1;
+    }
+}
+
+int app_tier_rel_locked(app *a, const char *tier, char *out, size_t cap)
+{
+    if (!a || !a->db || !tier || (strcmp(tier, "working") != 0 && strcmp(tier, "picked") != 0) || cap == 0) return -1;
+    out[0] = '\0';
+    char key[32];
+    snprintf(key, sizeof key, "root.%s", tier);
+    sqlite3_stmt *st = NULL;
+    int rc = -1;
+    if (sqlite3_prepare_v2(a->db, "SELECT value FROM settings WHERE key = ?1", -1, &st, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC) != SQLITE_OK)
+        goto done;
+    int s = sqlite3_step(st);
+    if (s == SQLITE_DONE) {
+        rc = 1;
+        goto done;
+    }
+    if (s != SQLITE_ROW) goto done;
+    const char *v = (const char *)sqlite3_column_text(st, 0);
+    if (!v || !v[0]) {
+        rc = 1;
+        goto done;
+    }
+    size_t rl = strlen(a->root);
+    if (strncmp(v, a->root, rl) != 0 || strncmp(v + rl, "/originals/", 11) != 0) goto done;
+    const char *rel = v + rl + 1;
+    if (!rel_clean(rel) || strlen(rel) >= cap) goto done;
+    snprintf(out, cap, "%s", rel);
+    rc = 0;
+done:
+    sqlite3_finalize(st);
+    return rc;
+}
+
+int app_tier_rel(app *a, const char *tier, char *out, size_t cap)
+{
+    pthread_mutex_lock(&a->mu);
+    int rc = app_tier_rel_locked(a, tier, out, cap);
+    pthread_mutex_unlock(&a->mu);
+    return rc;
+}
+
+int app_open_original(app *a, const char *tier, const char *stored_path, const char *sha_hex, const char *name)
+{
+    int rc = -ENOENT;
+    char rel[PATH_MAX], troot[PATH_MAX];
+    if (tier && (strcmp(tier, "working") == 0 || strcmp(tier, "picked") == 0) && stored_path && rel_clean(stored_path) &&
+        app_tier_rel(a, tier, troot, sizeof troot) == 0 &&
+        snprintf(rel, sizeof rel, "%s/%s", troot, stored_path) < (int)sizeof rel) {
+        int fd = app_open_beneath(a->root, rel, 'f');
+        if (fd >= 0) return fd;
+        if (fd != -ENOENT) rc = fd; /* unreadable is not missing: remember it */
+    }
+    if (sha_hex && strlen(sha_hex) == 64) {
+        /* storage.c st_ext_of + st_cache_rel("originals", ...) */
+        char ext[16];
+        const char *dot = name ? strrchr(name, '.') : NULL;
+        size_t n = dot ? strlen(dot + 1) : 0;
+        if (!dot || dot == name || n == 0 || n > 10) {
+            strcpy(ext, "bin");
+        } else {
+            for (size_t i = 0; i < n; i++) {
+                char c = dot[1 + i];
+                if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) {
+                    strcpy(ext, "bin");
+                    break;
+                }
+                ext[i] = c;
+                ext[i + 1] = '\0';
+            }
+        }
+        snprintf(rel, sizeof rel, "cache/originals/%.2s/%.2s/%s.%s", sha_hex, sha_hex + 2, sha_hex, ext);
+        int fd = app_open_beneath(a->root, rel, 'f');
+        if (fd >= 0) return fd;
+        if (fd != -ENOENT && rc == -ENOENT) rc = fd;
+    }
+    return rc;
 }

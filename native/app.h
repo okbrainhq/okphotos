@@ -58,6 +58,9 @@ typedef struct app {
     sqlite3 *db;
     pthread_mutex_t mu;
     ok_jobs *jobs;
+    /* Tier files (see "Tier files" below): serialises every change of a file in a tier root
+     * together with its catalog row, and every judgement of such a file against its row. */
+    pthread_mutex_t tier_mu;
     /* extras: set by main.c before serving, read-only afterwards. Absolute, resolved paths. */
     const char *state_dir;     /* ROOT/state          (lock, catalog/) */
     const char *catalog_path;  /* ROOT/state/catalog/okphotos.db */
@@ -73,6 +76,24 @@ typedef struct app {
     int schema;                /* newest migration applied (== shipped migrations) */
 } app;
 
+/* Tier files. A native root keeps every imported original in a tier root: the working and
+ * picked roots of the storage engine (settings root.working / root.picked, absolute paths that
+ * must be ROOT/originals/<sub>, each with its marker). An asset of tier T is the file
+ * <root of T>/<stored_path>. Import writes there (POST /api/import, in place), storage moves
+ * and verifies there, develop and export read there. The SSD copy of an original (STORAGE.md 4)
+ * is ROOT/cache/originals/ab/cd/<sha>.<ext>.
+ *
+ * Simultaneous writers. a->tier_mu is held (briefly, never across a copy, a hash of a whole
+ * file, a decode or the network) by
+ *   - import: from the transaction that inserts an asset to the link of its file (and its
+ *     recovery of such a pair), and while an in-place import inserts rows for present files;
+ *   - storage: while an operation step changes a tier file and commits it, and while verify
+ *     re-checks a file it is about to report (missing, size_mismatch...) against the catalog.
+ * Order: storage's executor lock (st_state.exec), then a->tier_mu, then a->mu, then the short
+ * state locks taken under a->mu. Never take a->tier_mu while holding a->mu or a module's short
+ * state lock (import's G.mu, st_state.mu, ...). Restore never runs while the catalog is in use: it is staged and installed by
+ * the next start before anything else opens the catalog (backup_recover). */
+
 /* Module handlers (see the contract above). Declared for every module; main.c calls only those
  * whose source file exists (APP_HAVE_<MODULE>, defined by native/native.mk). */
 int library_handle(app *a, const ok_request *req, ok_response *res);
@@ -80,6 +101,29 @@ int develop_handle(app *a, const ok_request *req, ok_response *res);
 int import_handle(app *a, const ok_request *req, ok_response *res);
 int storage_handle(app *a, const ok_request *req, ok_response *res);
 int backup_handle(app *a, const ok_request *req, ok_response *res);
+
+/* Start-up, in this order, before the daemon listens (main.c serve_root): the root (marker,
+ * private directories) is checked and state/lock taken; then
+ *   backup_recover(a)   a->db == NULL: installs a staged restore, or completes / undoes one a
+ *                       crash interrupted, before anything opens the catalog; -1 = do not start
+ *   (main.c opens the catalog, migrates it, checks its library_id against the marker, starts
+ *    the job runner)
+ *   import_recover(a)   drops upload leftovers and queues the imports a stop interrupted; -1 =
+ *                       do not start
+ *   storage_recover(a)  storage's crash recovery of operations; -1 leaves storage disabled
+ *                       (its endpoints answer 503), the daemon still starts
+ * A missing module is skipped. */
+int backup_recover(app *a);
+int import_recover(app *a);
+int storage_recover(app *a);
+
+/* 1 while a restore is staged for the next start (writes are then refused with 503, so nothing
+ * is written that the restore would silently discard), else 0. */
+int backup_restore_pending(app *a);
+
+/* main.c: the number of queued or running jobs whose kind is one of the NULL-terminated kinds,
+ * or -1 when the runner cannot be read. Modules use it to refuse work that must not overlap. */
+int app_jobs_active(app *a, const char *const *kinds);
 
 /* ---- common.c ------------------------------------------------------------------------------ */
 
@@ -111,5 +155,27 @@ int app_json(ok_response *res, int status, const char *json);
 /* Escape `s` as a JSON string WITH the quotes into a malloc'd string (NULL when s is not UTF-8
  * or out of memory). NULL s gives "null". */
 char *app_json_str(const char *s);
+
+/* Open ROOT/<rel> (rel relative and clean: no "", "." or ".." component, no leading '/')
+ * walking every component with O_NOFOLLOW, so no symlink inside the root is followed. want
+ * 'd' (directory) or 'f' (regular file, opened blocking for reading). Returns the fd, or a
+ * negated errno: -ENOENT when a component does not exist (the only "missing"), -ELOOP for a
+ * symlink, -ENOTDIR/-EISDIR/-EINVAL for a wrong type, -EIO and others for I/O problems. */
+int app_open_beneath(const char *root, const char *rel, int want);
+
+/* The tier root of tier "working" or "picked" as a path relative to a->root
+ * ("originals/<sub>"), from settings root.<tier>. Returns 0; 1 when the tier root is unset;
+ * -1 when it is not confined to ROOT/originals/<sub> (or on an SQLite error).
+ * _locked: the caller holds a->mu; app_tier_rel takes it. */
+int app_tier_rel_locked(app *a, const char *tier, char *out, size_t cap);
+int app_tier_rel(app *a, const char *tier, char *out, size_t cap);
+
+/* The original file of an asset for reading: <tier root>/<stored_path> when tier is working or
+ * picked and that file exists, else the SSD copy cache/originals/ab/cd/<sha>.<ext> (ext from
+ * name, as the storage engine names it). Returns an fd (regular file, no symlink followed), or
+ * a negated errno: -ENOENT when neither exists, another value when one could not be read (an
+ * I/O error is never reported as missing). Takes a->mu briefly; call without holding it. */
+int app_open_original(app *a, const char *tier, const char *stored_path, const char *sha_hex,
+                      const char *name);
 
 #endif /* OKPHOTOS_NATIVE_APP_H */

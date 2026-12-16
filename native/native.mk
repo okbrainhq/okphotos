@@ -6,8 +6,9 @@
 #   make native-init ROOT=DIR    create a NEW native root at DIR (DIR must not exist)
 #   make native-run              create a new isolated root under $(BUILD)/native/run/ and serve
 #                                it on 127.0.0.1:$(NATIVE_PORT) (0 = any); first line is the URL
-#   make native-check            run native/tests/*.sh (BIN=the binary, from the repo root); a
-#                                no-op when nothing they depend on changed (by content)
+#   make native-check            run native/tests/*.sh (BIN=the binary, HOOKS_BIN=the same
+#                                program built with APP_TEST_HOOKS, from the repo root) against
+#                                the real SDK; a no-op when nothing they depend on changed
 #
 # Sources: every native/*.c is compiled (one object each, recompiled only when its content, the
 # native/*.h headers, the flags or the SDK change) and linked with libokphoto ($(CORE_LIB)),
@@ -30,6 +31,10 @@ NATIVE_SRC    := $(sort $(wildcard native/*.c))
 NATIVE_HDR    := $(sort $(wildcard native/*.h))
 NATIVE_NAMES  := $(patsubst native/%.c,%,$(NATIVE_SRC))
 NATIVE_OBJ    := $(patsubst %,$(NATIVE_OUT)/obj/%.o,$(NATIVE_NAMES))
+# The same program with APP_TEST_HOOKS (crash points, driven by environment variables) for
+# native-check only; build/okphotos-native never contains them.
+NATIVE_HOOKS  := $(NATIVE_OUT)/okphotos-native-hooks
+NATIVE_HOBJ   := $(patsubst %,$(NATIVE_OUT)/hobj/%.o,$(NATIVE_NAMES))
 NATIVE_TESTS  := $(sort $(wildcard native/tests/*.sh))
 NATIVE_MIG    := $(sort $(wildcard internal/catalog/migrations/*.sql))
 NATIVE_GEN    := $(NATIVE_OUT)/gen/assets.h $(NATIVE_OUT)/gen/migrations.h $(NATIVE_OUT)/gen/version.h
@@ -120,11 +125,24 @@ $(NATIVE_OUT)/obj/main.stamp: $(NATIVE_GEN)
 $(NATIVE_OUT)/obj/%.o: $(NATIVE_OUT)/obj/%.stamp
 	$(NATIVE_CC) $(call native_main,$*) -c -o $@ native/$*.c
 
+$(NATIVE_OUT)/hobj/%.stamp: native/%.c $(NATIVE_OUT)/sdk.stamp FORCE
+	$(call native_stamp,hooks $(NATIVE_CC) $(call native_main,$*),$< $(NATIVE_HDR) $(NATIVE_OUT)/sdk.stamp $(if $(filter main,$*),$(NATIVE_GEN)))
+$(NATIVE_OUT)/hobj/main.stamp: $(NATIVE_GEN)
+
+$(NATIVE_OUT)/hobj/%.o: $(NATIVE_OUT)/hobj/%.stamp
+	$(NATIVE_CC) -DAPP_TEST_HOOKS=1 $(call native_main,$*) -c -o $@ native/$*.c
+
 $(NATIVE_OUT)/link.stamp: $(NATIVE_OBJ) $(CORE_LIB) $(NATIVE_OUT)/sdk.stamp FORCE
 	$(call native_stamp,link $(NATIVE_LIBS),$(NATIVE_OBJ) $(CORE_LIB) $(call native_sq,$(NATIVE_SDK)/lib/libokcore.a))
 
 $(NATIVE_BIN): $(NATIVE_OUT)/link.stamp
 	$(NATIVE_CC) -o $@.tmp $(NATIVE_OBJ) $(NATIVE_LIBS) && mv -f $@.tmp $@
+
+$(NATIVE_OUT)/hlink.stamp: $(NATIVE_HOBJ) $(CORE_LIB) $(NATIVE_OUT)/sdk.stamp FORCE
+	$(call native_stamp,hooks link $(NATIVE_LIBS),$(NATIVE_HOBJ) $(CORE_LIB) $(call native_sq,$(NATIVE_SDK)/lib/libokcore.a))
+
+$(NATIVE_HOOKS): $(NATIVE_OUT)/hlink.stamp
+	$(NATIVE_CC) -o $@.tmp $(NATIVE_HOBJ) $(NATIVE_LIBS) && mv -f $@.tmp $@
 
 native-init: $(NATIVE_BIN)
 	@test -n "$(ROOT)" || { echo "native-init: set ROOT=/path/to/new/root (it must not exist)" >&2; exit 2; }
@@ -144,8 +162,10 @@ $(NATIVE_OUT)/tests.stamp: FORCE
 
 native-check: $(NATIVE_OUT)/check.stamp
 
-$(NATIVE_OUT)/check.stamp: $(NATIVE_BIN) $(NATIVE_OUT)/tests.stamp
+$(NATIVE_OUT)/check.stamp: $(NATIVE_BIN) $(NATIVE_HOOKS) $(NATIVE_OUT)/tests.stamp
 	@rm -f $@
+	@mkdir -p $(NATIVE_OUT)/tmp && chmod 700 $(NATIVE_OUT)/tmp
 	@for t in $(NATIVE_TESTS); do echo "native-check: $$t"; \
-	  BIN=$(call native_sq,$(abspath $(NATIVE_BIN))) sh "$$t" || exit 1; done
+	  TMPDIR=$(call native_sq,$(abspath $(NATIVE_OUT))/tmp) BIN=$(call native_sq,$(abspath $(NATIVE_BIN))) HOOKS_BIN=$(call native_sq,$(abspath $(NATIVE_HOOKS))) \
+	  sh "$$t" || exit 1; done
 	@touch $@
