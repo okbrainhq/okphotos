@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #define LIVE_DRAIN_MS 30000
@@ -89,6 +90,7 @@ int app_maint_begin(app *a, const app_maint *m, char *err, size_t errcap)
     LV.active = 1;
     LV.owner = pthread_self();
     LV.db_locked = 0;
+    LV.had_db = 0;
     snprintf(LV.who, sizeof LV.who, "%s", who);
     pthread_mutex_unlock(&LV.mu);
 
@@ -155,6 +157,85 @@ reopen:
     return live_fail(err, errcap, en, msg);
 }
 
+/* Checkpoints the whole WAL into the catalog file and truncates it to zero frames. Returns 0
+ * only when SQLite reports busy == 0, log == 0 and checkpointed == 0. */
+static int live_checkpoint_wal(sqlite3 *db, char *err, size_t errcap)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA wal_checkpoint(TRUNCATE)", -1, &st, NULL) != SQLITE_OK) {
+        if (err && errcap) snprintf(err, errcap, "checkpointing the catalog: %s", sqlite3_errmsg(db));
+        errno = EIO;
+        return -1;
+    }
+    int rc = sqlite3_step(st);
+    if (rc != SQLITE_ROW || sqlite3_column_count(st) < 3 ||
+        sqlite3_column_type(st, 0) != SQLITE_INTEGER ||
+        sqlite3_column_type(st, 1) != SQLITE_INTEGER ||
+        sqlite3_column_type(st, 2) != SQLITE_INTEGER) {
+        int en = (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) ? EBUSY : EIO;
+        if (err && errcap)
+            snprintf(err, errcap, "checkpointing the catalog: %s",
+                     rc == SQLITE_ROW ? "unexpected checkpoint result" : sqlite3_errmsg(db));
+        sqlite3_finalize(st);
+        errno = en;
+        return -1;
+    }
+    int busy = sqlite3_column_int(st, 0);
+    int log_frames = sqlite3_column_int(st, 1);
+    int ck_frames = sqlite3_column_int(st, 2);
+    int rc2 = sqlite3_step(st);
+    int frc = sqlite3_finalize(st);
+    if (rc2 != SQLITE_DONE || frc != SQLITE_OK) {
+        int bad = rc2 != SQLITE_DONE ? rc2 : frc;
+        if (err && errcap) snprintf(err, errcap, "checkpointing the catalog: %s", sqlite3_errmsg(db));
+        errno = (bad == SQLITE_BUSY || bad == SQLITE_LOCKED) ? EBUSY : EIO;
+        return -1;
+    }
+    if (busy != 0 || log_frames != 0 || ck_frames != 0) {
+        if (err && errcap)
+            snprintf(err, errcap, "the catalog WAL checkpoint did not complete (busy=%d, log=%d, checkpointed=%d)",
+                     busy, log_frames, ck_frames);
+        errno = busy ? EBUSY : EIO;
+        return -1;
+    }
+    return 0;
+}
+
+/* Confirms no -wal or -shm companion remains beside the closed catalog before any rename. */
+static int live_check_no_wal_files(const char *catalog_path, char *err, size_t errcap)
+{
+    if (!catalog_path || !catalog_path[0]) {
+        if (err && errcap) snprintf(err, errcap, "missing catalog path");
+        errno = EINVAL;
+        return -1;
+    }
+    static const char *const sfx[] = {"-wal", "-shm"};
+    for (size_t i = 0; i < sizeof sfx / sizeof sfx[0]; i++) {
+        char side[PATH_MAX + 16];
+        int n = snprintf(side, sizeof side, "%s%s", catalog_path, sfx[i]);
+        if (n < 0 || (size_t)n >= sizeof side) {
+            if (err && errcap) snprintf(err, errcap, "catalog companion path too long");
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        struct stat st;
+        if (lstat(side, &st) == 0) {
+            if (err && errcap)
+                snprintf(err, errcap, "the catalog still has %s after close (another process may be reading it)",
+                         sfx[i]);
+            errno = EBUSY;
+            return -1;
+        }
+        if (errno != ENOENT) {
+            int en = errno;
+            if (err && errcap) snprintf(err, errcap, "checking catalog %s file: %s", sfx[i], strerror(en));
+            errno = en;
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int app_maint_catalog_close(app *a, char *err, size_t errcap)
 {
     if (!a || !live_owner()) return live_fail(err, errcap, EPERM, "not inside a live maintenance");
@@ -163,14 +244,12 @@ int app_maint_catalog_close(app *a, char *err, size_t errcap)
     pthread_mutex_lock(&a->mu);
     LV.had_db = a->db != NULL;
     if (a->db) {
-        char *msg = NULL;
         /* The whole WAL into the file, so that the file stands alone when it is kept aside. */
-        if (sqlite3_exec(a->db, "PRAGMA wal_checkpoint(TRUNCATE)", NULL, NULL, &msg) != SQLITE_OK) {
-            if (err && errcap) snprintf(err, errcap, "checkpointing the catalog: %s", msg ? msg : sqlite3_errmsg(a->db));
-            sqlite3_free(msg);
+        if (live_checkpoint_wal(a->db, err, errcap) != 0) {
+            int en = errno;
             pthread_mutex_unlock(&a->mu);
             pthread_mutex_unlock(&a->tier_mu);
-            errno = EIO;
+            errno = en;
             return -1;
         }
         /* SQLITE_BUSY: a statement is still open somewhere. The connection stays as it is. */
@@ -182,6 +261,27 @@ int app_maint_catalog_close(app *a, char *err, size_t errcap)
             return -1;
         }
         a->db = NULL;
+    }
+    char why[256] = "";
+    if (live_check_no_wal_files(a->catalog_path, why, sizeof why) != 0) {
+        int en = errno;
+        if (LV.had_db) {
+            char reerr[256] = "";
+            if (live_catalog_attach_locked(a, reerr, sizeof reerr) != 0) {
+                if (err && errcap)
+                    snprintf(err, errcap, "%s; reattaching the catalog failed: %s", why,
+                             reerr[0] ? reerr : "unknown error");
+                en = EIO;
+            } else if (err && errcap) {
+                snprintf(err, errcap, "%s", why);
+            }
+        } else if (err && errcap) {
+            snprintf(err, errcap, "%s", why);
+        }
+        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->tier_mu);
+        errno = en;
+        return -1;
     }
     LV.db_locked = 1;
     return 0;
@@ -228,7 +328,6 @@ void app_maint_end(app *a, int how)
         /* Ended with the catalog closed. Honest only as APP_MAINT_DOWN - or when there was no
          * catalog before either (a restore on a new install that was refused: still no library). */
         have_db = a->db != NULL;
-        lost = LV.had_db && !have_db;
         LV.db_locked = 0;
         pthread_mutex_unlock(&a->mu);
         pthread_mutex_unlock(&a->tier_mu);
@@ -237,7 +336,7 @@ void app_maint_end(app *a, int how)
         have_db = a->db != NULL;
         pthread_mutex_unlock(&a->mu);
     }
-    if (how == APP_MAINT_REPLACED && !have_db) lost = 1;
+    if ((LV.had_db || how == APP_MAINT_REPLACED) && !have_db) lost = 1;
     if (how == APP_MAINT_DOWN || lost) {
         char msg[200];
         snprintf(msg, sizeof msg, "the catalog could not be reopened after a failed %s; restart OkPhotos (see its log)", LV.who);
