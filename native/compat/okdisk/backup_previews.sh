@@ -30,6 +30,8 @@
 #      /api/backup/snapshots (and validate=1) list native's snapshot as ok and latest; its
 #      previews build finds every native object current (nothing rewritten: bytes unchanged over
 #      DAV); its warm (shared thumbnails only) restores a removed cache thumbnail byte for byte.
+#   6. okphotos-native restores the catalog from the okdisk backup root, live (the snapshot fetched
+#      from the real server, the same process serving the result); okphotosd reopens it.
 set -u
 umask 077
 
@@ -360,6 +362,51 @@ done
 req POST /api/storage/previews/warm "{\"ids\":[$ID1]}"
 eq "go: warm" "$CODE" 200
 cmp -s "$CA/$(crel thumbs "$SHA1" "$REV1")" "$T/thumb1.orig" && pass || fail "okphotosd warm did not restore the thumbnail from the native-written shared object"
+# an edit okphotosd makes after the snapshot: the restore below takes it back
+req POST /api/assets/marks "{\"ids\":[$ID1],\"rating\":5}"
+eq "go: an edit after the snapshot" "$CODE" 200
+stop go
+eq "before the restore: the edit is in the catalog" "$(sql "SELECT rating FROM assets WHERE id = $ID1")" 5
+
+# ---- 6. okphotos-native restores from the okdisk backup root, live -----------------------------
+# The snapshot is fetched from the real OKDisk server (verified against its hash and the
+# manifest's), installed by the running process (no restart), and okphotosd reopens the result.
+start native "${NATIVE[@]}"
+PIDN=$SERVER
+for _ in $(seq 200); do
+  req POST /api/backup/restore '{"replace":true}'
+  [ "$CODE/$(jqb .error)" = 409/job_running ] || break
+  sleep 0.1
+done
+eq "native: restore from okdisk accepted" "$CODE" 202
+eq "native: restore from okdisk" "$(wait_job "$(jqb .job_id)")/$(jj '.error // "none"')" done/none
+eq "native: restore result" "$(jj '.result | [.snapshot.name, .snapshot.sha256, .library_id, (.snapshot.latest|tostring)] | join(" ")')" \
+  "$SN $(sha256sum "$T/snap.gz" | cut -c1-64) $LIB true"
+kill -0 "$PIDN" 2>/dev/null && pass || fail "native: the daemon did not stay through the restore"
+req GET /api/status
+eq "native: the same process serves the restored catalog" "$CODE/$(jqb '.library.library_id + " " + (.library.assets|tostring)')" "200/$LIB 3"
+eq "native: the snapshot's catalog (the later edit is gone)" "$(sql "SELECT rating FROM assets WHERE id = $ID1")" 0
+req GET /api/backup
+eq "native: last_restore" "$(jqb '[.last_restore.state, .last_restore.snapshot, (.restore_pending|tostring)] | join(" ")')" "installed $SN null"
+eq "native: previous catalog kept, journal and staging gone" \
+  "$(ls "$ST/catalog" | grep -c '^okphotos.db.replaced-')/$(ls -A "$ST/snapshots" 2>/dev/null | grep -c restore)" 1/0
+eq "native: the snapshot on the server is untouched" "$(dav_get "backup/catalog/$SN" "$T/snap.after")/$(sha256sum <"$T/snap.after" | cut -c1-64)" \
+  "200/$(sha256sum <"$T/snap.gz" | cut -c1-64)"
+for _ in $(seq 200); do
+  req GET "/api/jobs?state=queued,running"
+  [ "$(jqb '.jobs | length')" = 0 ] && break
+  sleep 0.1
+done
+req POST /api/assets/marks "{\"ids\":[$ID1],\"rating\":2}"
+eq "native: an edit by the same process after the restore" "$CODE/$(sql "SELECT rating FROM assets WHERE id = $ID1")" 200/2
+stop native
+start go "${GOD_[@]}"
+req GET /api/status
+eq "go: reopens the restored library" "$CODE/$(jqb '.library.library_id + " " + (.library.assets|tostring)')" "200/$LIB 3"
+req GET "/api/assets?limit=10"
+eq "go: sees the edit made after the restore" "$(jqb '.items[] | select(.id == '"$ID1"') | .rating')" 2
+req GET /api/backup
+eq "go: the last backup is the restored snapshot" "$(jqb '.last.name')" "$SN"
 stop go
 
 say "okdisk=$OKDISK_SHA: $PASSES passed, $FAILS failed"

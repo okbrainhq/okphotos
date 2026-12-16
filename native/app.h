@@ -195,8 +195,10 @@ int go_api_handle(app *a, const ok_request *req, ok_response *res);
  *     re-checks a file it is about to report (missing, size_mismatch...) against the catalog.
  * Order: storage's executor lock (st_state.exec), then a->tier_mu, then a->mu, then the short
  * state locks taken under a->mu. Never take a->tier_mu while holding a->mu or a module's short
- * state lock (import's G.mu, st_state.mu, ...). Restore never runs while the catalog is in use: it is staged and installed by
- * the next start before anything else opens the catalog (backup_recover). */
+ * state lock (import's G.mu, st_state.mu, ...). A restore replaces the catalog only inside a
+ * live maintenance (below: no writer, job or reader, a->tier_mu and a->mu held while the catalog
+ * is closed); a restore a crash interrupted is completed or undone by the next start before
+ * anything opens the catalog (backup_recover, backup_go_recover). */
 
 /* Module handlers (see the contract above). Declared for every module; main.c calls only those
  * whose source file exists (APP_HAVE_<MODULE>, defined by native/native.mk). */
@@ -221,8 +223,8 @@ int backup_recover(app *a);
 int import_recover(app *a);
 int storage_recover(app *a);
 
-/* 1 while a restore is staged for the next start (writes are then refused with 503, so nothing
- * is written that the restore would silently discard), else 0. */
+/* 1 while a restore's journal waits for the next start - only after a live install that ended
+ * with no catalog open (APP_MAINT_DOWN); every request is refused with 503 then - else 0. */
 int backup_restore_pending(app *a);
 
 /* After the catalog is opened (a->db set, before import_recover): when a restore installed it
@@ -346,11 +348,11 @@ int app_reconcile_locked(sqlite3 *db, app_reconcile *r);
 long long app_live_work(sqlite3 *db, const app_reconcile *b, char *why, size_t cap);
 
 /* main.c: the writer gate. Every write request (all but GET/HEAD and job cancels) and every
- * submission of a job of app_writer_kinds runs inside it. A restore closes it before its last
- * check for writers and keeps it closed once staged: app_writes_quiesce closes it and waits (at
+ * submission of a job of app_writer_kinds runs inside it. A live maintenance (below; a restore)
+ * closes it first and opens it again at its end: app_writes_quiesce closes it and waits (at
  * most timeout_ms, never holding a lock that a writer needs) until no writer is inside; 0 then,
  * else -1 with the gate open again (errno EBUSY: already closed, ETIMEDOUT: writers stayed).
- * app_writes_reopen opens it again (a restore that was not staged). Inside a write request a
+ * app_writes_reopen opens it again. Inside a write request a
  * writer job may still be submitted (the request is counted, so the restore sees the job);
  * anywhere else a writer submission while the gate is closed fails with errno EBUSY. */
 extern const char *const app_writer_kinds[];
@@ -358,10 +360,71 @@ int app_writes_quiesce(int timeout_ms);
 void app_writes_reopen(app *a); /* also restarts storage's runner (its kicks were refused) */
 /* Automatic work (policy.c: the apply policy, the prune, the backup scheduler) runs inside the
  * gate as a write request does: app_writes_begin is 0 with the calling thread inside (writer jobs
- * it submits are counted with it), or -1 while the gate is closed (a restore or rebuild is being
- * staged or is staged: nothing automatic starts until the restart). app_writes_end leaves. */
+ * it submits are counted with it), or -1 while the gate is closed (a restore or rebuild is
+ * replacing the catalog, or a rebuilt catalog is staged: nothing automatic starts until writes
+ * resume). app_writes_end leaves. */
 int app_writes_begin(void);
 void app_writes_end(void);
+
+/* ---- Live catalog maintenance (live.c) ------------------------------------------------------
+ * Replacing the catalog file of the running daemon: a restore (backup.c), the install of a
+ * rebuilt catalog (st_rebuild*.c). Same process, same endpoint, no restart. One thread (a job or
+ * a request thread; "the maintenance thread") runs, in this order:
+ *
+ *   app_maint_begin(a, &m, err, cap)
+ *       0: the daemon is quiet and stays so. The writer gate is closed and no write request is in
+ *       flight (automatic work - the apply policy, the prune, the backup scheduler - runs inside
+ *       that gate, so it is out too); no job other than m.self is queued or running, of any kind,
+ *       and every other thread's job submission fails with errno EBUSY; the reader gate is closed
+ *       and no request that may read the catalog is in flight (they get 503 unavailable; static
+ *       files, GET /api/events and /api/jobs... are still served, so the UI follows the job).
+ *       a->db is still open and unchanged: read it under a->mu as usual.
+ *       -1: nothing was changed and everything is open again; err says why and errno is EAGAIN
+ *       (a writer job - import, storage, backup - is queued or running: not waited for),
+ *       ETIMEDOUT (write requests, other jobs or reading requests did not end within
+ *       m.drain_ms), EBUSY (another maintenance runs, or an earlier one left no catalog) or
+ *       ECANCELED (the daemon is stopping).
+ *   app_maint_catalog_close(a, err, cap)
+ *       0: the WAL is checkpointed into the catalog file (TRUNCATE) and the one connection is
+ *       closed, so STATE/catalog/okphotos.db stands alone, with no -wal/-shm beside it; a->db is
+ *       NULL and the maintenance thread HOLDS a->tier_mu and a->mu until app_maint_catalog_open
+ *       succeeds (or app_maint_end): no other thread ever sees the catalog closed. Call nothing
+ *       that takes a->mu or a->tier_mu meanwhile. -1: the catalog is still open (a statement in
+ *       use, a checkpoint that failed); nothing changed, no lock held; call app_maint_end.
+ *   ... replace the file at a->catalog_path (journal first; rename, never copy in place) ...
+ *   app_maint_catalog_open(a, err, cap)
+ *       0: the file in place was opened with every check of the daemon's start (Go layout:
+ *       go_catalog_open - WAL, quick_check, exactly the shipped migrations, a valid library_id
+ *       equal to this library's; native root: private file, migrate, the marker's library) and
+ *       is a->db; the locks are released. Still quiet: finish inside the new catalog now
+ *       (rows, flags; a->mu as usual). -1: it does not open (err); a->db stays NULL, the locks
+ *       stay held: put the previous file back and call it again.
+ *   app_maint_end(a, how)
+ *       APP_MAINT_UNCHANGED  the catalog that was served is served again (a refused or undone
+ *                            install): the gates open, nothing else happens.
+ *       APP_MAINT_REPLACED   another catalog is in place: everything the modules kept from the
+ *                            old one is dropped and their start-up runs on the new one (import
+ *                            scans, develop sessions, storage_recover - which also starts a
+ *                            restore's reconcile verify -, the policy worker's backup
+ *                            bookkeeping), a library that did not exist is announced, the gates
+ *                            open, and assets / folders / settings / backup events are published.
+ *       APP_MAINT_DOWN       no catalog could be opened (a->db NULL): every gate stays closed,
+ *                            requests get 503 until OkPhotos is restarted (the start's recovery
+ *                            reads the journal that was left). Never claimed as a success.
+ * Between begin and end the maintenance thread's own job submissions pass every gate (the
+ * modules' start-up may queue a verify or the storage runner). */
+typedef struct app_maint {
+    const char *who; /* "restore", "catalog rebuild": said in logs and in the 503 of requests */
+    ok_job *self;    /* the calling job (never waited for), or NULL from a request thread */
+    int drain_ms;    /* the longest wait for writers, jobs and readers, each; <= 0: 30000 */
+} app_maint;
+enum { APP_MAINT_UNCHANGED = 0, APP_MAINT_REPLACED = 1, APP_MAINT_DOWN = 2 };
+int app_maint_begin(app *a, const app_maint *m, char *err, size_t errcap);
+int app_maint_catalog_close(app *a, char *err, size_t errcap);
+int app_maint_catalog_open(app *a, char *err, size_t errcap);
+void app_maint_end(app *a, int how);
+/* 1 once a maintenance ended APP_MAINT_DOWN (the daemon serves nothing of the catalog). */
+int app_maint_down(void);
 
 /* storage (st_ops.c): starts the runner of storage operations when none runs; the job id, the
  * running one's, or -1 (storage unusable, the daemon stopping, the writer gate closed). A runner

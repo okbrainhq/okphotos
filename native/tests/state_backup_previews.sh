@@ -13,6 +13,9 @@
 #  - backup to an authorized okdisk root: snapshot put + verified, latest.json (Remove + Put) bytes
 #    and hashes, backups rows, GET /api/backup and /api/backup/snapshots (and validate=1) over OKDisk,
 #    retention (same-day replacement, a damaged unverified snapshot removed, an older one kept);
+#  - restore from the okdisk backup root: the snapshot is fetched over OKDisk, checked against the
+#    manifest (a damaged remote copy fails closed, nothing changes) and installed live by the same
+#    process; an unauthorized endpoint is refused and never contacted;
 #  - an unauthorized okdisk backup root: job fails root_offline, the fixture saw no request for it;
 #    authorized without marker or with a foreign marker: root_offline, nothing written;
 #  - previews build to a local and an okdisk previews root: APP15 OKPREV markers checked by an
@@ -323,8 +326,80 @@ req GET "/api/backup/snapshots?root=$(qe "$OKD/Bk")"
 eq "root= the configured uri" "$CODE" 200
 req GET "/api/backup/snapshots?root=$(qe "$OKD/Other")"
 eq "root= another uri" "$CODE/$(jqb .param)" 400/root
+
+# A3b. Restore from the okdisk backup root: fetched over OKDisk, installed live by this process.
+restore_od() { # [JSON MEMBERS]: POST a restore (a 409 job_running of a reconcile verify is tried again)
+  for _ in $(seq 200); do
+    req POST /api/backup/restore "{\"replace\":true${1:-}}"
+    [ "$CODE/$(jqb .error)" = 409/job_running ] || break
+    sleep 0.1
+  done
+}
+od_rm() { # SHARE ROLE REL -> http code
+  curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'X-OKDisk-API: 1' "$FX/remove?library=$LIB&path=$(qe "$3")&role=$2&root=$(qe "$1")"
+}
+req POST /api/assets/marks '{"ids":[1],"rating":5}'
+eq "an edit after the snapshot" "$CODE/$(row 'SELECT rating FROM assets WHERE id = 1')" 200/5
+PID0=$SERVER GETS0=$(seen_op Bk file)
+restore_od ",\"snapshot\":\"$SN1\""
+eq "okdisk restore accepted" "$CODE" 202
+RJ=$(jqb .job_id)
+eq "okdisk restore job" "$(wait_job "$RJ")/$(jj '.error // "none"')" done/none
+eq "okdisk restore result" "$(jj '.result | [.snapshot.name, .snapshot.sha256, .library_id, (.assets|tostring)] | join(" ")')" \
+  "$SN1 $(sha256sum "$S/snap.gz" | cut -c1-64) $LIB 9"
+kill -0 "$PID0" 2>/dev/null && pass || fail "okdisk restore: the daemon did not stay"
+[ "$(seen_op Bk file)" -gt "$GETS0" ] && pass || fail "okdisk restore: the snapshot was not read from the root"
+eq "okdisk restore: the snapshot's catalog, served by the same process" "$(row 'SELECT rating FROM assets WHERE id = 1')" 0
+req GET /api/status
+eq "okdisk restore: status" "$CODE/$(jqb .library.library_id)/$(row 'SELECT count(*) FROM assets')" "200/$LIB/9"
+req GET /api/backup
+eq "okdisk restore: last_restore" "$(jqb '[.last_restore.state, .last_restore.snapshot, (.restore_pending|tostring)] | join(" ")')" \
+  "installed $SN1 null"
+eq "okdisk restore: journal and staging gone" "$(ls -A "$T/state/snapshots" | grep -c 'restore')" 0
+eq "okdisk restore: previous catalog kept" "$(ls "$T/state/catalog" | grep -c '^okphotos.db.replaced-')" 1
+eq "okdisk restore: backups row" "$(row "SELECT state || ' ' || sha256 FROM backups WHERE name = '$SN1'")" "ok $(sha256sum "$S/snap.gz" | cut -c1-64)"
+eq "okdisk restore: nothing written to the root" "$(od_list Bk backup catalog | tr '\n' ' ')" "catalog/latest.json catalog/$SN1 "
+req POST /api/assets/marks '{"ids":[2],"rating":3}'
+eq "okdisk restore: an edit by the same process afterwards" "$CODE/$(row 'SELECT rating FROM assets WHERE id = 2')" 200/3
+# A remote snapshot that is not the one the manifest records is refused; nothing changes.
+python3 -I -c 'import sys; b = bytearray(open(sys.argv[1], "rb").read()); b[len(b) // 2] ^= 0x55; open(sys.argv[2], "wb").write(bytes(b))' "$S/snap.gz" "$S/snap.bad"
+eq "damage the remote snapshot" "$(od_rm Bk backup "catalog/$SN1")/$(od_put put Bk backup "catalog/$SN1" "$S/snap.bad")" 204/204
+restore_od ",\"snapshot\":\"$SN1\""
+eq "damaged remote snapshot: accepted" "$CODE" 202
+eq "damaged remote snapshot: the job fails closed" "$(wait_job "$(jqb .job_id)")/$(jj .error.error)/$(jj '.result|tostring')" failed/snapshot_invalid/null
+case "$(jj .error.message)" in *"hash mismatch"*) pass ;; *) fail "damaged remote snapshot: $(jj .error.message)" ;; esac
+kill -0 "$PID0" 2>/dev/null && pass || fail "damaged remote snapshot: the daemon did not stay"
+eq "damaged remote snapshot: catalog unchanged" "$(row 'SELECT rating FROM assets WHERE id = 2')/$(ls "$T/state/catalog" | grep -c '^okphotos.db.replaced-')" 3/1
+eq "damaged remote snapshot: nothing staged" "$(ls -A "$T/state/snapshots" | grep -c 'restore')" 0
+req POST /api/assets/marks '{"ids":[2],"rating":4}'
+eq "damaged remote snapshot: writes served" "$CODE" 200
+restore_od
+eq "damaged remote snapshot: newest valid is asked for too" "$CODE" 202
+eq "damaged remote snapshot: no other candidate" "$(wait_job "$(jqb .job_id)")/$(jj .error.error)" failed/snapshot_invalid
+eq "damaged remote snapshot: still the same catalog" "$(row 'SELECT rating FROM assets WHERE id = 2')" 4
+eq "put the remote snapshot back" "$(od_rm Bk backup "catalog/$SN1")/$(od_put put Bk backup "catalog/$SN1" "$S/snap.gz")" 204/204
+restore_od
+eq "restore of the newest valid snapshot over okdisk" "$CODE" 202
+eq "... done" "$(wait_job "$(jqb .job_id)")/$(jj .result.snapshot.name)/$(jj '.result.snapshot.latest|tostring')" "done/$SN1/true"
+eq "... the snapshot's catalog again" "$(row 'SELECT rating FROM assets WHERE id = 2')" 0
+grep -q violation "$S/fix.log" && fail "fixture saw protocol violations during the restores: $(grep violation "$S/fix.log" | head -3)" || pass
+# (the reconcile a restore asks for is storage's own test, native/tests/backup.sh: put aside here
+# so that the cases below run on a library without it)
+for _ in $(seq 100); do
+  req GET "/api/jobs?state=queued,running"
+  [ "$(jqb '.jobs | length')" = 0 ] && break
+  sleep 0.1
+done
+stop
+row "DELETE FROM settings WHERE key = 'restore.reconcile_needed'"
+# An okdisk backup root whose endpoint is not authorized: refused, never contacted.
+SEEN0=$(seen Bk)
+start --state "$T/state" --cache "$T/cache" || exit 1
 req POST /api/backup/restore "{\"snapshot\":\"$SN1\",\"replace\":true}"
-eq "restore from an okdisk root stays okphotosd's" "$CODE/$(jqb .error)" 501/not_implemented
+eq "restore from an unauthorized okdisk root" "$CODE/$(jqb .error)" 503/root_offline
+eq "unauthorized okdisk root never contacted by a restore" "$(seen Bk)" "$SEEN0"
+stop
+start --state "$T/state" --cache "$T/cache" --okdisk "$OKD/Bk" || exit 1
 
 # A4. A second backup the same UTC day replaces the first (retention keeps the newest of a day).
 sleep 1

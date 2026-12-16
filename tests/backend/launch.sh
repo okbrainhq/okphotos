@@ -15,14 +15,14 @@
 # Every C launch runs with a trapped `go` shim first on PATH and as GO: running C needs no Go.
 # OKDISK grants reach the C daemon only (`config` -> --okdisk-from-config); okphotosd prints a note.
 # Offline: GOPROXY=off GOTOOLCHAIN=local. Needs Go (GO=..., found on PATH or ~/.local/go/bin) and
-# the OkCore 0.4.1 SDK (OKCORE_SDK, default build/okcore-0.4.1).
+# the OkCore 0.4.2 SDK (OKCORE_SDK, default build/okcore-0.4.2).
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 unset MAKEFLAGS MFLAGS MAKELEVEL BACKEND NATIVE_SDK OKDISK OKPHOTOS_STATE OKPHOTOS_CACHE OKPHOTOS_TEMP
 [ "$(uname -s)" = Linux ] || { echo "launch: SKIPPED: Linux only"; exit 0; }
 MAKE=${MAKE:-make}
 B=${LAUNCH_BUILD:-build}
-SDK=${OKCORE_SDK:-$PWD/build/okcore-0.4.1}
+SDK=${OKCORE_SDK:-$PWD/build/okcore-0.4.2}
 GOBIN=${GO:-$(command -v go || { [ -x "$HOME/.local/go/bin/go" ] && echo "$HOME/.local/go/bin/go"; })}
 [ -x "$GOBIN" ] || { echo "launch: Go not found (GO=/path/to/go)" >&2; exit 2; }
 [ -f "$SDK/VERSION" ] || { echo "launch: no OkCore SDK at $SDK (OKCORE_SDK=...)" >&2; exit 2; }

@@ -6,8 +6,9 @@
  *   okphotos-native --state DIR [--cache DIR] [--temp DIR] [--okdisk URI]... [--okdisk-from-config]
  *                   [--port N] [--log-requests]
  *                                              serve an okphotosd (Go) library in place
- *                                              (native/EXISTING.md, go_layout.h): no migration,
- *                                              nothing rewritten, okphotosd's own STATE/lock; a
+ *                                              (native/EXISTING.md, go_layout.h): okphotosd's own
+ *                                              STATE/lock; under the lock, a validated older catalog
+ *                                              is upgraded with the shipped migrations; a
  *                                              NEW or empty STATE (with --cache) gets okphotosd's
  *                                              first start (go_setup.h), "library": null until
  *                                              PUT /api/storage/roots creates it
@@ -20,8 +21,8 @@
  * With --root everything lives below the root. state/lock is taken with flock (one daemon per
  * root; a second one exits with status 3). The catalog gets every shipped migration
  * (internal/catalog/migrations, embedded at build time) the way catalog.Migrate does. With
- * --state the Go directories are used as they are and the catalog must already have exactly the
- * shipped migrations (it is never migrated); --cache and --temp follow okphotosd's rules (flag,
+ * --state the Go directories are used as they are and a validated older catalog is upgraded under
+ * STATE/lock after journal recovery; --cache and --temp follow okphotosd's rules (flag,
  * OKPHOTOS_CACHE / OKPHOTOS_TEMP, then its defaults), but nothing is created.
  *
  * Exit statuses: 0 ok (also after SIGINT/SIGTERM), 1 failure, 2 usage, 3 root locked.
@@ -35,10 +36,10 @@
 #include "go_setup.h"
 
 #include "assets.h"     /* ok-embed: /static/<name> for every production UI file */
-#include "migrations.h" /* app_migrations[]: internal/catalog/migrations, with sha256 */
 #include "version.h"    /* APP_VERSION */
 #include "wire_events.h" /* GET /api/events: the hub (native/EVENTS.md) */
 #include "wire_jobs.h"   /* the jobs registry: Go's Job objects, history, job events */
+#include "live.h"
 #include "policy.h"      /* the scheduled/idle apply and backup scheduler of a Go library */
 #if defined(APP_HAVE_STORAGE)
 #include "st_rebuild.h" /* storage_rebuild_recover: the start-up install of a rebuilt catalog */
@@ -212,6 +213,14 @@ static pthread_mutex_t g_wg_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wg_cv = PTHREAD_COND_INITIALIZER;
 static int g_wg_closed, g_wg_inflight;
 static _Thread_local int tl_in_write;
+/* Live maintenance (app.h "Live catalog maintenance", live.c). The reader gate counts the
+ * requests that may read the catalog (g_rg_inflight, under g_wg_mu like the writer gate) and
+ * refuses new ones while it is closed; g_maint refuses every job submission but those of the
+ * maintenance thread itself (tl_maint), whatever the kind. */
+static int g_rg_closed, g_rg_inflight;
+static atomic_int g_maint;
+static _Thread_local int tl_maint;
+static char g_maint_msg[160] = "the catalog is being replaced (restore in progress); try again";
 static _Thread_local int tl_policy_ready;
 void app_go_policy_ready(void) { tl_policy_ready = 1; }
 
@@ -267,6 +276,78 @@ void app_writes_reopen(app *a)
 #endif
 }
 
+static int reads_enter(void)
+{
+    pthread_mutex_lock(&g_wg_mu);
+    int ok = !g_rg_closed;
+    if (ok) g_rg_inflight++;
+    pthread_mutex_unlock(&g_wg_mu);
+    return ok ? 0 : -1;
+}
+
+static void reads_leave(void)
+{
+    pthread_mutex_lock(&g_wg_mu);
+    if (--g_rg_inflight == 0) pthread_cond_broadcast(&g_wg_cv);
+    pthread_mutex_unlock(&g_wg_mu);
+}
+
+/* live.h: closes the reader gate and waits until no request that may read the catalog is in
+ * flight; 0, or -1 with the gate open again (errno ETIMEDOUT, or EBUSY when it was closed). */
+int live_reads_close(int timeout_ms)
+{
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += timeout_ms / 1000;
+    dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) dl.tv_sec++, dl.tv_nsec -= 1000000000L;
+    pthread_mutex_lock(&g_wg_mu);
+    if (g_rg_closed) {
+        pthread_mutex_unlock(&g_wg_mu);
+        errno = EBUSY;
+        return -1;
+    }
+    g_rg_closed = 1;
+    int r = 0;
+    while (g_rg_inflight > 0 && r != ETIMEDOUT) r = pthread_cond_timedwait(&g_wg_cv, &g_wg_mu, &dl);
+    int drained = g_rg_inflight == 0;
+    if (!drained) g_rg_closed = 0;
+    pthread_mutex_unlock(&g_wg_mu);
+    if (!drained) errno = ETIMEDOUT;
+    return drained ? 0 : -1;
+}
+
+void live_reads_open(void)
+{
+    pthread_mutex_lock(&g_wg_mu);
+    g_rg_closed = 0;
+    pthread_mutex_unlock(&g_wg_mu);
+}
+
+/* live.h: job submissions of every other thread are refused (errno EBUSY) while closed; the
+ * calling thread is marked as the maintenance thread (its own submissions pass every gate). */
+void live_jobs_closed(int closed, const char *msg)
+{
+    pthread_mutex_lock(&g_wg_mu);
+    if (msg) snprintf(g_maint_msg, sizeof g_maint_msg, "%s", msg);
+    pthread_mutex_unlock(&g_wg_mu);
+    atomic_store(&g_maint, closed != 0);
+    tl_maint = closed != 0;
+}
+
+/* live.h: the maintenance thread hands its exemption back without opening anything (a
+ * maintenance that ended with no catalog: every gate stays closed). */
+void live_thread_done(void) { tl_maint = 0; }
+
+static int maint_refuse(ok_response *res)
+{
+    char msg[sizeof g_maint_msg];
+    pthread_mutex_lock(&g_wg_mu);
+    snprintf(msg, sizeof msg, "%s", g_maint_msg);
+    pthread_mutex_unlock(&g_wg_mu);
+    return app_error(res, 503, "unavailable", msg);
+}
+
 int app_writes_begin(void)
 {
     if (tl_in_write || writes_enter() != 0) return -1;
@@ -290,9 +371,13 @@ static int writer_kind(const char *kind)
 long long app_jobs_submit_refs(ok_jobs *jobs, const char *kind, const char *refs_json, int (*fn)(ok_job *job, void *arg),
                                void *arg, void (*destroy)(void *arg))
 {
-    int gated = writer_kind(kind) && !tl_in_write;
+    if (atomic_load(&g_maint) && !tl_maint) {
+        errno = EBUSY; /* the catalog is being replaced: nothing starts until it is back */
+        return -1;
+    }
+    int gated = writer_kind(kind) && !tl_in_write && !tl_maint;
     if (gated && writes_enter() != 0) {
-        errno = EBUSY; /* a restore is being staged or is staged */
+        errno = EBUSY; /* the catalog is being replaced (a restore, a rebuild) */
         return -1;
     }
     long long id = -1;
@@ -372,98 +457,8 @@ static int exec_sql(sqlite3 *db, const char *sql, char *err, size_t errcap)
     return -1;
 }
 
-/* catalog.Migrate: every shipped migration not yet applied, with its schema_migrations row and
- * PRAGMA user_version, in one BEGIN IMMEDIATE transaction with foreign keys suspended and a
- * foreign_key_check before COMMIT. Refuses a catalog that recorded a migration with another
- * sha256 (migrations are append-only) or a newer one than this program knows. */
-static int migrate(sqlite3 *db, int *schema, char *err, size_t errcap)
-{
-    sqlite3_stmt *st = NULL;
-    int ok = 0;
-    char now[21];
-    fmt_time(time(NULL), now);
-    if (exec_sql(db, "PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;", err, errcap)) return -1;
-    if (exec_sql(db, "BEGIN IMMEDIATE", err, errcap)) goto restore;
-    if (exec_sql(db, "CREATE TABLE IF NOT EXISTS schema_migrations (\n"
-                     "\t\t\tversion    INTEGER PRIMARY KEY,\n"
-                     "\t\t\tname       TEXT NOT NULL,\n"
-                     "\t\t\tsha256     TEXT NOT NULL,\n"
-                     "\t\t\tapplied_at TEXT NOT NULL\n"
-                     "\t\t)", err, errcap))
-        goto rollback;
-    char applied[APP_MIGRATION_COUNT + 1];
-    memset(applied, 0, sizeof applied);
-    if (sqlite3_prepare_v2(db, "SELECT version, sha256 FROM schema_migrations ORDER BY version", -1, &st, NULL) != SQLITE_OK)
-        goto sqlerr;
-    int rc;
-    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-        long long v = sqlite3_column_int64(st, 0);
-        const char *sum = (const char *)sqlite3_column_text(st, 1);
-        if (v < 1 || v > APP_MIGRATION_COUNT) {
-            snprintf(err, errcap, "catalog: schema version %lld is newer than this program knows (%d)", v, APP_MIGRATION_COUNT);
-            goto rollback;
-        }
-        if (!sum || strcmp(sum, app_migrations[v - 1].sha256) != 0) {
-            snprintf(err, errcap, "catalog: migration %s was changed after it was applied (recorded sha256 %s, file %s); migrations are append-only",
-                     app_migrations[v - 1].name, sum ? sum : "NULL", app_migrations[v - 1].sha256);
-            goto rollback;
-        }
-        applied[v] = 1;
-    }
-    if (rc != SQLITE_DONE) goto sqlerr;
-    sqlite3_finalize(st);
-    st = NULL;
-    for (int i = 0; i < APP_MIGRATION_COUNT; i++) {
-        const app_migration *m = &app_migrations[i];
-        if (applied[m->version]) continue;
-        char head[64];
-        snprintf(head, sizeof head, "migration %s: ", m->name);
-        size_t hl = strlen(head) < errcap ? strlen(head) : 0;
-        if (exec_sql(db, m->sql, err + hl, errcap - hl)) {
-            memcpy(err, head, hl);
-            goto rollback;
-        }
-        if (sqlite3_prepare_v2(db, "INSERT INTO schema_migrations(version, name, sha256, applied_at) VALUES(?,?,?,?)", -1, &st, NULL) != SQLITE_OK ||
-            sqlite3_bind_int(st, 1, m->version) || sqlite3_bind_text(st, 2, m->name, -1, SQLITE_STATIC) ||
-            sqlite3_bind_text(st, 3, m->sha256, -1, SQLITE_STATIC) || sqlite3_bind_text(st, 4, now, -1, SQLITE_STATIC) ||
-            sqlite3_step(st) != SQLITE_DONE)
-            goto sqlerr;
-        sqlite3_finalize(st);
-        st = NULL;
-        char pragma[64];
-        snprintf(pragma, sizeof pragma, "PRAGMA user_version=%d", m->version);
-        if (exec_sql(db, pragma, err, errcap)) goto rollback;
-    }
-    if (sqlite3_prepare_v2(db, "PRAGMA foreign_key_check", -1, &st, NULL) != SQLITE_OK) goto sqlerr;
-    rc = sqlite3_step(st);
-    if (rc == SQLITE_ROW) {
-        snprintf(err, errcap, "catalog: foreign key check failed after migrating (table %s)", sqlite3_column_text(st, 0));
-        goto rollback;
-    }
-    if (rc != SQLITE_DONE) goto sqlerr;
-    sqlite3_finalize(st);
-    st = NULL;
-    if (exec_sql(db, "COMMIT", err, errcap)) goto rollback;
-    ok = 1;
-    *schema = APP_MIGRATION_COUNT;
-    goto restore;
-sqlerr:
-    snprintf(err, errcap, "catalog: %s", sqlite3_errmsg(db));
-rollback:
-    sqlite3_finalize(st);
-    st = NULL;
-    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-restore:;
-    char e2[256];
-    if (exec_sql(db, "PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;", e2, sizeof e2) && ok) {
-        snprintf(err, errcap, "catalog: %s", e2);
-        ok = 0;
-    }
-    return ok ? 0 : -1;
-}
-
 /* Open the catalog read-write (never create it unless `create`): WAL, synchronous FULL, foreign
- * keys, then migrate. */
+ * keys, then migrate via the shared go_catalog_migrate_db() (native/go_migrate.c). */
 static sqlite3 *catalog_open(const char *path, int create, int *schema, char *err, size_t errcap)
 {
     sqlite3 *db = NULL;
@@ -488,7 +483,7 @@ static sqlite3 *catalog_open(const char *path, int create, int *schema, char *er
         goto fail;
     }
     if (exec_sql(db, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;", err, errcap)) goto fail;
-    if (migrate(db, schema, err, errcap)) goto fail;
+    if (go_catalog_migrate_db(db, schema, err, errcap)) goto fail;
     return db;
 fail:
     sqlite3_close(db);
@@ -1491,13 +1486,14 @@ static int method_not_allowed(ok_response *res, const char *m, const char *path)
 
 /* A Go layout before its library exists (docs/API.md 1.5): what needs the catalog is 409
  * no_library. Of the exceptions, status, events, jobs, settings and GET/PUT storage/roots are
- * served (above); the rest (folder browser, import sources, cache and temp cards, restore and
- * rebuild) are not served by this daemon before the library exists: 503, nothing touched. */
+ * served (above), and so is the catalog rebuild by the storage module (serve_in: how a lost
+ * catalog comes back); the rest (folder browser, import sources, cache and temp cards, restore,
+ * and the rebuild in a build without the storage module) are not served by this daemon before
+ * the library exists: 503, nothing touched. */
 static int no_library(ok_response *res, const char *m, const char *path)
 {
     static const char *const later[] = {"/api/fs/list", "/api/import/sources", "/api/storage/cache", "/api/storage/temp",
-                                        "/api/dev/chart", "/api/backup/snapshots", "/api/backup/restore",
-                                        "/api/storage/rebuild", "/api/storage/rebuild/install"};
+                                        "/api/dev/chart", "/api/storage/rebuild", "/api/storage/rebuild/install"};
     (void)m;
     for (size_t i = 0; i < OK_COUNTOF(later); i++)
         if (strcmp(path, later[i]) == 0) {
@@ -1538,20 +1534,28 @@ static int serve(const ok_request *req, ok_response *res, void *user)
     if (guards(a, req, res)) return 0;
     if (atomic_load(&g_stopping)) return app_error(res, 503, "unavailable", "the daemon is shutting down");
     if (!rd && strncmp(path, "/api/", 5) == 0) policy_touch(); /* server.OnInput: the idle apply policy */
-    /* A staged restore replaces the catalog at the next start: nothing may be written now that
-     * it would silently discard, nor while it is being staged (the writer gate, app.h). Reads,
-     * and cancelling jobs, keep working. */
-    if (rd || (strncmp(path, "/api/jobs/", 10) == 0 && strcmp(m, "POST") == 0)) return serve_in(a, req, res, m, path, rd);
+    /* While a restore replaces the catalog nothing may be written that it would silently discard
+     * (the writer gate, app.h "Live catalog maintenance"). Cancelling jobs keeps working. */
+    if (rd || (strncmp(path, "/api/jobs/", 10) == 0 && strcmp(m, "POST") == 0)) {
+        /* While the catalog is being replaced (live.c) the requests that may read it wait
+         * outside: 503, as okphotosd's Library.Ready. Static files, the event stream and the
+         * jobs (the registry, not the catalog) keep working, so the UI follows the restore. */
+        int free_path = static_find(path) != NULL || strcmp(path, "/api/events") == 0 || strcmp(path, "/api/jobs") == 0 ||
+                        strncmp(path, "/api/jobs/", 10) == 0;
+        if (free_path) return serve_in(a, req, res, m, path, rd);
+        if (reads_enter() != 0) return maint_refuse(res);
+        int rrc = serve_in(a, req, res, m, path, rd);
+        reads_leave();
+        return rrc;
+    }
     if (writes_enter() != 0) {
 #if defined(APP_HAVE_BACKUP)
         if (backup_restore_pending(a))
             return app_error(res, 503, "unavailable",
-                             a->layout == APP_LAYOUT_GO
-                                 ? "a restore is staged; restart OkPhotos on the C backend to install it (nothing is written "
-                                   "until then; starting the Go backend instead discards it)"
-                                 : "a restore is staged; restart the daemon to install it (nothing is written until then)");
+                             "a restore was interrupted and its journal is pending; restart OkPhotos so that it is "
+                             "completed or undone (nothing is written until then)");
 #endif
-        return app_error(res, 503, "unavailable", "a restore is being staged; nothing is written now (try again)");
+        return maint_refuse(res);
     }
     tl_in_write = 1;
     tl_policy_ready = 0;
@@ -1599,7 +1603,35 @@ static int serve_in(app *a, const ok_request *req, ok_response *res, const char 
             return app_error(res, 500, "internal_error", "internal error; see the daemon log");
         }
     }
-    if (a->layout == APP_LAYOUT_GO && app_go_no_library()) return no_library(res, m, path);
+#if defined(APP_HAVE_STORAGE)
+    /* The catalog rebuild is how a library whose catalog is lost comes back (docs/API.md 1.5,
+     * 8.8): the storage module serves it before the library exists (native/RECONCILE.md). */
+    if (a->layout == APP_LAYOUT_GO && app_go_no_library() && GO_READY(storage_go_layout) &&
+        (strcmp(path, "/api/storage/rebuild") == 0 || strcmp(path, "/api/storage/rebuild/install") == 0)) {
+        int src = storage_handle(a, req, res);
+        if (src == 0) return 0;
+        if (src < 0) {
+            logf_("storage: internal error in %s %s", m, path);
+            return app_error(res, 500, "internal_error", "internal error; see the daemon log");
+        }
+    }
+#endif
+    if (a->layout == APP_LAYOUT_GO && app_go_no_library()) {
+#if defined(APP_HAVE_BACKUP)
+        /* A new install restores its catalog from a marked backup root (docs/API.md 9: `root`),
+         * and lists that root first; nothing else of the backup module is served yet. */
+        if (GO_READY(backup_go_layout) &&
+            (strcmp(path, "/api/backup/restore") == 0 || strcmp(path, "/api/backup/snapshots") == 0)) {
+            int brc = backup_handle(a, req, res);
+            if (brc == 0) return 0;
+            if (brc < 0) {
+                logf_("backup: internal error in %s %s", m, path);
+                return app_error(res, 500, "internal_error", "internal error; see the daemon log");
+            }
+        }
+#endif
+        return no_library(res, m, path);
+    }
     int skipped = 0;
     for (size_t i = 0; modules[i].fn; i++) {
         if (a->layout == APP_LAYOUT_GO && !go_may_ask(i, path)) {
@@ -1657,7 +1689,8 @@ static int usage(void)
             "       okphotos-native init --root DIR         create a new native root (DIR must not exist)\n"
             "       okphotos-native --state DIR [--cache DIR] [--temp DIR] [--okdisk URI]... [--okdisk-from-config]\n"
             "                       [--port N] [--log-requests]\n"
-            "                                               serve an okphotosd (Go) library in place (no migration;\n"
+            "                                               serve an okphotosd (Go) library in place (upgrades\n"
+            "                                               validated older catalogs under STATE/lock;\n"
             "                                               okphotosd must not be running on it); a new or empty\n"
             "                                               STATE with an explicit --cache gets okphotosd's first\n"
             "                                               start (no library until the storage folders are set);\n"
@@ -1698,12 +1731,57 @@ static void host_stop_hook(void)
 }
 #endif
 
-static const char *mig_sha(int v) { return v >= 1 && v <= APP_MIGRATION_COUNT ? app_migrations[v - 1].sha256 : ""; }
-
 /* The Go layout (go_layout.h): everything is checked read-only before the lock is taken (the
  * pid line in STATE/lock, as okphotosd writes it) and again under the lock where okphotosd could
- * have changed it meanwhile; the catalog is opened without migrating. 0, or -1 with *code. */
+ * have changed it meanwhile; after journal recovery under the lock, a validated older catalog is
+ * upgraded via go_catalog_upgrade() before go_catalog_open(). 0, or -1 with *code. */
 static go_layout g_go;
+
+/* Both a restore (STATE/snapshots/restore.json) and a staged rebuild install
+ * (STATE/catalog/rebuild/install.json) pending at once: refuse without touching either.
+ * A path that cannot be examined (other than ENOENT) counts as pending. */
+static int go_pending_conflict(const go_layout *L, int *has_restore, int *has_rebuild, char *err, size_t errcap)
+{
+    char rj[PATH_MAX + 32], ij[PATH_MAX + 64];
+    struct stat st;
+    if (snprintf(rj, sizeof rj, "%s/restore.json", L->snapshots) >= (int)sizeof rj ||
+        snprintf(ij, sizeof ij, "%s/catalog/rebuild/install.json", L->state) >= (int)sizeof ij) {
+        snprintf(err, errcap, "state directory path too long");
+        return -1;
+    }
+    int hr = lstat(rj, &st) == 0 || errno != ENOENT;
+    int hb = lstat(ij, &st) == 0 || errno != ENOENT;
+    if (has_restore) *has_restore = hr;
+    if (has_rebuild) *has_rebuild = hb;
+    if (hr && hb) {
+        snprintf(err, errcap,
+                 "both a restore (%s) and the install of a rebuilt catalog (%s) are pending; neither is installed and the "
+                 "daemon does not start. With the daemon stopped, remove the journal of the one you do not want (the catalog "
+                 "is unchanged)",
+                 rj, ij);
+        return -1;
+    }
+    return 0;
+}
+
+static int go_check_pending_rebuild(const go_layout *L, char *err, size_t errcap)
+{
+    char ij[PATH_MAX + 64];
+    struct stat st;
+    if (snprintf(ij, sizeof ij, "%s/catalog/rebuild/install.json", L->state) >= (int)sizeof ij) {
+        snprintf(err, errcap, "state directory path too long");
+        return -1;
+    }
+    if (lstat(ij, &st) == 0) {
+        snprintf(err, errcap, "%s: a rebuilt catalog install is pending; start a build with the storage module to handle it", ij);
+        return -1;
+    }
+    if (errno != ENOENT) {
+        snprintf(err, errcap, "%s: %s", ij, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
 
 static int go_prepare(app *a, const go_opts *o, int *lockfd, int *code)
 {
@@ -1712,11 +1790,22 @@ static int go_prepare(app *a, const go_opts *o, int *lockfd, int *code)
     go_layout *L = &g_go;
     *lockfd = -1;
     *code = EXIT_FAIL;
+    /* Validate operator-supplied --okdisk grants before touching any directory, lock or catalog. */
+    for (int k = 0; k < o->nokdisk; k++) {
+        od_uri u;
+        if (od_uri_parse(o->okdisk[k], &u) != 0 || !u.numeric) {
+            snprintf(err, sizeof err, "--okdisk %s: not an okdisk://IP[:PORT]/Share URI with a numeric host", o->okdisk[k]);
+            goto fail;
+        }
+    }
     /* A restore journal is completed or undone under the lock (backup_go_recover) when the
      * backup module does that; otherwise it is okphotosd's. */
-    int recover = 0;
+    int recover = 0, rebuild_recover = 0;
 #if defined(APP_HAVE_BACKUP)
     recover = GO_READY(backup_go_restore);
+#endif
+#if defined(APP_HAVE_STORAGE)
+    rebuild_recover = GO_READY(storage_go_layout);
 #endif
     /* A new or empty STATE: okphotosd's first start (go_setup.h), under the lock it returns. */
     int created = 0;
@@ -1728,8 +1817,7 @@ static int go_prepare(app *a, const go_opts *o, int *lockfd, int *code)
                        o->state, o->cache);
     if (*lockfd < 0) {
         if (go_select(o, L, err, sizeof err) != 0 || go_temp_override(L, o->temp, err, sizeof err) != 0 ||
-            go_read_config(L, err, sizeof err) != 0 || go_temp_finish(L, err, sizeof err) != 0 ||
-            (!recover && go_check_pending(L, err, sizeof err) != 0))
+            go_read_config(L, err, sizeof err) != 0 || go_temp_finish(L, err, sizeof err) != 0)
             goto fail;
         *lockfd = go_lock(L, err, sizeof err, &locked);
         if (*lockfd < 0) {
@@ -1737,35 +1825,75 @@ static int go_prepare(app *a, const go_opts *o, int *lockfd, int *code)
             goto fail;
         }
     }
-    /* Under the lock: okphotosd may have rewritten config.json or begun a restore before. */
+    /* Under the exclusive STATE/lock: okphotosd may have rewritten config.json or begun a restore
+     * before we acquired the lock. Check incompatible simultaneous journals before any recovery. */
     go_layout again;
-    for (int pass = 0;; pass++) {
+    int restore_done = 0, rebuilt = 0;
+    (void)restore_done;
+    (void)rebuilt;
+    for (int pass = 0; pass < 4; pass++) {
         if (go_select(o, &again, err, sizeof err) != 0 || go_temp_override(&again, o->temp, err, sizeof err) != 0 ||
             go_read_config(&again, err, sizeof err) != 0 || go_temp_finish(&again, err, sizeof err) != 0)
             goto fail;
+        struct stat lst, ast;
+        if (fstat(*lockfd, &lst) != 0 || lstat(again.lock, &ast) != 0 || lst.st_dev != ast.st_dev || lst.st_ino != ast.st_ino) {
+            snprintf(err, sizeof err, "%s: state lock changed during startup; refusing", again.lock);
+            goto fail;
+        }
+        int has_restore = 0, has_rebuild = 0;
+        if (go_pending_conflict(&again, &has_restore, &has_rebuild, err, sizeof err) != 0) goto fail;
+        if (has_restore && !recover && go_check_pending(&again, err, sizeof err) != 0) goto fail;
+        if (has_rebuild && !rebuild_recover && go_check_pending_rebuild(&again, err, sizeof err) != 0) goto fail;
         int r = 0;
-#if defined(APP_HAVE_BACKUP)
-        if (recover && pass == 0) r = backup_go_recover(&again, APP_MIGRATION_COUNT, mig_sha, err, sizeof err);
+        /* When only a rebuild install journal is pending, handle it before backup_go_recover so
+         * backup cleanup never touches okphotos.db.replaced-* of an interrupted rebuild install. */
+#if defined(APP_HAVE_STORAGE)
+        if (has_rebuild && !rebuilt && rebuild_recover) {
+            rebuilt = 1;
+            r = storage_rebuild_go_recover(&again, go_catalog_migration_count(), go_catalog_migration_sha, err, sizeof err);
+            if (r < 0) goto fail;
+            if (r > 0) continue;
+        }
 #endif
-        if (r < 0) goto fail;
-        if (r == 0) break; /* r == 1: config.json was rewritten; read it again */
+#if defined(APP_HAVE_BACKUP)
+        if (!restore_done && recover) {
+            restore_done = 1;
+            r = backup_go_recover(&again, go_catalog_migration_count(), go_catalog_migration_sha, err, sizeof err);
+            if (r < 0) goto fail;
+            if (r > 0) continue;
+        }
+#endif
+#if defined(APP_HAVE_STORAGE)
+        /* A rebuilt catalog staged for install (st_rebuild.h), after any restore: installed, or
+         * rejected with the catalog kept, before anything opens the catalog. */
+        if (!rebuilt && rebuild_recover) {
+            rebuilt = 1;
+            r = storage_rebuild_go_recover(&again, go_catalog_migration_count(), go_catalog_migration_sha, err, sizeof err);
+            if (r < 0) goto fail;
+            if (r > 0) continue;
+        }
+#endif
+        /* A recovery that put a catalog back where the layout was read without one (an undone
+         * swap of okphotosd's kind: the catalog moved aside), or took the only one away (an undone
+         * restore on a new install): the layout is read again, never served as it was. */
+        struct stat cst;
+        int have_cat = lstat(again.catalog, &cst) == 0;
+        if (have_cat == (again.no_library != 0)) {
+            if (pass == 3) {
+                snprintf(err, sizeof err, "%s: the catalog %s while the start was recovering; refusing", again.catalog,
+                         have_cat ? "appeared" : "disappeared");
+                goto fail;
+            }
+            continue;
+        }
+        break;
     }
-    if (go_check_pending(&again, err, sizeof err) != 0) goto fail;
+    if (go_check_pending(&again, err, sizeof err) != 0 || go_check_pending_rebuild(&again, err, sizeof err) != 0) goto fail;
     *L = again;
-    if (L->no_library) {
-        /* libraryapi.OpenLibrary without a catalog file: nothing is created until
-         * PUT /api/storage/roots makes the library (app_go_create_library). */
-        a->db = NULL;
-        a->schema = 0;
-        atomic_store(&g_go_nolib, 1);
-    } else {
-        a->db = go_catalog_open(L, APP_MIGRATION_COUNT, mig_sha, &a->schema, err, sizeof err);
-        if (!a->db) goto fail;
-    }
-    go_check_roots(L);
     /* okdisk endpoints: the operator's --okdisk URIs, and with --okdisk-from-config the
      * okdisk:// roots config.json holds now (folders the user already saved; numeric hosts only).
-     * Nothing a request names later is ever added. */
+     * Nothing a request names later is ever added. Validated and config.json opened BEFORE
+     * go_catalog_upgrade so an invalid config or grant never modifies the catalog. */
     static char cfg_uri[GO_ROLES][PATH_MAX];
     const char *allow[GO_MAX_OKDISK + GO_ROLES];
     int nallow = 0;
@@ -1785,11 +1913,19 @@ static int go_prepare(app *a, const go_opts *o, int *lockfd, int *code)
     /* config.json is the authority for roots and settings from now on (go_config.h). */
     err[0] = '\0';
     a->go = go_store_open(L, allow, nallow, err, sizeof err);
-    if (!a->go) {
-        if (a->db) sqlite3_close(a->db);
+    if (!a->go) goto fail;
+    if (L->no_library) {
+        /* libraryapi.OpenLibrary without a catalog file: nothing is created until
+         * PUT /api/storage/roots makes the library (app_go_create_library). */
         a->db = NULL;
-        goto fail;
+        a->schema = 0;
+        atomic_store(&g_go_nolib, 1);
+    } else {
+        if (go_catalog_upgrade(L->catalog, err, sizeof err) != 0) goto fail;
+        a->db = go_catalog_open(L, go_catalog_migration_count(), go_catalog_migration_sha, &a->schema, err, sizeof err);
+        if (!a->db) goto fail;
     }
+    go_check_roots(L);
     for (int k = 0; k < nallow; k++)
         logf_("go layout: okdisk endpoint authorized by the operator%s: %s", k < o->nokdisk ? "" : " (--okdisk-from-config)", allow[k]);
     if (o->okdisk_from_config && nallow == o->nokdisk) logf_("go layout: --okdisk-from-config: config.json has no okdisk:// root");
@@ -1824,20 +1960,127 @@ static int go_prepare(app *a, const go_opts *o, int *lockfd, int *code)
     return 0;
 fail:
     logf_("%s", err);
+    if (a->db) {
+        sqlite3_close(a->db);
+        a->db = NULL;
+    }
+    if (a->go) {
+        go_store_free(a->go);
+        a->go = NULL;
+    }
     if (*lockfd >= 0) close(*lockfd);
     *lockfd = -1;
     return -1;
 }
 
+/* go_setup.h: a new, closed catalog file (every shipped migration, settings.library_id). */
+int app_go_new_catalog(const char *path, const char id[33], char *err, size_t errcap)
+{
+    static const char *const sfx[] = {"", "-wal", "-shm", "-journal"};
+    char side[PATH_MAX + 96];
+    struct stat pst;
+    sqlite3 *db = NULL;
+    int schema = 0;
+    if (strlen(id) != 32 || !is_hex32(id)) {
+        snprintf(err, errcap, "library id %s is not 32 lowercase hex characters", id);
+        return -1;
+    }
+    if (strlen(path) >= PATH_MAX || lstat(path, &pst) == 0 || errno != ENOENT) {
+        snprintf(err, errcap, "%s exists already (or cannot be examined)", path);
+        return -1;
+    }
+    db = catalog_open(path, 1, &schema, err, errcap);
+    if (!db) goto cleanup;
+    sqlite3_stmt *ins = NULL;
+    if (sqlite3_prepare_v2(db, "INSERT INTO settings(key, value) VALUES('library_id', ?)", -1, &ins, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(ins, 1, id, -1, SQLITE_STATIC) != SQLITE_OK || sqlite3_step(ins) != SQLITE_DONE) {
+        snprintf(err, errcap, "%s: %s", path, sqlite3_errmsg(db));
+        sqlite3_finalize(ins);
+        goto cleanup;
+    }
+    sqlite3_finalize(ins);
+    if (exec_sql(db, "PRAGMA wal_checkpoint(TRUNCATE)", err, errcap) != 0) goto cleanup;
+    if (sqlite3_close(db) != SQLITE_OK) {
+        snprintf(err, errcap, "%s: cannot close: %s", path, sqlite3_errmsg(db));
+        goto cleanup;
+    }
+    db = NULL;
+    if (fsync_path(path) != 0) {
+        snprintf(err, errcap, "cannot sync %s: %s", path, strerror(errno));
+        goto cleanup;
+    }
+    return 0;
+cleanup:
+    if (db) sqlite3_close(db);
+    for (size_t k = 0; k < OK_COUNTOF(sfx); k++) {
+        snprintf(side, sizeof side, "%s%s", path, sfx[k]);
+        unlink(side);
+    }
+    return -1;
+}
+
+/* The complete catalog file `from` becomes the library of a served Go layout that had none
+ * (go_create_mu held): renamed into place without replacing anything, STATE/inbox, opened
+ * exactly as at start, then the start-up the modules skipped. With undo, a catalog the open
+ * refuses is moved back to `from` (there is still no library). 0, or -1 with err. */
+static pthread_mutex_t go_create_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int go_install_locked(struct app *a, const char *from, int undo, char *err, size_t errcap)
+{
+    go_layout *L = &g_go;
+    char dir[PATH_MAX + 16];
+    int schema = 0;
+    snprintf(dir, sizeof dir, "%s/catalog", L->state);
+    if (renameat2(AT_FDCWD, from, AT_FDCWD, L->catalog, RENAME_NOREPLACE) != 0) {
+        snprintf(err, errcap, "cannot install %s: %s", L->catalog, strerror(errno));
+        return -1;
+    }
+    fsync_path(dir);
+    /* storage.Engine: STATE/inbox (0700). */
+    if (mkdir(L->inbox, 0700) != 0 && errno != EEXIST) logf_("go layout: cannot create %s: %s", L->inbox, strerror(errno));
+    /* Opened exactly as at start: no migration, every check. */
+    sqlite3 *db = go_catalog_open(L, go_catalog_migration_count(), go_catalog_migration_sha, &schema, err, errcap);
+    if (!db) {
+        if (undo) {
+            static const char *const side[] = {"-wal", "-shm"};
+            char p[PATH_MAX + 8];
+            for (size_t k = 0; k < OK_COUNTOF(side); k++) {
+                snprintf(p, sizeof p, "%s%s", L->catalog, side[k]);
+                unlink(p); /* only what this failed open made; the file's own bytes are unchanged */
+            }
+            if (renameat2(AT_FDCWD, L->catalog, AT_FDCWD, from, RENAME_NOREPLACE) != 0)
+                logf_("go layout: %s was refused and could not be moved back to %s: %s", L->catalog, from, strerror(errno));
+            fsync_path(dir);
+        }
+        return -1;
+    }
+    pthread_mutex_lock(&a->tier_mu);
+    pthread_mutex_lock(&a->mu);
+    a->db = db;
+    a->schema = schema;
+    memcpy(a->library_id, L->library_id, 33);
+    L->no_library = 0; /* the layout the store and a later live install read (st_rebuild_go.c precheck) */
+    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->tier_mu);
+    /* The start-up the modules skipped while there was no library. */
+#if defined(APP_HAVE_IMPORT)
+    if (GO_READY(import_go_layout) && import_recover(a) != 0) logf_("go layout: import start-up failed after creating the library");
+#endif
+#if defined(APP_HAVE_STORAGE)
+    if (GO_READY(storage_go_layout) && storage_recover(a) != 0)
+        logf_("storage recovery failed: the storage endpoints answer 503 (see above)");
+#endif
+    atomic_store(&g_go_nolib, 0);
+    return 0;
+}
+
 /* go_setup.h: libraryapi.Create of a served Go layout that had no library. */
 int app_go_create_library(struct app *a, const char id[33], char *err, size_t errcap)
 {
-    static pthread_mutex_t create_mu = PTHREAD_MUTEX_INITIALIZER;
     go_layout *L = &g_go;
     char dir[PATH_MAX + 16], tmp[PATH_MAX + 80], side[PATH_MAX + 96];
-    sqlite3 *db = NULL;
-    int schema = 0, rc = -1;
-    pthread_mutex_lock(&create_mu);
+    int rc = -1;
+    pthread_mutex_lock(&go_create_mu);
     if (!app_go_no_library()) {
         snprintf(err, errcap, "a library already exists");
         goto out;
@@ -1859,63 +2102,101 @@ int app_go_create_library(struct app *a, const char id[33], char *err, size_t er
         snprintf(side, sizeof side, "%s%s", tmp, sfx[k]);
         unlink(side);
     }
-    db = catalog_open(tmp, 1, &schema, err, errcap);
-    if (!db) goto cleanup;
-    sqlite3_stmt *ins = NULL;
-    if (sqlite3_prepare_v2(db, "INSERT INTO settings(key, value) VALUES('library_id', ?)", -1, &ins, NULL) != SQLITE_OK ||
-        sqlite3_bind_text(ins, 1, id, -1, SQLITE_STATIC) != SQLITE_OK || sqlite3_step(ins) != SQLITE_DONE) {
-        snprintf(err, errcap, "%s: %s", tmp, sqlite3_errmsg(db));
-        sqlite3_finalize(ins);
-        goto cleanup;
+    if (app_go_new_catalog(tmp, id, err, errcap) != 0) goto out;
+    if (go_install_locked(a, tmp, 0, err, errcap) != 0) {
+        for (size_t k = 0; k < OK_COUNTOF(sfx); k++) {
+            snprintf(side, sizeof side, "%s%s", tmp, sfx[k]);
+            unlink(side);
+        }
+        goto out;
     }
-    sqlite3_finalize(ins);
-    if (exec_sql(db, "PRAGMA wal_checkpoint(TRUNCATE)", err, errcap) != 0) goto cleanup;
-    if (sqlite3_close(db) != SQLITE_OK) {
-        snprintf(err, errcap, "%s: cannot close: %s", tmp, sqlite3_errmsg(db));
-        goto cleanup;
+    logf_("go layout: library %s created (%s, schema %d)", a->library_id, L->catalog, a->schema);
+    rc = 0;
+out:
+    pthread_mutex_unlock(&go_create_mu);
+    return rc;
+}
+
+/* go_setup.h: the library of a layout that had none, from a complete catalog file (a rebuilt
+ * candidate the storage module checked). */
+int app_go_install_library(struct app *a, const char *from, char *err, size_t errcap)
+{
+    int rc = -1;
+    pthread_mutex_lock(&go_create_mu);
+    if (!app_go_no_library()) snprintf(err, errcap, "a library already exists");
+    else rc = go_install_locked(a, from, 1, err, errcap);
+    if (rc == 0) logf_("go layout: library %s installed from %s (%s, schema %d)", a->library_id, from, g_go.catalog, a->schema);
+    pthread_mutex_unlock(&go_create_mu);
+    return rc;
+}
+
+/* live.h: opens the catalog that is in place now exactly as the start does (a Go layout without
+ * migrating: go_catalog_open; a native root: private file, migrate, the marker's library, the
+ * shipped schema) and makes it a->db. The caller holds a->tier_mu and a->mu with a->db NULL. A
+ * Go layout that had no library takes the catalog's library_id. 0, or -1 (err; a->db NULL). */
+int live_catalog_attach_locked(app *a, char *err, size_t errcap)
+{
+    int schema = 0;
+    char lib[33] = "";
+    sqlite3 *db = NULL;
+    if (a->db) {
+        snprintf(err, errcap, "the catalog is open");
+        return -1;
     }
-    db = NULL;
-    if (fsync_path(tmp) != 0 || renameat2(AT_FDCWD, tmp, AT_FDCWD, L->catalog, RENAME_NOREPLACE) != 0) {
-        snprintf(err, errcap, "cannot install %s: %s", L->catalog, strerror(errno));
-        goto cleanup;
+    if (a->layout == APP_LAYOUT_GO) {
+        go_layout *t = malloc(sizeof *t);
+        if (!t) {
+            snprintf(err, errcap, "out of memory");
+            return -1;
+        }
+        *t = g_go;
+        t->library_id[0] = '\0';
+        db = go_catalog_open(t, go_catalog_migration_count(), go_catalog_migration_sha, &schema, err, errcap);
+        if (db) memcpy(lib, t->library_id, 33);
+        free(t);
+        if (!db) return -1;
+        if (a->library_id[0] && strcmp(lib, a->library_id) != 0) {
+            snprintf(err, errcap, "%s: the catalog's library_id (%s) is not this library's (%s); refusing a foreign catalog",
+                     a->catalog_path, lib, a->library_id);
+            sqlite3_close(db);
+            return -1;
+        }
+    } else {
+        if (check_private(a->catalog_path, 0, err, errcap) != 0) return -1;
+        db = catalog_open(a->catalog_path, 0, &schema, err, errcap);
+        if (!db) return -1;
+        if (catalog_library_id(db, lib) != 0 || strcmp(lib, a->library_id) != 0) {
+            snprintf(err, errcap, "%s: the catalog's library_id (%s) is not the marker's (%s); refusing a foreign catalog",
+                     a->catalog_path, lib[0] ? lib : "none", a->library_id);
+            sqlite3_close(db);
+            return -1;
+        }
+        if (schema != go_catalog_migration_count()) {
+            snprintf(err, errcap, "%s: schema %d, this program needs %d", a->catalog_path, schema, go_catalog_migration_count());
+            sqlite3_close(db);
+            return -1;
+        }
     }
-    fsync_path(dir);
-    /* storage.Engine: STATE/inbox (0700). */
-    if (mkdir(L->inbox, 0700) != 0 && errno != EEXIST) logf_("go layout: cannot create %s: %s", L->inbox, strerror(errno));
-    /* Opened exactly as at start: no migration, every check. */
-    db = go_catalog_open(L, APP_MIGRATION_COUNT, mig_sha, &schema, err, errcap);
-    if (!db) goto out;
-    pthread_mutex_lock(&a->tier_mu);
-    pthread_mutex_lock(&a->mu);
     a->db = db;
     a->schema = schema;
-    memcpy(a->library_id, L->library_id, 33);
-    pthread_mutex_unlock(&a->mu);
-    pthread_mutex_unlock(&a->tier_mu);
-    db = NULL;
-    /* The start-up the modules skipped while there was no library. */
-#if defined(APP_HAVE_IMPORT)
-    if (GO_READY(import_go_layout) && import_recover(a) != 0) logf_("go layout: import start-up failed after creating the library");
-#endif
-#if defined(APP_HAVE_STORAGE)
-    if (GO_READY(storage_go_layout) && storage_recover(a) != 0)
-        logf_("storage recovery failed: the storage endpoints answer 503 (see above)");
-#endif
-    atomic_store(&g_go_nolib, 0);
-    logf_("go layout: library %s created (%s, schema %d)", a->library_id, L->catalog, schema);
-    rc = 0;
-    goto out;
-cleanup:
-    if (db) sqlite3_close(db);
-    db = NULL;
-    for (size_t k = 0; k < OK_COUNTOF(sfx); k++) {
-        snprintf(side, sizeof side, "%s%s", tmp, sfx[k]);
-        unlink(side);
+    if (a->layout == APP_LAYOUT_GO && !a->library_id[0]) {
+        /* A restore on a new install made the library (libraryapi.Library.Replace). */
+        memcpy(g_go.library_id, lib, 33);
+        memcpy(a->library_id, lib, 33);
+        g_go.no_library = 0;
+        if (mkdir(g_go.inbox, 0700) != 0 && errno != EEXIST) logf_("go layout: cannot create %s: %s", g_go.inbox, strerror(errno));
     }
-out:
-    if (db) sqlite3_close(db);
-    pthread_mutex_unlock(&create_mu);
-    return rc;
+    return 0;
+}
+
+/* live.h: a Go layout that had no library serves one from now on (after the modules' start-up
+ * ran on it); 1 when this call made the change. */
+int live_library_ready(app *a)
+{
+    if (a->layout != APP_LAYOUT_GO || !a->db || !app_go_no_library()) return 0;
+    atomic_store(&g_go_nolib, 0);
+    logf_("go layout: library %s restored (%s, schema %d)", a->library_id, a->catalog_path, a->schema);
+    return 1;
 }
 
 static int serve_root(const char *root_arg, const go_opts *go, unsigned port)
@@ -1932,7 +2213,7 @@ static int serve_root(const char *root_arg, const go_opts *go, unsigned port)
     memset(a, 0, sizeof *a);
     int rc = EXIT_FAIL;
     if (go) {
-        /* 1-3 of a Go layout: directories, config.json, lock, catalog (no migration). */
+        /* 1-3 of a Go layout: directories, config.json, lock, journal recovery, upgrade, catalog. */
         int code;
         if (go_prepare(a, go, &lockfd, &code) != 0) return code;
         memcpy(id, a->library_id, 33);
@@ -2006,8 +2287,8 @@ static int serve_root(const char *root_arg, const go_opts *go, unsigned port)
               p.catalog, cid[0] ? cid : "none", id);
         goto out;
     }
-    if (a->schema != APP_MIGRATION_COUNT) {
-        logf_("%s: schema %d, this program needs %d", p.catalog, a->schema, APP_MIGRATION_COUNT);
+    if (a->schema != go_catalog_migration_count()) {
+        logf_("%s: schema %d, this program needs %d", p.catalog, a->schema, go_catalog_migration_count());
         goto out;
     }
 #if defined(APP_HAVE_BACKUP)

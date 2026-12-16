@@ -48,6 +48,9 @@ int policy_start(app *a); /* 0 (also when there is nothing to run), -1 with errn
 void policy_stop(void);   /* joins the worker; idempotent */
 void policy_touch(void);  /* API input (a request other than GET/HEAD) */
 void policy_poke(void);   /* settings may have changed: evaluate the backup schedule now */
+/* live.c: another catalog was installed (a restore, a rebuild): the scheduler's bookkeeping of
+ * the old one is dropped, as backup.Service.Restore does at its end. */
+void policy_catalog_replaced(app *a);
 
 /* Hooks the modules call; weak so that a module builds without policy.c. */
 void policy_after_batch(app *a) __attribute__((weak));       /* st_ops.c: a batch closed */

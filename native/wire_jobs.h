@@ -102,6 +102,15 @@ int wire_jobs_running(void);
  * ones too): app_jobs_active. */
 int wire_jobs_active(const char *const *kinds);
 
+/* Queued or running jobs other than the job whose number is self_seq (wire_job_seq; -1: none
+ * excluded), of the NULL-terminated kinds or, with kinds NULL, of any kind (the internal ones
+ * too): the live catalog maintenance (app.h). */
+int wire_jobs_others(long long self_seq, const char *const *kinds);
+
+/* The newest job of kind whose number is above after_seq, in any state (its number), or 0: a job
+ * another one started (a restore's reconcile verify). */
+long long wire_jobs_newest(const char *kind, long long after_seq);
+
 /* The newest queued or running job of kind (its number), or 0: 409 job_running's job_id. */
 long long wire_jobs_unfinished(const char *kind);
 

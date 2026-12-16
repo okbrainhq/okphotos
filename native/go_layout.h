@@ -1,10 +1,10 @@
 /* go_layout.h - serving an existing Go okphotosd library in place (native/EXISTING.md).
  *
  * `okphotos-native --state DIR [--cache DIR] [--temp DIR]` opens the directories the Go daemon
- * (cmd/okphotosd) uses, with the Go daemon's rules for choosing them, and changes nothing about
- * them: no migration, no copy, no new marker, no path rewrite, no schema change. Every check
- * below only reads; anything it does not recognise is refused before the first write. The one
- * write before serving is the pid line in STATE/lock, which okphotosd writes the same way.
+ * (cmd/okphotosd) uses, with the Go daemon's rules for choosing them. Every layout check below
+ * only reads; anything it does not recognise is refused before the first write. Under STATE/lock,
+ * after pending journal recovery, go_catalog_upgrade() brings a validated older catalog up to the
+ * shipped internal/catalog migrations using the embedded SHA-checked SQL (no-op when current).
  */
 #ifndef OKPHOTOS_NATIVE_GO_LAYOUT_H
 #define OKPHOTOS_NATIVE_GO_LAYOUT_H
@@ -119,6 +119,26 @@ int go_lock(const go_layout *L, char *err, size_t errcap, int *locked);
  * valid library_id (copied to L->library_id). Nothing is written. NULL with err on refusal. */
 sqlite3 *go_catalog_open(go_layout *L, int count, const char *(*sha_of)(int version), int *schema, char *err,
                          size_t errcap);
+
+/* Upgrade an existing Go catalog (or staged backup copy) at path to the shipped migrations
+ * (internal/catalog/migrations, embedded with SHA-256). Call ONLY under STATE/lock (and
+ * after pending journal handling). Performs read-only metadata validation before any write
+ * (WAL header, known contiguous prefix, name/sha256, user_version, library_id; WAL-aware when
+ * a -wal file is present so valid current-schema databases including first-open crashes are not
+ * rejected); no-op returning 0 when already current without duplicating go_catalog_open's
+ * quick_check. Older valid catalogs (without -wal/-shm, passing integrity/FK/structure/live-work
+ * checks) are upgraded in a private 0700 scratch directory on a verified standalone copy via
+ * go_catalog_migrate_db(), verified/checkpointed/fsynced, and atomically installed with rechecked
+ * identity and metadata. Original files and sidecars are never modified until durable install;
+ * abandoned private scratch directories from prior crashes are cleaned safely on retry, while
+ * unknown/interrupted artifacts fail closed. Returns 0 on success, -1 with err on refusal/error. */
+int go_catalog_upgrade(const char *path, char *err, size_t errcap);
+
+/* Shared embedded migration metadata and transactional runner (native/go_migrate.c). */
+int go_catalog_migration_count(void);
+const char *go_catalog_migration_sha(int version);
+const char *go_catalog_migration_name(int version);
+int go_catalog_migrate_db(sqlite3 *db, int *schema, char *err, size_t errcap);
 
 /* The text of STATE/config.json (malloc'd, at most 1 MiB). 0 or -1 with err. */
 int go_config_text(const go_layout *L, char **raw, char *err, size_t errcap);

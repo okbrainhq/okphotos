@@ -3,7 +3,7 @@
 # See README.md beside this file. From the repository root:
 #
 #   sh native/compat/wire/run.sh [REF]          (REF defaults to main)
-#   OKCORE_VERSION=0.4.0 sh native/compat/wire/run.sh HEAD    (another OkCore SDK; default 0.4.1)
+#   OKCORE_VERSION=0.4.0 sh native/compat/wire/run.sh HEAD    (another OkCore SDK; default 0.4.2)
 #
 # Everything generated lives below build/compat-wire/ (mode 700): two fresh source trees of REF
 # (git archive; the Go reference and the native candidate are built apart, so Go's cgo checks
@@ -28,7 +28,7 @@ W=$REPO/build/compat-wire
 if [ -z "${OKCORE_VERSION:-}" ] && [ -n "${NATIVE_SDK:-}" ] && [ -f "$NATIVE_SDK/VERSION" ]; then
   OKCORE_VERSION=$(cat "$NATIVE_SDK/VERSION")
 fi
-OKCORE_VERSION=${OKCORE_VERSION:-0.4.1}
+OKCORE_VERSION=${OKCORE_VERSION:-0.4.2}
 case "$OKCORE_VERSION" in *[!0-9.]*|'') die "OKCORE_VERSION must look like 0.4.0";; esac
 SDK=${NATIVE_SDK:-$REPO/build/okcore-$OKCORE_VERSION}
 OKCORE_SDK_SRC=${OKCORE_SDK_SRC:-/home/azero/data/projects/okcore/build/sdk}

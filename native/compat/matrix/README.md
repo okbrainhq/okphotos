@@ -6,7 +6,7 @@ and it never fakes a server answer. It is not part of any `make` target.
 
 ```sh
 # 1. binaries: any explicit builds, or build.sh (git archive of tracked sources, offline)
-OKPHOTOS_REV=HEAD OKDISK_REPO=/abs/okdisk OKDISK_REV=main OKCORE_SDK=/abs/okcore-0.4.1 \
+OKPHOTOS_REV=HEAD OKDISK_REPO=/abs/okdisk OKDISK_REV=main OKCORE_SDK=/abs/okcore-0.4.2 \
   bash native/compat/matrix/build.sh                 # -> build/compat-matrix/bin/bin.env
 # 2. the matrix (about 2 minutes); add POOL=1 for a 2-store shared pool
 . build/compat-matrix/bin/bin.env && bash native/compat/matrix/run.sh

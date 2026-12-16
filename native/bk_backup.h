@@ -14,23 +14,26 @@
 #include "app.h"
 
 /* Routes GET /api/backup, POST /api/backup/run, GET /api/backup/snapshots,
- * POST /api/backup/restore, GET and PUT /api/settings; for a served Go library also
- * POST /api/storage/previews/build and /warm (pv.h, native/pv_publish.c), and backups to an
- * authorized okdisk:// backup root (native/EXISTING.md "Backup").
+ * POST /api/backup/restore (installed live, by this process), GET and PUT /api/settings; for a
+ * served Go library also POST /api/storage/previews/build and /warm (pv.h, native/pv_publish.c),
+ * backups to and restores from an authorized okdisk:// backup root, and the restore of a new
+ * install from a marked backup root (native/EXISTING.md "Backup", "Restore").
  * Returns 1 when the path is not one of these, 0 when a response was set, -1 on an internal
  * failure (no response set). Takes a->mu itself; call it without holding a->mu. */
 int backup_handle(app *a, const ok_request *req, ok_response *res);
 
 /* At daemon start, with the root locked and BEFORE the catalog is opened (a->db must be NULL;
- * it stays NULL; the catalog file may be missing after a crash mid-install): installs a restore
- * the restore job staged (journal state/snapshots/restore.json, phase "staged"), after checking
- * the staged copy again, or completes one a crash interrupted ("installing"), and clears staging
- * leftovers. A staged copy that fails its checks is not installed: the current catalog stays and
+ * it stays NULL; the catalog file may be missing after a crash mid-install): a restore whose job
+ * a crash interrupted - the job itself installs it live otherwise (app.h "Live catalog
+ * maintenance") - is installed (journal state/snapshots/restore.json, phase "staged"), after
+ * checking the staged copy again, or completed ("installing"), and staging leftovers are
+ * cleared. A staged copy that fails its checks is not installed: the current catalog stays and
  * GET /api/backup reports it (last_restore). Returns 0, or -1 when the catalog's state is not
  * certain (the daemon must not start). */
 int backup_recover(app *a);
 
-/* 1 while a restore is staged for the next start (app.h). */
+/* 1 while a restore journal waits for the next start (app.h): only after a live install that
+ * ended with no catalog open. */
 int backup_restore_pending(app *a);
 
 #endif

@@ -25,16 +25,16 @@ Exit statuses: 0 ok (also after SIGINT/SIGTERM), 1 failure, 2 usage, 3 root lock
 
 ## SDK
 
-`NATIVE_SDK` defaults to `$(abspath build/okcore-0.4.1)` (ignored by git), a verified offline copy:
+`NATIVE_SDK` defaults to `$(abspath build/okcore-0.4.2)` (ignored by git), a verified offline copy:
 
 ```
-make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.1
+make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2
 ```
 
 Every build checks it (`VERSION` 0.4+, `include/ok/jobs.h`, `ok-sdk verify`) and pins it: the
 sha256 of its manifest `SHA256SUMS` (which lists the hash of every SDK file) must equal
-`NATIVE_SDK_SHA256` in `native.mk`, the OkCore 0.4.1 release
-(`0910c905a9ea3b4232c1d2ea2dbd364ada011987d4dc4e82052de16d0df5f364`; 0.4.1 is a patch release of 0.4; 0.4 is additive over 0.3:
+`NATIVE_SDK_SHA256` in `native.mk`, the OkCore 0.4.2 release
+(`ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9`; 0.4.2 is a patch release of 0.4; 0.4 is additive over 0.3:
 16 response headers, an opt-in service listener this daemon does not use). Another SDK needs a new,
 reviewed pin (`NATIVE_SDK_SHA256=<sha256>`; empty or malformed is refused). The package's
 `NOTICES` records the same hash. `main.c` refuses to compile against an older `<ok/ok.h>`. The 0.3 API used: `ok_config.write_handler` and
@@ -49,7 +49,9 @@ library (native/EXISTING.md). The package needs `libcurl.so.4` from the system.
 
 This section is the native root (`--root`). An existing library of the Go daemon is served in
 place with `--state DIR [--cache DIR] [--temp DIR] [--okdisk URI]...` instead (exclusive with
-`--root`; no migration): native/EXISTING.md.
+`--root`; nothing is converted - only a catalog of an older release is upgraded, under the
+library's lock; restore and catalog rebuild are installed live): native/EXISTING.md,
+native/RECONCILE.md.
 
 ```
 ROOT/OKPHOTOS-NATIVE-v1        marker: "okphotos-native-root v1", "library_id <32 hex>", "created_at <TS>"
@@ -97,9 +99,11 @@ all end on shutdown before `ok_jobs_free`.
 1. the root: private directory, marker, every sub-directory private and no symlink; then the
    `state/lock` flock (a second daemon exits 3). The catalog file is NOT required yet: a restore
    interrupted between moving the old catalog aside and installing the new one leaves none;
-2. `backup_recover` with no catalog open: installs a restore staged by `POST /api/backup/restore`
-   after checking it again (hash, SQLite integrity, the marker's `library_id`, no symlink), or
-   completes/undoes an install a crash interrupted; an uncertain state stops the start (exit 1);
+2. `backup_recover` with no catalog open: a restore a crash interrupted (its journal is left) is
+   installed after checking the staged copy again (hash, SQLite integrity, the marker's
+   `library_id`, no symlink), or its interrupted install is completed/undone; an uncertain state
+   stops the start (exit 1). A restore that was not interrupted is installed by its own job,
+   live ("Tier files, restore and simultaneous writers");
 3. the catalog: present and private, migrated, its `library_id` equal to the marker's; for a
    restored catalog `backup_reconcile_check` (below): work recorded before the restore stops the
    start (exit 1, nothing cleared);
@@ -122,12 +126,20 @@ Develop and export read there (`app_open_original`, never a stand-in image when 
 decode RAW files). `a->tier_mu` serialises a file change with its catalog row (import's insert
 + link, storage's operation steps) against verify's re-check of a file before it reports it.
 
-Restore never swaps the catalog of a running daemon: the job fetches and checks the snapshot
-and stages it (`state/snapshots/restore.json`); the next start installs it before the catalog is
-opened. Staging is atomic with every writer (main.c's writer gate, `app.h`): the job closes the
-gate (write requests then answer 503, writer jobs of `app_writer_kinds`, `storage_ops`
-included, are not submitted), waits up to 30 s for the write requests in progress, and only
-then checks that no writer job is queued or running. A refusal, timeout, cancel or failure opens
+Restore replaces the catalog of the running daemon, in the same process and on the same
+endpoint, only while nothing uses it (`app.h` "Live catalog maintenance", `live.c`): the job
+fetches and checks the snapshot, then closes the writer gate (write requests answer 503, writer
+jobs of `app_writer_kinds`, `storage_ops` included, are not submitted, the automatic worker
+stays out), waits up to 30 s for the write requests in progress, requires that no other job is
+queued or running, closes the reader gate (catalog requests answer 503; static files, events
+and jobs stay served), writes the journal (`state/snapshots/restore.json`), closes the catalog
+and runs the install a start runs on such a journal (`bk_install`: the staged copy checked
+again, the previous catalog renamed aside, the copy renamed into place and completed). The
+restored catalog is opened with the start's checks, the modules restart on it (import scans and
+develop sessions dropped, `storage_recover` and its reconcile verify) and everything is served
+again; the job ends `done`. A crash anywhere leaves a journal the next start completes or undoes
+(step 2 above). An install that cannot be completed is rolled back to the previous catalog; if
+no catalog opens at all the daemon answers 503 until it is restarted. A refusal, timeout, cancel or failure opens
 the gate again (and restarts the storage runner); once the journal is written it stays closed
 until the restart.
 
@@ -200,14 +212,12 @@ launches from `/` with an empty environment on port 0 (UI bytes, `/api/status`, 
   refused by the host before the app's `421 bad_host`.
 - Job objects have no `created_at`/`started_at`/`finished_at` or `refs` (the runner keeps none),
   and a result longer than the runner's 255-byte message is summarised by its module.
-- Restore needs a restart to take effect (by design, see above); the API's live swap is not
-  offered. The reconcile does not take over sidecars newer than the restored catalog
+- The reconcile after a restore does not take over sidecars newer than the restored catalog
   (`sidecars_applied` is 0) and `adopt` is 501, so `sidecar_stale`, `misplaced` or `unknown`
   findings after a restore keep storage actions and imports held (fail closed) until resolved
   by hand (remove or move the files, or put the previous catalog back). Snapshots taken during
   an import or with blocked/retrying operations cannot be restored. A writer job that a job
-  submits while a restore is being staged is refused (an interrupted import chain resumes at
-  the next start).
+  submits while a restore is installing is refused (a restore starts only when no job runs).
 - No `--log-requests`, no `rebuild-catalog` (storage answers 501 `not_implemented`).
 - Not supported in a native root (each refused or answered explicitly, never faked): an existing
   Go library is never migrated into a native root (serve it in place: native/EXISTING.md); the previews

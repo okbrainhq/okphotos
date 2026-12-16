@@ -5,13 +5,13 @@
 # (as tests/backend/switch.sh does), offline. It writes OUT/bin.env for run.sh. run.sh never needs
 # this script: any explicitly built binaries can be passed to it instead.
 #
-#   OKPHOTOS_REV=HEAD OKDISK_REPO=/abs/okdisk OKDISK_REV=main OKCORE_SDK=/abs/okcore-0.4.1 \
+#   OKPHOTOS_REV=HEAD OKDISK_REPO=/abs/okdisk OKDISK_REV=main OKCORE_SDK=/abs/okcore-0.4.2 \
 #     [OUT=build/compat-matrix/bin] [GO=/abs/go] bash native/compat/matrix/build.sh
 #   . build/compat-matrix/bin/bin.env && bash native/compat/matrix/run.sh
 #
 # OKPHOTOS_REPO defaults to this checkout's repository, OKPHOTOS_REV to HEAD, OKDISK_REV to main
 # (no revision is pinned here). OKCORE_SDK is required (fetch it offline:
-# `make -C /path/to/okcore/build/sdk fetch DEST=/abs/okcore-0.4.1`). GOPROXY=off GOTOOLCHAIN=local,
+# `make -C /path/to/okcore/build/sdk fetch DEST=/abs/okcore-0.4.2`). GOPROXY=off GOTOOLCHAIN=local,
 # private HOME/TMPDIR/GOCACHE/GOPATH under OUT. OUT is replaced only when it holds a bin.env of
 # an earlier run (or is empty).
 set -u
@@ -23,7 +23,7 @@ OKPHOTOS_REPO=${OKPHOTOS_REPO:-$REPO}
 OKPHOTOS_REV=${OKPHOTOS_REV:-HEAD}
 OKDISK_REPO=${OKDISK_REPO:?set OKDISK_REPO to the OkDisk git repository (read only)}
 OKDISK_REV=${OKDISK_REV:-main}
-SDK=${OKCORE_SDK:?set OKCORE_SDK to an OkCore 0.4.1 SDK directory}
+SDK=${OKCORE_SDK:?set OKCORE_SDK to an OkCore 0.4.2 SDK directory}
 [ -f "$SDK/VERSION" ] || die "no SDK at $SDK"
 OUT=${OUT:-$REPO/build/compat-matrix/bin}
 GO=${GO:-$(command -v go 2>/dev/null || true)}

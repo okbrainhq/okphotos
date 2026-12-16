@@ -66,6 +66,22 @@ static int exists_at(int dirfd, const char *name) {
     return errno == ENOENT ? 0 : -errno;
 }
 
+/* file:<path>?immutable=1: the candidate is closed, private and has no -wal or journal, and
+ * nothing else opens it, so SQLite reads it without a lock or a -shm file of its own (a read-only
+ * open of a WAL database would leave one beside it). malloc'd or NULL. */
+char *st_rebuild_immutable_uri(const char *path) {
+    sb b;
+    sb_init(&b);
+    sb_puts(&b, "file:");
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '/' || *p == '.' || *p == '_' || *p == '-')
+            sb_putn(&b, (const char *)p, 1);
+        else sb_printf(&b, "%%%02X", *p);
+    }
+    sb_puts(&b, "?immutable=1");
+    return sb_take(&b);
+}
+
 int st_rebuild_check_candidate(int rbfd, const char *path, const char *library_id, const char *want_sha, long long want_size,
                                char sha_out[65], long long *size_out, long long *assets, char *why, size_t cap) {
     struct stat fst;
@@ -101,7 +117,8 @@ int st_rebuild_check_candidate(int rbfd, const char *path, const char *library_i
     if (size_out) *size_out = total;
     sqlite3 *db = NULL;
     int ok = 0;
-    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK) {
+    char *uri = st_rebuild_immutable_uri(path);
+    if (uri && sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK) {
         sqlite3_stmt *s = NULL;
         int integ = sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &s, NULL) == SQLITE_OK && sqlite3_step(s) == SQLITE_ROW &&
                     !strcmp((const char *)sqlite3_column_text(s, 0), "ok") && sqlite3_step(s) == SQLITE_DONE;
@@ -124,6 +141,7 @@ int st_rebuild_check_candidate(int rbfd, const char *path, const char *library_i
     } else {
         snprintf(why, cap, "SQLite cannot open the candidate");
     }
+    free(uri);
     sqlite3_close(db);
     return ok ? 0 : -1;
 }

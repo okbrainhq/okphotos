@@ -151,7 +151,7 @@ Modules (owners; each line is a call site today):
 
 ## Tests
 
-`sh native/compat/events/run.sh` from the repository root (needs the SDK at `build/okcore-0.3.0`
+`sh native/compat/events/run.sh` from the repository root (needs the SDK at `build/okcore-0.4.2`
 and a Go toolchain; writes only below `build/wire-compat`, serves only on 127.0.0.1):
 
 1. differential (`cases.c` vs `oracle.go`, `//go:build ignore`): 3 x 400 random cases of string
