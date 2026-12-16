@@ -5,15 +5,18 @@
  * Locking: a->mu guards a->db and is never held on entry. bk.mu guards this module's status and
  * is never held while taking a->mu. One backup or restore runs at a time (bk.busy).
  *
- * Restore (job), each step durable before the next:
- *   1. fetch the snapshot into state/snapshots/restore-<stamp>.db: hash (against the manifest or
- *      the catalog row), gunzip (CRC and length), integrity_check, schema version, library_id
- *   2. write the journal state/snapshots/restore.json
- *   3. under a->mu: close a->db, rename the catalog (and -wal/-shm) to okphotos.db.replaced-<stamp>
- *   4. rename the staged copy to state/catalog/okphotos.db, open it, finish the install
- *      (backups row ok, no local rows, restore.reconcile_needed, root.backup, settings), a->db
- *   5. remove the journal
- * backup_recover undoes a restore that stopped before step 4's rename and completes one after. */
+ * Restore never swaps the catalog while the daemon uses it (see "restore" below):
+ *   job:   1. fetch the snapshot into state/snapshots/restore-<stamp>.db: hash (against the
+ *             manifest or the catalog row), gunzip (CRC and length), integrity_check, schema
+ *             version, library_id = the root marker's
+ *          2. write the journal state/snapshots/restore.json, phase "staged"; from now on
+ *             backup_restore_pending is 1 and writes are refused (503)
+ *   start: backup_recover, before the catalog is opened: verify the staged copy again (private
+ *          regular file, size + SHA-256, integrity, schema, library_id), journal phase
+ *          "installing", rename the catalog (and -wal/-shm) to okphotos.db.replaced-<stamp>,
+ *          rename the staged copy into place, finish the install (backups row ok, no local rows,
+ *          restore.reconcile_needed, root.backup, settings), remove the journal. A crash is
+ *          completed forward; a staged copy that fails its checks is never installed. */
 #define _DEFAULT_SOURCE 1
 #define _DARWIN_C_SOURCE 1
 
@@ -48,8 +51,9 @@
 #define BK_MAX_SNAPS 512
 #define BK_STEP_PAGES 256
 
-#ifdef BK_TEST_HOOKS
-/* Tests: BK_CRASH_AT=N ends the process at crash point N, as a power cut would. */
+#ifdef APP_TEST_HOOKS
+/* Test builds only (native.mk's okphotos-native-hooks): BK_CRASH_AT=N ends the process at crash
+ * point N, as a power cut would. build/okphotos-native has no crash points. */
 static void bk_crash_point(int n)
 {
     const char *s = getenv("BK_CRASH_AT");
@@ -451,6 +455,32 @@ static int bk_read_small(const char *path, size_t max, char **out)
     return 1;
 }
 
+/* SHA-256 and length of an open file, read from its start; fd stays open. */
+static int bk_hash_fd(int fd, char sha[65], long long *size)
+{
+    if (lseek(fd, 0, SEEK_SET) != 0)
+        return -1;
+    bk_sha s;
+    bk_sha_init(&s);
+    unsigned char buf[65536];
+    long long total = 0;
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof buf);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0)
+            return -1;
+        if (r == 0)
+            break;
+        bk_sha_update(&s, buf, (size_t)r);
+        total += r;
+    }
+    bk_sha_hex(&s, sha);
+    if (size)
+        *size = total;
+    return 0;
+}
+
 static int bk_hash_file(const char *path, char sha[65], long long *size)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -774,12 +804,17 @@ static int db_set_setting(sqlite3 *db, const char *key, const char *value)
 }
 
 /* Opens a catalog read-write the way the daemon keeps it (WAL, synchronous FULL, foreign keys). */
+#ifndef SQLITE_OPEN_NOFOLLOW
+#define SQLITE_OPEN_NOFOLLOW 0 /* SQLite before 3.31: the callers lstat first */
+#endif
+
 static int bk_open_catalog(const char *path, sqlite3 **out)
 {
     sqlite3 *db = NULL;
     long long n;
     *out = NULL;
-    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, NULL) != SQLITE_OK ||
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, NULL) !=
+            SQLITE_OK ||
         sqlite3_busy_timeout(db, 5000) != SQLITE_OK || db_exec(db, "PRAGMA journal_mode=WAL") ||
         db_exec(db, "PRAGMA synchronous=FULL") || db_exec(db, "PRAGMA foreign_keys=ON") ||
         db_int(db, "SELECT count(*) FROM sqlite_master", &n)) {
@@ -1098,7 +1133,36 @@ static struct {
     char err_code[40];
     char err_msg[400];
     char last_attempt[32];
-} bk = {PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, "", "", ""};
+    /* A restore staged for the next start (backup_restore_pending). */
+    int pending;
+    char pend_snapshot[BK_NAME_LEN + 1];
+    char pend_at[32];        /* the snapshot's time */
+    char pend_staged_at[32];
+    long long pend_assets;
+    /* What the start did with the last staged restore: "" (nothing), installed, rejected, failed. */
+    char rs_state[16];
+    char rs_snapshot[BK_NAME_LEN + 1];
+    char rs_at[32];
+    char rs_msg[400];
+} bk = {.mu = PTHREAD_MUTEX_INITIALIZER};
+
+/* Remembers what the start did with a staged restore (GET /api/backup "last_restore"). */
+static void bk_note_restore(const char *state, const char *snapshot, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+static void bk_note_restore(const char *state, const char *snapshot, const char *fmt, ...)
+{
+    char now[32];
+    bk_ts(time(NULL), now);
+    pthread_mutex_lock(&bk.mu);
+    snprintf(bk.rs_state, sizeof bk.rs_state, "%s", state);
+    snprintf(bk.rs_snapshot, sizeof bk.rs_snapshot, "%s", snapshot ? snapshot : "");
+    snprintf(bk.rs_at, sizeof bk.rs_at, "%s", now);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(bk.rs_msg, sizeof bk.rs_msg, fmt, ap);
+    va_end(ap);
+    pthread_mutex_unlock(&bk.mu);
+}
 
 /* ---- manifest (STORAGE.md 10) -------------------------------------------------------------- */
 
@@ -1196,6 +1260,9 @@ static int bk_list_root(const bk_paths *p, bk_snap *out, int max)
 enum { BK_CLEAN_ROOT, BK_CLEAN_STAGING, BK_CLEAN_TEMP };
 static void bk_clean_dir(const char *dir, int mode)
 {
+    struct stat dst;
+    if (lstat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) /* never through a symlink */
+        return;
     DIR *d = opendir(dir);
     if (!d)
         return;
@@ -1435,6 +1502,8 @@ static int bk_library_id(app *a, char out[33], bk_err *e)
 /* Step 1: what an interrupted run left. Manifest problems remove the manifest (the commit). */
 static int bk_repair(app *a, const bk_paths *p, sqlite3 *m, bk_err *e)
 {
+    if (bk_exists(p->journal)) /* a staged restore: its copy stays until the next start */
+        return bk_fail(e, "restore_pending", "a restore is staged; restart the daemon to install it");
     bk_clean_dir(p->snaps, BK_CLEAN_STAGING);
     bk_clean_dir(p->bcat, BK_CLEAN_ROOT);
     if (bk_locked_exec(a, "DELETE FROM backups WHERE state = 'local'", NULL, NULL))
@@ -1782,20 +1851,46 @@ out:
 
 /* ---- restore ------------------------------------------------------------------------------- */
 
+/* A restore never swaps the catalog while the daemon uses it. The restore job only fetches and
+ * checks the snapshot into state/snapshots/restore-<stamp>.db and writes the journal
+ * state/snapshots/restore.json with phase "staged"; from then on backup_restore_pending is 1
+ * and writes are refused, so nothing is written that the restore would silently discard. The
+ * next start (backup_recover, root locked, catalog not open, no job runner, no listener)
+ * verifies the staged copy again and installs it:
+ *   phase "staged"      verify (private regular file, size + SHA-256, integrity, schema,
+ *                       library_id = the root marker's); a copy that fails is never installed
+ *   phase "installing"  written before the previous catalog is moved aside to `replaced`; the
+ *                       staged copy is then renamed into place and the install finished. A crash
+ *                       anywhere is completed forward by the next start (or undone when the
+ *                       staged copy is gone or fails its verification).
+ *   no phase            a journal of the earlier live restore: completed or undone as before. */
 typedef struct bk_journal {
+    char phase[16];
     char snapshot[BK_NAME_LEN + 1];
     char at[32];
-    char sha256[65];
+    char sha256[65]; /* of the snapshot file (.db.gz) */
     long long size, schema, assets;
-    char staged[PATH_MAX], replaced[PATH_MAX]; /* relative to the root */
+    char staged[PATH_MAX], replaced[PATH_MAX]; /* relative to the root; replaced "" while staged */
+    char staged_sha256[65];                    /* of the staged .db */
+    long long staged_size;
+    char library_id[33];
+    char staged_at[32];
     int keep_settings;
     char *prev_config; /* JSON object text or NULL */
 } bk_journal;
 
+#define BK_STAGED_PREFIX "state/snapshots/restore-"
+#define BK_REPLACED_PREFIX "state/catalog/okphotos.db.replaced-"
+
 static int bk_write_journal(const bk_paths *p, const bk_journal *jn, bk_err *e)
 {
     sb b = {0};
-    sb_s(&b, "{\"format\":\"okphotos-native-restore\",\"version\":1,\"snapshot\":");
+    sb_s(&b, "{\"format\":\"okphotos-native-restore\",\"version\":1");
+    if (jn->phase[0]) {
+        sb_s(&b, ",\"phase\":");
+        sb_q(&b, jn->phase);
+    }
+    sb_s(&b, ",\"snapshot\":");
     sb_q(&b, jn->snapshot);
     sb_s(&b, ",\"at\":");
     sb_q(&b, jn->at);
@@ -1805,6 +1900,14 @@ static int bk_write_journal(const bk_paths *p, const bk_journal *jn, bk_err *e)
     sb_q(&b, jn->staged);
     sb_s(&b, ",\"replaced\":");
     sb_q(&b, jn->replaced);
+    if (jn->phase[0]) {
+        sb_s(&b, ",\"staged_sha256\":");
+        sb_q(&b, jn->staged_sha256);
+        sb_f(&b, ",\"staged_size\":%lld,\"library_id\":", jn->staged_size);
+        sb_q(&b, jn->library_id);
+        sb_s(&b, ",\"staged_at\":");
+        sb_q(&b, jn->staged_at);
+    }
     sb_f(&b, ",\"keep_settings\":%s,\"prev_config\":", jn->keep_settings ? "true" : "false");
     sb_s(&b, jn->prev_config ? jn->prev_config : "null");
     sb_s(&b, "}\n");
@@ -1814,10 +1917,11 @@ static int bk_write_journal(const bk_paths *p, const bk_journal *jn, bk_err *e)
     return rc;
 }
 
-/* Relative journal paths must stay inside state/: no "..", no absolute paths. */
-static int bk_safe_rel(const char *rel)
+/* Journal paths are fixed shapes inside state/: PREFIX + one file name, no "..". */
+static int bk_rel_is(const char *rel, const char *prefix)
 {
-    return rel[0] && rel[0] != '/' && strncmp(rel, "state/", 6) == 0 && !strstr(rel, "..") && !strstr(rel, "//");
+    size_t n = strlen(prefix);
+    return strncmp(rel, prefix, n) == 0 && rel[n] && !strchr(rel + n, '/') && !strstr(rel, "..");
 }
 
 /* Returns 1 read, 0 none, -1 unreadable or invalid (fail closed). */
@@ -1831,22 +1935,39 @@ static int bk_read_journal(const bk_paths *p, sqlite3 *m, bk_journal *jn)
     long long ver = 0;
     int ok = jis_object(m, raw) && jget(m, raw, "$.format", NULL, 0, fmt, sizeof fmt, NULL) == 0 &&
              strcmp(fmt, "okphotos-native-restore") == 0 && jget(m, raw, "$.version", NULL, 0, NULL, 0, &ver) == 0 &&
-             ver == 1 && jget(m, raw, "$.snapshot", NULL, 0, jn->snapshot, sizeof jn->snapshot, NULL) == 0 &&
+             ver == 1 && jget(m, raw, "$.phase", t, sizeof t, jn->phase, sizeof jn->phase, NULL) == 0 &&
+             (t[0] == 0 || (strcmp(t, "text") == 0 && (strcmp(jn->phase, "staged") == 0 ||
+                                                       strcmp(jn->phase, "installing") == 0))) &&
+             jget(m, raw, "$.snapshot", NULL, 0, jn->snapshot, sizeof jn->snapshot, NULL) == 0 &&
              bk_parse_name(jn->snapshot, NULL) && jget(m, raw, "$.at", NULL, 0, jn->at, sizeof jn->at, NULL) == 0 &&
              jget(m, raw, "$.sha256", NULL, 0, jn->sha256, sizeof jn->sha256, NULL) == 0 &&
              bk_valid_hex(jn->sha256, 64) && jget(m, raw, "$.size", NULL, 0, NULL, 0, &jn->size) == 0 &&
              jget(m, raw, "$.schema", NULL, 0, NULL, 0, &jn->schema) == 0 &&
              jget(m, raw, "$.assets", NULL, 0, NULL, 0, &jn->assets) == 0 &&
-             jget(m, raw, "$.staged", NULL, 0, jn->staged, sizeof jn->staged, NULL) == 0 && bk_safe_rel(jn->staged) &&
+             jget(m, raw, "$.staged", NULL, 0, jn->staged, sizeof jn->staged, NULL) == 0 &&
+             bk_rel_is(jn->staged, BK_STAGED_PREFIX) &&
              jget(m, raw, "$.replaced", NULL, 0, jn->replaced, sizeof jn->replaced, NULL) == 0 &&
-             bk_safe_rel(jn->replaced) && jget(m, raw, "$.keep_settings", t, sizeof t, NULL, 0, NULL) == 0 &&
+             (bk_rel_is(jn->replaced, BK_REPLACED_PREFIX) || (strcmp(jn->phase, "staged") == 0 && !jn->replaced[0])) &&
+             jget(m, raw, "$.keep_settings", t, sizeof t, NULL, 0, NULL) == 0 &&
              (strcmp(t, "true") == 0 || strcmp(t, "false") == 0);
     if (ok) {
         jn->keep_settings = strcmp(t, "true") == 0;
         if (jget(m, raw, "$.prev_config", t, sizeof t, NULL, 0, NULL) == 0 && strcmp(t, "object") == 0)
             ok = db_text(m, "SELECT json_extract(?1, '$.prev_config')", raw, NULL, NULL, &jn->prev_config) == 0;
     }
+    if (ok && jn->phase[0])
+        ok = jget(m, raw, "$.staged_sha256", NULL, 0, jn->staged_sha256, sizeof jn->staged_sha256, NULL) == 0 &&
+             bk_valid_hex(jn->staged_sha256, 64) &&
+             jget(m, raw, "$.staged_size", t, sizeof t, NULL, 0, &jn->staged_size) == 0 &&
+             strcmp(t, "integer") == 0 && jn->staged_size > 0 &&
+             jget(m, raw, "$.library_id", NULL, 0, jn->library_id, sizeof jn->library_id, NULL) == 0 &&
+             bk_valid_hex(jn->library_id, 32) &&
+             jget(m, raw, "$.staged_at", NULL, 0, jn->staged_at, sizeof jn->staged_at, NULL) == 0;
     free(raw);
+    if (!ok) {
+        free(jn->prev_config);
+        jn->prev_config = NULL;
+    }
     return ok ? 1 : -1;
 }
 
@@ -1857,7 +1978,8 @@ static int bk_remove_journal(const bk_paths *p)
     return bk_fsync_dir(p->snaps);
 }
 
-/* Renames a catalog file and its -wal/-shm companions. */
+/* Renames a catalog file and its -wal/-shm companions (companions first: the main file never
+ * moves without them). */
 static int bk_rename_db(const char *from, const char *to)
 {
     static const char *const sfx[] = {"-wal", "-shm"};
@@ -1869,6 +1991,25 @@ static int bk_rename_db(const char *from, const char *to)
             return -1;
     }
     return rename(from, to);
+}
+
+/* A move aside cut between the companions and the main file: the companions go back to the
+ * catalog they belong to (it is still in place). 0, or -1 when that cannot be done. */
+static int bk_unsplit(const bk_paths *p, const char *replaced)
+{
+    static const char *const sfx[] = {"-wal", "-shm"};
+    char f[PATH_MAX + 8], t[PATH_MAX + 8];
+    if (!replaced[0] || bk_exists(replaced) || !bk_exists(p->cat))
+        return 0;
+    for (int i = 0; i < 2; i++) {
+        snprintf(f, sizeof f, "%s%s", replaced, sfx[i]);
+        snprintf(t, sizeof t, "%s%s", p->cat, sfx[i]);
+        if (!bk_exists(f))
+            continue;
+        if (bk_exists(t) || rename(f, t))
+            return -1;
+    }
+    return bk_fsync_dir(p->catdir);
 }
 
 /* Inside the new catalog: the snapshot's row ok, no local rows, the reconcile flag, the backup
@@ -1931,20 +2072,121 @@ static int bk_undo_swap(const bk_paths *p, const bk_journal *jn)
             return -1; /* neither the previous catalog nor the new one: do not guess */
         if (bk_rename_db(replaced, p->cat))
             return -1;
+    } else if (bk_unsplit(p, replaced)) {
+        return -1;
     }
     unlink(staged);
     return bk_fsync_dir(p->catdir) || bk_fsync_dir(p->snaps) ? -1 : 0;
 }
 
+/* A real private directory of ours (no symlink, owned by us, no group/other access): 1; absent:
+ * 0; anything else: -1. */
+static int bk_private_dir(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return errno == ENOENT ? 0 : -1;
+    return S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 077) == 0 ? 1 : -1;
+}
+
+/* The checks of a staged copy before it is installed: a private regular file of ours with one
+ * link (no symlink is followed), the recorded size and SHA-256, SQLite integrity, the recorded
+ * schema, and library_id equal to want_lib (the root marker's) and to the journal's. Returns 0
+ * valid, -2 invalid (why says it), -1 when it could not be read (why says it). */
+static int bk_verify_staged(const bk_paths *p, const bk_journal *jn, const char *want_lib, char *why, size_t wcap)
+{
+    char staged[PATH_MAX], sha[65];
+    struct stat lst, fst;
+    long long size = 0;
+    if (bk_join(staged, p->root, jn->staged)) {
+        snprintf(why, wcap, "the staged path is too long");
+        return -2;
+    }
+    if (lstat(staged, &lst) != 0) {
+        int en = errno;
+        snprintf(why, wcap, "%.200s: %s", jn->staged, strerror(en));
+        return en == ENOENT ? -2 : -1;
+    }
+    if (!S_ISREG(lst.st_mode) || lst.st_uid != geteuid() || lst.st_nlink != 1 || (lst.st_mode & 077)) {
+        snprintf(why, wcap, "%.200s is not a private regular file of this user (a symlink, a link or another owner)",
+                 jn->staged);
+        return -2;
+    }
+    int fd = open(staged, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        int en = errno;
+        snprintf(why, wcap, "%.200s: %s", jn->staged, strerror(en));
+        return en == ELOOP || en == ENOENT ? -2 : -1;
+    }
+    if (fstat(fd, &fst) != 0 || fst.st_dev != lst.st_dev || fst.st_ino != lst.st_ino) {
+        close(fd);
+        snprintf(why, wcap, "%.200s changed while it was checked", jn->staged);
+        return -2;
+    }
+    int hr = bk_hash_fd(fd, sha, &size);
+    int en = errno;
+    close(fd);
+    if (hr) {
+        snprintf(why, wcap, "reading %.200s: %s", jn->staged, strerror(en));
+        return -1;
+    }
+    if (size != jn->staged_size || strcmp(sha, jn->staged_sha256) != 0) {
+        snprintf(why, wcap, "%.200s does not match what was staged (SHA-256 %s, %lld bytes; recorded %s, %lld bytes)",
+                 jn->staged, sha, size, jn->staged_sha256, jn->staged_size);
+        return -2;
+    }
+    sqlite3 *db = NULL;
+    char *ic = NULL, *lib = NULL;
+    long long schema = 0, assets = -1;
+    int rc = 0;
+    if (sqlite3_open_v2(staged, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) {
+        rc = -2, snprintf(why, wcap, "%.200s does not open as SQLite: %s", jn->staged, db ? sqlite3_errmsg(db) : "?");
+    } else if (db_text(db, "PRAGMA integrity_check", NULL, NULL, NULL, &ic) || !ic || strcmp(ic, "ok") != 0) {
+        rc = -2, snprintf(why, wcap, "%.200s: integrity_check: %.200s", jn->staged, ic ? ic : "failed");
+    } else if (db_int(db, "PRAGMA user_version", &schema) || schema != jn->schema) {
+        rc = -2, snprintf(why, wcap, "%.200s: schema version %lld, recorded %lld", jn->staged, schema, jn->schema);
+    } else if (db_int(db, "SELECT count(*) FROM assets", &assets)) {
+        rc = -2, snprintf(why, wcap, "%.200s: no assets table", jn->staged);
+    } else if (db_text(db, "SELECT value FROM settings WHERE key = 'library_id'", NULL, NULL, NULL, &lib) || !lib ||
+               !want_lib || strcmp(lib, want_lib) != 0 || strcmp(lib, jn->library_id) != 0) {
+        rc = -2, snprintf(why, wcap, "%.200s belongs to library %s, this root is library %s", jn->staged, lib ? lib : "(none)",
+                          want_lib ? want_lib : "(unknown)");
+    }
+    free(ic);
+    free(lib);
+    sqlite3_close(db);
+    return rc;
+}
+
+/* A free name state/catalog/okphotos.db.replaced-<stamp>[-k] (no file, no -wal) into rel/abs. */
+static int bk_pick_replaced(const bk_paths *p, const char *stamp, char *rel, size_t rcap, char abs[PATH_MAX])
+{
+    for (int k = 1; k <= 1000; k++) {
+        if (k == 1)
+            snprintf(rel, rcap, BK_REPLACED_PREFIX "%s", stamp);
+        else
+            snprintf(rel, rcap, BK_REPLACED_PREFIX "%s-%d", stamp, k);
+        if (bk_join(abs, p->root, rel))
+            return -1;
+        char wal[PATH_MAX + 8];
+        snprintf(wal, sizeof wal, "%s-wal", abs);
+        if (!bk_exists(abs) && !bk_exists(wal))
+            return 0;
+    }
+    return -1;
+}
+
+/* The restore job: fetch and check a snapshot into state/snapshots, then stage it for the next
+ * start (journal phase "staged"). a->db is only read; the catalog is never closed or moved. */
 static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *e)
 {
     bk_paths p;
     sqlite3 *m = jmem();
-    char staged_rel[64], staged[PATH_MAX], stamp[24], warn[200] = "";
+    char staged_rel[64], staged[PATH_MAX], stamp[24];
     static bk_snap s[BK_MAX_SNAPS];
     bk_journal jn;
     bk_check c;
-    int rc = -1, swapped = 0;
+    int rc = -1;
     memset(&jn, 0, sizeof jn);
     staged[0] = 0;
     if (!m)
@@ -1953,8 +2195,16 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
         bk_fail(e, "internal_error", "root path");
         goto out;
     }
+    if (bk_private_dir(p.snaps) != 1) {
+        bk_fail(e, "io_error", "%s is not a private directory of this user", p.snaps);
+        goto out;
+    }
+    if (!bk_valid_hex(a->library_id, 32)) {
+        bk_fail(e, "internal_error", "the root has no library_id");
+        goto out;
+    }
     bk_fmt(time(NULL), "%Y%m%dT%H%M%SZ", stamp, sizeof stamp);
-    snprintf(staged_rel, sizeof staged_rel, "state/snapshots/restore-%s.db", stamp);
+    snprintf(staged_rel, sizeof staged_rel, BK_STAGED_PREFIX "%s.db", stamp);
     if (bk_join(staged, p.root, staged_rel)) {
         bk_fail(e, "internal_error", "path too long");
         goto out;
@@ -1975,6 +2225,11 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
     /* 1: candidates, fetched and checked one at a time. */
     bk_manifest mf;
     int have_mf = bk_read_manifest(&p, m, &mf) == 1;
+    if (have_mf && strcmp(mf.library_id, a->library_id) != 0) {
+        bk_fail(e, "snapshot_invalid", "the backup root belongs to library %s, this root is library %s", mf.library_id,
+                a->library_id);
+        goto out;
+    }
     int n = bk_list_root(&p, s, BK_MAX_SNAPS);
     if (n < 0) {
         bk_fail(e, "io_error", "listing %s", p.bcat);
@@ -1996,7 +2251,7 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
         goto out;
     }
     const char *chosen = NULL;
-    bk_progress(j, 0, 4, "verify");
+    bk_progress(j, 0, 3, "verify");
     for (int i = 0; i < nc && !chosen; i++) {
         if (bk_cancelled(j)) {
             bk_fail(e, "cancelled", "the restore was cancelled");
@@ -2024,8 +2279,8 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
             free(row);
         }
         bk_err ce = {{0}, {0}};
-        int r = bk_check_snapshot(p.bcat, cands[i], expect, live_schema, have_mf ? mf.library_id : NULL, staged, &c,
-                                  &ce);
+        /* library_id: the root marker's, whatever the backup root says. */
+        int r = bk_check_snapshot(p.bcat, cands[i], expect, live_schema, a->library_id, staged, &c, &ce);
         if (r == 0) {
             chosen = cands[i];
         } else if (r == -1 || bj->snapshot[0]) {
@@ -2043,117 +2298,66 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
         goto out;
     }
 
-    /* 2: the journal. */
+    /* 2: nothing that writes the library may have started meanwhile (its work would be lost). */
+    static const char *const writers[] = {"import", "import_in_place", "storage_apply", "storage_verify",
+                                          "trash_empty", "backup", "catalog_rebuild", NULL};
+    int active = app_jobs_active(a, writers);
+    if (active != 0) {
+        bk_fail(e, active < 0 ? "io_error" : "job_running",
+                active < 0 ? "cannot read the job runner" : "an import, storage or backup job started; try again when it ends");
+        goto out;
+    }
+
+    /* 3: the journal (phase staged). The staged file's own hash is what the start checks. */
+    bk_progress(j, 2, 3, "stage");
+    if (bk_hash_file(staged, jn.staged_sha256, &jn.staged_size)) {
+        bk_fail_errno(e, "reading", staged);
+        goto out;
+    }
     time_t st;
     bk_parse_name(chosen, &st);
+    snprintf(jn.phase, sizeof jn.phase, "staged");
     snprintf(jn.snapshot, sizeof jn.snapshot, "%s", chosen);
     bk_ts(st, jn.at);
     snprintf(jn.sha256, sizeof jn.sha256, "%s", c.sha256);
     jn.size = c.size, jn.schema = c.schema, jn.assets = c.assets;
     snprintf(jn.staged, sizeof jn.staged, "%s", staged_rel);
+    snprintf(jn.library_id, sizeof jn.library_id, "%s", a->library_id);
+    bk_ts(time(NULL), jn.staged_at);
     jn.keep_settings = bj->keep_settings;
-    char replaced[PATH_MAX];
-    for (int k = 1;; k++) { /* never over an earlier replaced catalog */
-        if (k == 1)
-            snprintf(jn.replaced, sizeof jn.replaced, "state/catalog/okphotos.db.replaced-%s", stamp);
-        else
-            snprintf(jn.replaced, sizeof jn.replaced, "state/catalog/okphotos.db.replaced-%s-%d", stamp, k);
-        if (bk_join(replaced, p.root, jn.replaced) || k > 1000) {
-            bk_fail(e, "internal_error", "no free name for the replaced catalog");
-            goto out;
-        }
-        char wal[PATH_MAX + 8];
-        snprintf(wal, sizeof wal, "%s-wal", replaced);
-        if (!bk_exists(replaced) && !bk_exists(wal))
-            break;
+    pthread_mutex_lock(&bk.mu);
+    int already = bk.pending;
+    pthread_mutex_unlock(&bk.mu);
+    if (already || bk_exists(p.journal)) {
+        bk_fail(e, "restore_pending", "a restore is already staged; restart the daemon to install it");
+        goto out;
     }
     if (bk_write_journal(&p, &jn, e))
         goto out;
-    bk_crash_point(20);
+    pthread_mutex_lock(&bk.mu);
+    bk.pending = 1;
+    snprintf(bk.pend_snapshot, sizeof bk.pend_snapshot, "%s", jn.snapshot);
+    snprintf(bk.pend_at, sizeof bk.pend_at, "%s", jn.at);
+    snprintf(bk.pend_staged_at, sizeof bk.pend_staged_at, "%s", jn.staged_at);
+    bk.pend_assets = jn.assets;
+    pthread_mutex_unlock(&bk.mu);
+    staged[0] = 0; /* the staged copy stays for the next start */
+    fprintf(stderr, "backup: restore of %s staged (%lld assets); restart the daemon to install it\n", jn.snapshot,
+            jn.assets);
+    bk_crash_point(19);
 
-    /* 3-4: the swap, under a->mu (catalog users wait; nobody sees a closed catalog). */
-    bk_progress(j, 2, 4, "install");
-    pthread_mutex_lock(&a->mu);
-    if (a->db && sqlite3_close(a->db) != SQLITE_OK) {
-        pthread_mutex_unlock(&a->mu);
-        bk_fail(e, "conflict", "the catalog is in use (open statements); nothing was changed");
-        goto undo_journal;
-    }
-    a->db = NULL;
-    swapped = 1;
-    if (bk_rename_db(p.cat, replaced) || bk_fsync_dir(p.catdir)) {
-        bk_fail_errno(e, "moving aside", p.cat);
-        goto undo_locked;
-    }
-    bk_crash_point(21);
-    if (rename(staged, p.cat) || bk_fsync_dir(p.catdir) || bk_fsync_dir(p.snaps)) {
-        bk_fail_errno(e, "installing", p.cat);
-        goto undo_locked;
-    }
-    bk_crash_point(22);
-    sqlite3 *ndb = NULL;
-    if (bk_open_catalog(p.cat, &ndb) || bk_finish_install(ndb, &p, &jn, warn, sizeof warn)) {
-        sqlite3_close(ndb);
-        bk_fail(e, "io_error", "opening the restored catalog");
-        /* Put the previous catalog back: the restored copy is discarded. */
-        if (bk_rename_db(p.cat, staged) == 0)
-            unlink(staged);
-        goto undo_locked;
-    }
-    a->db = ndb;
-    pthread_mutex_unlock(&a->mu);
-    bk_crash_point(23);
-    staged[0] = 0;
-    if (bk_remove_journal(&p)) {
-        bk_fail(e, "io_error", "removing the restore journal (the next start completes it)");
-        goto out;
-    }
-    char lib[33] = "", *libv = NULL;
-    pthread_mutex_lock(&a->mu);
-    if (a->db)
-        db_text(a->db, "SELECT value FROM settings WHERE key = 'library_id'", NULL, NULL, NULL, &libv);
-    pthread_mutex_unlock(&a->mu);
-    if (libv && bk_valid_hex(libv, 32))
-        snprintf(lib, sizeof lib, "%s", libv);
-    free(libv);
+    /* The result fits ok/jobs.h's 255-byte progress message. */
     sb_s(res, "{\"snapshot\":{\"name\":");
     sb_q(res, jn.snapshot);
     sb_s(res, ",\"at\":");
     sb_q(res, jn.at);
-    sb_f(res, ",\"size\":%lld,\"sha256\":\"%s\",\"schema\":%lld,\"assets\":%lld,\"state\":\"ok\",\"latest\":%s}",
-         jn.size, jn.sha256, jn.schema, jn.assets, have_mf && strcmp(mf.snapshot, jn.snapshot) == 0 ? "true" : "false");
-    sb_s(res, ",\"library_id\":");
-    sb_q(res, lib[0] ? lib : NULL);
-    sb_f(res, ",\"assets\":%lld,\"verify_job_id\":null", jn.assets);
-    if (warn[0]) {
-        sb_s(res, ",\"warnings\":[");
-        sb_q(res, warn);
-        sb_s(res, "]");
-    }
-    sb_s(res, "}");
-    bk_progress(j, 4, 4, "done");
+    sb_f(res, ",\"assets\":%lld},\"library_id\":", jn.assets);
+    sb_q(res, jn.library_id);
+    sb_f(res, ",\"assets\":%lld,\"verify_job_id\":null,\"restart_required\":true}", jn.assets);
+    bk_progress(j, 3, 3, "staged");
     rc = res->bad ? bk_fail(e, "internal_error", "out of memory") : 0;
-    goto out;
-
-undo_locked:
-    if (bk_undo_swap(&p, &jn) == 0) {
-        sqlite3 *odb = NULL;
-        bk_remove_journal(&p);
-        if (bk_open_catalog(p.cat, &odb) == 0)
-            a->db = odb;
-        else
-            bk_fail(e, "io_error", "the previous catalog was put back but does not open");
-    } /* else the journal stays: backup_recover at the next start finishes the undo */
-    pthread_mutex_unlock(&a->mu);
-    staged[0] = 0;
-    goto out;
-undo_journal:
-    if (!swapped && staged[0])
-        unlink(staged);
-    staged[0] = 0;
-    bk_remove_journal(&p);
 out:
-    if (staged[0] && !swapped)
+    if (staged[0])
         unlink(staged);
     free(jn.prev_config);
     sqlite3_close(m);
@@ -2161,6 +2365,182 @@ out:
 }
 
 /* ---- recovery at start --------------------------------------------------------------------- */
+
+/* Opens the catalog now in place (no symlink), checks it is this root's library and finishes the
+ * install in it. 0, or -1. */
+static int bk_complete(const bk_paths *p, const bk_journal *jn, const char *want_lib)
+{
+    struct stat st;
+    char warn[200] = "", *lib = NULL;
+    sqlite3 *db = NULL;
+    if (lstat(p->cat, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        fprintf(stderr, "backup: recover: %s is not a regular file of this user\n", p->cat);
+        return -1;
+    }
+    if (bk_open_catalog(p->cat, &db)) {
+        fprintf(stderr, "backup: recover: the restored catalog %s does not open\n", p->cat);
+        sqlite3_close(db);
+        return -1;
+    }
+    int rc = 0;
+    if (want_lib && (db_text(db, "SELECT value FROM settings WHERE key = 'library_id'", NULL, NULL, NULL, &lib) || !lib ||
+                     strcmp(lib, want_lib) != 0)) {
+        fprintf(stderr, "backup: recover: the catalog in place belongs to library %s, this root is %s; refusing\n",
+                lib ? lib : "(none)", want_lib);
+        rc = -1;
+    } else if (bk_finish_install(db, p, jn, warn, sizeof warn)) {
+        fprintf(stderr, "backup: recover: finishing the install of %s failed: %s\n", jn->snapshot, sqlite3_errmsg(db));
+        rc = -1;
+    }
+    free(lib);
+    if (sqlite3_close(db) != SQLITE_OK && rc == 0)
+        rc = -1;
+    if (rc == 0 && warn[0])
+        fprintf(stderr, "backup: recover: %s\n", warn);
+    return rc;
+}
+
+/* A staged restore the start does not install: the previous catalog stays (or comes back from
+ * `replaced`), the staged copy and the journal go. 0, or -1 when the catalog cannot be made
+ * whole. */
+static int bk_reject(const bk_paths *p, const bk_journal *jn, const char *state, const char *why)
+{
+    char staged[PATH_MAX], replaced[PATH_MAX] = "";
+    if (bk_join(staged, p->root, jn->staged) || (jn->replaced[0] && bk_join(replaced, p->root, jn->replaced)))
+        return -1;
+    if (!bk_exists(p->cat)) {
+        if (!replaced[0] || !bk_exists(replaced) || bk_rename_db(replaced, p->cat) || bk_fsync_dir(p->catdir)) {
+            fprintf(stderr, "backup: recover: the previous catalog cannot be put back; refusing to start\n");
+            return -1;
+        }
+    } else if (bk_unsplit(p, replaced)) {
+        fprintf(stderr, "backup: recover: the previous catalog's -wal/-shm cannot be put back; refusing to start\n");
+        return -1;
+    }
+    if ((unlink(staged) && errno != ENOENT) || bk_remove_journal(p)) {
+        fprintf(stderr, "backup: recover: cannot remove the rejected restore of %s; refusing to start\n", jn->snapshot);
+        return -1;
+    }
+    fprintf(stderr, "backup: recover: the staged restore of %s was NOT installed: %s; the current catalog stays\n",
+            jn->snapshot, why);
+    bk_note_restore(state, jn->snapshot, "%s", why);
+    return 0;
+}
+
+/* Installs (or finishes installing) the restore of a staged or installing journal. a->db is
+ * NULL and the root is locked. 0 when the catalog in place is consistent (the restored one, or
+ * the previous one after a rejection); -1 when it is not certain (the daemon must not start). */
+static int bk_install(const bk_paths *p, bk_journal *jn, const char *want_lib)
+{
+    char staged[PATH_MAX], replaced[PATH_MAX] = "", why[600] = "";
+    bk_err e = {{0}, {0}};
+    if (bk_join(staged, p->root, jn->staged) || (jn->replaced[0] && bk_join(replaced, p->root, jn->replaced)))
+        return -1;
+    if (!want_lib) {
+        fprintf(stderr, "backup: recover: the root has no library_id; refusing to install a restore\n");
+        return -1;
+    }
+    int have_staged = bk_exists(staged), have_cat = bk_exists(p->cat), have_repl = replaced[0] && bk_exists(replaced);
+    if (!have_staged) {
+        if (have_cat && have_repl)
+            goto complete; /* renamed into place before the crash */
+        snprintf(why, sizeof why, "the staged copy %.200s is gone", jn->staged);
+        return bk_reject(p, jn, "failed", why);
+    }
+    int v = bk_verify_staged(p, jn, want_lib, why, sizeof why);
+    if (v == -1) {
+        fprintf(stderr, "backup: recover: cannot check the staged restore of %s: %s; refusing to start\n", jn->snapshot,
+                why);
+        return -1;
+    }
+    if (v == -2)
+        return bk_reject(p, jn, "rejected", why);
+    if (have_cat && have_repl) {
+        fprintf(stderr, "backup: recover: both %s and %s exist beside the staged copy; refusing to guess\n", p->cat,
+                replaced);
+        return -1;
+    }
+    if (!have_cat && !have_repl) {
+        fprintf(stderr, "backup: recover: neither the catalog nor the replaced one exists; refusing to guess\n");
+        return -1;
+    }
+    if (have_cat) {
+        if (!jn->replaced[0]) {
+            char stamp[24];
+            bk_fmt(time(NULL), "%Y%m%dT%H%M%SZ", stamp, sizeof stamp);
+            if (bk_pick_replaced(p, stamp, jn->replaced, sizeof jn->replaced, replaced)) {
+                fprintf(stderr, "backup: recover: no free name for the replaced catalog\n");
+                return -1;
+            }
+        }
+        snprintf(jn->phase, sizeof jn->phase, "installing");
+        if (bk_write_journal(p, jn, &e)) {
+            fprintf(stderr, "backup: recover: writing the journal: %s\n", e.msg);
+            return -1;
+        }
+        bk_crash_point(20);
+        /* Best effort: a clean open and close checkpoints the previous catalog's WAL into it,
+         * so the file moved aside stands alone. */
+        sqlite3 *old = NULL;
+        if (sqlite3_open_v2(p->cat, &old, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK)
+            sqlite3_exec(old, "PRAGMA wal_checkpoint(TRUNCATE)", NULL, NULL, NULL);
+        sqlite3_close(old);
+        if (bk_rename_db(p->cat, replaced) || bk_fsync_dir(p->catdir)) {
+            fprintf(stderr, "backup: recover: moving %s aside: %s\n", p->cat, strerror(errno));
+            if (!bk_exists(p->cat) && bk_exists(replaced))
+                bk_rename_db(replaced, p->cat);
+            bk_unsplit(p, replaced);
+            return -1; /* the journal stays; the next start decides again */
+        }
+        bk_crash_point(21);
+    }
+    if (rename(staged, p->cat) || bk_fsync_dir(p->catdir) || bk_fsync_dir(p->snaps)) {
+        fprintf(stderr, "backup: recover: installing %s: %s\n", p->cat, strerror(errno));
+        return -1; /* the journal stays: staged and replaced are both kept */
+    }
+    bk_crash_point(22);
+complete:
+    if (bk_complete(p, jn, want_lib))
+        return -1;
+    bk_crash_point(23);
+    if (bk_remove_journal(p)) {
+        fprintf(stderr, "backup: recover: removing the journal: %s\n", strerror(errno));
+        return -1;
+    }
+    fprintf(stderr, "backup: recover: the restore of %s was installed (%lld assets); the previous catalog is %s\n",
+            jn->snapshot, jn->assets, jn->replaced);
+    bk_note_restore("installed", jn->snapshot, "installed; the previous catalog is kept as %s", jn->replaced);
+    return 0;
+}
+
+/* A journal of the earlier live restore (no phase): completed or undone as it was. */
+static int bk_recover_legacy(const bk_paths *p, bk_journal *jn)
+{
+    char staged[PATH_MAX], replaced[PATH_MAX], warn[200] = "";
+    int rc = 0;
+    if (bk_join(staged, p->root, jn->staged)) {
+        rc = -1;
+    } else if (bk_exists(staged) || !bk_exists(p->cat)) {
+        rc = bk_undo_swap(p, jn);
+        fprintf(stderr, rc ? "backup: recover: undoing the interrupted restore of %s failed\n"
+                           : "backup: recover: an interrupted restore of %s was undone; the previous catalog is back\n",
+                jn->snapshot);
+    } else if (bk_join(replaced, p->root, jn->replaced) || !bk_exists(replaced)) {
+        if (bk_unsplit(p, replaced))
+            rc = -1;
+        fprintf(stderr, "backup: recover: the restore of %s did not happen; the catalog is unchanged\n", jn->snapshot);
+    } else {
+        sqlite3 *db = NULL;
+        rc = bk_open_catalog(p->cat, &db) || bk_finish_install(db, p, jn, warn, sizeof warn) ? -1 : 0;
+        sqlite3_close(db);
+        fprintf(stderr, rc ? "backup: recover: completing the interrupted restore of %s failed\n"
+                           : "backup: recover: an interrupted restore of %s was completed\n",
+                jn->snapshot);
+    }
+    if (rc == 0 && bk_remove_journal(p))
+        rc = -1;
+    return rc;
+}
 
 int backup_recover(app *a)
 {
@@ -2170,68 +2550,55 @@ int backup_recover(app *a)
         fprintf(stderr, "backup: recover: no usable root\n");
         return -1;
     }
-    sqlite3 *m = jmem();
-    if (!m)
+    if (a->db) {
+        fprintf(stderr, "backup: recover: must run before the catalog is opened\n");
         return -1;
-    int r = bk_read_journal(&p, m, &jn);
-    sqlite3_close(m);
+    }
+    pthread_mutex_lock(&bk.mu);
+    bk.pending = 0;
+    pthread_mutex_unlock(&bk.mu);
+    if (bk_private_dir(p.catdir) != 1) {
+        fprintf(stderr, "backup: recover: %s is not a private directory of this user; refusing\n", p.catdir);
+        return -1;
+    }
+    int sd = bk_private_dir(p.snaps);
+    if (sd < 0) {
+        fprintf(stderr, "backup: recover: %s is not a private directory of this user (a symlink?); refusing\n", p.snaps);
+        return -1;
+    }
+    int r = 0;
+    if (sd == 1) {
+        sqlite3 *m = jmem();
+        if (!m)
+            return -1;
+        r = bk_read_journal(&p, m, &jn);
+        sqlite3_close(m);
+    }
     if (r < 0) {
         fprintf(stderr, "backup: recover: %s is unreadable or invalid; refusing to guess\n", p.journal);
         return -1;
     }
-    if (r == 0) {
-        bk_clean_dir(p.snaps, BK_CLEAN_STAGING);
-        bk_clean_dir(p.bcat, BK_CLEAN_ROOT);
-        bk_clean_dir(p.temp, BK_CLEAN_TEMP);
-        return 0;
-    }
-    int rc = 0, was_open;
-    char staged[PATH_MAX], replaced[PATH_MAX], warn[200] = "";
-    pthread_mutex_lock(&a->mu);
-    was_open = a->db != NULL;
-    if (was_open && sqlite3_close(a->db) != SQLITE_OK) {
-        pthread_mutex_unlock(&a->mu);
-        fprintf(stderr, "backup: recover: the catalog is in use; cannot recover the restore\n");
+    int rc = 0;
+    if (r == 1) {
+        rc = jn.phase[0] ? bk_install(&p, &jn, bk_valid_hex(a->library_id, 32) ? a->library_id : NULL)
+                         : bk_recover_legacy(&p, &jn);
         free(jn.prev_config);
-        return -1;
     }
-    a->db = NULL;
-    if (bk_join(staged, p.root, jn.staged)) {
-        rc = -1;
-    } else if (bk_exists(staged) || !bk_exists(p.cat)) {
-        rc = bk_undo_swap(&p, &jn);
-        fprintf(stderr, rc ? "backup: recover: undoing the interrupted restore of %s failed\n"
-                           : "backup: recover: an interrupted restore of %s was undone; the previous catalog is back\n",
-                jn.snapshot);
-    } else if (bk_join(replaced, p.root, jn.replaced) || !bk_exists(replaced)) {
-        /* The previous catalog was never moved aside, or an undo already put it back: the
-         * catalog in place is not the restored one. Only the journal is left to remove. */
-        fprintf(stderr, "backup: recover: the restore of %s did not happen; the catalog is unchanged\n", jn.snapshot);
-    } else {
-        sqlite3 *db = NULL;
-        rc = bk_open_catalog(p.cat, &db) || bk_finish_install(db, &p, &jn, warn, sizeof warn) ? -1 : 0;
-        sqlite3_close(db);
-        fprintf(stderr, rc ? "backup: recover: completing the interrupted restore of %s failed\n"
-                           : "backup: recover: an interrupted restore of %s was completed\n",
-                jn.snapshot);
-    }
-    if (rc == 0 && bk_remove_journal(&p))
-        rc = -1;
     if (rc == 0) {
         bk_clean_dir(p.snaps, BK_CLEAN_STAGING);
         bk_clean_dir(p.bcat, BK_CLEAN_ROOT);
         bk_clean_dir(p.temp, BK_CLEAN_TEMP);
     }
-    if (was_open && rc == 0) {
-        sqlite3 *db = NULL;
-        if (bk_open_catalog(p.cat, &db))
-            rc = -1;
-        else
-            a->db = db;
-    }
-    pthread_mutex_unlock(&a->mu);
-    free(jn.prev_config);
     return rc;
+}
+
+int backup_restore_pending(app *a)
+{
+    (void)a;
+    pthread_mutex_lock(&bk.mu);
+    int p = bk.pending;
+    pthread_mutex_unlock(&bk.mu);
+    return p;
 }
 
 /* ---- jobs ---------------------------------------------------------------------------------- */
@@ -2273,7 +2640,21 @@ static int bk_job_fn(ok_job *j, void *arg)
         bk_progress(j, 0, 0, msg);
         fprintf(stderr, "backup: %s job failed: %s\n", bj->kind == BK_BACKUP ? "backup" : "restore", msg);
     } else {
-        bk_progress(j, 1, 1, res.p ? res.p : "done");
+        /* The final progress message is the result; ok/jobs.h keeps OK_JOBS_MAX_MESSAGE bytes,
+         * so a longer one is summarised (still JSON, "truncated": true). */
+        char *shortr = NULL;
+        if (res.p && strlen(res.p) > OK_JOBS_MAX_MESSAGE) {
+            sqlite3 *m = jmem();
+            if (m)
+                db_text(m,
+                        "SELECT json_object('snapshot', json_object('name', json_extract(?1, '$.snapshot.name'),"
+                        " 'assets', json_extract(?1, '$.snapshot.assets'), 'state', json_extract(?1, '$.snapshot.state')),"
+                        " 'pruned', json_array_length(?1, '$.pruned'), 'truncated', json('true'))",
+                        res.p, NULL, NULL, &shortr);
+            sqlite3_close(m);
+        }
+        bk_progress(j, 1, 1, shortr ? shortr : res.p ? res.p : "done");
+        free(shortr);
     }
     sb_free(&res);
     bk_release(bj);
@@ -2307,10 +2688,28 @@ static int bk_job_running(ok_response *res)
 {
     char buf[160];
     pthread_mutex_lock(&bk.mu);
-    snprintf(buf, sizeof buf, "{\"error\":\"job_running\",\"message\":\"a backup or restore is running\",\"job_id\":\"%lld\"}",
+    snprintf(buf, sizeof buf, "{\"error\":\"job_running\",\"message\":\"a backup or restore is running\",\"job_id\":\"j_%05lld\"}",
              bk.job_id);
     pthread_mutex_unlock(&bk.mu);
     return app_json(res, 409, buf);
+}
+
+static int bk_restore_pending(ok_response *res)
+{
+    char buf[400];
+    pthread_mutex_lock(&bk.mu);
+    snprintf(buf, sizeof buf,
+             "{\"error\":\"restore_pending\",\"message\":\"the restore of %s is staged; restart the daemon to install it\","
+             "\"snapshot\":\"%s\"}",
+             bk.pend_snapshot, bk.pend_snapshot);
+    pthread_mutex_unlock(&bk.mu);
+    return app_json(res, 409, buf);
+}
+
+/* Writes while a restore is staged would be discarded by it: 503 unavailable. */
+static int bk_writes_frozen(ok_response *res)
+{
+    return app_error(res, 503, "unavailable", "a restore is staged; restart the daemon to install it");
 }
 
 static int bk_root_offline(ok_response *res)
@@ -2344,7 +2743,7 @@ static int bk_submit(app *a, ok_response *res, bk_job *bj)
         bk.job_id = id;
     pthread_mutex_unlock(&bk.mu);
     char buf[64];
-    snprintf(buf, sizeof buf, "{\"job_id\":\"%lld\"}", id);
+    snprintf(buf, sizeof buf, "{\"job_id\":\"j_%05lld\"}", id); /* docs/API.md 2.3 */
     return app_json(res, 202, buf);
 }
 
@@ -2437,6 +2836,34 @@ static int bk_get_status(app *a, ok_response *res)
     } else {
         sb_s(&b, ",\"error\":null");
     }
+    pthread_mutex_lock(&bk.mu);
+    sb_s(&b, ",\"restore_pending\":");
+    if (bk.pending) {
+        sb_s(&b, "{\"snapshot\":");
+        sb_q(&b, bk.pend_snapshot);
+        sb_s(&b, ",\"at\":");
+        sb_q(&b, bk.pend_at);
+        sb_s(&b, ",\"staged_at\":");
+        sb_q(&b, bk.pend_staged_at);
+        sb_f(&b, ",\"assets\":%lld,\"restart_required\":true}", bk.pend_assets);
+    } else {
+        sb_s(&b, "null");
+    }
+    sb_s(&b, ",\"last_restore\":");
+    if (bk.rs_state[0]) {
+        sb_s(&b, "{\"state\":");
+        sb_q(&b, bk.rs_state);
+        sb_s(&b, ",\"snapshot\":");
+        sb_q(&b, bk.rs_snapshot);
+        sb_s(&b, ",\"at\":");
+        sb_q(&b, bk.rs_at);
+        sb_s(&b, ",\"message\":");
+        sb_q(&b, bk.rs_msg);
+        sb_s(&b, "}");
+    } else {
+        sb_s(&b, "null");
+    }
+    pthread_mutex_unlock(&bk.mu);
     sb_s(&b, ",\"root\":{\"role\":\"backup\",\"path\":");
     sb_q(&b, p.broot);
     sb_f(&b, ",\"state\":\"%s\"}", bk_is_dir(p.broot) ? "online" : "offline");
@@ -2709,10 +3136,27 @@ static int bk_post_restore(app *a, const ok_request *req, ok_response *res)
             *(i ? &bj->keep_settings : &bj->replace) = strcmp(t, "true") == 0;
     }
     pthread_mutex_lock(&bk.mu);
-    int busy = bk.busy;
+    int busy = bk.busy, pending = bk.pending;
     pthread_mutex_unlock(&bk.mu);
+    if (pending) {
+        rc = bk_restore_pending(res);
+        goto done;
+    }
     if (busy) {
         rc = bk_job_running(res);
+        goto done;
+    }
+    /* docs/API.md 9: also refused while a job that writes the library runs. */
+    static const char *const writers[] = {"import", "import_in_place", "storage_apply", "storage_verify",
+                                          "trash_empty", "backup", "catalog_rebuild", NULL};
+    int active = app_jobs_active(a, writers);
+    if (active < 0) {
+        rc = app_error(res, 503, "unavailable", "cannot read the job runner; try again");
+        goto done;
+    }
+    if (active > 0) {
+        rc = app_error(res, 409, "job_running",
+                       "an import, storage or backup job is running; restore when it has ended");
         goto done;
     }
     long long exists = -1;
@@ -2765,12 +3209,14 @@ int backup_handle(app *a, const ok_request *req, ok_response *res)
         if (get)
             return bk_get_settings(a, res);
         if (strcmp(method, "PUT") == 0)
-            return bk_put_settings(a, req, res);
+            return backup_restore_pending(a) ? bk_writes_frozen(res) : bk_put_settings(a, req, res);
     } else if (strcmp(path, "/api/backup") == 0) {
         if (get)
             return bk_get_status(a, res);
     } else if (strcmp(path, "/api/backup/run") == 0) {
         if (strcmp(method, "POST") == 0) {
+            if (backup_restore_pending(a))
+                return bk_writes_frozen(res);
             /* No body or {}: anything else is refused. */
             char *body = NULL, *k = NULL;
             int br = app_body(req, &body, BK_MAX_BODY), bad = 0;

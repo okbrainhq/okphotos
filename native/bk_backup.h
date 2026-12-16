@@ -19,10 +19,16 @@
  * failure (no response set). Takes a->mu itself; call it without holding a->mu. */
 int backup_handle(app *a, const ok_request *req, ok_response *res);
 
-/* At daemon start: completes or undoes a restore that a crash interrupted (the journal
- * state/snapshots/restore.json) and clears staging leftovers. Call before serving; a->db may
- * be NULL (left NULL) or open (closed and reopened when a journal is found). Returns 0, or -1
- * when the catalog could not be put in a consistent state (the daemon should not start). */
+/* At daemon start, with the root locked and BEFORE the catalog is opened (a->db must be NULL;
+ * it stays NULL; the catalog file may be missing after a crash mid-install): installs a restore
+ * the restore job staged (journal state/snapshots/restore.json, phase "staged"), after checking
+ * the staged copy again, or completes one a crash interrupted ("installing"), and clears staging
+ * leftovers. A staged copy that fails its checks is not installed: the current catalog stays and
+ * GET /api/backup reports it (last_restore). Returns 0, or -1 when the catalog's state is not
+ * certain (the daemon must not start). */
 int backup_recover(app *a);
+
+/* 1 while a restore is staged for the next start (app.h). */
+int backup_restore_pending(app *a);
 
 #endif
