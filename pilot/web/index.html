@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>OKPhotos · Grid</title>
+    <link rel="stylesheet" href="./ok/ok.css">
+    <link rel="stylesheet" href="./app.css">
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body class="okg-body">
+    <div class="ok-scope okg-app" data-ok-theme="ok" data-okg-app>
+      <a class="okg-skip" href="#okg-grid">Skip to photos</a>
+
+      <header class="okg-header">
+        <div class="okg-brand">
+          <span class="okg-wordmark">OKPHOTOS</span>
+          <span class="okg-sep" aria-hidden="true">/</span>
+          <span class="okg-appname">grid</span>
+          <span class="ok-badge okg-pilot" title="Read-only C pilot on OkCore">okcore pilot</span>
+        </div>
+
+        <div class="okg-controls">
+          <span class="ok-badge okg-status" data-okg-status data-ok-tone="busy" role="status" aria-live="polite">
+            <span class="ok-dot" aria-hidden="true"></span>
+            <span data-okg-status-text>connecting…</span>
+          </span>
+
+          <div class="ok-segmented" role="group" aria-label="Thumbnail size">
+            <button type="button" class="ok-segmented-btn" data-okg-size="s" aria-pressed="false">S</button>
+            <button type="button" class="ok-segmented-btn" data-okg-size="m" aria-pressed="true">M</button>
+            <button type="button" class="ok-segmented-btn" data-okg-size="l" aria-pressed="false">L</button>
+          </div>
+
+          <div class="ok-segmented" role="group" aria-label="Theme">
+            <button type="button" class="ok-segmented-btn" data-ok-theme-choice="ok" aria-pressed="true">OK</button>
+            <button type="button" class="ok-segmented-btn" data-ok-theme-choice="studio" aria-pressed="false">Studio</button>
+          </div>
+        </div>
+      </header>
+
+      <main class="okg-main">
+        <div class="okg-toolbar">
+          <h1 class="okg-title">Library</h1>
+          <p class="okg-count ok-muted ok-mono" data-okg-count aria-live="polite"></p>
+          <p class="okg-hint ok-muted">Arrow keys move, <kbd>Enter</kbd> opens, <kbd>Esc</kbd> closes.</p>
+        </div>
+
+        <div class="okg-message ok-panel" data-okg-message hidden>
+          <p class="okg-message-title" data-okg-message-title></p>
+          <p class="okg-message-text ok-muted" data-okg-message-text></p>
+          <button type="button" class="ok-btn" data-okg-retry hidden>Retry</button>
+        </div>
+
+        <ul class="okg-grid" id="okg-grid" data-okg-grid aria-label="Photos" aria-busy="true" tabindex="-1"></ul>
+        <div class="okg-sentinel" data-okg-sentinel aria-hidden="true"></div>
+        <p class="okg-more ok-muted ok-mono" data-okg-more hidden>loading more…</p>
+      </main>
+
+      <dialog class="okg-dialog ok-panel" data-okg-dialog aria-labelledby="okg-detail-name">
+        <div class="okg-dialog-head">
+          <h2 class="okg-detail-name" id="okg-detail-name" data-okg-detail-name></h2>
+          <div class="okg-dialog-nav">
+            <button type="button" class="ok-btn ok-btn-ghost" data-okg-prev aria-label="Previous photo">‹</button>
+            <button type="button" class="ok-btn ok-btn-ghost" data-okg-next aria-label="Next photo">›</button>
+            <button type="button" class="ok-btn ok-btn-ghost" data-okg-close aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div class="okg-dialog-body">
+          <figure class="okg-detail-figure" data-okg-detail-figure></figure>
+          <dl class="okg-detail-meta" data-okg-detail-meta></dl>
+        </div>
+      </dialog>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,320 @@
+/* OKPhotos grid (OkCore pilot). Everything is scoped to .okg-* inside the kit's .ok-scope and
+ * uses the kit's tokens, so both themes (data-ok-theme="ok" | "studio") apply unchanged. */
+
+@layer okg {
+  html,
+  body.okg-body {
+    margin: 0;
+    min-height: 100%;
+    background: #191919;
+  }
+
+  .okg-app {
+    --okg-cell: 11rem;
+    --okg-gap: var(--ok-space-3);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .okg-app[data-okg-size="s"] { --okg-cell: 7.5rem; --okg-gap: var(--ok-space-2); }
+  .okg-app[data-okg-size="l"] { --okg-cell: 16rem; --okg-gap: var(--ok-space-4); }
+
+  .okg-skip {
+    position: absolute;
+    left: var(--ok-space-3);
+    top: -4rem;
+    z-index: 10;
+    padding: var(--ok-space-2) var(--ok-space-3);
+    background: var(--ok-accent);
+    color: var(--ok-accent-fg);
+  }
+
+  .okg-skip:focus { top: var(--ok-space-3); }
+
+  /* ---- header ---- */
+  .okg-header {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--ok-space-3);
+    padding: var(--ok-space-3) var(--ok-space-5);
+    background: color-mix(in srgb, var(--ok-bg) 92%, transparent);
+    backdrop-filter: blur(6px);
+    border-bottom: 1px solid var(--ok-line);
+  }
+
+  .okg-brand {
+    display: flex;
+    align-items: center;
+    gap: var(--ok-space-2);
+    font-family: var(--ok-font-mono);
+  }
+
+  .okg-wordmark { color: var(--ok-bright); font-weight: 700; letter-spacing: 0.08em; }
+  .okg-sep { color: var(--ok-muted); }
+  .okg-appname { color: var(--ok-accent); }
+  .okg-pilot { min-height: 1.5rem; margin-left: var(--ok-space-2); }
+
+  .okg-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--ok-space-3);
+  }
+
+  .okg-status { max-width: 22rem; }
+  .okg-status > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ---- main ---- */
+  .okg-main {
+    flex: 1;
+    width: 100%;
+    max-width: 120rem;
+    margin: 0 auto;
+    padding: var(--ok-space-5);
+  }
+
+  .okg-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--ok-space-2) var(--ok-space-4);
+    margin-bottom: var(--ok-space-4);
+  }
+
+  .okg-title { margin: 0; color: var(--ok-bright); font-size: var(--ok-text-lg); font-weight: 600; }
+  .okg-count, .okg-hint { margin: 0; font-size: var(--ok-text-sm); }
+  .okg-hint { margin-left: auto; }
+  .okg-hint kbd {
+    padding: 0 0.3em;
+    border: 1px solid var(--ok-border);
+    border-radius: var(--ok-radius-sm);
+    font-family: var(--ok-font-mono);
+    font-size: var(--ok-text-xs);
+  }
+
+  .okg-message { margin-bottom: var(--ok-space-4); }
+  .okg-message-title { margin: 0 0 var(--ok-space-1); color: var(--ok-bright); font-weight: 600; }
+  .okg-message-text { margin: 0 0 var(--ok-space-3); }
+  .okg-message-text:last-child { margin-bottom: 0; }
+
+  /* ---- grid ---- */
+  .okg-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(var(--okg-cell), 1fr));
+    gap: var(--okg-gap);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .okg-grid:focus { outline: none; }
+  .okg-cell { min-width: 0; }
+
+  .okg-tile {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    padding: 0;
+    background: var(--ok-panel);
+    border: 1px solid var(--ok-border);
+    border-radius: var(--ok-radius);
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color var(--ok-transition), transform var(--ok-transition);
+  }
+
+  .okg-tile:hover { border-color: var(--ok-muted); }
+  .okg-tile:focus-visible { border-color: var(--ok-accent); outline-offset: 1px; }
+  .okg-tile:active { transform: scale(0.99); }
+
+  .okg-frame {
+    position: relative;
+    display: grid;
+    place-items: center;
+    aspect-ratio: 1;
+    overflow: hidden;
+    background: var(--ok-field);
+    border-radius: var(--ok-radius) var(--ok-radius) 0 0;
+  }
+
+  .okg-img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    opacity: 0;
+    transition: opacity 220ms ease;
+  }
+
+  .okg-loaded .okg-img { opacity: 1; }
+  .okg-rejected .okg-loaded .okg-img { opacity: 0.45; }
+  .okg-failed .okg-img { display: none; }
+
+  .okg-failed-note {
+    padding: var(--ok-space-2);
+    color: var(--ok-muted);
+    font-family: var(--ok-font-mono);
+    font-size: var(--ok-text-xs);
+    text-align: center;
+  }
+
+  .okg-failed-note::before {
+    content: "◇";
+    display: block;
+    margin-bottom: var(--ok-space-1);
+    font-size: 1.5rem;
+    color: var(--ok-border);
+  }
+
+  .okg-badges {
+    position: absolute;
+    top: var(--ok-space-2);
+    left: var(--ok-space-2);
+    right: var(--ok-space-2);
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--ok-space-1);
+    pointer-events: none;
+  }
+
+  .okg-badges > span {
+    padding: 0.05rem 0.35rem;
+    background: color-mix(in srgb, var(--ok-bg) 82%, transparent);
+    border: 1px solid var(--ok-line);
+    border-radius: var(--ok-radius-sm);
+    color: var(--ok-text);
+    font-size: 0.6875rem;
+    line-height: 1.4;
+  }
+
+  .okg-badges .okg-edited { color: var(--ok-accent); }
+  .okg-badges .okg-flag-pick { margin-left: auto; color: var(--ok-green); }
+  .okg-badges .okg-flag-reject { margin-left: auto; color: var(--ok-red); }
+
+  .okg-caption {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ok-space-1);
+    min-width: 0;
+    padding: var(--ok-space-2) var(--ok-space-3);
+    font-size: var(--ok-text-xs);
+  }
+
+  .okg-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ok-bright);
+    font-family: var(--ok-font-mono);
+  }
+
+  .okg-marks { display: flex; align-items: center; justify-content: space-between; gap: var(--ok-space-2); min-height: 1rem; }
+  .okg-stars { color: var(--ok-accent); letter-spacing: 0.05em; }
+  .okg-app[data-okg-size="s"] .okg-stars { display: none; }
+
+  .okg-label { width: 0.625rem; height: 0.625rem; border-radius: 50%; }
+  .okg-label-red { background: #e0605a; }
+  .okg-label-yellow { background: #e8c76c; }
+  .okg-label-green { background: #75c98f; }
+  .okg-label-blue { background: #6c9be0; }
+  .okg-label-purple { background: #b48ae0; }
+
+  .okg-skeleton {
+    aspect-ratio: 1 / 1.16;
+    background: linear-gradient(100deg, var(--ok-panel) 30%, var(--ok-field) 50%, var(--ok-panel) 70%);
+    background-size: 300% 100%;
+    border: 1px solid var(--ok-line);
+    border-radius: var(--ok-radius);
+    animation: okg-shimmer 1.4s linear infinite;
+  }
+
+  @keyframes okg-shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
+
+  .okg-sentinel { height: 1px; }
+  .okg-more { margin: var(--ok-space-4) 0 0; text-align: center; font-size: var(--ok-text-sm); }
+
+  /* ---- detail dialog ---- */
+  .okg-dialog {
+    width: min(56rem, calc(100vw - 2rem));
+    max-height: calc(100vh - 2rem);
+    padding: 0;
+    color: var(--ok-text);
+    overflow: auto;
+  }
+
+  .okg-dialog::backdrop { background: rgb(0 0 0 / 0.7); }
+
+  .okg-dialog-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--ok-space-3);
+    padding: var(--ok-space-3) var(--ok-space-4);
+    border-bottom: 1px solid var(--ok-line);
+  }
+
+  .okg-detail-name {
+    margin: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ok-bright);
+    font-family: var(--ok-font-mono);
+    font-size: var(--ok-text-md);
+  }
+
+  .okg-dialog-nav { display: flex; gap: var(--ok-space-1); flex-shrink: 0; }
+  .okg-dialog-nav .ok-btn { min-width: 2.5rem; padding-inline: var(--ok-space-3); }
+
+  .okg-dialog-body {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(14rem, 2fr);
+    gap: var(--ok-space-5);
+    padding: var(--ok-space-5);
+  }
+
+  .okg-detail-figure {
+    display: grid;
+    place-items: center;
+    min-height: 16rem;
+    margin: 0;
+    background: var(--ok-field);
+    border-radius: var(--ok-radius);
+  }
+
+  .okg-detail-img { max-width: 100%; max-height: 60vh; object-fit: contain; }
+  .okg-detail-missing { padding: var(--ok-space-4); text-align: center; }
+
+  .okg-detail-meta {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: var(--ok-space-2) var(--ok-space-4);
+    align-content: start;
+    margin: 0;
+    font-size: var(--ok-text-sm);
+  }
+
+  .okg-detail-meta dt { color: var(--ok-muted); }
+  .okg-detail-meta dd { margin: 0; color: var(--ok-bright); overflow-wrap: anywhere; }
+
+  @media (max-width: 40rem) {
+    .okg-header, .okg-main { padding-inline: var(--ok-space-3); }
+    .okg-app { --okg-cell: 8.5rem; }
+    .okg-app[data-okg-size="s"] { --okg-cell: 6rem; }
+    .okg-app[data-okg-size="l"] { --okg-cell: 12rem; }
+    .okg-hint { display: none; }
+    .okg-dialog-body { grid-template-columns: 1fr; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .okg-skeleton { animation: none; }
+    .okg-img, .okg-tile { transition: none; }
+  }
+}
