@@ -6,13 +6,10 @@
 #
 # Creates its own roots in a scratch directory (removed at the end), never reads user data, never
 # leaves 127.0.0.1. Needs curl, jq, sqlite3 (CLI), sha256sum and POSIX sh tools.
-#
-# NATIVE_SHIM=1 is only for a temporary 0.2-shaped host used before OkCore 0.3 exists: it skips
-# what needs the real 0.3 host (write methods, live event streams). Never set it for a real SDK.
+# Only the real binary on the real OkCore 0.3 host is tested: there is no stand-in mode.
 set -u
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
-SHIM=${NATIVE_SHIM:-0}
 [ -x "$BIN" ] || { echo "host.sh: $BIN is not executable" >&2; exit 1; }
 for t in curl jq sqlite3 sha256sum; do
   command -v "$t" >/dev/null || { echo "host.sh: $t not found" >&2; exit 1; }
@@ -214,8 +211,8 @@ sed -n '3s/^data: //p' "$S/sse" > "$S/hello"
 check "hello data" jq -e --argjson port "$PORT" '.api == 1 and .status.port == $port and .jobs == [] and
   (.server_time | test("Z$"))' "$S/hello"
 
-if [ "$SHIM" != 1 ]; then
-  # Writes (OkCore 0.3 write_handler) and request bodies.
+# Writes (OkCore 0.3 write_handler) and request bodies.
+{
   req POST /api/status; expect "POST without X-OKPhotos" 403 header_required
   req POST /api/status -H 'X-OKPhotos: 1'; expect "POST status" 405 method_not_allowed
   req DELETE / -H 'X-OKPhotos: 1'; expect "DELETE /" 405 method_not_allowed
@@ -249,9 +246,8 @@ if [ "$SHIM" != 1 ]; then
     wait "$p" 2>/dev/null
   done
   check "streams got hello" grep -q '^event: hello' "$S/sse.15"
-else
-  stop TERM
-fi
+  check "the runner's own ready frame is not relayed" sh -c "! grep -q '^event: ready' '$S/sse.15'"
+}
 
 # Concurrency, then SIGINT.
 start "$R"

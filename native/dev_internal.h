@@ -76,6 +76,8 @@ typedef struct dv_asset {
     char      reason[24];   /* develop_reason, "" when developable                             */
     char     *name;         /* the asset's name                                                */
     char     *file_name;    /* the original's name (a virtual copy's master)                   */
+    char      tier[16];     /* the original's tier ('', working, picked; the master's)         */
+    char     *stored_path;  /* the original's place in its tier root (the master's), or ""     */
     char     *captured_at, *imported_at;
     char     *edit_json;    /* NULL: no stored edit                                            */
     char     *edit_updated_at;

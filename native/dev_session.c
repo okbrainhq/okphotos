@@ -1,11 +1,12 @@
 /* dev_session.c - originals, the base cache, Develop sessions, the worker pool and "latest
  * wins" (API.md 6.2 to 6.4), after internal/develop/{source,cache,session,render,prefetch}.go.
  *
- * Originals. An asset's original is ROOT/originals/<sha>.<ext> or ROOT/inbox/<sha>.<ext>
- * (<sha> the file's SHA-256, <ext> the lower-case extension of its name), opened with
- * okp_open_path. A native root is synthetic: an asset whose original is not there develops as
- * the core's synthetic chart at the asset's catalog size (okp_open_synthetic, the Go daemon's
- * SyntheticSource; 6000 x 4000 when the catalog has no size). Nothing outside ROOT is read.
+ * Originals (app.h "Tier files"). With a core that decodes RAW files and builds bases, an
+ * asset develops from its original: <tier root>/<stored_path>, else its SSD copy
+ * cache/originals/ab/cd/<sha>.<ext> (app_open_original, no symlink followed). An original that
+ * is not there is 503 root_offline, an unreadable one 503 io_error: never a stand-in image.
+ * Only a stub core (no decode or base capability) develops every asset as the synthetic chart
+ * at its catalog size, as the Go daemon's developSource does. Nothing outside ROOT is read.
  *
  * Caches. Sources (opened images) are shared by key and live while referenced. Bases are keyed
  * by (source, scale, lens flags), built once on a builder thread inside a worker slot, and
@@ -15,7 +16,9 @@
  *
  * Every wait (a source opening, a base building, a worker slot, the 30 s render wait) polls its
  * cancellation under M.mu, so a newer request or a closing session ends it within 100 ms. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "dev_internal.h"
 
 #include <errno.h>
@@ -44,7 +47,7 @@ static const char *const state_name[] = {"fetching", "decoding", "ready", "faile
 struct dv_src {
     dv_src        *next;
     char           key[96];
-    char           path[PATH_MAX]; /* "" = synthetic                                            */
+    int            real;  /* 1: an original (key sha:...), 0: the synthetic chart of a stub core */
     uint32_t       sw, sh;
     int            refs, state, listed; /* state: 0 opening, 1 open, -1 failed                */
     dv_fail        fail;
@@ -255,35 +258,37 @@ const char *dv_src_defaults(dv_src *s)
     return s->defaults;
 }
 
-/* The original of x in the root, or "" (synthetic). */
-static void original_path(const dv_asset *x, char *out, size_t cap)
+/* Real originals (Go cmd/okphotosd developSource): with a core that decodes RAW files and builds
+ * bases, an asset develops from its original only; the synthetic chart is for a stub core. */
+static int real_bases(void)
 {
-    out[0] = '\0';
-    if (strlen(x->file_sha) != 64) return;
-    char        ext[20] = "";
-    const char *dot     = strrchr(x->file_name, '.');
-    if (dot && strlen(dot + 1) >= 1 && strlen(dot + 1) <= 16) {
-        size_t i = 0;
-        for (const char *p = dot + 1; *p; p++) {
-            char c = *p >= 'A' && *p <= 'Z' ? (char)(*p + 32) : *p;
-            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) {
-                i = 0;
-                break;
-            }
-            ext[1 + i++] = c;
-        }
-        if (i) ext[0] = '.', ext[1 + i] = '\0';
-        else ext[0] = '\0';
-    }
-    static const char *const dirs[] = {"originals", "inbox"};
-    for (int d = 0; d < 2; d++) {
-        char        p[PATH_MAX];
-        struct stat st;
-        if (snprintf(p, sizeof p, "%s/%s/%s%s", M.root, dirs[d], x->file_sha, ext) >= (int)sizeof p) continue;
-        if (lstat(p, &st) == 0 && S_ISREG(st.st_mode)) {
-            snprintf(out, cap, "%s", p);
-            return;
-        }
+    uint32_t want = OKP_CAP_DECODE | OKP_CAP_BASE;
+    return (okp_capabilities() & want) == want;
+}
+
+/* The asset's original opened for reading (app_open_original: its tier root, else the SSD
+ * copy; no symlink followed), or a negated errno. */
+static int original_fd(const dv_asset *x)
+{
+    if (strlen(x->file_sha) != 64 || !M.a) return -ENOENT;
+    return app_open_original(M.a, x->tier, x->stored_path, x->file_sha, x->file_name);
+}
+
+/* Why an original cannot be developed, as an API error (API.md 6.2: 503 root_offline when the
+ * original is not there; an unreadable one is not reported as missing). */
+static void original_fail(dv_fail *f, const dv_asset *x, int err)
+{
+    memset(f, 0, sizeof *f);
+    f->status = 503;
+    if (err == -ENOENT) {
+        snprintf(f->code, sizeof f->code, "root_offline");
+        snprintf(f->msg, sizeof f->msg, "the original of %s is not available (not in its %s root and not on the SSD)",
+                 x->name ? x->name : "the asset", x->tier[0] ? x->tier : "tier");
+        snprintf(f->root, sizeof f->root, "%s", x->tier[0] ? x->tier : "working");
+    } else {
+        snprintf(f->code, sizeof f->code, "io_error");
+        snprintf(f->msg, sizeof f->msg, "the original of %s cannot be read: %s", x->name ? x->name : "the asset",
+                 strerror(-err));
     }
 }
 
@@ -296,16 +301,28 @@ static void synthetic_size(const dv_asset *x, uint32_t *w, uint32_t *h)
     *w = (uint32_t)sw, *h = (uint32_t)sh;
 }
 
-static void src_key(const dv_asset *x, char *path, size_t pcap, char key[96], uint32_t *sw, uint32_t *sh)
+/* The source key of x and, for a real original, its open fd in *fd (-1 for the synthetic chart;
+ * a negated errno when the original cannot be opened). The original is opened by fd and handed
+ * to the core as /proc/self/fd/N: the core maps it at open, so a later rename or move by
+ * storage never changes what it reads, and no path inside the root is followed twice. */
+static void src_key(const dv_asset *x, int *fd, char key[96], uint32_t *sw, uint32_t *sh)
 {
-    original_path(x, path, pcap);
     *sw = *sh = 0;
-    if (path[0]) {
+    if (real_bases()) {
+        *fd = original_fd(x);
         snprintf(key, 96, "sha:%s", x->file_sha);
     } else {
+        *fd = -1;
         synthetic_size(x, sw, sh);
         snprintf(key, 96, "synthetic:%ux%u", *sw, *sh);
     }
+}
+
+static int open_fd_image(int fd, okp_image **img, okp_err *e)
+{
+    char p[64];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    return okp_open_path(M.ctx, p, img, e);
 }
 
 static char *wb_as_shot(okp_image *img)
@@ -344,12 +361,12 @@ static char *buf_str(const okp_buf *b)
 }
 
 /* Opens s (not under M.mu). */
-static void src_open(dv_src *s)
+static void src_open(dv_src *s, int fd)
 {
     okp_err    e   = {0};
     okp_image *img = NULL;
-    int        st  = s->path[0] ? okp_open_path(M.ctx, s->path, &img, &e)
-                                : okp_open_synthetic(M.ctx, s->sw, s->sh, &img, &e);
+    int        st  = s->real ? open_fd_image(fd, &img, &e) : okp_open_synthetic(M.ctx, s->sw, s->sh, &img, &e);
+    if (fd >= 0) close(fd); /* mapped (or failed): the fd is not needed any more */
     okp_buf    b   = OKP_BUF_INIT;
     if (st == OKP_OK) st = okp_image_get_info(img, &s->info, &e);
     if (st == OKP_OK) st = okp_params_default(img, &b, &e);
@@ -373,30 +390,40 @@ static void src_open(dv_src *s)
 dv_src *dv_src_get(app *a, const dv_asset *x)
 {
     (void)a;
-    char     path[PATH_MAX], key[96];
+    char     key[96];
     uint32_t sw, sh;
-    src_key(x, path, sizeof path, key, &sw, &sh);
+    int      fd;
+    src_key(x, &fd, key, &sw, &sh);
     pthread_mutex_lock(&M.mu);
     for (dv_src *s = M.srcs; s; s = s->next)
         if (strcmp(s->key, key) == 0) {
             s->refs++;
             pthread_mutex_unlock(&M.mu);
+            if (fd >= 0) close(fd);
             return s;
         }
     dv_src *s = calloc(1, sizeof *s);
     if (!s) {
         pthread_mutex_unlock(&M.mu);
+        if (fd >= 0) close(fd);
         return NULL;
     }
     snprintf(s->key, sizeof s->key, "%s", key);
-    snprintf(s->path, sizeof s->path, "%s", path);
+    s->real = strncmp(key, "sha:", 4) == 0;
     s->sw = sw, s->sh = sh;
-    s->refs   = 1;
+    s->refs = 1;
+    if (s->real && fd < 0) {
+        /* Not listed: the next get looks for the original again. */
+        original_fail(&s->fail, x, fd);
+        s->state = -1;
+        pthread_mutex_unlock(&M.mu);
+        return s;
+    }
     s->listed = 1;
     s->next   = M.srcs;
     M.srcs    = s;
     pthread_mutex_unlock(&M.mu);
-    src_open(s);
+    src_open(s, fd);
     return s;
 }
 
@@ -417,9 +444,10 @@ char *dv_image_defaults(app *a, const dv_asset *x)
     okp_err e;
     char   *out = NULL;
     if (!x->reason[0]) {
-        char     path[PATH_MAX], key[96];
+        char     key[96];
         uint32_t sw, sh;
-        src_key(x, path, sizeof path, key, &sw, &sh);
+        int      fd;
+        src_key(x, &fd, key, &sw, &sh);
         pthread_mutex_lock(&M.mu);
         for (dv_src *s = M.srcs; s; s = s->next)
             if (s->state == 1 && strcmp(s->key, key) == 0) {
@@ -427,11 +455,17 @@ char *dv_image_defaults(app *a, const dv_asset *x)
                 break;
             }
         pthread_mutex_unlock(&M.mu);
-        if (out) return out;
-        /* Not open: ask the core about the original, which is always local in a native root
-         * (an original that cannot be opened has no camera crop to lose: generic defaults). */
+        if (out) {
+            if (fd >= 0) close(fd);
+            return out;
+        }
+        /* Not open: ask the core about the original (an original that cannot be opened has no
+         * camera crop to lose: generic defaults). */
         okp_image *img = NULL;
-        int st = path[0] ? okp_open_path(M.ctx, path, &img, &e) : okp_open_synthetic(M.ctx, sw, sh, &img, &e);
+        int st = OKP_E_IO;
+        if (strncmp(key, "sha:", 4) != 0) st = okp_open_synthetic(M.ctx, sw, sh, &img, &e);
+        else if (fd >= 0) st = open_fd_image(fd, &img, &e);
+        if (fd >= 0) close(fd);
         if (st == OKP_OK && okp_params_default(img, &b, &e) == OKP_OK) out = buf_str(&b);
         okp_close(img);
         if (out) {
@@ -451,7 +485,7 @@ static long long base_bytes(const dv_src *s, int scale, uint32_t lens)
     uint32_t w = s->info.width / (uint32_t)scale, h = s->info.height / (uint32_t)scale;
     if (w < 1) w = 1;
     if (h < 1) h = 1;
-    if (scale == 1 && s->path[0]) {
+    if (scale == 1 && s->real) {
         if (lens == OKP_BASE_CAMERA_JPEG)
             return (long long)s->info.width * s->info.height * 3 + base_bytes(s, 8, 0);
         return TILE_CACHE;
@@ -824,11 +858,12 @@ static int copy_asset(dv_asset *dst, const dv_asset *x)
     *dst                 = *x;
     dst->name            = strdup(x->name);
     dst->file_name       = strdup(x->file_name);
+    dst->stored_path     = strdup(x->stored_path ? x->stored_path : "");
     dst->captured_at     = strdup(x->captured_at);
     dst->imported_at     = strdup(x->imported_at);
     dst->edit_json       = NULL;
     dst->edit_updated_at = NULL;
-    if (!dst->name || !dst->file_name || !dst->captured_at || !dst->imported_at) {
+    if (!dst->name || !dst->file_name || !dst->stored_path || !dst->captured_at || !dst->imported_at) {
         dv_asset_free(dst);
         return -1;
     }

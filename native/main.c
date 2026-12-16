@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -143,7 +144,91 @@ done:
     return rc;
 }
 
-/* ---- the job runner (<ok/jobs.h>) ---------------------------------------------------------- */
+/* ---- the job runner (<ok/jobs.h>) ----------------------------------------------------------
+ * Every call on the runner goes through this gate (app.h): ok_jobs_free must not run
+ * concurrently with any other call on it, and it waits for running jobs, which may still try to
+ * submit or publish. jobs_close() closes the gate and waits for the calls in flight (all short,
+ * none blocks) before main.c frees the runner; later calls fail with ECANCELED. */
+
+static pthread_mutex_t g_jobs_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_jobs_cv = PTHREAD_COND_INITIALIZER;
+static int g_jobs_closed, g_jobs_inflight;
+
+static int jobs_enter(ok_jobs *jobs)
+{
+    pthread_mutex_lock(&g_jobs_mu);
+    int ok = jobs && !g_jobs_closed;
+    if (ok) g_jobs_inflight++;
+    pthread_mutex_unlock(&g_jobs_mu);
+    if (!ok) errno = ECANCELED;
+    return ok ? 0 : -1;
+}
+
+static void jobs_leave(void)
+{
+    pthread_mutex_lock(&g_jobs_mu);
+    if (--g_jobs_inflight == 0) pthread_cond_broadcast(&g_jobs_cv);
+    pthread_mutex_unlock(&g_jobs_mu);
+}
+
+static void jobs_close(void)
+{
+    pthread_mutex_lock(&g_jobs_mu);
+    g_jobs_closed = 1;
+    while (g_jobs_inflight > 0) pthread_cond_wait(&g_jobs_cv, &g_jobs_mu);
+    pthread_mutex_unlock(&g_jobs_mu);
+}
+
+long long app_jobs_submit(ok_jobs *jobs, const char *kind, int (*fn)(ok_job *job, void *arg), void *arg,
+                          void (*destroy)(void *arg))
+{
+    if (jobs_enter(jobs) != 0) return -1;
+    long long id = ok_jobs_submit(jobs, kind, fn, arg, destroy);
+    int e = errno;
+    jobs_leave();
+    errno = e;
+    return id;
+}
+
+int app_jobs_publish(ok_jobs *jobs, const char *event, const char *json)
+{
+    if (jobs_enter(jobs) != 0) return -1;
+    int rc = ok_jobs_publish(jobs, event, json);
+    int e = errno;
+    jobs_leave();
+    errno = e;
+    return rc;
+}
+
+static int gated_json(ok_jobs *jobs, long long id, char *out, size_t cap)
+{
+    if (jobs_enter(jobs) != 0) return -1;
+    int rc = ok_jobs_json(jobs, id, out, cap);
+    int e = errno;
+    jobs_leave();
+    errno = e;
+    return rc;
+}
+
+static int gated_cancel(ok_jobs *jobs, long long id)
+{
+    if (jobs_enter(jobs) != 0) return -1;
+    int rc = ok_jobs_cancel(jobs, id);
+    int e = errno;
+    jobs_leave();
+    errno = e;
+    return rc;
+}
+
+static int gated_subscribe(ok_jobs *jobs)
+{
+    if (jobs_enter(jobs) != 0) return -1;
+    int rc = ok_jobs_subscribe(jobs);
+    int e = errno;
+    jobs_leave();
+    errno = e;
+    return rc;
+}
 
 /* ok_jobs_json into a malloc'd string; id 0 = the list. Returns 0, 1 when there is no such job
  * (or the runner refuses), -1 when out of memory. Accepts either return convention of the
@@ -157,7 +242,7 @@ static int jobs_json(app *a, long long id, char **out)
         if (!buf) return -1;
         buf[0] = '\0';
         errno = 0;
-        int rc = ok_jobs_json(a->jobs, id, buf, cap);
+        int rc = gated_json(a->jobs, id, buf, cap);
         if (rc < 0 && (errno == ENOSPC || errno == ERANGE || errno == ENOBUFS) && cap < JOBS_JSON_MAX) {
             free(buf);
             cap *= 4;
@@ -178,8 +263,32 @@ static int jobs_json(app *a, long long id, char **out)
     }
 }
 
-/* The runner's list as a JSON array (it may answer [..] or {"jobs":[..]}), filtered by the
- * JSON arrays `states` and `kinds` (NULL = any), at most `limit` entries, in its order. */
+/* The Job object of docs/API.md 2.3 from the runner's {"id":N,"kind","state","done","total",
+ * "message"} rows of a CTE rj(k, j). A module reports a job's result as its final progress
+ * message (<ok/jobs.h> has no result slot; a "result " prefix is allowed): a JSON object there,
+ * once the job ended, is the job's `result` (and progress.message is then ""). A failed job
+ * without one carries `error`, its code taken from a "code: text" message. The runner keeps no
+ * times or refs: created_at, started_at and finished_at are null and refs {}. */
+#define JOB_NORM_SELECT                                                                                         \
+    "SELECT k, json_object('id', printf('j_%05d', json_extract(j, '$.id')), 'kind', json_extract(j, '$.kind'),"  \
+    " 'state', st, 'progress', json_object('done', ifnull(json_extract(j, '$.done'), 0),"                        \
+    "   'total', ifnull(json_extract(j, '$.total'), 0), 'unit', 'steps',"                                         \
+    "   'message', CASE WHEN res IS NULL THEN ifnull(m, '') ELSE '' END),"                                         \
+    " 'created_at', NULL, 'started_at', NULL, 'finished_at', NULL,"                                               \
+    " 'error', CASE WHEN st = 'failed' AND res IS NULL THEN json_object("                                         \
+    "   'error', CASE WHEN instr(m, ': ') > 1 AND substr(m, 1, instr(m, ': ') - 1) NOT GLOB '*[^a-z_]*'"           \
+    "     THEN substr(m, 1, instr(m, ': ') - 1) ELSE 'failed' END,"                                                \
+    "   'message', CASE WHEN instr(m, ': ') > 1 AND substr(m, 1, instr(m, ': ') - 1) NOT GLOB '*[^a-z_]*'"         \
+    "     THEN substr(m, instr(m, ': ') + 2) ELSE ifnull(m, 'the job failed') END) END,"                           \
+    " 'result', CASE WHEN res IS NOT NULL THEN json(res) END, 'refs', json_object()) AS n"                       \
+    " FROM (SELECT k, j, st, m, CASE WHEN st IN ('done', 'failed', 'cancelled') AND json_valid(t)"               \
+    "   AND json_type(t) = 'object' THEN t END AS res"                                                            \
+    "  FROM (SELECT k, j, json_extract(j, '$.state') AS st, json_extract(j, '$.message') AS m,"                  \
+    "   CASE WHEN json_extract(j, '$.message') LIKE 'result {%' THEN substr(json_extract(j, '$.message'), 8)"      \
+    "   ELSE json_extract(j, '$.message') END AS t FROM rj))"
+
+/* The runner's list ({"jobs":[..]}, or a bare array) as a JSON array of Job objects, filtered
+ * by the JSON arrays `states` and `kinds` (NULL = any), at most `limit` entries, in id order. */
 static int jobs_array(app *a, const char *states, const char *kinds, long long limit, char **out)
 {
     char *raw;
@@ -189,13 +298,36 @@ static int jobs_array(app *a, const char *states, const char *kinds, long long l
         return -1;
     }
     rc = json_sql("WITH l(j) AS (SELECT CASE WHEN json_valid(?1) = 0 THEN '[]'"
-                  " WHEN json_type(?1) = 'array' THEN ?1 ELSE coalesce(json_extract(?1, '$.jobs'), '[]') END)"
-                  " SELECT coalesce((SELECT json_group_array(json(value)) FROM (SELECT e.value FROM l, json_each(l.j) e"
+                  " WHEN json_type(?1) = 'array' THEN ?1 ELSE coalesce(json_extract(?1, '$.jobs'), '[]') END),"
+                  " rj(k, j) AS (SELECT e.key, e.value FROM l, json_each(l.j) e"
                   "  WHERE (?2 IS NULL OR json_extract(e.value, '$.state') IN (SELECT value FROM json_each(?2)))"
-                  "    AND (?3 IS NULL OR json_extract(e.value, '$.kind') IN (SELECT value FROM json_each(?3)))"
-                  "  ORDER BY e.key LIMIT ?4)), '[]')",
+                  "    AND (?3 IS NULL OR json_extract(e.value, '$.kind') IN (SELECT value FROM json_each(?3)))),"
+                  " nj(k, n) AS (" JOB_NORM_SELECT ")"
+                  " SELECT coalesce((SELECT json_group_array(json(n)) FROM (SELECT n FROM nj ORDER BY k LIMIT ?4)), '[]')",
                   raw, states, kinds, limit, out);
     free(raw);
+    return rc;
+}
+
+/* app.h: queued or running jobs of the given kinds. */
+int app_jobs_active(app *a, const char *const *kinds)
+{
+    if (!a || !a->jobs || !kinds) return -1;
+    char karr[1024];
+    size_t kl = 0;
+    karr[kl++] = '[';
+    for (const char *const *k = kinds; *k; k++) {
+        int n = snprintf(karr + kl, sizeof karr - kl, "%s\"%s\"", k == kinds ? "" : ",", *k);
+        if (n < 0 || (size_t)n >= sizeof karr - kl - 2) return -1;
+        kl += (size_t)n;
+    }
+    karr[kl++] = ']';
+    karr[kl] = '\0';
+    char *arr = NULL, *n = NULL;
+    if (jobs_array(a, "[\"queued\",\"running\"]", karr, 1000000, &arr) != 0) return -1;
+    int rc = json_sql("SELECT json_array_length(?1)", arr, NULL, NULL, 0, &n) == 0 ? atoi(n) : -1;
+    free(arr);
+    free(n);
     return rc;
 }
 
@@ -465,7 +597,8 @@ static int paths_make(root_paths *p, const char *root)
     return -1;
 }
 
-/* Resolve and check an existing native root. */
+/* Resolve and check an existing native root: the root itself, its marker and every directory
+ * (private, no symlinks). The catalog file may be missing here (see below). */
 static int root_check(const char *arg, root_paths *p, char id[33], char *err, size_t errcap)
 {
     struct stat st;
@@ -498,7 +631,12 @@ static int root_check(const char *arg, root_paths *p, char id[33], char *err, si
         free(d);
         if (rc != 0) goto fail;
     }
-    if (check_private(p->catalog, 0, err, errcap) != 0) goto fail;
+    /* The catalog is checked after the lock is taken and backup_recover ran: a restore that a
+     * crash interrupted between moving the old catalog aside and installing the new one leaves
+     * no catalog until its journal is replayed. A catalog that exists must be private, now. */
+    struct stat cst;
+    if (lstat(p->catalog, &cst) == 0 || errno != ENOENT)
+        if (check_private(p->catalog, 0, err, errcap) != 0) goto fail;
     return 0;
 fail:
     paths_free(p);
@@ -691,7 +829,8 @@ done:
 /* ---- HTTP: guards, static files, system endpoints ------------------------------------------ */
 
 static app g_app;
-static ok_app *g_host;
+static _Atomic(ok_app *) g_host; /* set once listening; read by the signal handler */
+static atomic_int g_in_handler;  /* signal handlers between reading g_host and ok_app_stop */
 static atomic_int g_stopping;
 static atomic_int g_signals;
 static int g_stop_pipe[2] = {-1, -1}; /* read end becomes readable on shutdown (event streams) */
@@ -1078,12 +1217,13 @@ static int job_not_found(ok_response *res, const char *seg, size_t n)
 static int job_reply(const char *raw, long long log_after, char **out)
 {
     return json_sql("WITH r(j) AS (SELECT CASE WHEN json_type(?1, '$.job') = 'object' THEN json_extract(?1, '$.job') ELSE json(?1) END),"
+                    " rj(k, j) AS (SELECT 0, j FROM r), nj(k, n) AS (" JOB_NORM_SELECT "),"
                     " l(v) AS (SELECT CASE WHEN json_type(?1, '$.log') = 'array' THEN json_extract(?1, '$.log') ELSE '[]' END),"
                     " n(c) AS (SELECT json_array_length(v) FROM l)"
-                    " SELECT json_object('job', json(r.j),"
+                    " SELECT json_object('job', json(nj.n),"
                     "  'log', json(coalesce((SELECT json_group_array(json(e.value)) FROM l, json_each(l.v) e"
                     "     WHERE e.key >= CASE WHEN ?4 < 0 THEN max(n.c - 200, 0) ELSE ?4 END ORDER BY e.key), '[]')),"
-                    "  'log_next', n.c) FROM r, n",
+                    "  'log_next', n.c) FROM nj, n",
                     raw, NULL, NULL, log_after, out);
 }
 
@@ -1129,7 +1269,7 @@ static int handle_job_cancel(app *a, const ok_request *req, ok_response *res, co
     long long id = job_id(seg, n);
     char *raw = NULL, *job = NULL, *out = NULL;
     if (!id) return job_not_found(res, seg, n);
-    int crc = ok_jobs_cancel(a->jobs, id);
+    int crc = gated_cancel(a->jobs, id);
     int rc = jobs_json(a, id, &raw);
     if (rc == 1) return job_not_found(res, seg, n);
     if (rc != 0 || job_reply(raw, 0, &job) != 0 ||
@@ -1197,14 +1337,55 @@ static long long now_ms(void)
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* One SSE frame of the runner (ending in "\n\n") to the client: its own "event: ready" frame
+ * (every subscription starts with one; our stream starts with hello) is dropped, the data of an
+ * "event: job" frame becomes the Job object of docs/API.md 2.3, anything else passes as is. */
+static int relay_frame(relay *r, const char *f, size_t n)
+{
+    char head[64];
+    size_t hn = n < sizeof head - 1 ? n : sizeof head - 1;
+    memcpy(head, f, hn);
+    head[hn] = '\0';
+    const char *ev = strncmp(head, "event: ", 7) == 0 ? head : strstr(head, "\nevent: ");
+    if (ev && ev != head) ev++;
+    if (ev && strncmp(ev, "event: ready\n", 13) == 0) return 0;
+    if (!ev || strncmp(ev, "event: job\n", 11) != 0) return relay_write(r->out, f, n);
+    char *frame = strndup(f, n), *out = NULL, *norm = NULL;
+    if (!frame) return -1;
+    char *data = strstr(frame, "\ndata: ");
+    int rc;
+    if (data && strchr(data + 7, '\n') && *(strchr(data + 7, '\n') + 1) == '\n') {
+        char *end = strchr(data + 7, '\n');
+        *end = '\0';
+        data[1] = '\0';
+        if (json_sql("WITH rj(k, j) AS (SELECT 0, json(?1)), nj(k, n) AS (" JOB_NORM_SELECT ") SELECT n FROM nj",
+                     data + 7, NULL, NULL, 0, &norm) == 0 &&
+            asprintf(&out, "%sdata: %s\n\n", frame, norm) >= 0) {
+            rc = relay_write(r->out, out, strlen(out));
+        } else {
+            out = NULL;
+            data[1] = 'd';
+            *end = '\n';
+            rc = relay_write(r->out, f, n);
+        }
+    } else {
+        rc = relay_write(r->out, f, n);
+    }
+    free(norm);
+    free(out);
+    free(frame);
+    return rc;
+}
+
 static void *relay_main(void *arg)
 {
     relay *r = arg;
-    char buf[16384];
-    int between = 1; /* the bytes written so far end a frame ("\n\n") */
-    char tail[2] = {'\n', '\n'};
+    /* Whole frames only (the runner writes each frame, at most OK_JOBS_MAX_FRAME bytes, at once). */
+    enum { ACC = 4 * OK_JOBS_MAX_FRAME };
+    char *acc = malloc(ACC);
+    size_t an = 0;
     long long last = now_ms();
-    if (relay_write(r->out, r->hello, strlen(r->hello)) != 0) goto out;
+    if (!acc || relay_write(r->out, r->hello, strlen(r->hello)) != 0) goto out;
     for (;;) {
         long long wait = HEARTBEAT_MS - (now_ms() - last);
         if (wait < 0) wait = 0;
@@ -1216,22 +1397,39 @@ static void *relay_main(void *arg)
         }
         if (pf[2].revents || (pf[1].revents & (POLLERR | POLLHUP | POLLNVAL))) break;
         if (pr == 0) {
-            if (between && relay_write(r->out, ": hb\n\n", 6) != 0) break;
+            if (an == 0 && relay_write(r->out, ": hb\n\n", 6) != 0) break;
             last = now_ms();
             continue;
         }
         if (pf[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
-            ssize_t n = read(r->sub, buf, sizeof buf);
+            ssize_t n = read(r->sub, acc + an, ACC - an);
             if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             if (n <= 0) break;
-            if (relay_write(r->out, buf, (size_t)n) != 0) break;
-            if (n >= 2) tail[0] = buf[n - 2], tail[1] = buf[n - 1];
-            else tail[0] = tail[1], tail[1] = buf[0];
-            between = tail[0] == '\n' && tail[1] == '\n';
-            last = now_ms();
+            an += (size_t)n;
+            size_t off = 0;
+            int failed = 0;
+            for (;;) {
+                char *end = memmem(acc + off, an - off, "\n\n", 2);
+                if (!end) break;
+                size_t fl = (size_t)(end - (acc + off)) + 2;
+                if (relay_frame(r, acc + off, fl) != 0) {
+                    failed = 1;
+                    break;
+                }
+                off += fl;
+                last = now_ms();
+            }
+            if (failed) break;
+            memmove(acc, acc + off, an - off);
+            an -= off;
+            if (an == ACC) { /* no frame boundary in a full buffer: not SSE; pass it on */
+                if (relay_write(r->out, acc, an) != 0) break;
+                an = 0;
+            }
         }
     }
 out:
+    free(acc);
     close(r->sub);
     close(r->out);
     free(r->hello);
@@ -1254,7 +1452,7 @@ static int handle_events(app *a, const ok_request *req, ok_response *res)
     int p[2] = {-1, -1};
     int sub = -1, rc;
     if (!r) goto fail;
-    sub = ok_jobs_subscribe(a->jobs);
+    sub = gated_subscribe(a->jobs);
     if (sub < 0) {
         free(r);
         streams_done();
@@ -1338,6 +1536,13 @@ static int serve(const ok_request *req, ok_response *res, void *user)
     int rd = is_read(m);
     if (guards(a, req, res)) return 0;
     if (atomic_load(&g_stopping)) return app_error(res, 503, "unavailable", "the daemon is shutting down");
+#if defined(APP_HAVE_BACKUP)
+    /* A staged restore replaces the catalog at the next start: nothing may be written now that
+     * it would silently discard. Reads, and cancelling jobs, keep working. */
+    if (!rd && !(strncmp(path, "/api/jobs/", 10) == 0 && strcmp(m, "POST") == 0) && backup_restore_pending(a))
+        return app_error(res, 503, "unavailable",
+                         "a restore is staged; restart the daemon to install it (nothing is written until then)");
+#endif
 
     const ok_asset *f = static_find(path);
     if (f) {
@@ -1378,7 +1583,10 @@ static void on_signal(int sig)
         ssize_t w = write(g_stop_pipe[1], "x", 1);
         (void)w;
     }
-    if (g_host) ok_app_stop(g_host);
+    atomic_fetch_add(&g_in_handler, 1); /* before reading g_host: see serve_root's shutdown */
+    ok_app *h = atomic_load(&g_host);
+    if (h) ok_app_stop(h);
+    atomic_fetch_sub(&g_in_handler, 1);
 }
 
 static int usage(void)
@@ -1399,6 +1607,7 @@ static int serve_root(const char *root_arg, unsigned port)
         logf_("libokphoto ABI %d does not match its header (%d)", okp_abi_version(), OKP_ABI_VERSION);
         return EXIT_FAIL;
     }
+    /* 1. The root: marker and private directories, then the lock (one daemon per root). */
     if (root_check(root_arg, &p, id, err, sizeof err) != 0) {
         logf_("%s", err);
         return EXIT_FAIL;
@@ -1424,6 +1633,31 @@ static int serve_root(const char *root_arg, unsigned port)
     a->started_at = time(NULL);
     memcpy(a->library_id, id, 33);
     pthread_mutex_init(&a->mu, NULL);
+    pthread_mutex_init(&a->tier_mu, NULL);
+    /* Signals from here on stop the start-up between steps (checked before listening). */
+    if (pipe2(g_stop_pipe, O_CLOEXEC) != 0) {
+        logf_("pipe: %s", strerror(errno));
+        goto out;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    /* 2. A staged or interrupted restore, before anything opens the catalog. */
+#if defined(APP_HAVE_BACKUP)
+    if (backup_recover(a) != 0 || a->db != NULL) {
+        logf_("the catalog could not be brought to a consistent state after a restore; not starting (see above)");
+        goto out;
+    }
+#endif
+    /* 3. The catalog: present and private, migrated, and the marker's library. */
+    if (check_private(p.catalog, 0, err, sizeof err) != 0) {
+        logf_("%s", err);
+        goto out;
+    }
     a->db = catalog_open(p.catalog, 0, &a->schema, err, sizeof err);
     if (!a->db) {
         logf_("%s", err);
@@ -1435,15 +1669,29 @@ static int serve_root(const char *root_arg, unsigned port)
               p.catalog, cid[0] ? cid : "none", id);
         goto out;
     }
+    if (a->schema != APP_MIGRATION_COUNT) {
+        logf_("%s: schema %d, this program needs %d", p.catalog, a->schema, APP_MIGRATION_COUNT);
+        goto out;
+    }
+    /* 4. The job runner, then the modules' crash recovery (import before storage). */
     a->jobs = ok_jobs_new(JOB_WORKERS, JOB_CAPACITY);
     if (!a->jobs) {
         logf_("cannot start the job runner: %s", strerror(errno));
         goto out;
     }
-    if (pipe2(g_stop_pipe, O_CLOEXEC) != 0) {
-        logf_("pipe: %s", strerror(errno));
+    if (atomic_load(&g_stopping)) goto stopped;
+#if defined(APP_HAVE_IMPORT)
+    if (import_recover(a) != 0) {
+        logf_("import recovery failed; not starting (see above)");
         goto out;
     }
+#endif
+#if defined(APP_HAVE_STORAGE)
+    if (storage_recover(a) != 0) logf_("storage recovery failed: the storage endpoints answer 503 (see above)");
+#endif
+    if (atomic_load(&g_stopping)) goto stopped;
+
+    /* 5. Listen. */
     ok_config cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.port = port;
@@ -1453,47 +1701,59 @@ static int serve_root(const char *root_arg, unsigned port)
     cfg.fallback = serve;       /* every GET/HEAD: no routes and no host assets, so all of them */
     cfg.write_handler = serve;  /* POST/PUT/PATCH/DELETE pass the same guards and dispatch */
     cfg.max_upload = APP_MAX_BODY;
-    g_host = ok_app_open(&cfg);
-    if (!g_host) {
+    ok_app *host = ok_app_open(&cfg);
+    if (!host) {
         logf_("cannot listen on 127.0.0.1:%u: %s", port, strerror(errno));
         goto out;
     }
-    a->port = ok_app_port(g_host);
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_signal;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+    a->port = ok_app_port(host);
+    atomic_store(&g_host, host);
+    if (atomic_load(&g_stopping)) goto stopped; /* a signal before g_host was set */
     if (printf("http://127.0.0.1:%u/\n", a->port) < 0 || fflush(stdout) != 0) goto out;
     logf_("serving %s (library %s, schema %d, okcore %s, core %s)", a->root, id, a->schema, ok_version(), okp_version());
-    int run = ok_app_run(g_host);
-    if (run != 0) logf_("server error: %s", strerror(errno));
+    int run = ok_app_run(host);
+    if (run != 0 && !atomic_load(&g_stopping)) logf_("server error: %s", strerror(errno));
     else rc = EXIT_OKAY;
+    goto out;
+stopped:
+    rc = EXIT_OKAY;
 out:
+    /* Shutdown, in order: no new requests (503 while the host drains), event streams end, the
+     * host stops (requests in flight finish), the job runner cancels and joins every job (no
+     * job touches the catalog afterwards), the catalog is closed, the lock dropped. */
     atomic_store(&g_stopping, 1);
     if (g_stop_pipe[1] >= 0) {
         ssize_t w = write(g_stop_pipe[1], "x", 1); /* event streams end */
         (void)w;
     }
-    if (g_host) {
-        ok_app_free(g_host);
-        g_host = NULL;
-    }
+    ok_app *h = atomic_exchange(&g_host, NULL);
+    /* ok_app_stop must never race ok_app_free: a handler that read g_host before the exchange
+     * has incremented g_in_handler first, so wait for it; later ones read NULL. */
+    while (atomic_load(&g_in_handler) > 0) sched_yield();
+    if (h) ok_app_free(h);
     /* Relays hold the job runner's subscriptions: let them finish (they do at once) first. */
     struct timespec dl;
     clock_gettime(CLOCK_REALTIME, &dl);
     dl.tv_sec += 2;
     pthread_mutex_lock(&g_streams_mu);
     while (atomic_load(&g_streams) > 0 && pthread_cond_timedwait(&g_streams_cv, &g_streams_mu, &dl) == 0) {}
+    int left = atomic_load(&g_streams);
     pthread_mutex_unlock(&g_streams_mu);
+    if (left > 0) logf_("%d event stream(s) did not end in time", left);
+    jobs_close(); /* no call on the runner from now on (app.h) */
     if (a->jobs) ok_jobs_free(a->jobs); /* cancels and joins the jobs */
     a->jobs = NULL;
     if (a->db) {
+        /* tier_mu first (app.h order): no module is between a file change and its row. */
+        pthread_mutex_lock(&a->tier_mu);
         pthread_mutex_lock(&a->mu);
-        if (sqlite3_close(a->db) != SQLITE_OK) logf_("closing the catalog: %s", sqlite3_errmsg(a->db));
+        if (sqlite3_close(a->db) != SQLITE_OK) {
+            logf_("closing the catalog: %s", sqlite3_errmsg(a->db));
+            sqlite3_close_v2(a->db); /* finished once the last statement is finalized */
+        }
         a->db = NULL;
         pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->tier_mu);
     }
     close(lockfd);
     if (rc == EXIT_OKAY) logf_("stopped");

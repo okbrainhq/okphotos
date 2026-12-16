@@ -121,6 +121,16 @@ int storage_recover(app *a);
  * is written that the restore would silently discard), else 0. */
 int backup_restore_pending(app *a);
 
+/* main.c: the job runner behind a gate. <ok/jobs.h> forbids any call on the runner while
+ * ok_jobs_free runs, and ok_jobs_free waits for running jobs, which may submit follow-up jobs
+ * or publish events. Modules therefore never call ok_jobs_submit / ok_jobs_publish directly but
+ * these, with the same arguments and results; once the daemon stops they fail with ECANCELED
+ * (-1) without touching the runner. (Inside a job, ok_job_progress / ok_job_cancelled are
+ * called directly.) */
+long long app_jobs_submit(ok_jobs *jobs, const char *kind, int (*fn)(ok_job *job, void *arg), void *arg,
+                          void (*destroy)(void *arg));
+int app_jobs_publish(ok_jobs *jobs, const char *event, const char *json);
+
 /* main.c: the number of queued or running jobs whose kind is one of the NULL-terminated kinds,
  * or -1 when the runner cannot be read. Modules use it to refuse work that must not overlap. */
 int app_jobs_active(app *a, const char *const *kinds);

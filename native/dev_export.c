@@ -5,7 +5,9 @@
  * (otherwise 400 bad_request, param dest). Destination folders are created and opened one
  * component at a time from ROOT/export without following symlinks, and outputs are published
  * with linkat/renameat relative to that directory, so nothing outside the root is touched. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "dev_internal.h"
 
 #include <dirent.h>
