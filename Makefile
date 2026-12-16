@@ -33,6 +33,9 @@
 #   make okcore-pilot      opt-in: build/okphotos-grid, a read-only C thumbnail grid on the OkCore
 #                          SDK (OKCORE_SDK); make okcore-run serves it, make okcore-check tests it.
 #                          Not part of build, test or ci (pilot/README.md, pilot/pilot.mk)
+#   make native            opt-in: build/okphotos-native, the Go-free native Linux daemon on OkCore 0.3
+#                          (NATIVE_SDK); native-init ROOT=DIR, native-run, native-check (native/README.md);
+#                          native-dist / native-dist-check: Go-free offline tarball (native/dist/README)
 #
 # How later work packages plug in WITHOUT editing this file:
 #   C sources          core/src/<dir>/*.c, found by wildcard (core/core.mk)
@@ -275,3 +278,9 @@ include macos/macos.mk
 
 # Opt-in OkCore C pilot (pilot/README.md): okcore-pilot, okcore-run, okcore-check, okcore-fixture.
 include pilot/pilot.mk
+
+# Opt-in native Linux daemon (native/README.md): native, native-init, native-run, native-check.
+include native/native.mk
+
+# Opt-in Go-free offline package of it (native/dist/README): native-dist, native-dist-check.
+include native/dist.mk
