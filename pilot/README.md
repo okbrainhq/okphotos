@@ -23,11 +23,11 @@ pilot root). The program itself: `build/okphotos-grid --root DIR [--port N]`. It
 
 The pilot needs the OkCore SDK **0.2.0 or newer** (`ok_config.workers`, `ok_config.fallback`
 for `/img/thumb/...`, `OK_MAX_BYTES` = 2 MiB response bodies, `ok_req_header`, `ok_res_cache`,
-`ok_res_not_modified`, `ok_res_header`; 0.1's 16 KiB limit is smaller than real thumbnails). `OKCORE_SDK` defaults to `$(abspath build/okcore-0.2.0)` (ignored by git).
+`ok_res_not_modified`, `ok_res_header`; 0.1's 16 KiB limit is smaller than real thumbnails). `OKCORE_SDK` defaults to `$(abspath build/okcore-0.3.0)` (0.3.0 is the current release; 0.2.x still builds) (ignored by git).
 Fetch a verified, offline copy from a local okcore checkout:
 
 ```
-make -C /home/azero/data/projects/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.2.0
+make -C /home/azero/data/projects/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.3.0
 ```
 
 (`ok-sdk fetch` copies exactly the files listed in `SHA256SUMS` and verifies them; it never

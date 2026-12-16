@@ -5,8 +5,8 @@
 #   sh pilot/compare/run.sh
 #
 # Environment (all optional):
-#   OKCORE_SDK       verified OkCore 0.2 SDK with bin/ok-compare.mjs, used for the grid and the
-#                    timing (default build/okcore-0.2.0; fetched from OKCORE_SDK_SRC if missing)
+#   OKCORE_SDK       verified OkCore 0.2.x/0.3.x SDK with bin/ok-compare.mjs, used for the grid and the
+#                    timing (default build/okcore-0.3.0; fetched from OKCORE_SDK_SRC if missing)
 #   OKCORE_SDK_SRC   local, read-only SDK to fetch from (default ../okcore/build/sdk, the sibling
 #                    okcore checkout)
 #   COMPARE_ASSETS   fixture size (default 300, 12..100000)
@@ -28,7 +28,7 @@ TOP=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$TOP"
 [ -f pilot/compare/goref/main.go ] && [ -f pilot/fixture/seed.sh ] || die "run from an okphotos checkout"
 BUILD=$TOP/build
-OKCORE_SDK=${OKCORE_SDK:-$BUILD/okcore-0.2.0}
+OKCORE_SDK=${OKCORE_SDK:-$BUILD/okcore-0.3.0}
 OKCORE_SDK_SRC=${OKCORE_SDK_SRC:-$TOP/../okcore/build/sdk}
 ASSETS=${COMPARE_ASSETS:-300}
 ROUNDS=${COMPARE_ROUNDS:-6}
@@ -65,7 +65,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-# 1. One verified OkCore 0.2 SDK with the built-in comparator (fetched offline if missing; an
+# 1. One verified OkCore 0.2.x or 0.3.x SDK with the built-in comparator (fetched offline if missing; an
 # existing copy is never overwritten), then the core, the grid and the Go reference.
 if [ ! -e "$OKCORE_SDK" ]; then
   [ -f "$OKCORE_SDK_SRC/bin/ok-sdk" ] || die "no OkCore SDK at $OKCORE_SDK_SRC (OKCORE_SDK_SRC=...)"
@@ -73,7 +73,7 @@ if [ ! -e "$OKCORE_SDK" ]; then
 fi
 [ -f "$OKCORE_SDK/bin/ok-sdk" ] && sh "$OKCORE_SDK/bin/ok-sdk" verify "$OKCORE_SDK" >/dev/null ||
   die "$OKCORE_SDK does not verify against its SHA256SUMS"
-case $(cat "$OKCORE_SDK/VERSION") in 0.2.*) ;; *) die "$OKCORE_SDK is SDK $(cat "$OKCORE_SDK/VERSION"), want 0.2.x";; esac
+case $(cat "$OKCORE_SDK/VERSION") in 0.2.*|0.3.*) ;; *) die "$OKCORE_SDK is SDK $(cat "$OKCORE_SDK/VERSION"), want 0.2.x or 0.3.x";; esac
 TOOL=$OKCORE_SDK/bin/ok-compare.mjs
 grep -q '  bin/ok-compare\.mjs$' "$OKCORE_SDK/SHA256SUMS" ||
   die "$OKCORE_SDK has no bin/ok-compare.mjs (stale SDK copy? remove it to refetch from $OKCORE_SDK_SRC)"
