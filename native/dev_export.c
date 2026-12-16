@@ -818,8 +818,9 @@ static int export_job(ok_job *job, void *arg)
                         int pr = names_publish(names, j->dirfd, tmp, name, &j->o, published, sizeof published);
                         if (pr == 0) snprintf(skip, sizeof skip, "dest_exists");
                         else if (pr < 0) {
-                            snprintf(code, sizeof code, "%s", errno == ENOSPC ? "no_space" : "io_error");
-                            snprintf(msg, sizeof msg, "cannot publish %s: %s", name, strerror(errno));
+                            int pe = errno;
+                            snprintf(code, sizeof code, "%s", pe == ENOSPC ? "no_space" : "io_error");
+                            snprintf(msg, sizeof msg, "cannot publish %.160s: %.80s", name, strerror(pe));
                         }
                     }
                     unlinkat(j->dirfd, tmp, 0);
