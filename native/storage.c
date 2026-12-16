@@ -832,10 +832,13 @@ unsigned st_slot_take(st_state *st, int slot, const char *kind, long long *busy_
     if (*tok) {
         if (busy_job) *busy_job = *job;
         snprintf(held, sizeof held, "%s", slot == 0 ? st->excl_kind : slot == 1 ? "storage_ops" : "storage_probe");
+        /* the runner must look once more before it gives its slot up (st_runner_idle) */
+        if (slot == 1) st->runner_kicked = 1;
     } else {
         t = ++st->gen ? st->gen : ++st->gen;
         *tok = t;
         *job = 0;
+        if (slot == 1) st->runner_kicked = 0; /* a new runner looks at everything */
         if (slot == 0) snprintf(st->excl_kind, sizeof st->excl_kind, "%s", kind);
     }
     pthread_mutex_unlock(&st->mu);
@@ -854,6 +857,7 @@ void st_slot_set_job(st_state *st, int slot, unsigned token, long long job) {
 }
 
 void st_slot_release(st_state *st, int slot, unsigned token) {
+    if (!token) return; /* passed on (follow_next) or given up already (st_runner_idle) */
     pthread_mutex_lock(&st->mu);
     unsigned *tok = slot == 0 ? &st->excl_token : slot == 1 ? &st->runner_token : &st->probe_token[slot - 2];
     if (*tok == token) {
@@ -863,9 +867,27 @@ void st_slot_release(st_state *st, int slot, unsigned token) {
     pthread_mutex_unlock(&st->mu);
 }
 
+int st_runner_idle(st_state *st, unsigned token) {
+    int again = 0;
+    pthread_mutex_lock(&st->mu);
+    if (st->runner_token == token) {
+        if (st->runner_kicked) {
+            st->runner_kicked = 0;
+            again = 1;
+        } else {
+            st->runner_token = 0;
+        }
+    }
+    pthread_mutex_unlock(&st->mu);
+    return again;
+}
+
 void st_jobarg_destroy(void *p) {
     st_jobarg *ja = p;
     if (!ja) return;
+#ifdef APP_TEST_HOOKS
+    if (ja->slot == 1) st_test_runner_point("destroy");
+#endif
     st_slot_release(ja->st, ja->slot, ja->token);
     free(ja);
 }

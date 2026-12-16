@@ -364,7 +364,10 @@ int app_writes_begin(void);
 void app_writes_end(void);
 
 /* storage (st_ops.c): starts the runner of storage operations when none runs; the job id, the
- * running one's, or -1. main.c calls it only when the storage module is built in. */
+ * running one's, or -1 (storage unusable, the daemon stopping, the writer gate closed). A runner
+ * that is there looks once more before it ends, so operations committed before the call are
+ * always run: call it after the commit, without a->mu. main.c calls it only when the storage
+ * module is built in. */
 long long storage_kick(app *a);
 
 #endif /* OKPHOTOS_NATIVE_APP_H */

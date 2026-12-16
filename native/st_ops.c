@@ -2661,7 +2661,14 @@ static void note_stuck(exctx *x, long long id) {
     fprintf(stderr, "storage: operation %lld is blocked with its roots online; not retried in this run\n", id);
 }
 
-static int execute(st_state *st, ok_job *job, long long batch) {
+/* Runs the runnable operations, one after the other: of batch (a storage_apply job), or of the
+ * runner (batch 0, runner_tok its token of slot 1). The runner ends in one of two ways: a stop of
+ * the daemon (the slot stays its own until its job is destroyed), or a look that found nothing
+ * to run followed by st_runner_idle giving the slot up (*runner_tok is 0 then). A kick that
+ * found the slot taken makes it look again instead, so an operation queued while the runner is
+ * ending is never left without one. The operations it could not move (x.stuck) stay excluded
+ * for the whole job, however often it looks again. */
+static int execute(st_state *st, ok_job *job, long long batch, unsigned *runner_tok) {
     pthread_mutex_lock(&st->exec);
     if (batch) {
         pthread_mutex_lock(&st->mu);
@@ -2699,6 +2706,15 @@ static int execute(st_state *st, ok_job *job, long long batch) {
                 for (int i = 0; i < 10 && !(job && ok_job_cancelled(job)); i++) usleep(100000);
                 continue;
             }
+            if (runner_tok && *runner_tok && !cancelled) {
+#ifdef APP_TEST_HOOKS
+                st_test_runner_point("idle");
+#endif
+                /* a stop of the daemon is not answered with more work: the rest stay queued */
+                if (app_stopping()) break;
+                if (st_runner_idle(st, *runner_tok)) continue; /* kicked since the look: look again */
+                *runner_tok = 0; /* the slot is free: the next kick starts a new runner */
+            }
             break;
         }
         run_op(&x, id);
@@ -2728,7 +2744,7 @@ static int apply_fn(ok_job *job, void *arg) {
     wire_job_unit(job, "files"); /* storage followBatch, storageapi followBatches */
     if (ja->follow)
         wire_job_log(job, "info", "following batch %lld, left unfinished when the daemon or the engine stopped", ja->batch_id);
-    execute(ja->st, job, ja->batch_id);
+    execute(ja->st, job, ja->batch_id, NULL);
     /* RunBatch: a cancel ends the job cancelled (the summary stays its result); a stop of the
      * daemon is reported by the registry (interrupted) */
     int rc = ok_job_cancelled(job) ? -1 : 0;
@@ -2793,6 +2809,28 @@ void st_follow_batches(st_state *st) {
     }
 }
 
+#ifdef APP_TEST_HOOKS
+/* Tests only (the hooks build): OKPHOTOS_TEST_RUNNER_TRACE=PATH appends a line with the name of
+ * every point a storage_ops job passes to PATH and keeps the job at that point while the file
+ * PATH.<point> exists (at most 60 s; a stop of the daemon ends it). Points: "idle" (the runner
+ * found nothing to run and has not given its slot up), "exit" (its function is about to return),
+ * "destroy" (its argument is about to be destroyed: the end of the slot). */
+void st_test_runner_point(const char *point) {
+    const char *trace = getenv("OKPHOTOS_TEST_RUNNER_TRACE");
+    if (!trace || !*trace) return;
+    char hold[PATH_MAX];
+    if ((size_t)snprintf(hold, sizeof hold, "%s.%s", trace, point) >= sizeof hold) return;
+    int fd = open(trace, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0) {
+        char line[32];
+        int n = snprintf(line, sizeof line, "%s\n", point);
+        if (write(fd, line, (size_t)n) != n) fprintf(stderr, "storage: test trace %s: %s\n", trace, strerror(errno));
+        close(fd);
+    }
+    for (int i = 0; i < 3000 && access(hold, F_OK) == 0 && !app_stopping(); i++) usleep(20000);
+}
+#endif
+
 static int runner_fn(ok_job *job, void *arg) {
     st_jobarg *ja = arg;
 #ifdef APP_TEST_HOOKS
@@ -2801,7 +2839,11 @@ static int runner_fn(ok_job *job, void *arg) {
     const char *hold = getenv("OKPHOTOS_TEST_RUNNER_HOLD");
     for (int i = 0; hold && *hold && i < 3000 && access(hold, F_OK) == 0 && !ok_job_cancelled(job); i++) usleep(20000);
 #endif
-    return execute(ja->st, job, 0);
+    int rc = execute(ja->st, job, 0, &ja->token);
+#ifdef APP_TEST_HOOKS
+    st_test_runner_point("exit");
+#endif
+    return rc;
 }
 
 int st_live_runnable(st_state *st) {
@@ -2845,7 +2887,12 @@ long long storage_kick(app *a) {
     int usable = !st->unusable[0];
     pthread_mutex_unlock(&st->mu);
     if (!usable) return -1;
+    /* a stop of the daemon starts no runner: what is queued runs at the next start */
+    if (app_stopping()) return -1;
     long long busy = 0;
+    /* A runner is there: it is told to look once more before it gives its slot up (st_slot_take
+     * records the kick under st->mu, st_runner_idle reads it under the same lock), so what the
+     * caller committed before this call is run even when that runner had already found nothing. */
     unsigned tok = st_slot_take(st, 1, "storage_ops", &busy);
     if (!tok) return busy;
     st_jobarg *ja = calloc(1, sizeof *ja);

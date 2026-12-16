@@ -49,6 +49,7 @@ typedef struct st_state {
     char excl_kind[24];
     unsigned runner_token;   /* background executor for store/retry/blocked operations */
     long long runner_job;
+    int runner_kicked;       /* a kick found the runner's slot taken since the runner last looked */
     unsigned probe_token[3];  /* working, picked, backup */
     long long probe_job[3];
     long long current_batch;
@@ -212,6 +213,9 @@ void storage_publish_cache(app *a);
 /* st_ops.c: the `plan` event if the sync plan changed (storage PlanChanged), e.g. after settings. */
 void storage_publish_plan(app *a);
 int st_live_runnable(st_state *st);
+#ifdef APP_TEST_HOOKS
+void st_test_runner_point(const char *point); /* st_ops.c: OKPHOTOS_TEST_RUNNER_TRACE */
+#endif
 
 /* ---- verify (st_verify.c) ---- */
 int st_h_verify(st_state *st, const ok_request *req, ok_response *res);
@@ -266,6 +270,13 @@ typedef struct st_jobarg {
 unsigned st_slot_take(st_state *st, int slot, const char *kind, long long *busy_job);
 void st_slot_set_job(st_state *st, int slot, unsigned token, long long job);
 void st_slot_release(st_state *st, int slot, unsigned token);
+/* The wake-up of the runner (slot 1). A kick that finds the slot taken is recorded under st->mu
+ * (st_slot_take), and the runner gives the slot up only here, under the same lock, after a look
+ * that found nothing to run: 1 when a kick came since its last look (it must look again; the
+ * record is cleared), 0 when the slot is free from now on (the next kick starts a new runner,
+ * also while this one's job is still ending). So an operation committed before a kick is always
+ * seen: by a look that starts after the kick, or by a new runner. */
+int st_runner_idle(st_state *st, unsigned token);
 void st_jobarg_destroy(void *p);
 int st_cancelled_cb(void *job);
 

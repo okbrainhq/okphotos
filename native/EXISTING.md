@@ -337,6 +337,14 @@ The same engine as for a native root, on okphotosd's directories and with okphot
 | settings | catalog copy `config` | config.json (`go_store`) |
 | `PUT /api/storage/temp` | catalog `native.temp_dir` | config.json `temp_dir` through `go_store_update` (ValidateTempDirPath + CheckTempDir; a refusal writes nothing) |
 
+- **The operation runner** (`storage_ops`, one at a time) is started by `storage_kick` after an
+  operation is committed (import hand-off, retry, duplicates, the reopened writer gate, start).
+  A kick that finds a runner there is recorded, and the runner gives its slot up only after a
+  look that found nothing with no kick recorded since (one lock for both, `st_runner_idle`): an
+  operation queued while a runner is ending is run by that runner's next look or by a new
+  runner, never left for a later request. It looks again once for any number of kicks, never
+  retries in the same job what it could not move, and a stop of the daemon or a closed writer
+  gate starts nothing.
 - **Tier roots** go through one handle (`st_tier.c`): a confined local directory (st_fs.c) or an
   OKDisk client of this library's identity (`od_*`, every call guarded by the server). Over
   OKDisk the server stages uploads privately (no `.part` names), publishes without replacing,
@@ -574,6 +582,15 @@ handlers as for a native root; what differs in a Go layout:
   (`OKPHOTOS_STORAGE_KILL_AT`, HOOKS_BIN) and a release row left by okphotosd resumed; catalog
   integrity, foreign keys and live_ops counters. `STATE_STORAGE_XDEV=DIR` (another filesystem)
   adds CACHE across filesystems (inbox -> cache copy, fetch staged in temp).
+- `native/tests/state_store_drain.sh` (in `make native-check`, no Go): the wake-up of the
+  operation runner. Imports of several files one after the other: every store operation runs
+  without a later request (watched in the catalog file only). With HOOKS_BIN
+  (`OKPHOTOS_TEST_RUNNER_TRACE`) a `storage_ops` job is kept at each point of its end (nothing
+  found, its function returning, its slot torn down) while an import queues two operations:
+  they run, once each. Operations blocked by an offline root or failed for good are not run
+  again by kicks and the runner stays ended; a stop with a kick pending runs nothing more (they
+  run at the next start); manual policy: no batch; a restore is refused (`job_running`) while a
+  runner is at any of those points, and a staged one starts no runner.
 - `native/compat/okdisk/tiers.sh` (opt-in, real Go and a real OKDisk server built from OKDisk's
   tracked sources as `native/compat/okdisk/run.sh` does): okphotosd makes a library with
   okdisk:// working and picked roots and imports while the server is away; native resumes
