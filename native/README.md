@@ -133,7 +133,9 @@ jobs of `app_writer_kinds`, `storage_ops` included, are not submitted, the autom
 stays out), waits up to 30 s for the write requests in progress, requires that no other job is
 queued or running, closes the reader gate (catalog requests answer 503; static files, events
 and jobs stay served), writes the journal (`state/snapshots/restore.json`), closes the catalog
-and runs the install a start runs on such a journal (`bk_install`: the staged copy checked
+(verifying `PRAGMA wal_checkpoint(TRUNCATE)` returns `busy=0, log=0, checkpointed=0` and no
+`-wal`/`-shm` files remain, reattaching the previous catalog on refusal) and runs the install a
+start runs on such a journal (`bk_install`: the staged copy checked
 again, the previous catalog renamed aside, the copy renamed into place and completed). The
 restored catalog is opened with the start's checks, the modules restart on it (import scans and
 develop sessions dropped, `storage_recover` and its reconcile verify) and everything is served

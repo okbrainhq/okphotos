@@ -1549,8 +1549,8 @@ static int bk_check_snapshot(const char *dir, const char *name, const char *expe
         /* Work the snapshot recorded in progress would be resumed against tier files that have
          * moved on since (app.h "restore reconcile"): such a snapshot is never restored. A Go
          * library's snapshot of an older schema has not every table this query reads: its work in
-         * progress is checked by go_catalog_upgrade before it migrates the staged copy, and again
-         * on the migrated copy (bk_stage_schema). */
+         * progress is checked by go_catalog_upgrade_staged before it migrates the staged copy,
+         * and again on the migrated copy (bk_stage_schema). */
         else if (!(want_schema == 0 && c->schema < go_catalog_migration_count()) &&
                  (lw = app_live_work(db, NULL, why, sizeof why)) != 0)
             rc = -3, bk_fail(e, "snapshot_invalid", "%s: %s; restoring it would resume that work", name,
@@ -4014,12 +4014,12 @@ static int bk_rsrc_check(bk_rsrc *r, const char *snaps, const char *name, const 
 
 /* The staged copy's schema against the shipped one (catalog.Open on the staged copy): equal - 0;
  * older - a closed, standalone copy that passed its hash, integrity_check and library identity
- * (bk_check_snapshot) is migrated by go_catalog_upgrade (go_migrate.c: its own read-only checks of
- * the older schema - structure, foreign keys, no work in progress -, the migration on a private
- * copy, an atomic install over the staged file), then checked again: sound, exactly the shipped
- * migrations, no work in progress, the same library, and *assets as it counts now; newer or
- * another history - refused. There is no other way an older snapshot is accepted. 0, -3 (e:
- * snapshot_invalid), -1. */
+ * (bk_check_snapshot) is migrated by go_catalog_upgrade_staged (go_migrate.c: its own read-only
+ * checks of the older schema - structure, foreign keys, no work in progress -, the migration on
+ * a private copy, an atomic install over the staged file without leaving a rollback copy in
+ * STATE/snapshots/), then checked again: sound, exactly the shipped migrations, no work in
+ * progress, the same library, and *assets as it counts now; newer or another history - refused.
+ * There is no other way an older snapshot is accepted. 0, -3 (e: snapshot_invalid), -1. */
 static int bk_stage_schema(const char *staged, const char *name, const char *shipped, const char *lib, long long *assets,
                            ok_job *j, bk_err *e)
 {
@@ -4067,7 +4067,7 @@ static int bk_stage_schema(const char *staged, const char *name, const char *shi
         char uerr[400] = "";
         if (j)
             wire_job_log(j, "info", "migrating the staged copy of %s to this program's catalog schema", name);
-        if (go_catalog_upgrade(staged, uerr, sizeof uerr) != 0) {
+        if (go_catalog_upgrade_staged(staged, uerr, sizeof uerr) != 0) {
             bk_fail(e, "snapshot_invalid", "%s: migrating it: %.300s", name, uerr);
             return -3;
         }

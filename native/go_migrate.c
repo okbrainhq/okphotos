@@ -1848,7 +1848,6 @@ int go_catalog_upgrade(const char *path, char *err, size_t errcap)
 
 /* Explicit staged-snapshot upgrade API: upgrades a standalone staged backup/restore catalog
  * without creating or accumulating .replaced-* rollback copies in the restore workspace. */
-int go_catalog_upgrade_staged(const char *path, char *err, size_t errcap);
 int go_catalog_upgrade_staged(const char *path, char *err, size_t errcap)
 {
     return upgrade_catalog_impl(path, 0, err, errcap);

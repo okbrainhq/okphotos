@@ -56,10 +56,11 @@ The C daemon (`build/okphotos-native`) accepts okphotosd's flags and spellings (
   explicit STATE and CACHE for this and refuses a non-empty STATE that okphotosd did not make.
 - **Upgrades.** Either daemon upgrades a catalog an older release left: okphotosd when it
   opens it, the C daemon at its start, under the same lock, after it checked the catalog
-  read-only (a clean, idle catalog whose migrations are a prefix of this release's; the upgrade
-  is made on a private copy and installed in one rename). A catalog of a NEWER release, a
-  damaged one, or one with work in progress is refused untouched. The C daemon never adopts
-  files it does not know.
+  read-only with zero copy on current-schema WALs (a clean, idle catalog whose migrations are a
+  prefix of this release's; the upgrade is made on a private copy, preserves an independent
+  pre-upgrade rollback copy `STATE/catalog/okphotos.db.replaced-v*`, and installs in one
+  rename). A catalog of a NEWER release, a damaged one, or one with work in progress is refused
+  untouched. The C daemon never adopts files it does not know.
 - **okdisk:// roots.** okphotosd uses the okdisk roots of `config.json` as before. The C daemon
   opens no network connection unless granted: `OKDISK='okdisk://IP:PORT/Share ...'` (numeric hosts)
   and/or `OKDISK=config` (the okdisk roots `config.json` already holds at start). A folder a
@@ -74,9 +75,11 @@ The C daemon (`build/okphotos-native`) accepts okphotosd's flags and spellings (
   run in whichever daemon is started.
 - **Restore with C is live.** Backup -> Restore (or a restore on a new STATE, naming the backup
   folder) is installed by the running C daemon: same process, same address, no restart; the job
-  ends *done* only when the restored catalog is being served. The previous catalog is kept as
+  ends *done* only when the restored catalog is being served (after verifying the WAL checkpoint
+  completed and no `-wal`/`-shm` files remain). The previous catalog is kept as
   `STATE/catalog/okphotos.db.replaced-*`. A snapshot an older release wrote is upgraded on its
-  private staged copy first (after its hash, integrity and library were checked). A snapshot of
+  private staged copy first (after its hash, integrity and library were checked, without leaving
+  stray rollback copies in `STATE/snapshots/`). A snapshot of
   another library, of a newer release, damaged, or with work in progress is refused and the
   catalog you had keeps being served; if the restore fails after settings were taken from the
   snapshot, the previous catalog AND the previous settings come back. Local and granted

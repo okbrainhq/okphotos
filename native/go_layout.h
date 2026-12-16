@@ -120,19 +120,29 @@ int go_lock(const go_layout *L, char *err, size_t errcap, int *locked);
 sqlite3 *go_catalog_open(go_layout *L, int count, const char *(*sha_of)(int version), int *schema, char *err,
                          size_t errcap);
 
-/* Upgrade an existing Go catalog (or staged backup copy) at path to the shipped migrations
+/* Upgrade an existing live Go catalog at path to the shipped migrations
  * (internal/catalog/migrations, embedded with SHA-256). Call ONLY under STATE/lock (and
- * after pending journal handling). Performs read-only metadata validation before any write
- * (WAL header, known contiguous prefix, name/sha256, user_version, library_id; WAL-aware when
- * a -wal file is present so valid current-schema databases including first-open crashes are not
- * rejected); no-op returning 0 when already current without duplicating go_catalog_open's
- * quick_check. Older valid catalogs (without -wal/-shm, passing integrity/FK/structure/live-work
- * checks) are upgraded in a private 0700 scratch directory on a verified standalone copy via
- * go_catalog_migrate_db(), verified/checkpointed/fsynced, and atomically installed with rechecked
- * identity and metadata. Original files and sidecars are never modified until durable install;
- * abandoned private scratch directories from prior crashes are cleaned safely on retry, while
- * unknown/interrupted artifacts fail closed. Returns 0 on success, -1 with err on refusal/error. */
+ * after pending journal handling). Performs zero-copy read-only validation before any write
+ * (WAL header, known contiguous prefix, name/sha256, user_version, library_id; when a non-empty
+ * -wal exists, verifies the WAL header and committed frames directly without copying the main
+ * database so valid current-schema databases including first-open crashes pass untouched);
+ * no-op returning 0 when already current without duplicating go_catalog_open's quick_check.
+ * Older valid catalogs (without -wal/-shm, passing integrity/FK/structure/live-work checks)
+ * are upgraded in a private 0700 scratch directory on a verified standalone copy via
+ * go_catalog_migrate_db(), verified/checkpointed/fsynced, preserve an independent private
+ * (0600) durable pre-upgrade rollback copy (<base>.replaced-v<cur>-<stamp>[-<k>]) via
+ * RENAME_NOREPLACE without hard links to the live DB, and are atomically installed with
+ * rechecked identity and metadata. Original files and sidecars are never modified until durable
+ * install; abandoned private scratch directories from prior crashes are cleaned safely on retry,
+ * while unknown/interrupted artifacts fail closed. Returns 0 on success, -1 with err on refusal. */
 int go_catalog_upgrade(const char *path, char *err, size_t errcap);
+
+/* Upgrade a closed, standalone disposable staged snapshot copy at path (e.g. a backup restore
+ * staging file in STATE/snapshots/) to the shipped migrations. Runs the same strict validation,
+ * isolated scratch migration, and atomic install as go_catalog_upgrade(), but refuses -wal/-shm
+ * companions outright and does NOT retain a .replaced-* rollback copy so restore workspaces
+ * never accumulate stray files. Returns 0 on success, -1 with err on refusal/error. */
+int go_catalog_upgrade_staged(const char *path, char *err, size_t errcap);
 
 /* Shared embedded migration metadata and transactional runner (native/go_migrate.c). */
 int go_catalog_migration_count(void);

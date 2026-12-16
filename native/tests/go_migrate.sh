@@ -539,7 +539,6 @@ if command -v cc >/dev/null && [ -f "$MIG_OBJ" ]; then
 #include "go_layout.h"
 #include <stdio.h>
 #include <string.h>
-int go_catalog_upgrade_staged(const char *path, char *err, size_t errcap);
 int main(int argc, char **argv) {
     char err[1024] = "";
     int rc;

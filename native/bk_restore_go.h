@@ -16,10 +16,10 @@
  * runs backup_go_install_live, which is the start-up recovery below on the same journal. So a
  * crash at any point leaves exactly a state the next start - of this daemon or of okphotosd -
  * already resolves. A snapshot of an older catalog schema is migrated on its staged copy before
- * the journal is written (backup.c bk_stage_schema: go_catalog_upgrade, after the copy's hash,
- * integrity and library were checked), so what the journal names is always a catalog of exactly
- * the shipped schema. At a start, with STATE/lock held and before the catalog is opened (main.c
- * go_prepare), backup_go_recover:
+ * the journal is written (backup.c bk_stage_schema: go_catalog_upgrade_staged, after the copy's
+ * hash, integrity and library were checked), so what the journal names is always a catalog of
+ * exactly the shipped schema. At a start, with STATE/lock held and before the catalog is opened
+ * (main.c go_prepare), backup_go_recover:
  *   - a journal staged by this daemon: re-checks the staged copy (private regular file, SHA-256,
  *     WAL, quick_check, exactly the shipped migrations, the journal's library_id = the current
  *     catalog's, no work in progress), keeps the previous catalog by a hard link

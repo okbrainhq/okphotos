@@ -139,15 +139,21 @@ network connection at all.
   no valid `library_id`.
 - Older Go catalog upgrade (`native/go_migrate.c`, `go_catalog_upgrade`): runs only under
   `STATE/lock` after layout/config validation and pending journal recovery. Current-schema
-  catalogs (including valid uncheckpointed WAL) are never rewritten by the upgrade check. An
+  catalogs (including valid uncheckpointed WAL, verified read-only directly on the WAL stream
+  with zero copy of the main database) are never rewritten by the upgrade check. An
   older catalog is validated read-only first (WAL mode, contiguous prefix of shipped migrations
   with exact `name` and `sha256`, matching `user_version`, valid `library_id`, `integrity_check`,
   `foreign_key_check`, structure check, no live/interrupted work in `ops`/`imports`/`verify_runs`/
   unstored assets, no `-wal`/`-shm`/`-journal` or leftover upgrade files), copied into a private
   0700 scratch directory beside `okphotos.db`, upgraded transactionally with the embedded
-  `internal/catalog/migrations/*.sql`, verified, checkpointed (`TRUNCATE`), synced and installed
-  with atomic `renameat` + directory `fsync`. Any failure or unsupported layout leaves the
-  original catalog untouched.
+  `internal/catalog/migrations/*.sql`, verified, checkpointed (`TRUNCATE`), synced, preserves an
+  independent private (0600) durable pre-upgrade rollback copy
+  (`okphotos.db.replaced-v<cur>-<stamp>[-<k>]`, via `RENAME_NOREPLACE`, no hard link to the live
+  catalog), and installed with atomic `renameat` + directory `fsync`. Any failure or unsupported
+  layout leaves the original catalog untouched. Disposable staged snapshot copies use
+  `go_catalog_upgrade_staged` instead, which runs the same checks and isolated migration but
+  refuses `-wal`/`-shm` and omits `.replaced-*` rollback copies so `STATE/snapshots/` never
+  accumulates stray files.
 - `STATE/lock` held (okphotosd or another native daemon): the same `flock(LOCK_EX|LOCK_NB)` as
   `config.Lock`, so Go and C never write one library at once; the pid line is written like Go's.
 - `--okdisk` with a DNS name or a malformed URI (checked before touching STATE or the catalog);
@@ -341,16 +347,18 @@ guess.
   no work in progress (`app_live_work`), left in WAL with no -wal/-shm. **An older snapshot**
   (its `schema_migrations` a contiguous prefix of the shipped ones) is migrated, as okphotosd's
   catalog.Open migrates the staged copy: only after the hash, integrity_check and library checks
-  above passed, on the closed standalone staged copy, by `go_catalog_upgrade`
+  above passed, on the closed standalone staged copy, by `go_catalog_upgrade_staged`
   (native/go_migrate.c: its own read-only checks of the older schema - names and SHA-256 of every
   recorded migration, `user_version`, structure, foreign keys, no work in progress -, the
   migration on a private 0700 scratch copy beside it, verified and renamed over the staged
-  file). The migrated copy is then checked again (integrity_check, exactly the shipped
+  file without creating a rollback copy in `STATE/snapshots/`). The migrated copy is then
+  checked again (integrity_check, exactly the shipped
   migrations, the same library_id, no work in progress, its asset count) and re-hashed for the
   journal; the snapshot file on the backup root is never touched and its `backups` row keeps the
   file's own `schema_version`. There is no other way an older snapshot is accepted (no fallback
-  when the upgrade refuses it): a newer or foreign schema, or an older copy go_catalog_upgrade
-  refuses, is `snapshot_invalid`. A schema or work-in-progress refusal stops the job. From an okdisk
+  when the upgrade refuses it): a newer or foreign schema, or an older copy
+  `go_catalog_upgrade_staged` refuses, is `snapshot_invalid`. A schema or work-in-progress
+  refusal stops the job. From an okdisk
   root the file is first downloaded to `STATE/snapshots/restore-<name>` (`od_get_fd`: verified
   against the server's hash, every call guarded by the root's marker), compared with the
   manifest's or the catalog row's SHA-256 and size, then read back through the same checks.
@@ -367,8 +375,11 @@ guess.
   - Staged here (`native`) and the copy present: re-checked (private regular file, one link,
     recorded SHA-256 and size, go_catalog_open's checks: WAL, quick_check, shipped migrations,
     library_id = the journal's, asset count, no work in progress); the current catalog must be
-    the journal's library and close cleanly (WAL checkpointed, no -wal/-shm left). Then it is
-    kept by a **hard link** `okphotos.db.replaced-<stamp>` and the staged copy is renamed over
+    the journal's library and close cleanly (`PRAGMA wal_checkpoint(TRUNCATE)` verified to return
+    `busy=0, log=0, checkpointed=0`, and neither `-wal` nor `-shm` remaining after close; if an
+    external reader holds the WAL, the swap is refused and the previous catalog is reattached).
+    Then it is kept by a **hard link** `okphotos.db.replaced-<stamp>` and the staged copy is
+    renamed over
     `okphotos.db` (fsync of both directories): the catalog file exists at every instant, and
     every state in between is one okphotosd's Recover reads correctly. A copy that fails is
     never installed (the staged copy and the journal go, `last_restore` "rejected"); staged
@@ -686,10 +697,16 @@ handlers as for a native root; what differs in a Go layout:
   locks both ways; integrity and foreign keys checked.
 - `native/tests/go_migrate.sh` (in `make native-check`, no Go; with `OKPHOTOSD=...` also runs
   real Go reopen and first-open WAL crash recovery): upgrades real generated v1/v2/v3 Go catalogs
-  under `--state`, verifies current-schema no-op (with and without uncheckpointed WAL), tests
-  direct `go_catalog_upgrade` on staged files, fail-closed refusals (tampered/future/corrupt/
-  dirty-WAL/interrupted-work/simultaneous journals/bad `--okdisk`/unsupported config/held lock),
-  and HOOKS_BIN fault & crash points.
+  under `--state` (verifying durable 0600 `.replaced-v*` pre-upgrade rollback copies), verifies
+  zero-copy current-schema WAL startup checks (including 0500 read-only dir proof), tests direct
+  `go_catalog_upgrade` (live, keeps rollback copy) vs `go_catalog_upgrade_staged` (staged
+  snapshots, zero rollback copies), fail-closed refusals (tampered/future/corrupt/dirty-WAL/
+  interrupted-work/simultaneous journals/bad `--okdisk`/unsupported config/held lock), and
+  HOOKS_BIN fault & crash points.
+- `native/tests/live_restore_wal.sh` (in `make native-check`, no Go): verifies live restore
+  refuses when an external SQLite reader blocks `PRAGMA wal_checkpoint(TRUNCATE)` or leaves
+  `-wal`/`-shm` files beside the catalog after close (reattaching the previous catalog in the
+  same process with old data and settings intact), and succeeds live once the reader releases.
 - `native/tests/state_rebuild.sh` (in `make native-check`, no Go): the catalog rebuild of a Go
   library (RECONCILE.md "Go library"): lost catalog, lost STATE, replace installed live (job
   `done`, same pid and endpoint, previous catalog kept, reads and writes at once), partial
@@ -699,7 +716,7 @@ handlers as for a native root; what differs in a Go layout:
   completes it, a journal refused when the catalog changed, okdisk:// roots on the OKDisk
   fixture. Opt-in with Go: `native/compat/state/rebuild.sh` (okphotosd's own rebuild as the
   oracle, okphotosd reopens the live-installed catalog) and `native/compat/okdisk/rebuild.sh`
-  (the same on a real OKDisk server).
+  (the same on a real OKDisk server, `OKDISK_SERVER=go` or `OKDISK_SERVER=c`).
 - `native/tests/state_restore_safety.sh` (in `make native-check`, no Go): a snapshot of an older
   catalog schema restored live (migrated on the staged copy after its checks; older snapshots of
   another library or with work in progress and a newer-schema snapshot refused with nothing
