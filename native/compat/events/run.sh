@@ -4,7 +4,7 @@
 #
 #   sh native/compat/events/run.sh
 #
-# Environment: NATIVE_SDK (default build/okcore-0.4.1), GO (default go; ~/.local/go/bin/go if
+# Environment: NATIVE_SDK (default build/okcore-0.4.2), GO (default go; ~/.local/go/bin/go if
 # that is missing), WIRE_BUILD (default build/wire-compat, git-ignored), SEEDS (default "1 2 3"),
 # CASES (per seed, default 400), SAN=1 (ASan + UBSan build), CC.
 #
@@ -18,7 +18,7 @@
 #    through a job's life, GET/list/cancel bodies, the stream limit, module events.
 set -eu
 
-SDK=${NATIVE_SDK:-build/okcore-0.4.1}
+SDK=${NATIVE_SDK:-build/okcore-0.4.2}
 B=${WIRE_BUILD:-build/wire-compat}
 SEEDS=${SEEDS:-1 2 3}
 CASES=${CASES:-400}

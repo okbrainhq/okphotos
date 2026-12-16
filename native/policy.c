@@ -448,9 +448,9 @@ static void *worker(void *arg)
         if (stop || app_stopping()) break;
         long long mono = mono_ms();
         /* Inside the writer gate (app.h), as a write request: while a restore (or a catalog
-         * rebuild) is being staged or is staged the gate is closed and nothing automatic runs -
-         * no apply, no prune, no backup; the catalog being replaced gets no new row. The times
-         * that pass meanwhile are judged again by the daemon that starts next. */
+         * rebuild) replaces the catalog the gate is closed and nothing automatic runs - no
+         * apply, no prune, no backup; the catalog being replaced gets no new row. The times that
+         * pass meanwhile are judged again once writes resume (policy_catalog_replaced). */
         long long wait = P.tick_ms;
         if (app_writes_begin() == 0) {
             if (mono >= storage_next) {
@@ -475,8 +475,8 @@ static void *worker(void *arg)
             P.gate_held = 1;
             pthread_mutex_unlock(&P.mu);
             if (!was)
-                fprintf(stderr, "policy: a restore or rebuild is staged or being staged: no automatic apply, prune or backup "
-                                "until writes resume (a staged one: until the restart)\n");
+                fprintf(stderr, "policy: the catalog is being replaced (a restore or rebuild): no automatic apply, prune or "
+                                "backup until writes resume\n");
             if (mono >= storage_next) storage_next = mono + P.tick_ms;
         }
         if (fake || wait > P.tick_ms) wait = wait < P.tick_ms ? wait : P.tick_ms;
@@ -592,6 +592,26 @@ void policy_stop(void)
     pthread_mutex_lock(&P.mu);
     P.running = 0;
     P.a = NULL;
+    pthread_mutex_unlock(&P.mu);
+}
+
+/* app.h "Live catalog maintenance": another catalog was installed (backup.Service.Restore's
+ * end: lastTry = now, no error, no retry, okCat forgotten). The catalog generation of the last
+ * successful backup was the old catalog's; the restore counts as input for the idle policy. */
+void policy_catalog_replaced(app *a)
+{
+    (void)a;
+    long long now = now_ms();
+    pthread_mutex_lock(&P.mu);
+    P.last_try = now;
+    P.retry_at = 0;
+    P.failures = 0;
+    P.failed = 0;
+    P.pending = 0;
+    P.ok_gen_set = 0;
+    P.last_input = now;
+    P.poked = 1;
+    if (P.cv_ready) pthread_cond_broadcast(&P.cv);
     pthread_mutex_unlock(&P.mu);
 }
 

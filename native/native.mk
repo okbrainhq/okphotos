@@ -21,13 +21,13 @@
 # internal/catalog/migrations/*.sql (embedded with its sha256).
 #
 # The SDK is a verified local copy, for example
-#   make -C /path/to/okcore/build/sdk fetch DEST=$(abspath build/okcore-0.4.1)
+#   make -C /path/to/okcore/build/sdk fetch DEST=$(abspath build/okcore-0.4.2)
 
-NATIVE_SDK    ?= $(abspath build/okcore-0.4.1)
+NATIVE_SDK    ?= $(abspath build/okcore-0.4.2)
 # sha256 of the SDK's SHA256SUMS (its manifest, which lists the hash of every SDK file): the
-# OkCore 0.4.1 release this daemon was verified against. Another SDK needs a new pin here
+# OkCore 0.4.2 release this daemon was verified against. Another SDK needs a new pin here
 # (or NATIVE_SDK_SHA256=<its manifest sha256> on the command line, never empty).
-NATIVE_SDK_SHA256 ?= 0910c905a9ea3b4232c1d2ea2dbd364ada011987d4dc4e82052de16d0df5f364
+NATIVE_SDK_SHA256 ?= ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9
 # libcurl of the OKDisk client: pkg-config only (never a vendored copy), C build only.
 NATIVE_CURL_MIN := 7.85
 NATIVE_PKG_CONFIG ?= pkg-config
@@ -95,7 +95,7 @@ $(NATIVE_OUT)/sdk.stamp: FORCE
 	  echo "native: NATIVE_SDK_SHA256 must be the 64-digit sha256 of the SDK's SHA256SUMS" >&2; exit 1; }; \
 	got=$$(sha256sum < $(call native_sq,$(NATIVE_SDK)/SHA256SUMS) | cut -c1-64); [ "$$got" = "$$want" ] || { \
 	  echo "native: $(NATIVE_SDK)/SHA256SUMS has sha256 $$got, not the pinned $$want" >&2; \
-	  echo "  (NATIVE_SDK_SHA256 in native/native.mk: the verified OkCore 0.4.1 release)" >&2; exit 1; }
+	  echo "  (NATIVE_SDK_SHA256 in native/native.mk: the verified OkCore 0.4.2 release)" >&2; exit 1; }
 	$(call native_stamp,$(NATIVE_CC) | $(NATIVE_LIBS) | $(NATIVE_SDK_SHA256) | curl $(call native_curl,--modversion),$(call native_sq,$(NATIVE_SDK)/SHA256SUMS))
 
 # Generated headers, each rewritten only when its content changes.
@@ -133,19 +133,23 @@ $(NATIVE_OUT)/gen/migrations.h: $(NATIVE_OUT)/mig.stamp
 	    printf '    {%d, "%s", "%s", (const char *)app_mig_sql_%d},\n' $$n "$$b" "$$(sha256sum "$$f" | cut -c1-64)" $$n; done; \
 	  echo '};'; printf '#define APP_MIGRATION_COUNT %d\n' $$n; } > $$t; mv -f $$t $@
 
-# One object per native/*.c. Only main.c sees the module list (APP_HAVE_*) and the generated
-# headers, so adding a module recompiles main.c and the new file, nothing else.
+# One object per native/*.c. Only main.c sees the module list (APP_HAVE_*) and UI/version
+# headers, and only go_migrate.c embeds migrations.h, so adding a module or migration recompiles
+# only what depends on it.
 native_main = $(if $(filter main,$(1)),$(NATIVE_DEFS))
+native_gen  = $(if $(filter main,$(1)),$(NATIVE_OUT)/gen/assets.h $(NATIVE_OUT)/gen/version.h)$(if $(filter go_migrate,$(1)),$(NATIVE_OUT)/gen/migrations.h)
 $(NATIVE_OUT)/obj/%.stamp: native/%.c $(NATIVE_OUT)/sdk.stamp FORCE
-	$(call native_stamp,$(NATIVE_CC) $(call native_main,$*),$< $(NATIVE_HDR) $(NATIVE_OUT)/sdk.stamp $(if $(filter main,$*),$(NATIVE_GEN)))
-$(NATIVE_OUT)/obj/main.stamp: $(NATIVE_GEN)
+	$(call native_stamp,$(NATIVE_CC) $(call native_main,$*),$< $(NATIVE_HDR) $(NATIVE_OUT)/sdk.stamp $(call native_gen,$*))
+$(NATIVE_OUT)/obj/main.stamp: $(NATIVE_OUT)/gen/assets.h $(NATIVE_OUT)/gen/version.h
+$(NATIVE_OUT)/obj/go_migrate.stamp: $(NATIVE_OUT)/gen/migrations.h
 
 $(NATIVE_OUT)/obj/%.o: $(NATIVE_OUT)/obj/%.stamp
 	$(NATIVE_CC) $(call native_main,$*) -c -o $@ native/$*.c
 
 $(NATIVE_OUT)/hobj/%.stamp: native/%.c $(NATIVE_OUT)/sdk.stamp FORCE
-	$(call native_stamp,hooks $(NATIVE_CC) $(call native_main,$*),$< $(NATIVE_HDR) $(NATIVE_OUT)/sdk.stamp $(if $(filter main,$*),$(NATIVE_GEN)))
-$(NATIVE_OUT)/hobj/main.stamp: $(NATIVE_GEN)
+	$(call native_stamp,hooks $(NATIVE_CC) $(call native_main,$*),$< $(NATIVE_HDR) $(NATIVE_OUT)/sdk.stamp $(call native_gen,$*))
+$(NATIVE_OUT)/hobj/main.stamp: $(NATIVE_OUT)/gen/assets.h $(NATIVE_OUT)/gen/version.h
+$(NATIVE_OUT)/hobj/go_migrate.stamp: $(NATIVE_OUT)/gen/migrations.h
 
 $(NATIVE_OUT)/hobj/%.o: $(NATIVE_OUT)/hobj/%.stamp
 	$(NATIVE_CC) -DAPP_TEST_HOOKS=1 $(call native_main,$*) -c -o $@ native/$*.c

@@ -1,4 +1,4 @@
-# Serving an existing Go library (no migration)
+# Serving an existing Go library in place
 
 ```
 okphotos-native --state DIR [--cache DIR] [--temp DIR] [--okdisk URI]... [--okdisk-from-config]
@@ -10,16 +10,20 @@ launch line for both daemons is `make run BACKEND=go|c STATE=... CACHE=... PORT=
 README.md "Running either backend")
 
 serves the library of the Go daemon (`okphotosd --state ... --cache ...`) **in place**: the same
-directories, the same catalog file, the same lock, the same `config.json`. Nothing is migrated,
-copied, converted or rewritten at start; no marker is added unless an operator asks for it
-(`PUT /api/storage/roots` with `create_markers`); the schema is never touched. `--root` (a
-native root) is unchanged and exclusive with these flags; `init` refuses them. Code:
-`native/go_layout.[ch]` (checks), `native/go_config.[ch]` (config.json, roots, okdisk),
+directories, the same catalog file, the same lock, the same `config.json`. Nothing about the
+layout is converted or copied at start, and no marker is added unless an operator asks for it
+(`PUT /api/storage/roots` with `create_markers`). Under `STATE/lock` (after pending journal
+recovery), `go_catalog_upgrade` (`native/go_migrate.c`) upgrades a validated older Go catalog
+through the shipped `internal/catalog/migrations/*.sql` SQL via an isolated private scratch copy
+and atomic rename; a current-schema catalog is untouched. `--root` (a native root) is unchanged
+and exclusive with these flags; `init` refuses them. Code:
+`native/go_layout.[ch]` (checks), `native/go_migrate.c` (shared migrations and safe upgrade),
+`native/go_config.[ch]` (config.json, roots, okdisk),
 `native/go_api.c` (roots and settings endpoints), `native/main.c` (`go_prepare`, dispatch),
 `native/common.c` (shared path and root helpers), `native/app.h` ("Layouts", roots by role); the
 modules that serve it: storage (`st_tier.c`: local and okdisk:// tier roots), import
 (`im_go.c`, `im_gorun.c`), backup (`backup.c`, local and okdisk:// backup root), shared
-previews (`pv_publish.c`) and develop (`develop.c`, `dev_*.c`: edits, presets, export). OkCore SDK 0.4.1 (native/README.md "SDK").
+previews (`pv_publish.c`) and develop (`develop.c`, `dev_*.c`: edits, presets, export). OkCore SDK 0.4.2 (native/README.md "SDK").
 
 ## Paths (as `internal/server/config`)
 
@@ -52,9 +56,12 @@ once on STATE: max(1 GiB, min(free/4, 20 GB))). No catalog: `"library": null`.
   served are the UI, `/api/status` (`library: null`), `/api/events`, `/api/jobs*`,
   `GET/PUT /api/settings`, `GET/PUT /api/storage/roots`; everything else needing the catalog is
   `409 no_library` (as okphotosd, docs/API.md 1.5); the other 1.5 exceptions (`/api/fs/list`,
-  `/api/import/sources`, `/api/storage/cache|temp`, `/api/dev/chart`, backup snapshots/restore,
-  rebuild) answer `503 unavailable` here (use okphotosd for a restore into an empty STATE).
-  The probe is `409 no_library`. A `STATE/catalog/` with anything but `okphotos.db` is refused.
+  `/api/import/sources`, `/api/storage/cache|temp`, `/api/dev/chart`, backup snapshots/restore)
+  answer `503 unavailable` here (use okphotosd for a restore into an empty STATE). The catalog
+  rebuild IS served (`GET/POST /api/storage/rebuild`, `POST .../install`: how a lost catalog comes
+  back; native/RECONCILE.md "Go library"). The probe is `409 no_library`. A `STATE/catalog/`
+  without `okphotos.db` may hold only what is no catalog: the rebuild's own directory `rebuild/`
+  and kept previous catalogs `okphotos.db.replaced-*`; anything else is refused.
 - **`PUT /api/storage/roots`** as storageapi `newLib`: `config_only: true` validates (the backup
   folder needs only to be readable) and saves just the folders in `config.json`, no catalog, no
   marker; three core folders carrying markers of one existing library save config only too
@@ -117,15 +124,40 @@ network connection at all.
 - `config.json`: not one JSON object, a duplicate or unknown key (Go: `DisallowUnknownFields`),
   a missing or wrongly typed value, a value outside docs/API.md 10, version not 1, root paths not
   clean/absolute or overlapping each other, STATE or CACHE; bad `temp_dir`.
+- Simultaneous pending journals: if both `STATE/snapshots/restore.json` and
+  `STATE/catalog/rebuild/install.json` exist (or either cannot be examined), startup refuses
+  under `STATE/lock` before touching either journal, `config.json` or the catalog.
 - `STATE/snapshots/restore.json` that is not exactly okphotosd's journal shape, or that this
   daemon cannot complete with the strict checks below (it is never touched: start okphotosd).
   A valid journal is completed or undone under the lock first ("Restore").
-- The catalog: not SQLite, not WAL, `quick_check` not ok, `schema_migrations` not exactly the
-  shipped migrations (older, newer, gap, other sha256), `user_version` different, no valid
-  `library_id`. An older Go catalog must be opened by its okphotosd release first.
+- `STATE/catalog/rebuild/install.json` that is unreadable or in an uncertain state (never
+  touched). A valid journal (the install of a rebuilt catalog is live; a journal is what a kill
+  inside it left) is checked and installed or rejected under the lock before opening the
+  catalog (`storage_rebuild_go_recover`).
+- The catalog: not SQLite, not WAL, `quick_check` not ok, `schema_migrations` newer than the
+  shipped migrations or with gaps / mismatched `name` or `sha256`, `user_version` mismatch, or
+  no valid `library_id`.
+- Older Go catalog upgrade (`native/go_migrate.c`, `go_catalog_upgrade`): runs only under
+  `STATE/lock` after layout/config validation and pending journal recovery. Current-schema
+  catalogs (including valid uncheckpointed WAL, verified read-only directly on the WAL stream
+  with zero copy of the main database) are never rewritten by the upgrade check. An
+  older catalog is validated read-only first (WAL mode, contiguous prefix of shipped migrations
+  with exact `name` and `sha256`, matching `user_version`, valid `library_id`, `integrity_check`,
+  `foreign_key_check`, structure check, no live/interrupted work in `ops`/`imports`/`verify_runs`/
+  unstored assets, no `-wal`/`-shm`/`-journal` or leftover upgrade files), copied into a private
+  0700 scratch directory beside `okphotos.db`, upgraded transactionally with the embedded
+  `internal/catalog/migrations/*.sql`, verified, checkpointed (`TRUNCATE`), synced, preserves an
+  independent private (0600) durable pre-upgrade rollback copy
+  (`okphotos.db.replaced-v<cur>-<stamp>[-<k>]`, via `RENAME_NOREPLACE`, no hard link to the live
+  catalog), and installed with atomic `renameat` + directory `fsync`. Any failure or unsupported
+  layout leaves the original catalog untouched. Disposable staged snapshot copies use
+  `go_catalog_upgrade_staged` instead, which runs the same checks and isolated migration but
+  refuses `-wal`/`-shm` and omits `.replaced-*` rollback copies so `STATE/snapshots/` never
+  accumulates stray files.
 - `STATE/lock` held (okphotosd or another native daemon): the same `flock(LOCK_EX|LOCK_NB)` as
   `config.Lock`, so Go and C never write one library at once; the pid line is written like Go's.
-- `--okdisk` with a DNS name or a malformed URI; `--okdisk` without `--state` (usage).
+- `--okdisk` with a DNS name or a malformed URI (checked before touching STATE or the catalog);
+  `--okdisk` without `--state` (usage).
 
 All checks are repeated under the lock. Writes after that: the catalog (WAL, `foreign_keys`,
 `synchronous=FULL`, as `internal/sqlite`) by modules that serve the layout, `config.json` by the
@@ -161,7 +193,7 @@ endpoint the operator did not name with `--okdisk` is never contacted.
   (`error` is a string there). An unauthorized, missing-marker, foreign or unreachable okdisk root
   fails the job with `root_offline` before anything is staged; an unauthorized one is never
   contacted. A job result above 255 bytes is summarised (`pruned` becomes a count, as for a local
-  root). `POST /api/backup/restore`: "Restore" below.
+  root). `POST /api/backup/restore`: "Restore" below (local and authorized okdisk:// backup roots).
 - Shared previews (`native/pv_publish.c`, `pv.h`; routed by `backup_handle` for a Go layout only;
   storage answers 1 for these two paths): `POST /api/storage/previews/build` (job
   `previews_build`, one at a time: 409 `job_running` with `job_id`; cancellable; rerunnable) and
@@ -194,8 +226,8 @@ endpoint the operator did not name with `--okdisk` is never contacted.
 - The storage engine (`storage_go_layout`, section "Storage" below): plan, plan items, apply,
   ops, ops retry, verify (quick/deep) and its repair plans, empty trash, cache and evict, temp
   (GET and PUT). `storage_recover` runs at start and resumes operations, okphotosd's included.
-  `POST /api/storage/rebuild[/install]` stays okphotosd's (503); `/api/storage/roots*` are
-  go_api.c's; `/api/storage/previews/{build,warm}` are left to the backup module.
+  The catalog rebuild (`/api/storage/rebuild[/install]`, st_rebuild_go.c) is served with or
+  without a library (native/RECONCILE.md "Go library"); `/api/storage/roots*` are go_api.c's; `/api/storage/previews/{build,warm}` are left to the backup module.
 - Import (`import_go_layout`, "Import" below): `/api/fs/list`, `/api/import/sources`, the
   scan, its items and `/img/scan/` thumbnails, `POST /api/import`, `POST /api/import/in-place`;
   `import_recover` resumes interrupted imports (okphotosd's too). `/api/import/upload` (native
@@ -213,23 +245,67 @@ endpoint the operator did not name with `--okdisk` is never contacted.
   removed before the first library request after a start.
 - Develop (`develop_go_layout`, "Develop" below): edits and their history, paste, sessions,
   render, histogram, wb-pick, presets, export presets, export.
-- Everything else answers `503 unavailable` (never 404, never a write): rebuild.
-  `backup_reconcile_check` runs (the backup module serves the layout); `backup_recover` (the
+- `backup_reconcile_check` runs (the backup module serves the layout); `backup_recover` (the
   native root's journal) never runs on a Go layout, `backup_go_recover` (okphotosd's journal,
   "Restore") does.
 
 ## Restore (native/bk_restore_go.[ch], backup.c bk_run_restore_go)
 
-okphotosd's own journal, staging, lock and catalog identity (internal/backup/restore.go); the
-catalog this daemon serves is never swapped while it runs, so the install waits for the next
-start. A staged restore is never reported as a success: the job ends **failed** with the error
-`restart_required` and no result (the shared UI shows "Catalog restored" for any `done` restore
-job; here it shows that nothing was replaced, with the message "restart OkPhotos on the C backend
-to install it ... starting the Go backend instead discards it"). GET /api/backup carries
-`restore_pending` (`restart_required: true`) until the restart and `last_restore`
-(`installed`, `rejected`, `failed`) after it. While it is staged every write answers 503 and the
-automatic worker ("Automatic work" below) starts nothing: no apply, no prune, no backup, no row
-in the catalog that is about to be replaced.
+okphotosd's own journal, staging, lock and catalog identity (internal/backup/restore.go), and
+okphotosd's live swap: the restore job installs the snapshot itself and the **same process, on
+the same endpoint**, serves the restored catalog. No restart, by hand or hidden. The job ends
+`done` with okphotosd's result (`snapshot`, `library_id`, `assets`, `verify_job_id`: the
+reconcile's quick verify when both tier roots are online, else null); GET /api/backup carries
+`last_restore` (`installed`, `rejected`, `failed`) and `restore_pending: null`. Any refusal or
+failure ends the job `failed` with the catalog that was served still served; nothing is ever
+reported as restored that is not.
+
+How the catalog is replaced while the daemon runs (app.h "Live catalog maintenance",
+native/live.c; the install of a rebuilt catalog over a present one runs through the same four
+functions, RECONCILE.md "Go library"):
+
+1. `app_maint_begin`: the writer gate closes (write requests 503 `unavailable`, "the catalog is
+   being replaced (restore in progress)"; writer jobs are not submitted; the automatic worker -
+   apply policy, prune, backup scheduler - runs inside that gate and stays out), the write
+   requests in flight end (30 s at most), no other job of any kind may be queued or running (a
+   writer job - import, storage, backup - is not waited for: `job_running`; anything else is
+   given 30 s) and no other thread can submit one; then the reader gate closes and the requests
+   that read the catalog end (new ones get 503). Static files, `GET /api/events` and
+   `/api/jobs...` stay served, so the UI follows the job.
+2. okphotosd's journal is written; `app_maint_catalog_close` checkpoints the WAL into the file
+   and closes the one connection. `a->tier_mu` and `a->mu` stay held until a catalog is open
+   again, so no thread ever sees a closed handle.
+3. `backup_go_install_live` is the start-up recovery below, on the same journal: the staged copy
+   re-checked, the previous catalog kept by a hard link, the copy renamed over `okphotos.db`,
+   the install completed (rows, reconcile flag, config.json through the daemon's own store).
+   Every file state is one a start of this daemon or of okphotosd resolves; a crash is
+   completed or undone there. The journal STAYS until step 4 has the restored catalog open.
+4. `app_maint_catalog_open` opens the file in place with every check of a start
+   (`go_catalog_open`); then `backup_go_install_commit` removes the journal and the staging;
+   `backup_reconcile_check`; `app_maint_end`: import scans and develop sessions are dropped,
+   `import_recover` and `storage_recover` run on the new catalog (the reconcile verify starts),
+   the scheduler's bookkeeping restarts from the restore (lastTry = now), the gates open, and
+   `assets`/`folders` (reason `restore`), `settings`, `cache`, `plan` and `backup` events are
+   published.
+
+**Rollback (catalog and settings together).** An install that cannot be completed in step 3,
+or whose catalog does not open in step 4, is undone at once by the same process, as okphotosd's
+Restore rolls back: first config.json and the daemon's own copy of it are put back exactly as
+they were when the install began (`keep_settings: false` and unset root paths are written while
+completing, so a failure after that point would otherwise leave the previous catalog under the
+snapshot's settings), then the journal is removed, then the previous catalog takes the name
+`okphotos.db` again in one rename (on a new install the installed file is removed: no library
+again). The order makes every kill in between a state a start serves: journal still there - the
+start completes the restore, with the snapshot's settings again; journal gone, the restored
+catalog still in place - an installed restore under the kept settings, the previous catalog
+beside it as `okphotos.db.replaced-*`; never a journal over the previous catalog (which
+okphotosd's Recover would "complete"). The job ends `failed` (`io_error` or `snapshot_invalid`),
+`last_restore` is `failed`, and the previous catalog - the same file - is served again.
+
+If no catalog can be opened at the end (the restored one and the previous one both refuse), or
+the journal cannot be removed, the job fails, every gate stays closed (503 for everything but
+static files, events and jobs) and the journal stays for the next start: fail closed, never a
+guess.
 
 - `POST /api/backup/restore {root, snapshot, replace, keep_settings}` as storageapi postRestore:
   `replace` needed (409 `library_exists`), `keep_settings` defaults to true, a name that is not a
@@ -237,31 +313,73 @@ in the catalog that is about to be replaced.
   backup root (its path, or absent); any other path answers by its marker as `backup.OpenRoot`
   with this library: missing 404 `fs_not_found`, no marker 409 `marker_missing`, another library
   or role 409 `root_foreign` (`roles: ["backup"]`), unreadable 503 `root_offline`; another backup
-  root of this library 400 (only the configured one is read). An okdisk:// backup root: 501
-  `not_implemented` (okphotosd restores from it).
+  root of this library 400 (only the configured one is read). An okdisk:// backup root is
+  restored from when the operator authorized its endpoint (`--okdisk`, "Backup" above); an
+  unauthorized, missing-marker, foreign or unreachable one answers 503 `root_offline` and an
+  unauthorized one is never contacted. The root must hold the snapshot (404
+  `snapshot_not_found`) before the job starts.
+- A new install (no catalog in STATE, "library": null): `root` is required and names the backup
+  root, a local directory or an authorized okdisk:// root whose marker is a backup marker of
+  ANY library (`backup.OpenRoot(path, "")`: missing 404 `fs_not_found`, no marker 409
+  `marker_missing`, another role 409 `root_foreign`, unreadable 503 `root_offline`); `replace`
+  is not needed. `GET /api/backup/snapshots?root=` (and `validate=1`) lists that root the same
+  way. The snapshot's library_id must be the marker's; the journal has `"replaced": ""`;
+  STATE/catalog is made 0700; the staged copy is moved in, completed (the snapshot's working,
+  picked and backup root paths go to config.json where unset, its settings unless
+  `keep_settings`), the backup root restored from is recorded when none was configured, and the
+  library exists from then on, in the same process (import, storage and the scheduler start as
+  after `PUT /api/storage/roots`). A STATE that has folders but no catalog (`config_only`) is
+  such an install too: the backup root must still be named (the configured one is not restored
+  from unasked), the folders config.json already holds are KEPT (the snapshot's fill only unset
+  ones; the catalog's copies follow config.json) and a kept folder is this library's root only
+  if its marker says so (else offline: no marker is written, nothing is adopted). An okdisk://
+  root the snapshot records is written to config.json like any path, but its endpoint is not
+  authorized by that: it stays offline and is never contacted until the operator starts the
+  daemon with `--okdisk` for it or `--okdisk-from-config`. A new-install journal a crash left with the staged copy still
+  beside it is undone at the next start, as okphotosd's Recover undoes it (no library; restore
+  again); once the copy had moved in, the start completes it.
 - The job: candidates as Restore (the manifest's snapshot, then the others newest first; or the
   one named), each checked into `STATE/snapshots/restore-<name without .gz>` (okphotosd's
   staging path; MkdirAll 0700; leftovers `restore-*` cleared first): SHA-256 against the
   manifest or the catalog's row, gunzip (CRC, length), integrity_check, the library_id of the
   backup root's marker = this catalog's (catalog identity; another library's snapshot is skipped
-  as okphotosd skips it, `snapshot_invalid` when named), exactly this catalog's
-  schema_migrations and user_version, no work in progress (`app_live_work`), left in WAL with no
-  -wal/-shm. A schema or work-in-progress refusal stops the job (an older snapshot is not what
-  okphotosd would restore). Then the writer gate (as a native root's restore: write requests
-  503, writer jobs refused, in-flight writes drained) and okphotosd's journal
+  as okphotosd skips it, `snapshot_invalid` when named), exactly the shipped schema_migrations,
+  no work in progress (`app_live_work`), left in WAL with no -wal/-shm. **An older snapshot**
+  (its `schema_migrations` a contiguous prefix of the shipped ones) is migrated, as okphotosd's
+  catalog.Open migrates the staged copy: only after the hash, integrity_check and library checks
+  above passed, on the closed standalone staged copy, by `go_catalog_upgrade_staged`
+  (native/go_migrate.c: its own read-only checks of the older schema - names and SHA-256 of every
+  recorded migration, `user_version`, structure, foreign keys, no work in progress -, the
+  migration on a private 0700 scratch copy beside it, verified and renamed over the staged
+  file without creating a rollback copy in `STATE/snapshots/`). The migrated copy is then
+  checked again (integrity_check, exactly the shipped
+  migrations, the same library_id, no work in progress, its asset count) and re-hashed for the
+  journal; the snapshot file on the backup root is never touched and its `backups` row keeps the
+  file's own `schema_version`. There is no other way an older snapshot is accepted (no fallback
+  when the upgrade refuses it): a newer or foreign schema, or an older copy
+  `go_catalog_upgrade_staged` refuses, is `snapshot_invalid`. A schema or work-in-progress
+  refusal stops the job. From an okdisk
+  root the file is first downloaded to `STATE/snapshots/restore-<name>` (`od_get_fd`: verified
+  against the server's hash, every call guarded by the root's marker), compared with the
+  manifest's or the catalog row's SHA-256 and size, then read back through the same checks.
+  Then the live maintenance above and okphotosd's journal
   `STATE/snapshots/restore.json` ({staged, catalog, replaced, snapshot{Name, At, Path, SHA256,
   Size, Schema, Assets, State}, library_id, keep_settings}, MarshalIndent bytes, AtomicWrite)
   with one member okphotosd ignores: `native` (format `okphotos-native-staged-restore`, the
   staged copy's SHA-256, size, time).
-- At start (`backup_go_recover`, main.c go_prepare, STATE/lock held, config.json read, before
-  the catalog opens): the journal is read strictly (exact members and types, paths re-resolved
+- The install (`backup_go_install_live` in the job; `backup_go_recover` at a start, main.c
+  go_prepare, STATE/lock held, config.json read, before the catalog opens - for a journal a
+  crash left): the journal is read strictly (exact members and types, paths re-resolved
   into STATE/snapshots/restore-*, STATE/catalog/okphotos.db and okphotos.db.replaced-*; anything
   else: the daemon does not start and nothing is touched).
   - Staged here (`native`) and the copy present: re-checked (private regular file, one link,
     recorded SHA-256 and size, go_catalog_open's checks: WAL, quick_check, shipped migrations,
     library_id = the journal's, asset count, no work in progress); the current catalog must be
-    the journal's library and close cleanly (WAL checkpointed, no -wal/-shm left). Then it is
-    kept by a **hard link** `okphotos.db.replaced-<stamp>` and the staged copy is renamed over
+    the journal's library and close cleanly (`PRAGMA wal_checkpoint(TRUNCATE)` verified to return
+    `busy=0, log=0, checkpointed=0`, and neither `-wal` nor `-shm` remaining after close; if an
+    external reader holds the WAL, the swap is refused and the previous catalog is reattached).
+    Then it is kept by a **hard link** `okphotos.db.replaced-<stamp>` and the staged copy is
+    renamed over
     `okphotos.db` (fsync of both directories): the catalog file exists at every instant, and
     every state in between is one okphotosd's Recover reads correctly. A copy that fails is
     never installed (the staged copy and the journal go, `last_restore` "rejected"); staged
@@ -283,14 +401,19 @@ in the catalog that is about to be replaced.
 - okphotosd started instead of this daemon reads the same journal: a staged (not yet
   installed) restore is undone (its copy removed, the catalog unchanged: run the restore again);
   an install interrupted after the rename is completed by either daemon.
-- Limits: never migrates (an older or newer snapshot schema: restore with okphotosd); snapshots
-  with work in progress refused; only the configured local backup root; a catalog moved aside by
-  okphotosd's own interrupted swap (no `okphotos.db`) stops the native start before recovery
-  (go_layout's catalog check): okphotosd finishes it; STATE must support hard links; the
-  install needs a restart of THIS daemon (`make run BACKEND=c` again on the same STATE/CACHE):
-  until then the UI shows the restore job as not done, and switching to okphotosd first drops
-  the staged restore (the catalog and the backup are untouched; restore again from either
-  daemon).
+- A catalog moved aside by okphotosd's own interrupted swap (no `okphotos.db`, a journal,
+  `okphotos.db.replaced-*`): the native start reads the layout without a catalog, recovers the
+  journal under the lock (undo: the catalog back; or complete) and reads the layout again, so
+  the library is served - never "no library" over a catalog that exists.
+- Limits: a snapshot of a NEWER catalog schema or of another history is refused (update
+  OKPhotos, or restore it with the okphotosd that wrote it); an older one must be a clean prefix
+  with no work in progress; snapshots with work in progress are refused; only the configured
+  backup root is read (a local directory or an authorized okdisk:// root), or on a new install
+  the root the request names; STATE must support hard links (the previous catalog is kept by
+  one). A restore waits for no job: `409 job_running` while a writer job or the reconcile verify
+  of the last restore runs. After a kill inside a live install, starting okphotosd instead of
+  this daemon undoes a restore whose staged copy is still there (run it again) and completes one
+  whose copy had moved in.
 
 ## Automatic work (native/policy.[ch])
 
@@ -299,8 +422,8 @@ after `apply.idle_minutes`) and backup scheduler (`backup.schedule.mode` `off` /
 `interval`, `after_apply`), read from config.json at every evaluation; the last attempt comes
 from the catalog's newest backups row, so a switch between the daemons neither repeats nor
 forgets a backup. Work starts only through storage's and backup's own job paths, inside the
-writer gate (`app_writes_begin`): a restore or rebuild being staged, or staged, holds all of it
-until the restart. A library whose config.json says `daily` gets its missed backup at the first
+writer gate (`app_writes_begin`): a restore or the install of a rebuilt catalog holds all of it
+until the new catalog is served (the scheduler then counts from the restore). A library whose config.json says `daily` gets its missed backup at the first
 start of either daemon; tests that want none set `"mode": "off"` and `"policy": "manual"`.
 `native/tests/state_policy.sh` tests it on a fake clock.
 
@@ -375,9 +498,8 @@ The same engine as for a native root, on okphotosd's directories and with okphot
   `unavailable`, owner okphotosd, nothing applied); okphotosd's own adopt operation for an
   unknown file fails `not_implemented` and is never run here.
 - **Not done** (explicit errors, never invented success): adding photos from unknown files
-  (above), rebuild and its install (503: a rebuild catalogues every file as a new photo, which
-  only okphotosd's cataloguer does for its library), the previews endpoints (the backup
-  module's). A rename_sidecar refused for
+  (above; the catalog rebuild builds a NEW catalog instead, RECONCILE.md "Go library"), the
+  previews endpoints (the backup module's). A rename_sidecar refused for
   good fails the operation (okphotosd instead finishes it and leaves a sidecar_put to the plan).
 - `app_open_original` never fetches from an okdisk tier (a request thread): only the SSD copy is
   used, else `-ENOTSUP`; an offline tier without SSD copy is `-EHOSTDOWN`.
@@ -499,8 +621,8 @@ handlers as for a native root; what differs in a Go layout:
   develop and export read originals only through it.
 - `a->config_path` must not be written directly: `go_store_update` (go_config.h) is the one
   writer (validation, atomic write, catalog mirror).
-- Still okphotosd's: catalog rebuild, adopting unknown files as new photos, restore from an
-  okdisk:// backup root or of another schema, every migration.
+- Still okphotosd's: adopting unknown files as new photos into the served catalog, the
+  `rebuild-catalog` command line, restoring a snapshot of a newer catalog schema.
 
 ## Tests
 
@@ -573,6 +695,36 @@ handlers as for a native root; what differs in a Go layout:
   changes settings and the picked root (with its marker) and backs up; okphotosd starts on that
   config.json, sees them, lists the snapshot and rewrites config.json byte for byte the same;
   locks both ways; integrity and foreign keys checked.
+- `native/tests/go_migrate.sh` (in `make native-check`, no Go; with `OKPHOTOSD=...` also runs
+  real Go reopen and first-open WAL crash recovery): upgrades real generated v1/v2/v3 Go catalogs
+  under `--state` (verifying durable 0600 `.replaced-v*` pre-upgrade rollback copies), verifies
+  zero-copy current-schema WAL startup checks (including 0500 read-only dir proof), tests direct
+  `go_catalog_upgrade` (live, keeps rollback copy) vs `go_catalog_upgrade_staged` (staged
+  snapshots, zero rollback copies), fail-closed refusals (tampered/future/corrupt/dirty-WAL/
+  interrupted-work/simultaneous journals/bad `--okdisk`/unsupported config/held lock), and
+  HOOKS_BIN fault & crash points.
+- `native/tests/live_restore_wal.sh` (in `make native-check`, no Go): verifies live restore
+  refuses when an external SQLite reader blocks `PRAGMA wal_checkpoint(TRUNCATE)` or leaves
+  `-wal`/`-shm` files beside the catalog after close (reattaching the previous catalog in the
+  same process with old data and settings intact), and succeeds live once the reader releases.
+- `native/tests/state_rebuild.sh` (in `make native-check`, no Go): the catalog rebuild of a Go
+  library (RECONCILE.md "Go library"): lost catalog, lost STATE, replace installed live (job
+  `done`, same pid and endpoint, previous catalog kept, reads and writes at once), partial
+  candidates (never over a catalog; without one only with `accept_partial`), a candidate with
+  no unread count, tampered candidates, a new catalog that does not open (the kept one put
+  back), kills at every install step both in the running daemon and while the next start
+  completes it, a journal refused when the catalog changed, okdisk:// roots on the OKDisk
+  fixture. Opt-in with Go: `native/compat/state/rebuild.sh` (okphotosd's own rebuild as the
+  oracle, okphotosd reopens the live-installed catalog) and `native/compat/okdisk/rebuild.sh`
+  (the same on a real OKDisk server, `OKDISK_SERVER=go` or `OKDISK_SERVER=c`).
+- `native/tests/state_restore_safety.sh` (in `make native-check`, no Go): a snapshot of an older
+  catalog schema restored live (migrated on the staged copy after its checks; older snapshots of
+  another library or with work in progress and a newer-schema snapshot refused with nothing
+  staged); a restore failing after config.json took the snapshot's settings (catalog and
+  settings back in the same process; kills inside that undo; a new install left without a
+  library); okphotosd's moved-aside catalog recovered and served; a restore into a STATE with
+  folders but no catalog (folders kept, not adopted; an inherited okdisk:// root never
+  contacted until the operator authorizes it).
 - `native/tests/state_storage.sh` (in `make native-check`, no Go): the storage engine on
   Go-shaped trees with inbox assets as okphotosd's ingest leaves them: store (queued by ingest or
   by recovery), promote, demote, move, trash and empty trash, deep verify, retry, cache and temp
@@ -602,11 +754,15 @@ handlers as for a native root; what differs in a Go layout:
   checkout against okdisk-dav (`OD_CLIENT_REV=worktree`, the default; no pinned commit).
 
 - `native/compat/state/restore.sh` (opt-in, real Go, HOOKS_BIN): two okphotosd libraries;
-  wrong-library roots and snapshots refused before staging; staging (journal members, paths,
-  WAL copy, writes refused); okphotosd restarting undoes it; native restarting installs it
-  (catalog, replaced, rows, reconcile flag and verify, config.json bytes); okphotosd and native
+  wrong-library roots and snapshots refused before staging; the live restore (job `done`, same
+  pid and endpoint, catalog, replaced, rows, reconcile flag and verify, config.json bytes);
+  inside the install (journal members, paths, WAL copy, requests refused); okphotosd and native
   reopen; keep_settings false; power loss at 40/41 (staging) and 42-45 (install) restarted by
-  native or okphotosd; a tampered copy rejected; a malformed journal stops the start untouched.
+  native or okphotosd; a tampered copy rejected; a malformed journal stops the start untouched;
+  a new install; and a snapshot written by an OLDER okphotosd (built from this repository's
+  history, the commit before the newest migration; `OKPHOTOSD_OLD=/path` or `=skip`) of a
+  library the current okphotosd then migrated: restored live by native, no restart, reopened by
+  the current okphotosd with no conversion.
 - `native/compat/state/adopt.sh` (opt-in, real Go): a misplaced photo of an okphotosd library
   re-pointed by native, a plan with a new photo refused whole, other bytes never re-pointed or
   added; okphotosd's own verify then finds nothing missing or misplaced.

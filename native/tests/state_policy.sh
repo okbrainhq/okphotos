@@ -21,8 +21,9 @@
 # skips an unchanged catalog, an empty catalog and an offline root (no job, state failed, retry
 # after 5 s ±20 %), then runs once the root is back; GET /api/backup reports last_attempt_at and
 # next_at. The worker starts after recovery, stops before the shutdown (exit 0, quickly, with the
-# real 30 s tick), and the native layout has no scheduler. A staged restore (job ended failed
-# `restart_required`) holds the whole worker until the restart: no apply, no backup, no row.
+# real 30 s tick), and the native layout has no scheduler. A restore that is installing (held at
+# a hooks hold point) keeps the whole worker out while the catalog is replaced: no apply, no
+# backup, no row; afterwards the scheduler runs on the restored catalog, counting from the restore.
 # First-run on a new STATE starts the worker once-only after the first PUT /api/storage/roots
 # creates the library, runs recoveries and saves config.json (without restart), stays gated
 # before then, handles start failure cleanly, and synchronizes with shutdown.
@@ -394,60 +395,73 @@ grep -q 'backup: scheduled backup skipped: catalog is empty (0 assets)' "$S/d.er
 stays_eq "empty: no job" "0:0" bkjobs
 stop
 
-# ==== 3b. a staged restore: nothing automatic runs until the restart ================================
-# The restore job of a Go library ends `failed restart_required` (never a success while the
-# install waits for the restart); from then on the worker stays outside the closed writer gate:
-# no scheduled apply, no scheduled backup, no row in the catalog that is about to be replaced.
+# ==== 3b. a restore: nothing automatic runs while the catalog is replaced ===========================
+# The restore job of a Go library installs the snapshot live (same process). While it holds the
+# library (hold point 32 of the hooks binary: staged and journaled, the swap not begun) the worker
+# stays outside the closed writer gate: no scheduled apply, no scheduled backup, no row in the
+# catalog that is about to be replaced. Afterwards the scheduler runs again on the restored
+# catalog, counting from the restore (backup.Service.Restore: lastTry = now).
 T="$S/lib5"
 mkgo "$T"
 A=$(addasset "$T" a.jpg 'alpha bytes')
 B=$(addasset "$T" b.jpg 'beta bytes')
 clock 2027-04-01T01:00:00Z
 : >"$S/d.err"
-start -- --state "$T/state" --cache "$T/cache" || exit 1
+HOLDF="$S/restore.hold"
+rm -f "$HOLDF"
+start BK_HOLD_AT=32 BK_HOLD_FILE="$HOLDF" -- --state "$T/state" --cache "$T/cache" || exit 1
+PID5=$SERVER
 wait_ops
 req POST /api/backup/run '{}'
-eq "staged restore: a manual backup to restore from" "$CODE" 202
-until_eq "staged restore: backup done" "1:1" bkjobs
+eq "restore: a manual backup to restore from" "$CODE" 202
+until_eq "restore: backup done" "1:1" bkjobs
 SNAP=$(db "SELECT name FROM backups WHERE state = 'ok' ORDER BY at DESC LIMIT 1")
 put '{"apply":{"policy":"scheduled","at":"02:00"},"backup":{"schedule":{"mode":"daily","at":"03:00"}}}'
 mark "$A" pick
 req GET /api/storage/plan
-eq "staged restore: the plan has work for 02:00" "$(jqb '.groups[] | select(.kind == "promote") | .count')" 1
-jobend() { curl -sS "${URL%/}/api/jobs/$1" | jq -r '.job | select(.state == "done" or .state == "failed" or .state == "cancelled") | .state + "/" + (.error.error // "") + "/" + (.result | tojson)'; }
+eq "restore: the plan has work for 02:00" "$(jqb '.groups[] | select(.kind == "promote") | .count')" 1
+jobend() { curl -sS "${URL%/}/api/jobs/$1" | jq -r '.job | select(.state == "done" or .state == "failed" or .state == "cancelled") | .state + "/" + (.error.error // "") + "/" + (.result.snapshot.name // "")'; }
 alljobs() { curl -sS "${URL%/}/api/jobs?limit=200" | jq -r '.jobs | length'; }
+: >"$HOLDF"
 for _ in $(seq 100); do
   req POST /api/backup/restore "{\"snapshot\":\"$SNAP\",\"replace\":true}"
   [ "$CODE/$(jqb .error)" = 409/job_running ] || break
   sleep 0.1
 done
-eq "staged restore: accepted" "$CODE" 202
-until_eq "staged restore: the job is not a success" "failed/restart_required/null" jobend "$(jqb .job_id)"
-eq "staged restore: pending" "$(bkstatus '.restore_pending | [.snapshot, .restart_required] | @csv')" "\"$SNAP\",true"
-[ -f "$T/state/snapshots/restore.json" ] && pass || fail "staged restore: no journal"
+eq "restore: accepted" "$CODE" 202
+RJ=$(jqb .job_id)
+until_eq "restore: held with the library quiet" 1 grep -c 'test hold point 32' "$S/d.err"
+[ -f "$T/state/snapshots/restore.json" ] && pass || fail "restore: no journal at the hold"
 req POST /api/assets/marks "{\"ids\":[$B],\"flag\":\"pick\"}"
-eq "staged restore: writes refused" "$CODE" 503
+eq "restore: writes refused meanwhile" "$CODE" 503
 HELD="$(batches)/$(okrows)/$(bkjobs)/$(alljobs)"
-eq "staged restore: before the times pass" "$HELD" "0/1/1:1/$(alljobs)"
+eq "restore: before the times pass" "$HELD" "0/1/1:1/$(alljobs)"
 clock 2027-04-01T02:00:30Z
-stays_eq "staged restore: no scheduled apply at 02:00" "$HELD" sh -c "echo \"\$(sqlite3 '$T/state/catalog/okphotos.db' 'SELECT count(*) FROM batches')/\$(sqlite3 '$T/state/catalog/okphotos.db' \"SELECT count(*) FROM backups WHERE state = 'ok'\")/\$(curl -sS '${URL%/}/api/jobs?kind=backup&limit=200' | jq -r '[.jobs[] | .state] | (length | tostring) + \":\" + (map(select(. == \"done\")) | length | tostring)')/\$(curl -sS '${URL%/}/api/jobs?limit=200' | jq -r '.jobs | length')\""
+stays_eq "restore: no scheduled apply at 02:00" "$HELD" sh -c "echo \"\$(sqlite3 '$T/state/catalog/okphotos.db' 'SELECT count(*) FROM batches')/\$(sqlite3 '$T/state/catalog/okphotos.db' \"SELECT count(*) FROM backups WHERE state = 'ok'\")/\$(curl -sS '${URL%/}/api/jobs?kind=backup&limit=200' | jq -r '[.jobs[] | .state] | (length | tostring) + \":\" + (map(select(. == \"done\")) | length | tostring)')/\$(curl -sS '${URL%/}/api/jobs?limit=200' | jq -r '.jobs | length')\""
 clock 2027-04-01T03:00:30Z
-stays_eq "staged restore: no scheduled backup at 03:00" "1:1" bkjobs
-eq "staged restore: nothing started, nothing written" "$(batches)/$(okrows)/$(bkjobs)/$(alljobs)" "$HELD"
-eq "staged restore: ops untouched" "$(db "SELECT count(*) FROM ops WHERE state IN ('queued','running','cancelled')")" 0
-eq "staged restore: the worker says why (once)" "$(grep -c 'policy: a restore or rebuild is staged or being staged' "$S/d.err")" 1
-eq "staged restore: no automatic apply" "$(grep -c 'storage: automatic apply' "$S/d.err")" 0
-eq "staged restore: no scheduled backup" "$(grep -c 'backup: scheduled backup started' "$S/d.err")" 0
-[ -f "$T/state/snapshots/restore.json" ] && pass || fail "staged restore: the journal is gone"
+stays_eq "restore: no scheduled backup at 03:00" "1:1" bkjobs
+eq "restore: nothing started, nothing written" "$(batches)/$(okrows)/$(bkjobs)/$(alljobs)" "$HELD"
+eq "restore: ops untouched" "$(db "SELECT count(*) FROM ops WHERE state IN ('queued','running','cancelled')")" 0
+eq "restore: the worker says why (once)" "$(grep -c 'policy: the catalog is being replaced' "$S/d.err")" 1
+eq "restore: no automatic apply" "$(grep -c 'storage: automatic apply' "$S/d.err")" 0
+eq "restore: no scheduled backup" "$(grep -c 'backup: scheduled backup started' "$S/d.err")" 0
+[ -f "$T/state/snapshots/restore.json" ] && pass || fail "restore: the journal is gone before the install"
+# released: installed by the same process; the worker runs again on the restored catalog
+rm -f "$HOLDF"
+until_eq "restore: the job is a success" "done//$SNAP" jobend "$RJ"
+kill -0 "$PID5" 2>/dev/null && [ "$SERVER" = "$PID5" ] && pass || fail "restore: the daemon did not stay"
+grep -q "backup: recover: the restore of $SNAP was installed" "$S/d.err" && pass || fail "restore: not installed: $(tail -5 "$S/d.err")"
+eq "restore: last_restore" "$(bkstatus .last_restore.state)/$(bkstatus .restore_pending)" installed/null
+eq "restore: the snapshot's catalog (A not picked)" "$(db "SELECT flag FROM assets WHERE id = $A")" none
+[ -f "$T/state/snapshots/restore.json" ] && fail "restore: the journal is left" || pass
+until_eq "restore: writes resumed" 1 grep -c 'policy: writes resumed' "$S/d.err"
+eq "restore: the 03:00 that passed during the restore is not run on the restored catalog" "$(bkstatus .next_at)" 2027-04-02T03:00:00Z
+stays_eq "restore: no backup right after it" "1:1" bkjobs
+clock 2027-04-02T03:00:30Z
+until_eq "restore: the scheduler runs again the next day" "2:2" bkjobs
+eq "restore: that backup is recorded in the restored catalog" "$(db "SELECT count(*) FROM backups WHERE state = 'ok' AND name <> '$SNAP'")" 1
 stop
-# the restart with this daemon installs it; the scheduler then runs again (the missed daily time)
-start -- --state "$T/state" --cache "$T/cache" || exit 1
-grep -q "backup: recover: the restore of $SNAP was installed" "$S/d.err" && pass || fail "restart: not installed: $(tail -5 "$S/d.err")"
-eq "restart: last_restore" "$(bkstatus .last_restore.state)/$(bkstatus .restore_pending)" installed/null
-eq "restart: the snapshot's catalog (A not picked)" "$(db "SELECT flag FROM assets WHERE id = $A")" none
-until_eq "restart: the scheduler runs again" "2:2" bkjobs
-stop
-eq "staged restore: integrity" "$(db 'PRAGMA integrity_check')/$(db 'PRAGMA foreign_key_check' | wc -l)" ok/0
+eq "restore: integrity" "$(db 'PRAGMA integrity_check')/$(db 'PRAGMA foreign_key_check' | wc -l)" ok/0
 
 # ==== 3c. first-run on a new STATE: policy starts once-only after PUT /api/storage/roots =========
 T="$S/lib_first"

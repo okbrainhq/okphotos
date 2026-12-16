@@ -342,8 +342,8 @@ eq "temp missing refused" "$CODE/$(jqb .param)" 400/path
 eq "refusals change nothing" "$(sha256sum <"$T/state/config.json")" "$CFG"
 req PUT /api/storage/temp '{"path":null}'
 eq "temp reset" "$CODE/$(jq -r '.temp_dir // "unset"' "$T/state/config.json")" "200/unset"
-req POST /api/storage/rebuild '{}'
-eq "rebuild stays okphotosd's" "$CODE" 503
+req POST /api/storage/rebuild '{"nope":1}'
+eq "rebuild served (state_rebuild.sh tests it): a bad body reads nothing" "$CODE/$(jqb .param)" 400/nope
 req POST /api/storage/previews/build '{}'
 [ "$CODE" != 200 ] && pass || fail "previews/build answered by storage"
 stop

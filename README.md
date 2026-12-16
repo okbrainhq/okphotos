@@ -10,12 +10,12 @@ OKPhotos keeps two daemons, both supported:
 | `BACKEND` | Builds | Own output | Needs |
 |---|---|---|---|
 | `go` (default, also when unset) | C core, Go daemon, tools - exactly as plain `make build` | `build/okphotosd` | Go 1.22+, no SDK |
-| `c` | C core + the existing `make native` target; never runs Go | `build/okphotos-native` | OkCore 0.4.1 SDK |
+| `c` | C core + the existing `make native` target; never runs Go | `build/okphotos-native` | OkCore 0.4.2 SDK (pinned, `native/native.mk`) |
 
 ```
 make build                                  # = BACKEND=go
-make build BACKEND=c OKCORE_SDK=$PWD/build/okcore-0.4.1
-make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.1   # SDK, offline copy
+make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2   # SDK, offline copy (once)
+make build BACKEND=c OKCORE_SDK=$PWD/build/okcore-0.4.2                 # (the default SDK path: OKCORE_SDK may be left out)
 ```
 
 - On Linux every successful build also points **`build/selected/okphotosd`** at the backend
@@ -37,7 +37,7 @@ shim for the C builds, a failed C build, invalid values, `make -j4`, and the two
 
 ```
 make run                                             # okphotosd (Go, the default), var/state, var/cache, port 8780
-make run BACKEND=c OKCORE_SDK=$PWD/build/okcore-0.4.1   # the Go-free C daemon, the same STATE/CACHE/PORT
+make run BACKEND=c OKCORE_SDK=$PWD/build/okcore-0.4.2   # the Go-free C daemon, the same STATE/CACHE/PORT
 make run BACKEND=c STATE=$HOME/okp/state CACHE=$HOME/okp/cache PORT=8781 OKDISK=config
 ```
 
@@ -54,9 +54,13 @@ The C daemon (`build/okphotos-native`) accepts okphotosd's flags and spellings (
   (`config.json` defaults, no library). Settings -> storage folders creates the library ("Create
   the library") or saves the folders only ("Save storage folders only"). The C daemon needs
   explicit STATE and CACHE for this and refuses a non-empty STATE that okphotosd did not make.
-- **No migration by C.** The C daemon opens only a catalog with exactly its migrations; an older
-  catalog is refused untouched (open it once with its okphotosd release). It never adopts files
-  it does not know.
+- **Upgrades.** Either daemon upgrades a catalog an older release left: okphotosd when it
+  opens it, the C daemon at its start, under the same lock, after it checked the catalog
+  read-only with zero copy on current-schema WALs (a clean, idle catalog whose migrations are a
+  prefix of this release's; the upgrade is made on a private copy, preserves an independent
+  pre-upgrade rollback copy `STATE/catalog/okphotos.db.replaced-v*`, and installs in one
+  rename). A catalog of a NEWER release, a damaged one, or one with work in progress is refused
+  untouched. The C daemon never adopts files it does not know.
 - **okdisk:// roots.** okphotosd uses the okdisk roots of `config.json` as before. The C daemon
   opens no network connection unless granted: `OKDISK='okdisk://IP:PORT/Share ...'` (numeric hosts)
   and/or `OKDISK=config` (the okdisk roots `config.json` already holds at start). A folder a
@@ -69,18 +73,45 @@ The C daemon (`build/okphotos-native`) accepts okphotosd's flags and spellings (
   too); develop, saved edits, presets and export; storage plans, apply and verify; backups; and
   the schedules you set (apply `scheduled`/`idle`, backup `daily`/`interval`/after apply), which
   run in whichever daemon is started.
-- **Restore with C needs one more start of C.** The C daemon checks and stages the snapshot but
-  never swaps the catalog it is serving: the restore job ends as *not done* ("restart OkPhotos on
-  the C backend to install it"), changes are refused (503) and nothing scheduled runs until you
-  stop it and run the same `make run BACKEND=c ...` again. That start installs the snapshot and
-  keeps the previous catalog as `STATE/catalog/okphotos.db.replaced-*`. Starting Go instead drops
-  the staged restore and keeps the current catalog (nothing is lost; restore again).
-- **Still Go only.** Rebuilding the catalog from the folders, adopting unknown files as new
-  photos, restoring from an okdisk:// backup folder or from a snapshot of another version, and
-  upgrades (migrations). C refuses these (503/501) and changes nothing.
+- **Restore with C is live.** Backup -> Restore (or a restore on a new STATE, naming the backup
+  folder) is installed by the running C daemon: same process, same address, no restart; the job
+  ends *done* only when the restored catalog is being served (after verifying the WAL checkpoint
+  completed and no `-wal`/`-shm` files remain). The previous catalog is kept as
+  `STATE/catalog/okphotos.db.replaced-*`. A snapshot an older release wrote is upgraded on its
+  private staged copy first (after its hash, integrity and library were checked, without leaving
+  stray rollback copies in `STATE/snapshots/`). A snapshot of
+  another library, of a newer release, damaged, or with work in progress is refused and the
+  catalog you had keeps being served; if the restore fails after settings were taken from the
+  snapshot, the previous catalog AND the previous settings come back. Local and granted
+  okdisk:// backup folders.
+- **Rebuilding a catalog with C is live too.** Storage -> rebuild reads the working and picked
+  folders (local or granted okdisk://) and builds a candidate; installing it is always a second,
+  explicit step. With no catalog (lost) it becomes the catalog at once; over an existing catalog
+  it needs `"replace": true` and is swapped in by the running daemon (same process, no restart),
+  the previous catalog kept as `okphotos.db.replaced-*`. A scan that could not read every file
+  never replaces a catalog, and is installed where there is none only with
+  `"accept_partial": true`. Nothing in the folders is written.
+- **If the C daemon is killed during an install** the next start of C completes or undoes it
+  (okphotosd does the same for a restore; an interrupted *rebuild* install is finished only by C,
+  and refused if okphotosd changed the catalog in between).
+- **Still Go only.** Adopting unknown files as new photos into a served catalog, the
+  `rebuild-catalog` command line, and restoring a snapshot written by a newer release. C refuses
+  these (503/501) and changes nothing.
 
 `make test-backend-launch` (opt-in, needs Go and the SDK) proves it with `make run` itself:
 C first -> Go -> C, Go first -> C -> Go and Go `config_only` -> C creates -> Go, on numeric
 127.0.0.1 with a private HOME. The packaged C daemon has the same flags:
 `bin/okphotos-native-launch --state DIR --cache DIR [--port N] [--okdisk URI]... [--okdisk-from-config]`
-(`native/dist/README`). Details and limits: `native/EXISTING.md`.
+(`native/dist/README`). Details and limits: `native/EXISTING.md` (restore, upgrades),
+`native/RECONCILE.md` (rebuild).
+
+The C daemon's own tests (no Go, no network beyond numeric 127.0.0.1, all data generated under
+`build/`), and the opt-in ones that run the real okphotosd against the same library:
+
+```
+make native-check NATIVE_SDK=$PWD/build/okcore-0.4.2      # native/tests/*.sh, both binaries (the default SDK path)
+B=$PWD/build/okphotos-native H=$PWD/build/native/okphotos-native-hooks
+GOPROXY=off GOTOOLCHAIN=local make daemon                 # build/okphotosd, for the two below
+BIN=$B HOOKS_BIN=$H bash native/compat/state/restore.sh   # live restore; also a snapshot an older okphotosd wrote
+BIN=$B HOOKS_BIN=$H bash native/compat/state/rebuild.sh   # live rebuild install; okphotosd's rebuild as the oracle
+```

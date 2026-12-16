@@ -422,6 +422,17 @@ int im_init(app *a) {
 
 int import_recover(app *a) { return im_init(a); }
 
+/* app.h "Live catalog maintenance": another catalog was installed (storageapi dropScans). Every
+ * scan is forgotten: its duplicate and name decisions were made against the old catalog. No scan
+ * or import job runs then (the maintenance waited for every job). */
+void import_catalog_replaced(app *a) {
+    (void)a;
+    pthread_mutex_lock(&G.mu);
+    for (int i = 0; i < IM_MAX_SCANS; i++)
+        if (G.scans[i]) drop_scan_locked(i);
+    pthread_mutex_unlock(&G.mu);
+}
+
 /* ---- GET /api/fs/list ------------------------------------------------------------------------- */
 
 typedef struct fsent {

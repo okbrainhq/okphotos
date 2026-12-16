@@ -25,7 +25,9 @@
 
 #include "bk_backup.h"
 #include "bk_restore_go.h"
+#include "go_config.h"
 #include "go_layout.h"
+#include "go_setup.h"
 #include "od_client.h"
 #include "policy.h"
 #include "pv.h"
@@ -94,10 +96,18 @@ static int bk_drain_ms(void)
     const char *s = getenv("BK_DRAIN_MS");
     return s && atoi(s) > 0 ? atoi(s) : BK_DRAIN_MS;
 }
+/* BK_FAIL_AT=N: step N of a live install fails without ending the process (46: the restored
+ * catalog is treated as one the daemon cannot open). */
+static int bk_fail_point(int n)
+{
+    const char *s = getenv("BK_FAIL_AT");
+    return s && atoi(s) == n;
+}
 #else
 #define bk_crash_point(n) ((void)0)
 #define bk_hold_point(n) ((void)0)
 #define bk_drain_ms() BK_DRAIN_MS
+#define bk_fail_point(n) 0
 #endif
 
 /* ---- errors -------------------------------------------------------------------------------- */
@@ -1537,8 +1547,12 @@ static int bk_check_snapshot(const char *dir, const char *name, const char *expe
             rc = -2, bk_fail(e, "snapshot_invalid", "%s: library_id %s differs from the backup root's %s", name,
                              c->library_id[0] ? c->library_id : "(none)", want_lib);
         /* Work the snapshot recorded in progress would be resumed against tier files that have
-         * moved on since (app.h "restore reconcile"): such a snapshot is never restored. */
-        else if ((lw = app_live_work(db, NULL, why, sizeof why)) != 0)
+         * moved on since (app.h "restore reconcile"): such a snapshot is never restored. A Go
+         * library's snapshot of an older schema has not every table this query reads: its work in
+         * progress is checked by go_catalog_upgrade_staged before it migrates the staged copy,
+         * and again on the migrated copy (bk_stage_schema). */
+        else if (!(want_schema == 0 && c->schema < go_catalog_migration_count()) &&
+                 (lw = app_live_work(db, NULL, why, sizeof why)) != 0)
             rc = -3, bk_fail(e, "snapshot_invalid", "%s: %s; restoring it would resume that work", name,
                              lw < 0 ? "its work in progress cannot be read" : why);
         /* A self-contained file for the rename into place: no WAL beside it. */
@@ -1562,6 +1576,10 @@ typedef struct bk_job {
     int ran;
     char snapshot[BK_NAME_LEN + 1]; /* restore: "" = newest valid */
     int replace, keep_settings;
+    /* A Go layout without a library (a new install): the backup root the request named, a
+     * local directory or an authorized okdisk:// root with a backup marker of any library. */
+    int fresh;
+    char from[PATH_MAX];
 } bk_job;
 
 static int bk_cancelled(ok_job *j) { return j && ok_job_cancelled(j); }
@@ -1613,7 +1631,7 @@ static int bk_library_id(app *a, char out[33], bk_err *e)
 static int bk_repair(app *a, ok_job *j, const bk_paths *p, sqlite3 *m, bk_err *e)
 {
     if (bk_exists(p->journal)) /* a staged restore: its copy stays until the next start */
-        return bk_fail(e, "restore_pending", "a restore is staged; restart the daemon to install it");
+        return bk_fail(e, "restore_pending", "a restore was interrupted; restart OkPhotos so that it is completed or undone");
     bk_clean_dir(p->snaps, BK_CLEAN_STAGING);
     bk_clean_dir(p->bcat, BK_CLEAN_ROOT);
     if (bk_locked_exec(a, "DELETE FROM backups WHERE state = 'local'", NULL, NULL))
@@ -2619,7 +2637,7 @@ static int bk_od_validate_one(od_client *c, const char *dir, bk_lent *s, const c
         snprintf(s->err, sizeof s->err, "%s: the database fails its integrity check: %s", s->name, ic ? ic : "not a database");
     else if (db_int(db, "SELECT ifnull(max(version), 0) FROM schema_migrations", &schema))
         snprintf(s->err, sizeof s->err, "%s: not a valid catalog: schema_migrations: %s", s->name, sqlite3_errmsg(db));
-    else if (schema > know)
+    else if (know > 0 && schema > know)
         snprintf(s->err, sizeof s->err, "%s was written by a newer OKPhotos (catalog schema %lld; this program knows up to %lld)",
                  s->name, schema, know);
     else if (db_int(db, "SELECT count(*) FROM assets", &assets) ||
@@ -2650,7 +2668,15 @@ done:
     return rc;
 }
 
-static int bk_get_snapshots_od(app *a, const bk_paths *p, int validate, ok_response *res)
+struct bk_rsrc;
+static int bk_fresh_root(app *a, const char *path, struct bk_rsrc *r, int *status, const char **code, char *msg, size_t mcap);
+static int bk_fresh_reply(ok_response *res, int status, const char *code, const char *msg);
+static void bk_rsrc_close(struct bk_rsrc *r);
+
+/* given (with its library and the root as the request named it): the client of a backup root
+ * named on a new install, owned by this call; NULL: the configured backup root. */
+static int bk_get_snapshots_od(app *a, const bk_paths *p, od_client *given, const char *given_lib, const char *given_root,
+                               int validate, ok_response *res)
 {
     char err[256] = "", lib[33];
     bk_err e = {{0}, {0}};
@@ -2661,14 +2687,14 @@ static int bk_get_snapshots_od(app *a, const bk_paths *p, int validate, ok_respo
     int rc = -1, nv = 0;
     char work[PATH_MAX] = "";
     sqlite3 *m = jmem();
-    od_client *c = app_root_okdisk(a, "backup", err, sizeof err);
+    od_client *c = given ? given : app_root_okdisk(a, "backup", err, sizeof err);
     if (!m)
         goto out;
     if (!c) {
         rc = app_json(res, 503, "{\"error\":\"root_offline\",\"message\":\"the backup root is not online\",\"root\":\"backup\"}");
         goto out;
     }
-    snprintf(lib, sizeof lib, "%s", a->library_id);
+    snprintf(lib, sizeof lib, "%s", given ? given_lib : a->library_id);
     od_err oe = od_online(c);
     bk_manifest mf;
     int have_mf = 0;
@@ -2690,7 +2716,7 @@ static int bk_get_snapshots_od(app *a, const bk_paths *p, int validate, ok_respo
         }
         goto out;
     }
-    int nrows = bk_rows(a, &rows);
+    int nrows = given ? 0 : bk_rows(a, &rows); /* a new install has no catalog to compare with */
     if (nrows < 0)
         goto out;
     v = calloc((size_t)l.n + (size_t)nrows + 1, sizeof *v);
@@ -2790,7 +2816,7 @@ static int bk_get_snapshots_od(app *a, const bk_paths *p, int validate, ok_respo
         }
     }
     sb_s(&b, "{\"root\":");
-    sb_q(&b, p->rpath);
+    sb_q(&b, given ? given_root : p->rpath);
     sb_s(&b, ",\"library_id\":");
     sb_q(&b, lib);
     sb_s(&b, ",\"snapshots\":[");
@@ -3036,11 +3062,12 @@ out:
 
 /* ---- restore ------------------------------------------------------------------------------- */
 
-/* A restore never swaps the catalog while the daemon uses it. The restore job only fetches and
- * checks the snapshot into state/snapshots/restore-<stamp>.db and writes the journal
- * state/snapshots/restore.json with phase "staged"; from then on backup_restore_pending is 1
- * and writes are refused, so nothing is written that the restore would silently discard. The
- * next start (backup_recover, root locked, catalog not open, no job runner, no listener)
+/* A restore swaps the catalog only while nothing uses it. The restore job fetches and checks the
+ * snapshot into state/snapshots/restore-<stamp>.db and writes the journal
+ * state/snapshots/restore.json with phase "staged"; then, inside a live maintenance (app.h: no
+ * writer, no other job, no reader, the catalog closed), it runs the install below itself and
+ * the daemon serves the restored catalog - same process, same endpoint. The install is the one
+ * a start runs on a journal a crash left (backup_recover: root locked, catalog not open), which
  * verifies the staged copy again and installs it:
  *   phase "staged"      verify (private regular file, size + SHA-256, integrity, schema,
  *                       library_id = the root marker's); a copy that fails is never installed
@@ -3378,21 +3405,48 @@ static int bk_pick_replaced(const bk_paths *p, const char *stamp, char *rel, siz
     return -1;
 }
 
-/* The restore job: fetch and check a snapshot into state/snapshots, then stage it for the next
- * start (journal phase "staged"). a->db is only read; the catalog is never closed or moved. */
 static int bk_run_restore_go(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *e);
+static int bk_install(const bk_paths *p, bk_journal *jn, const char *want_lib, int *installed);
+static int bk_rollback_live(const bk_paths *p, const bk_journal *jn);
 
+/* Go's restoreResult (storageapi/backupapi.go): the full Snapshot (row.snapshot()), library_id,
+ * assets and verify_job_id - the quick verify the reconcile of the restored catalog started
+ * (storage_recover, when both tier roots are online), else null. */
+static void bk_result_json(sb *res, ok_job *j, const char *name, const char *at, long long size, const char *sha,
+                           long long schema, long long assets, int latest, const char *lib)
+{
+    sb_s(res, "{\"snapshot\":{\"name\":");
+    sb_q(res, name);
+    sb_s(res, ",\"at\":");
+    sb_q(res, at);
+    sb_f(res, ",\"size\":%lld,\"sha256\":", size);
+    sb_q(res, sha);
+    sb_f(res, ",\"schema\":%lld,\"assets\":%lld,\"state\":\"ok\",\"latest\":%s},\"library_id\":", schema, assets,
+         latest ? "true" : "false");
+    sb_q(res, lib);
+    /* the verify started after this job (it may have ended already on a small library) */
+    long long self = j ? wire_job_seq(j) : -1;
+    long long vj = self > 0 ? wire_jobs_newest("storage_verify", self) : 0;
+    if (vj > 0)
+        sb_f(res, ",\"assets\":%lld,\"verify_job_id\":\"j_%05lld\"}", assets, vj);
+    else
+        sb_f(res, ",\"assets\":%lld,\"verify_job_id\":null}", assets);
+}
+
+/* The restore job of a native root: fetch and check a snapshot into state/snapshots, write the
+ * journal, then install it live - the library quiet, the catalog closed, the start's own install
+ * (bk_install) - and serve the restored catalog from the same process. */
 static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *e)
 {
     if (a->layout == APP_LAYOUT_GO)
         return bk_run_restore_go(a, j, bj, res, e);
     bk_paths p;
     sqlite3 *m = jmem();
-    char staged_rel[64], staged[PATH_MAX], stamp[24];
+    char staged_rel[64], staged[PATH_MAX], stamp[24], merr[400];
     static bk_snap s[BK_MAX_SNAPS];
     bk_journal jn;
     bk_check c;
-    int rc = -1, gated = 0;
+    int rc = -1, quiet = 0, journaled = 0;
     memset(&jn, 0, sizeof jn);
     staged[0] = 0;
     if (!m)
@@ -3417,16 +3471,13 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
     }
     long long live_schema = 0;
     pthread_mutex_lock(&a->mu);
-    char *prev = a->db ? bk_settings_load(a->db, m, p.root) : NULL;
     if (a->db)
         db_int(a->db, "PRAGMA user_version", &live_schema);
     pthread_mutex_unlock(&a->mu);
-    if (!prev || live_schema <= 0) {
-        free(prev);
+    if (live_schema <= 0) {
         bk_fail(e, "io_error", "reading the current catalog");
         goto out;
     }
-    jn.prev_config = prev;
 
     /* 1: candidates, fetched and checked one at a time. */
     bk_manifest mf;
@@ -3509,27 +3560,30 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
         goto out;
     }
 
-    /* 2: from here on nothing may write the library (its work would be discarded by the install,
-     * or act on files the restored catalog does not know): the writer gate closes (new write
-     * requests get 503 and writer jobs are not submitted), the write requests in progress end,
-     * and then no writer job may be queued or running. Any failure below opens the gate again;
-     * once staged it stays closed until the restart. */
+    /* 2: the library goes quiet (app.h "Live catalog maintenance"): the writer gate closes (new
+     * write requests get 503, writer jobs are not submitted, the policy worker stays out), the
+     * write requests in progress end, no other job may be queued or running, and the requests
+     * that read the catalog end. Any failure below opens everything again with the catalog
+     * that was served. */
     bk_hold_point(30);
-    if (app_writes_quiesce(bk_drain_ms())) {
-        bk_fail(e, "job_running", errno == ETIMEDOUT ? "write requests did not finish in time; try again"
-                                                     : "another restore is being staged");
+    app_maint mt = {"restore", j, bk_drain_ms()};
+    if (app_maint_begin(a, &mt, merr, sizeof merr)) {
+        bk_fail(e, errno == EIO ? "io_error" : "job_running", "%s", merr);
         goto out;
     }
-    gated = 1;
+    quiet = 1;
     bk_hold_point(31);
-    int active = app_jobs_active(a, app_writer_kinds);
-    if (active != 0) {
-        bk_fail(e, active < 0 ? "io_error" : "job_running",
-                active < 0 ? "cannot read the job runner" : "an import, storage or backup job is queued or running; try again when it ends");
+    /* The settings to keep are the ones in force now that no write can follow: a PUT
+     * /api/settings that was in flight while the snapshot was checked is in them. */
+    pthread_mutex_lock(&a->mu);
+    jn.prev_config = a->db ? bk_settings_load(a->db, m, p.root) : NULL;
+    pthread_mutex_unlock(&a->mu);
+    if (!jn.prev_config) {
+        bk_fail(e, "io_error", "reading the current settings");
         goto out;
     }
 
-    /* 3: the journal (phase staged). The staged file's own hash is what the start checks. */
+    /* 3: the journal (phase staged). The staged file's own hash is what the install checks. */
     bk_progress(j, 2, 3, "stage");
     if (bk_hash_file(staged, jn.staged_sha256, &jn.staged_size)) {
         bk_fail_errno(e, "reading", staged);
@@ -3546,52 +3600,116 @@ static int bk_run_restore(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *
     snprintf(jn.library_id, sizeof jn.library_id, "%s", a->library_id);
     bk_ts(time(NULL), jn.staged_at);
     jn.keep_settings = bj->keep_settings;
-    pthread_mutex_lock(&bk.mu);
-    int already = bk.pending;
-    pthread_mutex_unlock(&bk.mu);
-    if (already || bk_exists(p.journal)) {
-        bk_fail(e, "restore_pending", "a restore is already staged; restart the daemon to install it");
+    if (backup_restore_pending(a) || bk_exists(p.journal)) {
+        bk_fail(e, "restore_pending", "a restore journal exists; restart the daemon so that it is completed or undone");
         goto out;
     }
     if (bk_write_journal(&p, &jn, e))
         goto out;
-    pthread_mutex_lock(&bk.mu);
-    bk.pending = 1;
-    gated = 0; /* staged: the gate stays closed until the restart */
-    snprintf(bk.pend_snapshot, sizeof bk.pend_snapshot, "%s", jn.snapshot);
-    snprintf(bk.pend_at, sizeof bk.pend_at, "%s", jn.at);
-    snprintf(bk.pend_staged_at, sizeof bk.pend_staged_at, "%s", jn.staged_at);
-    bk.pend_assets = jn.assets;
-    pthread_mutex_unlock(&bk.mu);
-    staged[0] = 0; /* the staged copy stays for the next start */
-    fprintf(stderr, "backup: restore of %s staged (%lld assets); restart the daemon to install it\n", jn.snapshot,
-            jn.assets);
+    journaled = 1;
+    fprintf(stderr, "backup: restore of %s staged (%lld assets); installing it now\n", jn.snapshot, jn.assets);
     if (j)
-        wire_job_log(j, "info", "restore of %s staged (%lld assets, library %s); restart the daemon to install it",
-                     jn.snapshot, jn.assets, jn.library_id);
+        wire_job_log(j, "info", "%s checked and staged (%lld assets, library %s); installing it", jn.snapshot, jn.assets,
+                     jn.library_id);
     bk_crash_point(19);
+    bk_hold_point(32);
+
+    /* 4: the install, with the catalog closed: exactly what a start does with this journal
+     * (bk_install: the staged copy checked again, the previous catalog renamed aside, the copy
+     * renamed into place and completed), so a crash anywhere is a state the start resolves. */
+    bk_progress(j, 2, 3, "install");
+    if (app_maint_catalog_close(a, merr, sizeof merr)) {
+        bk_fail(e, "io_error", "the catalog cannot be closed for the install: %s", merr);
+        goto out;
+    }
+    int installed = 0;
+    staged[0] = 0; /* the journal owns the staged copy from here on */
+    /* The journal as it is on disk, as a start reads it: one install for both. */
+    free(jn.prev_config);
+    jn.prev_config = NULL;
+    if (bk_read_journal(&p, m, &jn) != 1) {
+        memset(&jn, 0, sizeof jn);
+        snprintf(jn.staged, sizeof jn.staged, "%s", staged_rel);
+        if (app_maint_catalog_open(a, merr, sizeof merr)) { /* untouched: the same catalog again */
+            bk_fail(e, "internal_error", "the catalog does not open again: %s; restart OkPhotos", merr);
+            goto down;
+        }
+        bk_fail(e, "io_error", "the restore journal cannot be read back; nothing was installed");
+        goto out;
+    }
+    if (bk_install(&p, &jn, a->library_id, &installed) != 0) {
+        /* Not certain: the previous catalog back, or nothing is served (the journal stays). */
+        fprintf(stderr, "backup: restore: the install of %s could not be completed; putting the previous catalog back\n",
+                jn.snapshot);
+        if (bk_rollback_live(&p, &jn) != 0) {
+            bk_fail(e, "internal_error",
+                    "the install of %s failed and the previous catalog could not be put back; restart OkPhotos (its start "
+                    "completes or undoes the restore)", jn.snapshot);
+            goto down;
+        }
+        bk_note_restore("failed", jn.snapshot, "the install could not be completed; the previous catalog is back");
+    }
+    journaled = 0;
+    if (app_maint_catalog_open(a, merr, sizeof merr)) {
+        bk_fail(e, "internal_error", "the catalog in place does not open after the %s of %s: %s; restart OkPhotos",
+                installed ? "install" : "refused install", jn.snapshot, merr);
+        goto down;
+    }
+    if (!installed) {
+        /* refused by its checks or rolled back: the catalog that was served is served again */
+        pthread_mutex_lock(&bk.mu);
+        char why[400];
+        snprintf(why, sizeof why, "%s", bk.rs_msg);
+        pthread_mutex_unlock(&bk.mu);
+        bk_fail(e, "snapshot_invalid", "%s was not installed: %s; the catalog is unchanged", jn.snapshot, why);
+        goto out;
+    }
+    /* A restored catalog: the work it recorded before the restore is never resumed (as a start
+     * checks, before anything else uses the catalog). */
+    if (backup_reconcile_check(a) != 0) {
+        bk_fail(e, "internal_error",
+                "the restored catalog of %s records work from before the restore; nothing is served. Restart OkPhotos (the "
+                "previous catalog is kept as %s)", jn.snapshot, jn.replaced);
+        goto down;
+    }
+    app_maint_end(a, APP_MAINT_REPLACED);
+    quiet = 0;
+    fprintf(stderr, "backup: restore of %s installed live (%lld assets); the previous catalog is kept as %s\n", jn.snapshot,
+            jn.assets, jn.replaced);
+    if (j)
+        wire_job_log(j, "info", "restored %s (%lld assets, library %s); the previous catalog is kept as %s", jn.snapshot,
+                     jn.assets, jn.library_id, jn.replaced);
 
     /* Go's restoreResult (storageapi/backupapi.go): the full Snapshot (row.snapshot(), latest
-     * when the manifest names it), library_id, assets, verify_job_id; restart_required is the
-     * native staged restore's (native/RECONCILE.md). */
-    sb_s(res, "{\"snapshot\":{\"name\":");
-    sb_q(res, jn.snapshot);
-    sb_s(res, ",\"at\":");
-    sb_q(res, jn.at);
-    sb_f(res, ",\"size\":%lld,\"sha256\":", jn.size);
-    sb_q(res, jn.sha256);
-    sb_f(res, ",\"schema\":%lld,\"assets\":%lld,\"state\":\"ok\",\"latest\":%s},\"library_id\":", jn.schema,
-         jn.assets, have_mf && strcmp(mf.snapshot, jn.snapshot) == 0 ? "true" : "false");
-    sb_q(res, jn.library_id);
-    sb_f(res, ",\"assets\":%lld,\"verify_job_id\":null,\"restart_required\":true}", jn.assets);
-    bk_progress(j, 3, 3, "staged");
+     * when the manifest names it), library_id, assets, verify_job_id (the reconcile's quick
+     * verify, when both tier roots are online). */
+    bk_result_json(res, j, jn.snapshot, jn.at, jn.size, jn.sha256, jn.schema, jn.assets,
+                   have_mf && strcmp(mf.snapshot, jn.snapshot) == 0, jn.library_id);
+    bk_progress(j, 3, 3, "restored");
     rc = res->bad ? bk_fail(e, "internal_error", "out of memory") : 0;
+    goto out;
+down:
+    /* No catalog can be served: every gate stays closed until the restart (never a success). */
+    app_maint_end(a, APP_MAINT_DOWN);
+    quiet = 0;
+    if (journaled) {
+        pthread_mutex_lock(&bk.mu);
+        bk.pending = 1;
+        snprintf(bk.pend_snapshot, sizeof bk.pend_snapshot, "%s", jn.snapshot);
+        pthread_mutex_unlock(&bk.mu);
+    }
 out:
     if (staged[0])
         unlink(staged);
-    if (gated) {
-        app_writes_reopen(a); /* not staged: writes and writer jobs resume */
-        fprintf(stderr, "backup: restore not staged (%s); writes resume\n", e->code[0] ? e->code : "failed");
+    if (quiet) {
+        if (journaled) { /* written, nothing installed: the staging goes with the journal */
+            char sp[PATH_MAX];
+            if (bk_join(sp, p.root, jn.staged) == 0)
+                unlink(sp);
+            bk_remove_journal(&p);
+        }
+        app_maint_end(a, APP_MAINT_UNCHANGED); /* nothing replaced: writes, jobs and reads resume */
+        fprintf(stderr, "backup: restore not installed (%s); the catalog is served as before\n", e->code[0] ? e->code : "failed");
     }
     free(jn.prev_config);
     sqlite3_close(m);
@@ -3610,41 +3728,407 @@ static char *bk_migrations(sqlite3 *db)
     return v;
 }
 
-/* The restore job of a Go library: okphotosd's Restore up to the swap, which waits for the next
- * start (backup_go_recover). Candidates as restore.go (the manifest's snapshot, then the others
- * newest first; a named one only), each fetched and checked into STATE/snapshots/restore-<name
- * without .gz> (okphotosd's staging path): hash against the manifest or the catalog's row, gunzip
- * (CRC, length), integrity_check, the library of the root marker = this catalog's (catalog
- * identity), exactly this catalog's schema_migrations (never migrated here), no work in
- * progress, WAL. Then the writer gate as for a native root, the name for the previous catalog,
- * and okphotosd's journal with the "native" member; nothing is swapped while this daemon runs. */
+/* Where the restore of a Go library reads its snapshots: the configured backup root, or on a new
+ * install the root the request named (backup.OpenRoot(path, "")); a local directory or an
+ * authorized okdisk:// root. The root's marker (role backup) names the library. */
+typedef struct bk_rsrc {
+    int od;
+    od_client *c;        /* okdisk: identity lib, role backup (every call guarded by the marker) */
+    char bcat[PATH_MAX]; /* local: <root>/catalog */
+    char lib[33];
+    bk_odlist l;         /* okdisk: the listing of catalog/ */
+} bk_rsrc;
+
+static void bk_rsrc_close(bk_rsrc *r)
+{
+    if (r->c)
+        od_close(r->c);
+    free(r->l.v);
+    memset(r, 0, sizeof *r);
+}
+
+/* A backup root named on a new install: the marker decides. 0 with *r opened; else -1 with the
+ * HTTP status, code and message of the refusal (storageapi backupRootFor / backup.OpenRoot). */
+static int bk_fresh_root(app *a, const char *path, bk_rsrc *r, int *status, const char **code, char *msg, size_t mcap)
+{
+    memset(r, 0, sizeof *r);
+    *status = 400, *code = "bad_request";
+    if (strncmp(path, "okdisk://", 9) == 0) {
+        char err[256] = "";
+        od_marker mk;
+        if (!a->go || !go_store_okdisk_allowed(a->go, path)) {
+            *status = 503, *code = "root_offline";
+            snprintf(msg, mcap, "the okdisk endpoint of %.300s is not authorized for this daemon (start it with --okdisk URI)", path);
+            return -1;
+        }
+        od_client *probe = go_store_okdisk(a->go, path, -1, err, sizeof err);
+        if (!probe) {
+            *status = 503, *code = "root_offline";
+            snprintf(msg, mcap, "%.300s: %s", path, err);
+            return -1;
+        }
+        od_err oe = od_marker_read(probe, &mk);
+        if (oe != OD_OK) {
+            const char *d = od_last_detail(probe);
+            if (oe == OD_EMARKER_MISSING) {
+                *status = 409, *code = "marker_missing";
+                snprintf(msg, mcap, "%.300s has no OKPhotos marker", path);
+            } else {
+                *status = 503, *code = "root_offline";
+                snprintf(msg, mcap, "the marker of %.300s cannot be read: %s%s%.120s", path, od_strerror(oe), d && d[0] ? ": " : "",
+                         d ? d : "");
+            }
+            od_close(probe);
+            return -1;
+        }
+        od_close(probe);
+        if (strcmp(mk.role, "backup") != 0 || !bk_valid_hex(mk.library_id, 32)) {
+            *status = 409, *code = "root_foreign";
+            snprintf(msg, mcap, "%.300s is a %.30s root, not a backup root", path, mk.role);
+            return -1;
+        }
+        od_config cfg = {.uri = path, .library_id = mk.library_id, .role = "backup", .stall_ms = 10000, .connect_ms = 3000,
+                         .numeric_host_only = 1};
+        od_client *c = NULL;
+        if (od_open(&cfg, &c) != OD_OK || !c) {
+            *status = 503, *code = "root_offline";
+            snprintf(msg, mcap, "%.300s cannot be opened", path);
+            return -1;
+        }
+        r->od = 1;
+        r->c = c;
+        snprintf(r->lib, sizeof r->lib, "%s", mk.library_id);
+        return 0;
+    }
+    if (path[0] != '/') {
+        snprintf(msg, mcap, "root must be a clean absolute path or an okdisk://host/Share URI");
+        return -1;
+    }
+    char real[PATH_MAX], why[256];
+    go_marker mk;
+    int gi = go_inspect_local(path, "", "backup", real, &mk, why, sizeof why);
+    switch (gi) {
+    case GO_INSPECT_NODIR:
+        *status = 404, *code = "fs_not_found";
+        snprintf(msg, mcap, "the backup root %.3000s does not exist", path);
+        return -1;
+    case GO_INSPECT_MISSING:
+        *status = 409, *code = "marker_missing";
+        snprintf(msg, mcap, "%.3000s has no OKPhotos marker", path);
+        return -1;
+    case GO_INSPECT_FOREIGN:
+        if (mk.valid && strcmp(mk.role, "backup") == 0 && bk_valid_hex(mk.library_id, 32))
+            break; /* any library's backup root: the marker names the library */
+        *status = 409, *code = "root_foreign";
+        snprintf(msg, mcap, "%.3000s is a %.30s root, not a backup root", path, mk.role);
+        return -1;
+    default:
+        *status = 503, *code = "root_offline";
+        snprintf(msg, mcap, "the marker of %.3000s cannot be read: %s", path, why);
+        return -1;
+    }
+    if (bk_join(r->bcat, real, "catalog")) {
+        snprintf(msg, mcap, "path too long");
+        return -1;
+    }
+    snprintf(r->lib, sizeof r->lib, "%s", mk.library_id);
+    return 0;
+}
+
+static int bk_fresh_reply(ok_response *res, int status, const char *code, const char *msg)
+{
+    sb b = {0};
+    sb_s(&b, "{\"error\":");
+    sb_q(&b, code);
+    sb_s(&b, ",\"message\":");
+    sb_q(&b, msg);
+    if (status == 400)
+        sb_s(&b, ",\"param\":\"root\"");
+    else if (status == 503)
+        sb_s(&b, ",\"root\":\"backup\"");
+    else if (status == 409)
+        sb_s(&b, ",\"roles\":[\"backup\"]");
+    sb_s(&b, "}");
+    int rc = b.bad ? -1 : app_json(res, status, b.p);
+    sb_free(&b);
+    return rc;
+}
+
+/* The source of this job. 0, or -1 with e (root_offline, root_foreign...). */
+static int bk_rsrc_open(app *a, const bk_job *bj, const bk_paths *p, bk_rsrc *r, bk_err *e)
+{
+    memset(r, 0, sizeof *r);
+    if (bj->fresh) {
+        int status;
+        const char *code;
+        char msg[PATH_MAX];
+        if (bk_fresh_root(a, bj->from, r, &status, &code, msg, sizeof msg))
+            return bk_fail(e, strcmp(code, "bad_request") == 0 ? "root_offline" : code, "%.380s", msg);
+        return 0;
+    }
+    snprintf(r->lib, sizeof r->lib, "%s", a->library_id);
+    if (p->okdisk) {
+        char err[256] = "";
+        if (!p->authorized || p->rstate != APP_ROOT_ONLINE)
+            return bk_fail(e, "root_offline", "the backup root is not online: %s", p->why);
+        r->c = app_root_okdisk(a, "backup", err, sizeof err);
+        if (!r->c)
+            return bk_fail(e, "root_offline", "the backup root is not online: %s", err);
+        r->od = 1;
+        return 0;
+    }
+    if (!p->broot[0])
+        return bk_fail(e, "root_offline", "the backup root is not online: %s", p->why);
+    snprintf(r->bcat, sizeof r->bcat, "%s", p->bcat);
+    return 0;
+}
+
+/* listRoot: the snapshots on the source, newest first. Their number, or -1 with e. */
+static int bk_rsrc_list(bk_rsrc *r, bk_snap *s, int max, bk_err *e)
+{
+    if (!r->od) {
+        bk_paths *q = calloc(1, sizeof *q);
+        if (!q)
+            return bk_fail(e, "internal_error", "out of memory");
+        snprintf(q->bcat, sizeof q->bcat, "%s", r->bcat);
+        int n = bk_list_root(q, s, max);
+        free(q);
+        if (n < 0)
+            return bk_fail(e, "root_offline", "listing %s", r->bcat);
+        return n;
+    }
+    free(r->l.v);
+    od_err oe = od_online(r->c);
+    if (oe == OD_OK)
+        oe = bk_od_list(r->c, &r->l);
+    if (oe != OD_OK) {
+        bk_od_fail(e, r->c, oe, "reading the backup root");
+        if (strcmp(e->code, "cancelled") == 0 || strcmp(e->code, "internal_error") == 0)
+            snprintf(e->code, sizeof e->code, "root_offline");
+        return -1;
+    }
+    int n = 0;
+    for (int i = 0; i < r->l.n && n < max; i++)
+        if (bk_snap_of(r->l.v[i].name, r->l.v[i].size, &s[n]))
+            n++;
+    qsort(s, (size_t)n, sizeof *s, bk_cmp_newest);
+    return n;
+}
+
+/* readManifest: 1 a valid manifest of this root's library, 0 none (or not usable), -1 with e. */
+static int bk_rsrc_manifest(bk_rsrc *r, sqlite3 *m, bk_manifest *mf, ok_job *j, bk_err *e)
+{
+    int have;
+    if (!r->od) {
+        bk_paths *q = calloc(1, sizeof *q);
+        if (!q)
+            return bk_fail(e, "internal_error", "out of memory");
+        snprintf(q->bcat, sizeof q->bcat, "%s", r->bcat);
+        have = bk_read_manifest(q, m, mf);
+        free(q);
+    } else {
+        od_err oe = OD_OK;
+        have = bk_od_manifest(r->c, m, mf, &oe);
+        if (have == -1) {
+            bk_od_fail(e, r->c, oe, "reading the manifest of the backup root");
+            if (strcmp(e->code, "internal_error") == 0)
+                snprintf(e->code, sizeof e->code, "root_offline");
+            return -1;
+        }
+    }
+    if (have == -2 && j)
+        wire_job_log(j, "warn", "catalog/" BK_MANIFEST " is not a valid manifest; choosing among the snapshot files");
+    /* a manifest of another library names nothing here (restore.go checks each file) */
+    return have == 1 && strcmp(mf->library_id, r->lib) == 0;
+}
+
+static long long bk_rsrc_size(const bk_rsrc *r, const char *name)
+{
+    return r->od ? bk_odl_size(&r->l, name) : bk_file_size(r->bcat, name);
+}
+
+/* Service.stage: one snapshot fetched and checked into `staged` (kept on success): the transport
+ * (okdisk: the download verified against the server's hash, under the marker guard), the
+ * recorded SHA-256 and size when one is known, the gzip stream (CRC-32, length), integrity_check,
+ * the root's library, no work in progress; left in WAL mode. Returns as bk_check_snapshot (0, -1
+ * the root or the disk failed, -2 invalid, -3 invalid whatever the other snapshots are). */
+static int bk_rsrc_check(bk_rsrc *r, const char *snaps, const char *name, const char *expect_sha, long long expect_size,
+                         const char *staged, bk_check *c, bk_err *e)
+{
+    int rc;
+    if (!r->od) {
+        rc = bk_check_snapshot(r->bcat, name, expect_sha, 0, r->lib, staged, c, e, 1);
+    } else {
+        char gzn[BK_NAME_LEN + 16], gzp[PATH_MAX], rel[BK_NAME_LEN + 16], hex[65];
+        snprintf(gzn, sizeof gzn, "restore-%s", name); /* restorePrefix + name (st.gz) */
+        snprintf(rel, sizeof rel, "catalog/%s", name);
+        if (bk_join(gzp, snaps, gzn))
+            return bk_fail(e, "internal_error", "path too long");
+        unlink(gzp);
+        int fd = open(gzp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0)
+            return bk_fail_errno(e, "creating", gzp);
+        uint8_t h[32];
+        int64_t n = 0;
+        od_err oe = od_get_fd(r->c, rel, fd, h, &n);
+        if (oe == OD_OK && fsync(fd) != 0)
+            oe = OD_ELOCAL;
+        close(fd);
+        if (oe != OD_OK) {
+            unlink(gzp);
+            if (oe == OD_ENOENT) {
+                bk_fail(e, "snapshot_not_found", "snapshot \"%s\" is not on the backup root", name);
+                return -1;
+            }
+            if (oe == OD_EMISMATCH) { /* the bytes received are not the file the server hashed */
+                bk_fail(e, "snapshot_invalid", "%s: hash mismatch while reading it from the backup root", name);
+                return -2;
+            }
+            bk_od_fail(e, r->c, oe, "reading a snapshot");
+            if (strcmp(e->code, "cancelled") == 0)
+                snprintf(e->code, sizeof e->code, "io_error");
+            return -1;
+        }
+        od_hex(h, hex);
+        if (expect_sha && expect_sha[0] && (strcmp(expect_sha, hex) != 0 || (expect_size > 0 && expect_size != n))) {
+            unlink(gzp);
+            bk_fail(e, "snapshot_invalid", "%s: hash mismatch: %lld bytes, sha256 %s; expected %lld bytes, %s", name, (long long)n,
+                    hex, expect_size, expect_sha);
+            return -2;
+        }
+        rc = bk_check_snapshot(snaps, gzn, expect_sha, 0, r->lib, staged, c, e, 1);
+        unlink(gzp);
+        if (rc == 0 && strcmp(c->sha256, hex) != 0) { /* the file read back is not what was received */
+            unlink(staged);
+            bk_fail(e, "io_error", "%s: the downloaded copy changed on disk", name);
+            return -1;
+        }
+    }
+    if (rc == 0 && expect_sha && expect_sha[0] && expect_size > 0 && c->size != expect_size) {
+        unlink(staged);
+        bk_fail(e, "snapshot_invalid", "%s: %lld bytes, the recorded size is %lld", name, c->size, expect_size);
+        return -2;
+    }
+    return rc;
+}
+
+/* The staged copy's schema against the shipped one (catalog.Open on the staged copy): equal - 0;
+ * older - a closed, standalone copy that passed its hash, integrity_check and library identity
+ * (bk_check_snapshot) is migrated by go_catalog_upgrade_staged (go_migrate.c: its own read-only
+ * checks of the older schema - structure, foreign keys, no work in progress -, the migration on
+ * a private copy, an atomic install over the staged file without leaving a rollback copy in
+ * STATE/snapshots/), then checked again: sound, exactly the shipped migrations, no work in
+ * progress, the same library, and *assets as it counts now; newer or another history - refused.
+ * There is no other way an older snapshot is accepted. 0, -3 (e: snapshot_invalid), -1. */
+static int bk_stage_schema(const char *staged, const char *name, const char *shipped, const char *lib, long long *assets,
+                           ok_job *j, bk_err *e)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        sqlite3 *sdb = NULL;
+        char *mig = NULL, *ic = NULL, *slib = NULL, lw[160] = "";
+        long long live = 0, n = -1;
+        /* read-write: the last connection's close removes the -wal/-shm it made */
+        if (sqlite3_open_v2(staged, &sdb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK) {
+            mig = bk_migrations(sdb);
+            if (pass == 1) {
+                db_text(sdb, "PRAGMA integrity_check", NULL, NULL, NULL, &ic);
+                db_text(sdb, "SELECT value FROM settings WHERE key = 'library_id'", NULL, NULL, NULL, &slib);
+                db_int(sdb, "SELECT count(*) FROM assets", &n);
+                live = app_live_work(sdb, NULL, lw, sizeof lw);
+            }
+        }
+        int closed = sqlite3_close(sdb) == SQLITE_OK;
+        int same = closed && mig && strcmp(mig, shipped) == 0;
+        size_t ml = mig ? strlen(mig) : 0;
+        int older = closed && mig && ml > 0 && ml < strlen(shipped) && strncmp(shipped, mig, ml) == 0 && shipped[ml] == ',';
+        int sound = pass == 0 || (ic && strcmp(ic, "ok") == 0 && slib && strcmp(slib, lib) == 0 && n >= 0);
+        free(mig);
+        free(ic);
+        free(slib);
+        if (same && sound && live != 0) {
+            bk_fail(e, "snapshot_invalid", "%s: %s; restoring it would resume that work", name,
+                    live < 0 ? "its work in progress cannot be read" : lw);
+            return -3;
+        }
+        if (same && sound) {
+            if (pass == 1)
+                *assets = n;
+            return 0;
+        }
+        if (pass == 1 || !older) {
+            bk_fail(e, "snapshot_invalid",
+                    pass == 1 ? "%s: migrating it to this program's catalog schema did not give a sound catalog of this library"
+                    : !closed || !mig ? "%s: not a catalog (no schema_migrations)"
+                                      : "%s was written by another OKPhotos (its catalog schema is not one this program "
+                                        "knows or can migrate); update OKPhotos to restore it",
+                    name);
+            return -3;
+        }
+        char uerr[400] = "";
+        if (j)
+            wire_job_log(j, "info", "migrating the staged copy of %s to this program's catalog schema", name);
+        if (go_catalog_upgrade_staged(staged, uerr, sizeof uerr) != 0) {
+            bk_fail(e, "snapshot_invalid", "%s: migrating it: %.300s", name, uerr);
+            return -3;
+        }
+        fprintf(stderr, "backup: restore: the staged copy of %s was migrated to this program's catalog schema\n", name);
+    }
+    return -1;
+}
+
+/* applyConfig's companion in runRestore: the backup root the restore came from, when none was
+ * configured (a new install). */
+static int bk_cfg_set_backup(go_file *f, void *arg)
+{
+    const char *from = arg;
+    f->root_set[GO_BACKUP] = 1;
+    snprintf(f->root[GO_BACKUP], sizeof f->root[GO_BACKUP], "%s", from);
+    return 0;
+}
+
+/* The restore job of a Go library: okphotosd's Restore, live. Candidates as restore.go (the
+ * manifest's snapshot, then the others newest first; a named one only), each fetched and checked
+ * into STATE/snapshots/restore-<name without .gz> (okphotosd's staging path): hash against the
+ * manifest or the catalog's row, gunzip (CRC, length), integrity_check, the library of the root
+ * marker = this catalog's (catalog identity), exactly the shipped schema_migrations (an older
+ * snapshot is migrated on the staged copy when the build can), no work in progress, WAL. Then the
+ * library goes quiet (app.h "Live catalog maintenance"), okphotosd's journal is written with the
+ * "native" member, the catalog is closed and backup_go_install_live swaps the files and
+ * completes the restore exactly as a start would; the restored catalog is opened and served by
+ * the same process. Any refusal or failure leaves (or puts back) the catalog that was served. */
 static int bk_run_restore_go(app *a, ok_job *j, const bk_job *bj, sb *res, bk_err *e)
 {
     bk_paths p;
     sqlite3 *m = jmem();
     static bk_snap s[BK_MAX_SNAPS];
-    char staged[PATH_MAX] = "", jpath[PATH_MAX + 16], err[600];
+    char staged[PATH_MAX] = "", jpath[PATH_MAX + 16], err[1024], merr[400], why[800] = "";
     const char *snaps = a->backup_dir; /* STATE/snapshots (go_prepare) */
     bk_check c;
     bkg_journal *jn = calloc(1, sizeof *jn);
-    char *live_mig = NULL;
-    int rc = -1, gated = 0;
-    if (!m || !jn) {
-        bk_fail(e, "internal_error", "out of memory");
+    bk_rsrc src;
+    char *shipped = bkg_shipped_migrations();
+    const go_layout *L = a->go ? go_store_layout(a->go) : NULL;
+    int rc = -1, quiet = 0, journaled = 0, have_mf = 0;
+    bk_manifest mf;
+    memset(&src, 0, sizeof src);
+    if (!m || !jn || !shipped || !L) {
+        bk_fail(e, "internal_error", !L ? "config.json is not loaded" : "out of memory");
         goto out;
     }
     if (bk_paths_init(a, &p) || !snaps || !a->catalog_path) {
         bk_fail(e, "internal_error", "paths");
         goto out;
     }
-    if (!p.broot[0]) {
-        bk_fail(e, "root_offline", "the backup root is not online: %s", p.why);
+    if (bj->fresh != app_go_no_library()) {
+        bk_fail(e, "internal_error", "the library changed while the restore was queued; try again");
         goto out;
     }
-    if (!bk_valid_hex(a->library_id, 32)) {
+    if (!bj->fresh && !bk_valid_hex(a->library_id, 32)) {
         bk_fail(e, "internal_error", "the catalog has no library_id");
         goto out;
     }
+    if (bk_rsrc_open(a, bj, &p, &src, e))
+        goto out;
     /* restore.go: MkdirAll(STATE/snapshots, 0700); an earlier journal is never overwritten. */
     if (bk_mkdir(snaps, e))
         goto out;
@@ -3653,39 +4137,27 @@ static int bk_run_restore_go(app *a, ok_job *j, const bk_job *bj, sb *res, bk_er
         goto out;
     }
     snprintf(jpath, sizeof jpath, "%s/restore.json", snaps);
-    if (bk_exists(jpath)) {
-        bk_fail(e, "restore_pending", "a restore journal exists (%s); restart the daemon so that it is completed", jpath);
+    if (bk_exists(jpath) || backup_restore_pending(a)) {
+        bk_fail(e, "restore_pending", "a restore journal exists (%s); restart OkPhotos so that it is completed or undone", jpath);
         goto out;
     }
     bkg_clean_staging(snaps);
-    long long live_schema = 0;
-    pthread_mutex_lock(&a->mu);
-    if (a->db) {
-        db_int(a->db, "PRAGMA user_version", &live_schema);
-        live_mig = bk_migrations(a->db);
-    }
-    pthread_mutex_unlock(&a->mu);
-    if (live_schema <= 0 || !live_mig) {
-        bk_fail(e, "io_error", "reading the current catalog");
-        goto out;
-    }
 
-    bk_manifest mf;
-    int have_mf = bk_read_manifest(&p, m, &mf) == 1;
-    if (have_mf && strcmp(mf.library_id, a->library_id) != 0)
-        have_mf = 0; /* a manifest of another library names nothing here (restore.go checks each file) */
-    int n = bk_list_root(&p, s, BK_MAX_SNAPS);
-    if (n < 0) {
-        bk_fail(e, "root_offline", "listing %s", p.bcat);
+    have_mf = bk_rsrc_manifest(&src, m, &mf, j, e);
+    if (have_mf < 0)
         goto out;
-    }
+    int n = bk_rsrc_list(&src, s, BK_MAX_SNAPS, e);
+    if (n < 0)
+        goto out;
     const char *cands[BK_MAX_SNAPS + 1];
     int nc = 0;
     if (bj->snapshot[0]) {
         cands[nc++] = bj->snapshot;
     } else {
-        if (have_mf && bk_file_size(p.bcat, mf.snapshot) >= 0)
+        if (have_mf && bk_rsrc_size(&src, mf.snapshot) >= 0)
             cands[nc++] = mf.snapshot;
+        else if (have_mf && j)
+            wire_job_log(j, "warn", "the manifest names %s, which is not on the backup root", mf.snapshot);
         for (int i = 0; i < n; i++)
             if (!(have_mf && strcmp(s[i].name, mf.snapshot) == 0))
                 cands[nc++] = s[i].name;
@@ -3701,21 +4173,34 @@ static int bk_run_restore_go(app *a, ok_job *j, const bk_job *bj, sb *res, bk_er
             bk_fail(e, "cancelled", "the restore was cancelled");
             goto out;
         }
-        if (bk_file_size(p.bcat, cands[i]) < 0) {
+        if (bk_rsrc_size(&src, cands[i]) < 0) {
             bk_fail(e, "snapshot_not_found", "snapshot \"%s\" is not on the backup root", cands[i]);
             goto out;
         }
+        /* expect(): the manifest's hash and size when it names the snapshot, else the row of the
+         * catalog that is served (a new install has none). */
         char expect[65] = "", *row = NULL;
+        long long expect_size = 0;
         if (have_mf && strcmp(mf.snapshot, cands[i]) == 0) {
             snprintf(expect, sizeof expect, "%s", mf.sha256);
-        } else {
+            expect_size = mf.size;
+        } else if (!bj->fresh) {
             pthread_mutex_lock(&a->mu);
-            if (a->db)
+            if (a->db) {
                 db_text(a->db, "SELECT sha256 FROM backups WHERE name = ?1 AND state IN ('ok', 'missing') AND sha256 <> ''",
                         cands[i], NULL, NULL, &row);
+                if (row) {
+                    sqlite3_stmt *q = db_prep(a->db, "SELECT ifnull(size, 0) FROM backups WHERE name = ?1", cands[i], NULL, NULL);
+                    if (q && sqlite3_step(q) == SQLITE_ROW)
+                        expect_size = sqlite3_column_int64(q, 0);
+                    sqlite3_finalize(q);
+                }
+            }
             pthread_mutex_unlock(&a->mu);
             if (row && bk_valid_hex(row, 64))
                 snprintf(expect, sizeof expect, "%s", row);
+            else
+                expect_size = 0;
             free(row);
         }
         /* restorePrefix + name without .gz, in STATE/snapshots (as stagedForSwap) */
@@ -3726,30 +4211,17 @@ static int bk_run_restore_go(app *a, ok_job *j, const bk_job *bj, sb *res, bk_er
             goto out;
         }
         bk_err ce = {{0}, {0}};
-        int r = bk_check_snapshot(p.bcat, cands[i], expect, live_schema, a->library_id, staged, &c, &ce, 1);
+        int r = bk_rsrc_check(&src, snaps, cands[i], expect, expect_size, staged, &c, &ce);
+        if (r == 0 && !c.library_id[0]) {
+            r = -2;
+            bk_fail(&ce, "snapshot_invalid", "%s records no library_id", cands[i]);
+            unlink(staged);
+        }
         if (r == 0) {
-            sqlite3 *sdb = NULL;
-            char *mig = NULL;
-            /* read-write: the last connection's close removes the -wal/-shm it made (a
-             * read-only one would leave them beside the staged copy) */
-            if (sqlite3_open_v2(staged, &sdb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK)
-                mig = bk_migrations(sdb);
-            if (sqlite3_close(sdb) != SQLITE_OK) {
-                free(mig);
-                mig = NULL;
-            }
-            if (!mig || strcmp(mig, live_mig) != 0) {
-                r = -3;
-                bk_fail(&ce, "snapshot_invalid",
-                        "%s: its schema_migrations are not this catalog's (the native daemon never migrates a Go catalog; "
-                        "restore it with okphotosd)", cands[i]);
-                unlink(staged);
-            } else if (!c.library_id[0]) {
-                r = -2;
-                bk_fail(&ce, "snapshot_invalid", "%s records no library_id", cands[i]);
-                unlink(staged);
-            }
-            free(mig);
+            /* hash, integrity and identity passed: only now may an older copy be migrated */
+            r = bk_stage_schema(staged, cands[i], shipped, c.library_id, &c.assets, j, &ce);
+            if (r != 0)
+                bkg_clean_staging(snaps);
         }
         if (r == 0) {
             chosen = cands[i];
@@ -3777,19 +4249,17 @@ static int bk_run_restore_go(app *a, ok_job *j, const bk_job *bj, sb *res, bk_er
         goto out;
     }
 
-    /* The writer gate, as for a native root (bk_run_restore step 2). */
+    /* The library goes quiet, as for a native root (bk_run_restore step 2). */
     bk_hold_point(30);
-    if (app_writes_quiesce(bk_drain_ms())) {
-        bk_fail(e, "job_running", errno == ETIMEDOUT ? "write requests did not finish in time; try again"
-                                                     : "another restore is being staged");
+    app_maint mt = {"restore", j, bk_drain_ms()};
+    if (app_maint_begin(a, &mt, merr, sizeof merr)) {
+        bk_fail(e, errno == EIO ? "io_error" : "job_running", "%s", merr);
         goto out;
     }
-    gated = 1;
+    quiet = 1;
     bk_hold_point(31);
-    int active = app_jobs_active(a, app_writer_kinds);
-    if (active != 0) {
-        bk_fail(e, active < 0 ? "io_error" : "job_running",
-                active < 0 ? "cannot read the job runner" : "an import, storage or backup job is queued or running; try again when it ends");
+    if (bj->fresh != app_go_no_library()) {
+        bk_fail(e, "library_exists", "a library was created while the restore was checked; restore with \"replace\": true");
         goto out;
     }
 
@@ -3798,30 +4268,45 @@ static int bk_run_restore_go(app *a, ok_job *j, const bk_job *bj, sb *res, bk_er
     bk_parse_name(chosen, &at);
     snprintf(jn->staged, sizeof jn->staged, "%s", staged);
     snprintf(jn->catalog, sizeof jn->catalog, "%s", a->catalog_path);
-    char stamp[24];
-    bkg_stamp((long long)time(NULL), stamp);
-    if (snprintf(jn->replaced, sizeof jn->replaced, "%s.replaced-%s", a->catalog_path, stamp) >= (int)sizeof jn->replaced - 8) {
-        bk_fail(e, "internal_error", "path too long");
-        goto out;
-    }
-    for (;;) {
-        char wal[PATH_MAX + 16];
-        snprintf(wal, sizeof wal, "%s-wal", jn->replaced);
-        if (!bk_exists(jn->replaced) && !bk_exists(wal))
-            break;
-        size_t l = strlen(jn->replaced);
-        if (l + 2 >= sizeof jn->replaced) {
-            bk_fail(e, "internal_error", "no free name for the previous catalog");
+    if (!bj->fresh) {
+        char stamp[24];
+        bkg_stamp((long long)time(NULL), stamp);
+        if (snprintf(jn->replaced, sizeof jn->replaced, "%s.replaced-%s", a->catalog_path, stamp) >= (int)sizeof jn->replaced - 8) {
+            bk_fail(e, "internal_error", "path too long");
             goto out;
         }
-        jn->replaced[l] = 'x', jn->replaced[l + 1] = 0; /* restore.go: j.Replaced += "x" */
+        for (;;) {
+            char wal[PATH_MAX + 16];
+            snprintf(wal, sizeof wal, "%s-wal", jn->replaced);
+            if (!bk_exists(jn->replaced) && !bk_exists(wal))
+                break;
+            size_t l = strlen(jn->replaced);
+            if (l + 2 >= sizeof jn->replaced) {
+                bk_fail(e, "internal_error", "no free name for the previous catalog");
+                goto out;
+            }
+            jn->replaced[l] = 'x', jn->replaced[l + 1] = 0; /* restore.go: j.Replaced += "x" */
+        }
+    } else {
+        /* A new install: no previous catalog ("replaced": ""), and STATE/catalog as restore.go
+         * makes it (MkdirAll 0700) before the staged copy moves in. */
+        if (bk_exists(a->catalog_path)) {
+            bk_fail(e, "library_exists", "a catalog exists; restore with \"replace\": true to replace it");
+            goto out;
+        }
+        if (bk_mkdir(p.catdir, e))
+            goto out;
+        if (bk_private_dir(p.catdir) != 1) {
+            bk_fail(e, "io_error", "%s is not a private directory of this user", p.catdir);
+            goto out;
+        }
     }
     snprintf(jn->name, sizeof jn->name, "%s", chosen);
     bk_ts(at, jn->at);
     snprintf(jn->sha256, sizeof jn->sha256, "%s", c.sha256);
     snprintf(jn->state, sizeof jn->state, "ok");
     jn->size = c.size, jn->schema = c.schema, jn->assets = c.assets;
-    snprintf(jn->library_id, sizeof jn->library_id, "%s", a->library_id);
+    snprintf(jn->library_id, sizeof jn->library_id, "%s", bj->fresh ? src.lib : a->library_id);
     jn->keep_settings = bj->keep_settings;
     jn->native = 1;
     if (bk_hash_file(staged, jn->staged_sha256, &jn->staged_size)) {
@@ -3829,55 +4314,133 @@ static int bk_run_restore_go(app *a, ok_job *j, const bk_job *bj, sb *res, bk_er
         goto out;
     }
     bk_ts(time(NULL), jn->staged_at);
-    pthread_mutex_lock(&bk.mu);
-    int already = bk.pending;
-    pthread_mutex_unlock(&bk.mu);
-    if (already || bk_exists(jpath)) {
-        bk_fail(e, "restore_pending", "a restore is already staged; restart the daemon to install it");
+    if (bk_exists(jpath)) {
+        bk_fail(e, "restore_pending", "a restore journal exists (%s); restart OkPhotos so that it is completed or undone", jpath);
         goto out;
+    }
+    /* Whether a backup root was configured before (runRestore: hadBackupRoot). */
+    go_file *before = malloc(sizeof *before);
+    int had_backup_root = 1;
+    if (before) {
+        go_store_get(a->go, before);
+        had_backup_root = before->root_set[GO_BACKUP] && before->root[GO_BACKUP][0];
+        free(before);
     }
     bk_crash_point(40);
     if (bkg_journal_write(snaps, jn, err, sizeof err)) {
         bk_fail(e, "io_error", "%s", err);
         goto out;
     }
-    pthread_mutex_lock(&bk.mu);
-    bk.pending = 1;
-    gated = 0; /* staged: the gate stays closed until the restart */
-    snprintf(bk.pend_snapshot, sizeof bk.pend_snapshot, "%.*s", BK_NAME_LEN, jn->name);
-    snprintf(bk.pend_at, sizeof bk.pend_at, "%s", jn->at);
-    snprintf(bk.pend_staged_at, sizeof bk.pend_staged_at, "%s", jn->staged_at);
-    bk.pend_assets = jn->assets;
-    pthread_mutex_unlock(&bk.mu);
-    staged[0] = 0; /* the staged copy stays for the next start */
-    fprintf(stderr, "backup: restore of %s staged in okphotosd's journal (%lld assets); restart to install it\n", jn->name,
+    journaled = 1;
+    staged[0] = 0; /* the journal owns the staged copy from here on */
+    fprintf(stderr, "backup: restore of %s staged in okphotosd's journal (%lld assets); installing it now\n", jn->name,
             jn->assets);
     if (j)
-        wire_job_log(j, "info",
-                     "restore of %s staged (%lld assets, library %s); restart the daemon to install it (okphotosd started "
-                     "instead discards it and keeps the current catalog)",
-                     jn->name, jn->assets, jn->library_id);
+        wire_job_log(j, "info", "%s checked and staged (%lld assets, library %s); installing it", jn->name, jn->assets,
+                     jn->library_id);
     bk_crash_point(41);
-    bk_progress(j, 3, 3, "staged");
-    /* Not a success, and never reported as one: the catalog this daemon serves is not swapped
-     * while it runs, so nothing is installed until THIS daemon starts again (okphotosd started
-     * instead undoes the staging and keeps the current catalog). The job therefore ends failed
-     * with `restart_required` and no result (the shared UI shows "Catalog restored" for any
-     * `done` restore job); GET /api/backup carries restore_pending until the restart and
-     * last_restore (installed / rejected / failed) after it. */
-    (void)res;
-    rc = bk_fail(e, "restart_required",
-                 "%s is staged, NOT installed: restart OkPhotos on the C backend to install it. Nothing is replaced or "
-                 "written until then; starting the Go backend instead discards it",
-                 jn->name);
+    bk_hold_point(32);
+
+    /* Detach, swap, complete, Attach. */
+    bk_progress(j, (unsigned)nc, (unsigned)nc + 1, "install");
+    if (app_maint_catalog_close(a, merr, sizeof merr)) {
+        bk_fail(e, "io_error", "the catalog cannot be closed for the install: %s", merr);
+        goto out;
+    }
+    int outcome = BKG_NOTHING;
+    if (backup_go_install_live(L, a->go, &outcome, why, sizeof why, err, sizeof err) != 0) {
+        bk_fail(e, "internal_error", "%.300s; restart OkPhotos (its start completes or undoes the restore)", err);
+        goto down;
+    }
+    journaled = 0; /* gone (refused, undone), or the install's own until it is committed below */
+    if (outcome == BKG_INSTALLED) {
+        merr[0] = 0;
+        if (bk_fail_point(46) || app_maint_catalog_open(a, merr, sizeof merr)) {
+            /* The restored catalog does not open here: as okphotosd's Restore, the previous
+             * catalog comes back, and with it the settings config.json had before. */
+            if (!merr[0])
+                snprintf(merr, sizeof merr, "test: the restored catalog is treated as one that does not open");
+            fprintf(stderr, "backup: restore: the installed catalog of %s does not open (%s); taking it out again\n", jn->name, merr);
+            if (backup_go_install_revert(L, a->go, err, sizeof err) != 0) {
+                bk_fail(e, "internal_error", "the restored catalog of %s does not open (%.150s) and the previous one could not be "
+                                             "put back: %.200s; restart OkPhotos", jn->name, merr, err);
+                goto down;
+            }
+            if (!bj->fresh && app_maint_catalog_open(a, err, sizeof err)) {
+                bk_fail(e, "internal_error", "the previous catalog does not open after the restore of %s was undone: %.300s; "
+                                             "restart OkPhotos", jn->name, err);
+                goto down;
+            }
+            snprintf(why, sizeof why, "the restored catalog did not open (%.300s); the previous catalog and settings were put back", merr);
+            bk_note_restore("failed", jn->name, "%s", why);
+            bk_fail(e, "snapshot_invalid", "%s was not installed: %.300s", jn->name, why);
+            goto out;
+        }
+        if (backup_go_install_commit(L, err, sizeof err) != 0) {
+            bk_fail(e, "internal_error", "%.300s; restart OkPhotos (its start completes the restore of %s)", err, jn->name);
+            goto down;
+        }
+    } else if (!bj->fresh && app_maint_catalog_open(a, merr, sizeof merr)) {
+        bk_fail(e, "internal_error", "the catalog in place does not open after the refused install of %s: %.300s; restart OkPhotos",
+                jn->name, merr);
+        goto down;
+    }
+    if (outcome != BKG_INSTALLED) {
+        /* refused by its checks, or rolled back: what was served is served again */
+        bk_note_restore(outcome == BKG_REJECTED ? "rejected" : "failed", jn->name, "%s", why);
+        bk_fail(e, outcome == BKG_REJECTED ? "snapshot_invalid" : "io_error", "%s was not installed: %.300s; the catalog is unchanged",
+                jn->name, why);
+        goto out;
+    }
+    /* runRestore: the backup root the restore came from, when none was configured or the
+     * settings were taken from the snapshot; then the catalog copies of config.json. */
+    if (bj->fresh && bj->from[0] && (!had_backup_root || !bj->keep_settings)) {
+        char param[96], cerr[600] = "";
+        char *from = strdup(bj->from);
+        int u = from ? go_store_update(a->go, bk_cfg_set_backup, from, a->db, &a->mu, param, sizeof param, cerr, sizeof cerr) : -1;
+        free(from);
+        if (u != 0 && j)
+            wire_job_log(j, "warn", "keeping the backup root recorded in the snapshot: %s", cerr[0] ? cerr : "out of memory");
+    }
+    if (backup_reconcile_check(a) != 0) {
+        bk_fail(e, "internal_error",
+                "the restored catalog of %s records work from before the restore; nothing is served. Restart OkPhotos (the "
+                "previous catalog is kept as %s)", jn->name, jn->replaced[0] ? jn->replaced : "none");
+        goto down;
+    }
+    app_maint_end(a, APP_MAINT_REPLACED);
+    quiet = 0;
+    fprintf(stderr, "backup: restore of %s installed live (%lld assets, library %s); %s\n", jn->name, jn->assets,
+            jn->library_id, why);
+    if (j)
+        wire_job_log(j, "info", "restored %s (%lld assets, library %s)", jn->name, jn->assets, jn->library_id);
+    bk_result_json(res, j, jn->name, jn->at, jn->size, jn->sha256, jn->schema, jn->assets,
+                   have_mf && strcmp(mf.snapshot, jn->name) == 0, jn->library_id);
+    bk_progress(j, (unsigned)nc + 1, (unsigned)nc + 1, "restored");
+    rc = res->bad ? bk_fail(e, "internal_error", "out of memory") : 0;
+    goto out;
+down:
+    /* No catalog can be served: every gate stays closed until the restart (never a success). */
+    app_maint_end(a, APP_MAINT_DOWN);
+    quiet = 0;
+    pthread_mutex_lock(&bk.mu);
+    bk.pending = 1;
+    snprintf(bk.pend_snapshot, sizeof bk.pend_snapshot, "%.*s", BK_NAME_LEN, jn->name);
+    pthread_mutex_unlock(&bk.mu);
 out:
     if (staged[0])
         unlink(staged);
-    if (gated) {
-        app_writes_reopen(a);
-        fprintf(stderr, "backup: restore not staged (%s); writes resume\n", e->code[0] ? e->code : "failed");
+    if (quiet) {
+        if (journaled) { /* written, nothing swapped: the staging goes with the journal */
+            unlink(jpath);
+            bk_fsync_dir(snaps);
+            bkg_clean_staging(snaps);
+        }
+        app_maint_end(a, APP_MAINT_UNCHANGED); /* nothing replaced: writes, jobs and reads resume */
+        fprintf(stderr, "backup: restore not installed (%s); the catalog is served as before\n", e->code[0] ? e->code : "failed");
     }
-    free(live_mig);
+    bk_rsrc_close(&src);
+    free(shipped);
     free(jn);
     sqlite3_close(m);
     return rc;
@@ -3957,10 +4520,12 @@ static int bk_reject(const bk_paths *p, const bk_journal *jn, const char *state,
 /* Installs (or finishes installing) the restore of a staged or installing journal. a->db is
  * NULL and the root is locked. 0 when the catalog in place is consistent (the restored one, or
  * the previous one after a rejection); -1 when it is not certain (the daemon must not start). */
-static int bk_install(const bk_paths *p, bk_journal *jn, const char *want_lib)
+static int bk_install(const bk_paths *p, bk_journal *jn, const char *want_lib, int *installed)
 {
     char staged[PATH_MAX], replaced[PATH_MAX] = "", why[600] = "";
     bk_err e = {{0}, {0}};
+    if (installed)
+        *installed = 0;
     if (bk_join(staged, p->root, jn->staged) || (jn->replaced[0] && bk_join(replaced, p->root, jn->replaced)))
         return -1;
     if (!want_lib) {
@@ -4037,7 +4602,33 @@ complete:
     fprintf(stderr, "backup: recover: the restore of %s was installed (%lld assets); the previous catalog is %s\n",
             jn->snapshot, jn->assets, jn->replaced);
     bk_note_restore("installed", jn->snapshot, "installed; the previous catalog is kept as %s", jn->replaced);
+    if (installed)
+        *installed = 1;
     return 0;
+}
+
+/* A live install that bk_install could not make certain: the previous catalog back, as a start
+ * would have to refuse otherwise. The staged copy gone and the previous catalog aside: the
+ * installed copy was not completed - it is removed and the previous one renamed back. Anything
+ * else: nothing was installed (bk_reject puts back what a move aside left). 0 with the journal
+ * and the staging gone, or -1: not certain, the journal stays for the next start. */
+static int bk_rollback_live(const bk_paths *p, const bk_journal *jn)
+{
+    char staged[PATH_MAX], replaced[PATH_MAX] = "";
+    if (bk_join(staged, p->root, jn->staged) || (jn->replaced[0] && bk_join(replaced, p->root, jn->replaced)))
+        return -1;
+    if (!bk_exists(staged) && replaced[0] && bk_exists(replaced) && bk_exists(p->cat)) {
+        static const char *const sfx[] = {"", "-wal", "-shm", "-journal"};
+        char f[PATH_MAX + 16];
+        for (int i = 0; i < 4; i++) {
+            snprintf(f, sizeof f, "%s%s", p->cat, sfx[i]);
+            if (unlink(f) != 0 && errno != ENOENT)
+                return -1;
+        }
+        if (bk_fsync_dir(p->catdir))
+            return -1;
+    }
+    return bk_reject(p, jn, "failed", "the install could not be completed; the previous catalog is back");
 }
 
 /* A journal of the earlier live restore (no phase): completed or undone as it was. */
@@ -4107,7 +4698,7 @@ int backup_recover(app *a)
     }
     int rc = 0;
     if (r == 1) {
-        rc = jn.phase[0] ? bk_install(&p, &jn, bk_valid_hex(a->library_id, 32) ? a->library_id : NULL)
+        rc = jn.phase[0] ? bk_install(&p, &jn, bk_valid_hex(a->library_id, 32) ? a->library_id : NULL, NULL)
                          : bk_recover_legacy(&p, &jn);
         free(jn.prev_config);
     }
@@ -4257,15 +4848,12 @@ static int bk_job_fn(ok_job *j, void *arg)
         char msg[480];
         snprintf(msg, sizeof msg, "%s: %s", code, e.msg);
         bk_progress(j, 0, 0, msg);
-        if (strcmp(code, "restart_required") == 0)
-            fprintf(stderr, "backup: restore job ended without a success claim: %s\n", msg);
-        else
-            fprintf(stderr, "backup: %s job failed: %s\n", bj->kind == BK_BACKUP ? "backup" : "restore", msg);
+        fprintf(stderr, "backup: %s job failed: %s\n", bj->kind == BK_BACKUP ? "backup" : "restore", msg);
     } else {
         /* The whole result object (Go's Result / restoreResult); the final message stays short. */
         if (!res.p || wire_job_result(j, res.p) != 0)
             fprintf(stderr, "backup: %s job: cannot record the result\n", bj->kind == BK_BACKUP ? "backup" : "restore");
-        bk_progress(j, 1, 1, bj->kind == BK_BACKUP ? "done" : "staged");
+        bk_progress(j, 1, 1, bj->kind == BK_BACKUP ? "done" : "restored");
     }
     sb_free(&res);
     bk_release(bj);
@@ -4319,17 +4907,17 @@ static int bk_restore_pending(ok_response *res)
     char buf[400];
     pthread_mutex_lock(&bk.mu);
     snprintf(buf, sizeof buf,
-             "{\"error\":\"restore_pending\",\"message\":\"the restore of %s is staged; restart the daemon to install it\","
+             "{\"error\":\"restore_pending\",\"message\":\"the restore of %s was interrupted; restart OkPhotos so that it is completed or undone\","
              "\"snapshot\":\"%s\"}",
              bk.pend_snapshot, bk.pend_snapshot);
     pthread_mutex_unlock(&bk.mu);
     return app_json(res, 409, buf);
 }
 
-/* Writes while a restore is staged would be discarded by it: 503 unavailable. */
+/* Writes while a restore journal waits for the next start: 503 unavailable. */
 static int bk_writes_frozen(ok_response *res)
 {
-    return app_error(res, 503, "unavailable", "a restore is staged; restart the daemon to install it");
+    return app_error(res, 503, "unavailable", "a restore was interrupted; restart OkPhotos so that it is completed or undone");
 }
 
 static int bk_root_offline(ok_response *res)
@@ -4348,20 +4936,23 @@ static long long bk_start(app *a, bk_job *bj)
         free(bj);
         return 0;
     }
-    bk.busy = bj->kind;
+    /* Once submitted, bj is the job's: a job that ends at once (an offline root) has freed it
+     * before the submission returns. Nothing of bj is read after that. */
+    int kind = bj->kind;
+    bk.busy = kind;
     bk.job_id = 0;
     pthread_mutex_unlock(&bk.mu);
-    long long id = a->jobs ? app_jobs_submit(a->jobs, bj->kind == BK_BACKUP ? "backup" : "restore", bk_job_fn, bj,
-                                            bk_job_destroy)
+    long long id = a->jobs ? app_jobs_submit(a->jobs, kind == BK_BACKUP ? "backup" : "restore", bk_job_fn, bj, bk_job_destroy)
                            : -1;
     if (id <= 0) {
+        /* (a refused submission destroys nothing: wire_jobs_submit's ownership rule) */
         bj->ran = 1;
         bk_release(bj);
         free(bj);
         return -1;
     }
     pthread_mutex_lock(&bk.mu);
-    if (bk.busy == bj->kind && bk.job_id == 0)
+    if (bk.busy == kind && bk.job_id == 0)
         bk.job_id = id;
     pthread_mutex_unlock(&bk.mu);
     return id;
@@ -4599,19 +5190,43 @@ static int bk_check_root_param(const char *v, const bk_paths *p)
 static int bk_get_snapshots(app *a, const ok_request *req, ok_response *res)
 {
     bk_paths p;
-    char root[PATH_MAX], val[8];
+    char root[PATH_MAX], val[8], fresh_lib[33] = "";
     if (bk_paths_init(a, &p))
         return -1;
+    int fresh = p.go && app_go_no_library();
     int pr = ok_req_param(req, "root", root, sizeof root, NULL);
-    if (pr == OK_PARAM_INVALID || pr == OK_PARAM_TOO_LONG || (pr == OK_PARAM_OK && !bk_check_root_param(root, &p)))
+    if (pr == OK_PARAM_INVALID || pr == OK_PARAM_TOO_LONG || (!fresh && pr == OK_PARAM_OK && !bk_check_root_param(root, &p)))
         return bk_bad_request(res, "root", "only the configured backup root can be listed");
     int vr = ok_req_param(req, "validate", val, sizeof val, NULL);
     if (vr == OK_PARAM_INVALID || vr == OK_PARAM_TOO_LONG ||
         (vr == OK_PARAM_OK && strcmp(val, "0") && strcmp(val, "1") && strcmp(val, "true") && strcmp(val, "false")))
         return bk_bad_request(res, "validate", "validate must be 0 or 1");
     int validate = vr == OK_PARAM_OK && (strcmp(val, "1") == 0 || strcmp(val, "true") == 0);
-    if (p.go && p.okdisk && p.authorized && p.rstate == APP_ROOT_ONLINE)
-        return bk_get_snapshots_od(a, &p, validate, res);
+    if (fresh) {
+        /* A new install lists the backup root it is about to restore from (?root=): a marked
+         * backup root of any library, read only. */
+        if (pr != OK_PARAM_OK || !root[0])
+            return app_error(res, 409, "no_library", "there is no library yet: name the backup root (?root=) to list it");
+        bk_rsrc src;
+        int status;
+        const char *code;
+        char fmsg[PATH_MAX];
+        if (bk_fresh_root(a, root, &src, &status, &code, fmsg, sizeof fmsg))
+            return bk_fresh_reply(res, status, code, fmsg);
+        if (src.od) {
+            od_client *c = src.c;
+            src.c = NULL;
+            snprintf(fresh_lib, sizeof fresh_lib, "%s", src.lib);
+            bk_rsrc_close(&src);
+            return bk_get_snapshots_od(a, &p, c, fresh_lib, root, validate, res);
+        }
+        snprintf(fresh_lib, sizeof fresh_lib, "%s", src.lib);
+        snprintf(p.bcat, sizeof p.bcat, "%s", src.bcat);
+        snprintf(p.broot, sizeof p.broot, "%.*s", (int)(strlen(src.bcat) - strlen("/catalog")), src.bcat);
+        bk_rsrc_close(&src);
+    } else if (p.go && p.okdisk && p.authorized && p.rstate == APP_ROOT_ONLINE) {
+        return bk_get_snapshots_od(a, &p, NULL, NULL, NULL, validate, res);
+    }
     if (!bk_is_dir(p.broot))
         return bk_root_offline(res);
     sqlite3 *m = jmem();
@@ -4631,10 +5246,10 @@ static int bk_get_snapshots(app *a, const ok_request *req, ok_response *res)
         db_text(a->db, "SELECT value FROM settings WHERE key = 'library_id'", NULL, NULL, NULL, &catlib);
     }
     pthread_mutex_unlock(&a->mu);
-    const char *lib = have_mf ? mf.library_id : (catlib && bk_valid_hex(catlib, 32) ? catlib : NULL);
+    const char *lib = fresh_lib[0] ? fresh_lib : have_mf ? mf.library_id : (catlib && bk_valid_hex(catlib, 32) ? catlib : NULL);
     sb b = {0};
     sb_s(&b, "{\"root\":");
-    sb_q(&b, p.broot);
+    sb_q(&b, fresh ? root : p.broot);
     sb_s(&b, ",\"library_id\":");
     sb_q(&b, lib);
     sb_s(&b, ",\"snapshots\":[");
@@ -4842,11 +5457,30 @@ static int bk_post_restore(app *a, const ok_request *req, ok_response *res)
         goto done;
     }
     jget(m, body, "$.root", t, sizeof t, v, sizeof v, NULL);
-    if (p.go && strcmp(t, "text") == 0 && !bk_check_root_param(v, &p)) {
+    int fresh = p.go && app_go_no_library();
+    if (fresh) {
+        /* A new install (no catalog): the request names the backup root, a marked backup root
+         * of any library (backup.OpenRoot(path, "")); checked again by the job. */
+        if (strcmp(t, "text") != 0 || !v[0]) {
+            rc = bk_bad_request(res, "root", "there is no library yet: name the backup root to restore from");
+            goto done;
+        }
+        bk_rsrc probe;
+        int status;
+        const char *code;
+        char fmsg[PATH_MAX];
+        if (bk_fresh_root(a, v, &probe, &status, &code, fmsg, sizeof fmsg)) {
+            rc = bk_fresh_reply(res, status, code, fmsg);
+            goto done;
+        }
+        bk_rsrc_close(&probe);
+        bj->fresh = 1;
+        snprintf(bj->from, sizeof bj->from, "%s", v);
+    } else if (p.go && strcmp(t, "text") == 0 && !bk_check_root_param(v, &p)) {
         rc = bk_go_other_root(a, res, v);
         goto done;
     }
-    if (!(t[0] == 0 || strcmp(t, "null") == 0 || (strcmp(t, "text") == 0 && bk_check_root_param(v, &p)))) {
+    if (!fresh && !(t[0] == 0 || strcmp(t, "null") == 0 || (strcmp(t, "text") == 0 && bk_check_root_param(v, &p)))) {
         rc = bk_bad_request(res, "root", "only the configured backup root can be restored from");
         goto done;
     }
@@ -4897,7 +5531,7 @@ static int bk_post_restore(app *a, const ok_request *req, ok_response *res)
                        "an import, storage or backup job is running; restore when it has ended");
         goto done;
     }
-    long long exists = -1;
+    long long exists = fresh ? 0 : -1;
     pthread_mutex_lock(&a->mu);
     if (a->db)
         db_int(a->db,
@@ -4912,23 +5546,37 @@ static int bk_post_restore(app *a, const ok_request *req, ok_response *res)
         rc = app_error(res, 409, "library_exists", "a library exists; send \"replace\": true to replace its catalog");
         goto done;
     }
-    if (p.go && p.okdisk && p.rstate == APP_ROOT_ONLINE) {
-        rc = app_error(res, 501, "not_implemented",
-                       "restore from an okdisk:// backup root is okphotosd's; this daemon restores from a local backup root");
-        goto done;
-    }
-    if (!p.broot[0] || !bk_is_dir(p.broot)) {
-        rc = bk_root_offline(res);
-        goto done;
-    }
-    if (bj->snapshot[0] && bk_file_size(p.bcat, bj->snapshot) < 0) {
-        rc = app_error(res, 404, "snapshot_not_found", "no such snapshot on the backup root");
-        goto done;
-    }
-    if (!bj->snapshot[0]) {
-        bk_snap one[1];
-        if (bk_list_root(&p, one, 1) <= 0) {
-            rc = app_error(res, 404, "snapshot_not_found", "no snapshot on the backup root");
+    /* storageapi postRestore: the root is online and holds the snapshot (ListRoot) before the
+     * job starts. Local, or an okdisk:// root whose endpoint the operator authorized. */
+    {
+        bk_rsrc src;
+        bk_err se = {{0}, {0}};
+        static bk_snap lst[BK_MAX_SNAPS];
+        static pthread_mutex_t lst_mu = PTHREAD_MUTEX_INITIALIZER; /* lst is shared */
+        if (!fresh && !p.go && !bk_is_dir(p.broot)) {
+            rc = bk_root_offline(res);
+            goto done;
+        }
+        if (!p.go) { /* a native root: its one backup directory */
+            memset(&src, 0, sizeof src);
+            snprintf(src.bcat, sizeof src.bcat, "%s", p.bcat);
+        } else if (bk_rsrc_open(a, bj, &p, &src, &se)) {
+            rc = bk_root_offline(res);
+            goto done;
+        }
+        pthread_mutex_lock(&lst_mu);
+        int n = bk_rsrc_list(&src, lst, BK_MAX_SNAPS, &se), found = 0;
+        for (int i = 0; i < n && !found; i++)
+            found = !bj->snapshot[0] || strcmp(lst[i].name, bj->snapshot) == 0;
+        pthread_mutex_unlock(&lst_mu);
+        bk_rsrc_close(&src);
+        if (n < 0) {
+            rc = bk_root_offline(res);
+            goto done;
+        }
+        if (!found) {
+            rc = app_error(res, 404, "snapshot_not_found",
+                           bj->snapshot[0] ? "no such snapshot on the backup root" : "no snapshot on the backup root");
             goto done;
         }
     }
@@ -5005,8 +5653,8 @@ int backup_handle(app *a, const ok_request *req, ok_response *res)
         /* Shared previews of the previews root (pv_publish.c): served here for a Go library. */
         if (strncmp(path, "/api/storage/previews/", 22) == 0)
             return pv_handle(a, req, res);
-        /* Settings are go_api.c's (config.json). A restore is staged with okphotosd's journal
-         * and installed at the next start (bk_run_restore_go, bk_restore_go.h). */
+        /* Settings are go_api.c's (config.json). A restore is installed live under okphotosd's
+         * journal (bk_run_restore_go, bk_restore_go.h). */
         if (strcmp(path, "/api/settings") == 0)
             return 1;
     }

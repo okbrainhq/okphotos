@@ -2,18 +2,22 @@
 # native/compat/okdisk/backup_previews.sh - OPT-IN end-to-end compatibility test (not part of
 # `make native-check`): okphotos-native backs up the catalog of a served Go library to an
 # okdisk:// backup root and publishes shared previews to an okdisk:// previews root on a REAL
-# OKDisk server (Go okdisk-dav), then the real Go okphotosd reads both on the same --state.
+# OKDisk server (Go okdisk-dav by default, or C okdisk-native via OKDISK_SERVER=c), then the real
+# Go okphotosd reads both on the same --state.
 #
 #   GO=/abs/go sh native/compat/okdisk/backup_previews.sh       (from the repository root)
-#   BIN=/abs/okphotos-native OKPHOTOSD=/abs/okphotosd GO=/abs/go KEEP=1 sh native/compat/okdisk/backup_previews.sh
+#   OKDISK_SERVER=c OKDISK_C_BIN=/abs/okdisk-native OKDISK_C_CLI=/abs/okdiskctl \
+#     BIN=/abs/okphotos-native OKPHOTOSD=/abs/okphotosd GO=/abs/go \
+#     sh native/compat/okdisk/backup_previews.sh
 #
-# Inputs (read only): OKDISK_REPO (default ../okdisk beside the main checkout), OKDISK_REV (main):
-# only its TRACKED sources, through `git archive`, as native/compat/okdisk/run.sh builds them;
-# BIN (default build/okphotos-native), OKPHOTOSD (default build/okphotosd, built with `make daemon`
-# when missing; GOPROXY=off GOTOOLCHAIN=local). Everything else is created under a new
-# build/okdisk-bkpv.XXXXXX (own HOME, TMPDIR, GOCACHE, GOPATH; KEEP=1 keeps it): the OKDisk
-# archive and build, its pilot fixture (synthetic), the library (3 JPEGs made with Pillow), and a
-# tiny Go checker compiled inside this module (it imports okphotos/internal/sharedpreview and
+# Inputs (read only): OKDISK_SERVER (go default, or c with absolute OKDISK_C_BIN and OKDISK_C_CLI,
+# running okdisk-native in full --state + --service-dir mode with a configured 127.0.0.1 share);
+# for go: OKDISK_REPO (default ../okdisk beside the main checkout), OKDISK_REV (main), only its
+# TRACKED sources through `git archive`; BIN (default build/okphotos-native), OKPHOTOSD (default
+# build/okphotosd, built with `make daemon` when missing; GOPROXY=off GOTOOLCHAIN=local). Everything
+# else is created under a new build/okdisk-bkpv.XXXXXX (own HOME, TMPDIR, GOCACHE, GOPATH, GOTMPDIR;
+# KEEP=1 keeps it): the OKDisk state/fixture (synthetic), the library (3 JPEGs made with Pillow),
+# and a tiny Go checker compiled inside this module (it imports okphotos/internal/sharedpreview and
 # internal/fsx). Servers bind 127.0.0.1 on ephemeral ports; proxies point at a dead port.
 #
 # Steps:
@@ -30,6 +34,8 @@
 #      /api/backup/snapshots (and validate=1) list native's snapshot as ok and latest; its
 #      previews build finds every native object current (nothing rewritten: bytes unchanged over
 #      DAV); its warm (shared thumbnails only) restores a removed cache thumbnail byte for byte.
+#   6. okphotos-native restores the catalog from the okdisk backup root, live (the snapshot fetched
+#      from the real server, the same process serving the result); okphotosd reopens it.
 set -u
 umask 077
 
@@ -42,6 +48,8 @@ eq() { if [ "$2" = "$3" ]; then pass; else fail "$1: got [$2] want [$3]"; fi; }
 
 [ -f native/compat/okdisk/driver.c ] || die "run from the repository root"
 REPO=$(pwd -P)
+# shellcheck source=native/compat/okdisk/server.sh
+. "$REPO/native/compat/okdisk/server.sh"
 for t in curl jq sqlite3 sha256sum python3 gzip git; do command -v "$t" >/dev/null || die "$t not found"; done
 python3 -I -c 'import PIL' 2>/dev/null || die "python3 PIL (Pillow) not found"
 GO=${GO:-$(command -v go 2>/dev/null || true)}
@@ -50,17 +58,13 @@ for p in "$HOME/.local/go/bin/go" /usr/local/go/bin/go; do [ -n "$GO" ] || { [ -
 BIN=${BIN:-$REPO/build/okphotos-native}
 case "$BIN" in /*) ;; *) BIN=$REPO/$BIN ;; esac
 [ -x "$BIN" ] || die "$BIN is not executable (make native)"
-OKDISK_REV=${OKDISK_REV:-main}
-if [ -z "${OKDISK_REPO:-}" ]; then
-  common=$(git rev-parse --path-format=absolute --git-common-dir)
-  OKDISK_REPO=$(dirname "$(dirname "$common")")/okdisk
-fi
+okdisk_init
 
 mkdir -p build
 T=$(mktemp -d "$REPO/build/okdisk-bkpv.XXXXXX") || die "scratch"
 T=$(cd "$T" && pwd -P)
 mkdir "$T/home" "$T/tmp" "$T/src" "$T/out" "$T/lib" "$T/img"
-DAVPID= SERVER=
+SERVER=
 cleanup() {
   st=$?
   [ -n "$SERVER" ] && kill -KILL "$SERVER" 2>/dev/null
@@ -75,49 +79,24 @@ GOD=${OKPHOTOSD:-$REPO/build/okphotosd}
 if [ ! -x "$GOD" ]; then
   [ -z "${OKPHOTOSD:-}" ] || die "$GOD is not executable"
   say "building build/okphotosd (offline)"
-  HOME="$T/home" GOPROXY=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOCACHE="$T/gocache" GOPATH="$T/gopath" \
+  HOME="$T/home" TMPDIR="$T/tmp" GOTMPDIR="$T/tmp" GOPROXY=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOCACHE="$T/gocache" GOPATH="$T/gopath" \
     make daemon GO="$GO" >"$T/out/daemon.log" 2>&1 || die "make daemon: $(tail -5 "$T/out/daemon.log")"
 fi
 
-export HOME="$T/home" TMPDIR="$T/tmp" LC_ALL=C
+export HOME="$T/home" TMPDIR="$T/tmp" GOTMPDIR="$T/tmp" LC_ALL=C
 export GOPROXY=off GOTOOLCHAIN=local GOFLAGS=-mod=mod GOENV=off GOWORK=off GOTELEMETRY=off \
   GOCACHE="$T/gocache" GOPATH="$T/gopath" GONOSUMDB= GOSUMDB=off
 dead=http://127.0.0.1:9
 export http_proxy=$dead https_proxy=$dead HTTP_PROXY=$dead HTTPS_PROXY=$dead ALL_PROXY=$dead all_proxy=$dead
 unset no_proxy NO_PROXY OKPHOTOS_STATE OKPHOTOS_CACHE OKPHOTOS_TEMP XDG_CACHE_HOME XDG_DATA_HOME
 
-# ---------------------------------------------------------------- OKDisk (tracked sources only)
-git -C "$OKDISK_REPO" rev-parse --git-dir >/dev/null 2>&1 || die "no OKDisk repository at $OKDISK_REPO"
-OKDISK_SHA=$(git -C "$OKDISK_REPO" rev-parse --verify --quiet "$OKDISK_REV^{commit}") || die "no OKDisk revision $OKDISK_REV"
-git -C "$OKDISK_REPO" archive --format=tar "$OKDISK_SHA" -- pilot/fixture.sh linux/core.mk linux/core \
-  linux/include linux/dav linux/pool linux/cmd/okdisk-dav linux/go.mod | tar -x -C "$T/src"
-(cd "$T/src" && make -s -f linux/core.mk core BUILD="$T/out" >"$T/out/core.log" 2>&1) || die "okdiskctl build: $(tail -5 "$T/out/core.log")"
-CLI=$T/out/okdiskctl
-cks=$(cksum <"$T/out/libokdisk.a" | cut -d' ' -f1)
-CGO_ENABLED=1 CGO_CPPFLAGS="-D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -I$T/src/linux/core -I$T/src/linux/include -DOKD_CORE_CKSUM=$cks" \
-  CGO_LDFLAGS="$T/out/libokdisk.a -lsqlite3" "$GO" build -C "$T/src/linux" -o "$T/out/okdisk-dav" ./cmd/okdisk-dav \
-  >"$T/out/go.log" 2>&1 || die "okdisk-dav build: $(tail -5 "$T/out/go.log")"
-say "OKDisk $OKDISK_SHA: okdiskctl + okdisk-dav built"
-ROOT=$T/fx
-sh "$T/src/pilot/fixture.sh" "$ROOT" "$CLI" >/dev/null || die "fixture"
-ctl() { "$CLI" --state "$ROOT/state" "$@"; }
-SHARE=empty
-SID=$(ctl status | tr '{' '\n' | sed -n "s/.*\"id\":\"\([0-9a-f]\{32\}\)\",\"name\":\"$SHARE\".*/\1/p" | head -1)
-[ -n "$SID" ] || die "fixture share id"
-for d in backup previews; do ctl folder-create "$SID" "okphotos/$d" >/dev/null || die "folder-create $d"; done
-"$T/out/okdisk-dav" --state "$ROOT/state" --ctl "$CLI" --host 127.0.0.1 --port 0 --writable >"$T/dav.out" 2>"$T/dav.err" &
-DAVPID=$!
-PORT=
-for _ in $(seq 200); do
-  PORT=$(sed -n 's/^DAV listening on 127\.0\.0\.1:\([1-9][0-9]*\)$/\1/p' "$T/dav.err" | head -1)
-  [ -n "$PORT" ] && break
-  kill -0 "$DAVPID" 2>/dev/null || die "okdisk-dav exited: $(cat "$T/dav.err")"
-  sleep 0.05
-done
-[ -n "$PORT" ] || die "okdisk-dav: no listening line"
+# ---------------------------------------------------------------- OKDisk (Go okdisk-dav or C okdisk-native)
+okdisk_setup "$T/fx" backup previews
+okdisk_start
+SHARE=$OKDISK_SHARE
 OKE="okdisk://127.0.0.1:$PORT/$SHARE/okphotos"
 OKB="$OKE/backup" OKV="$OKE/previews"
-say "okdisk-dav on 127.0.0.1:$PORT"
+say "okdisk ($OKDISK_SERVER) on 127.0.0.1:$PORT"
 dav_get() { # REL-below-okphotos OUT -> http code (plain DAV, not the client)
   curl -s --noproxy '*' --globoff -m 20 -o "$2" -w '%{http_code}' "http://127.0.0.1:$PORT/$SHARE/okphotos/$1"
 }
@@ -360,7 +339,53 @@ done
 req POST /api/storage/previews/warm "{\"ids\":[$ID1]}"
 eq "go: warm" "$CODE" 200
 cmp -s "$CA/$(crel thumbs "$SHA1" "$REV1")" "$T/thumb1.orig" && pass || fail "okphotosd warm did not restore the thumbnail from the native-written shared object"
+# an edit okphotosd makes after the snapshot: the restore below takes it back
+req POST /api/assets/marks "{\"ids\":[$ID1],\"rating\":5}"
+eq "go: an edit after the snapshot" "$CODE" 200
 stop go
+eq "before the restore: the edit is in the catalog" "$(sql "SELECT rating FROM assets WHERE id = $ID1")" 5
 
-say "okdisk=$OKDISK_SHA: $PASSES passed, $FAILS failed"
+# ---- 6. okphotos-native restores from the okdisk backup root, live -----------------------------
+# The snapshot is fetched from the real OKDisk server (verified against its hash and the
+# manifest's), installed by the running process (no restart), and okphotosd reopens the result.
+start native "${NATIVE[@]}"
+PIDN=$SERVER
+for _ in $(seq 200); do
+  req POST /api/backup/restore '{"replace":true}'
+  [ "$CODE/$(jqb .error)" = 409/job_running ] || break
+  sleep 0.1
+done
+eq "native: restore from okdisk accepted" "$CODE" 202
+eq "native: restore from okdisk" "$(wait_job "$(jqb .job_id)")/$(jj '.error // "none"')" done/none
+eq "native: restore result" "$(jj '.result | [.snapshot.name, .snapshot.sha256, .library_id, (.snapshot.latest|tostring)] | join(" ")')" \
+  "$SN $(sha256sum "$T/snap.gz" | cut -c1-64) $LIB true"
+kill -0 "$PIDN" 2>/dev/null && pass || fail "native: the daemon did not stay through the restore"
+req GET /api/status
+eq "native: the same process serves the restored catalog" "$CODE/$(jqb '.library.library_id + " " + (.library.assets|tostring)')" "200/$LIB 3"
+eq "native: the snapshot's catalog (the later edit is gone)" "$(sql "SELECT rating FROM assets WHERE id = $ID1")" 0
+req GET /api/backup
+eq "native: last_restore" "$(jqb '[.last_restore.state, .last_restore.snapshot, (.restore_pending|tostring)] | join(" ")')" "installed $SN null"
+eq "native: previous catalog kept, journal and staging gone" \
+  "$(ls "$ST/catalog" | grep -c '^okphotos.db.replaced-')/$(ls -A "$ST/snapshots" 2>/dev/null | grep -c restore)" 1/0
+eq "native: the snapshot on the server is untouched" "$(dav_get "backup/catalog/$SN" "$T/snap.after")/$(sha256sum <"$T/snap.after" | cut -c1-64)" \
+  "200/$(sha256sum <"$T/snap.gz" | cut -c1-64)"
+for _ in $(seq 200); do
+  req GET "/api/jobs?state=queued,running"
+  [ "$(jqb '.jobs | length')" = 0 ] && break
+  sleep 0.1
+done
+req POST /api/assets/marks "{\"ids\":[$ID1],\"rating\":2}"
+eq "native: an edit by the same process after the restore" "$CODE/$(sql "SELECT rating FROM assets WHERE id = $ID1")" 200/2
+stop native
+start go "${GOD_[@]}"
+req GET /api/status
+eq "go: reopens the restored library" "$CODE/$(jqb '.library.library_id + " " + (.library.assets|tostring)')" "200/$LIB 3"
+req GET "/api/assets?limit=10"
+eq "go: sees the edit made after the restore" "$(jqb '.items[] | select(.id == '"$ID1"') | .rating')" 2
+req GET /api/backup
+eq "go: the last backup is the restored snapshot" "$(jqb '.last.name')" "$SN"
+stop go
+okdisk_stop
+
+say "server=$OKDISK_SERVER okdisk=$OKDISK_LABEL: $PASSES passed, $FAILS failed"
 [ "$FAILS" = 0 ]

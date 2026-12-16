@@ -924,6 +924,36 @@ int wire_jobs_active(const char *const *kinds)
     return n;
 }
 
+int wire_jobs_others(long long self_seq, const char *const *kinds)
+{
+    int n = 0;
+    pthread_mutex_lock(&R.mu);
+    for (wj *e = R.head; e; e = e->next) {
+        if (e->final || e->seq == self_seq) continue;
+        if (!kinds) {
+            n++;
+            continue;
+        }
+        for (const char *const *k = kinds; *k; k++)
+            if (strcmp(*k, e->kind) == 0) {
+                n++;
+                break;
+            }
+    }
+    pthread_mutex_unlock(&R.mu);
+    return n;
+}
+
+long long wire_jobs_newest(const char *kind, long long after_seq)
+{
+    long long seq = 0;
+    pthread_mutex_lock(&R.mu);
+    for (wj *e = R.head; e && kind; e = e->next)
+        if (e->seq > after_seq && e->seq > seq && strcmp(e->kind, kind) == 0) seq = e->seq;
+    pthread_mutex_unlock(&R.mu);
+    return seq;
+}
+
 long long wire_jobs_unfinished(const char *kind)
 {
     long long seq = 0;

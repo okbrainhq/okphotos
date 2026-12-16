@@ -1,5 +1,5 @@
 #!/bin/sh
-# native/tests/backup.sh - backup, snapshots, settings, the staged restore and its install by the
+# native/tests/backup.sh - backup, snapshots, settings, the live restore (and its install by the
 # next start, and crash recovery: the real daemon over HTTP (no stand-in headers or hosts).
 #
 #   BIN=/abs/build/okphotos-native HOOKS_BIN=/abs/build/native/okphotos-native-hooks \
@@ -319,42 +319,39 @@ get /api/backup
 check "refused snapshots: nothing pending, catalog unchanged" sh -c '[ "$1" = null ] && [ "$2" = 25 ]' _ "$(jb .restore_pending)" "$(sql "$R" 'SELECT count(*) FROM assets')"
 check "refused snapshots: writes still allowed" sh -c 'curl -q --noproxy 127.0.0.1 -sS -o /dev/null -w "%{http_code}" -X PUT -H "X-OKPhotos: 1" -H "Content-Type: application/json" --data-binary "{}" "$1/api/settings" | grep -qx 200' _ "$URL"
 
-# ---- restore: staged, then installed by the next start ----------------------------------------
+# ---- restore: installed live by the same process (no restart) -----------------------------------
+# restore BODY: POST /api/backup/restore and wait for the job; a restore waits for no job, so a
+# 409 job_running (the reconcile verify of the last install still ending) is tried again.
+restore() {
+  _n=0
+  while :; do
+    post /api/backup/restore "$1"
+    [ "$ST" = 409 ] && [ "$(jb .error)" = job_running ] && [ $_n -lt 200 ] || break
+    _n=$((_n + 1)); sleep 0.05
+  done
+  if [ "$ST" = 202 ]; then RJ=$(jb .job_id); wait_job "$RJ"; else JSTATE="http-$ST" JMSG=$(head -c 300 "$W/body"); fi
+}
 stop
 sql "$R" "DELETE FROM assets WHERE id > 5; UPDATE settings SET value = json_set(value, '\$.verify', 'size') WHERE key = 'config'"
 check "live catalog changed" assets_are "$R" 5
 start "$R" || fail "restart before the restore"
-job /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S\"}"
-check "restore job done ($JSTATE: $JMSG)" eq "$JSTATE" done
-check "result: restart_required" eq "$(jm .restart_required)" true
-check "result: library_id is the root's" eq "$(jm .library_id)" "$LIB"
-check "result: snapshot and assets" sh -c '[ "$1" = "$2" ] && [ "$3" = 25 ] && [ "$4" = null ]' _ "$(jm .snapshot.name)" "$S" "$(jm .assets)" "$(jm .verify_job_id)"
-check "journal written, phase staged" eq "$(jq -r .phase "$(journal "$R")" 2>/dev/null)" staged
-ST_REL=$(staged_of "$R")
-check "staged copy present" [ -f "$R/$ST_REL" ]
-check "staged copy hash recorded" eq "$(sha256sum "$R/$ST_REL" | cut -c1-64)" "$(jq -r .staged_sha256 "$(journal "$R")")"
-check "catalog not swapped while serving" assets_are "$R" 5
-check "nothing moved aside while serving" eq "$(n_replaced "$R")" 0
-get /api/backup
-check "GET /api/backup: restore_pending" sh -c '[ "$1" = 200 ] && jq -e ".restore_pending.snapshot == \"$3\" and .restore_pending.restart_required" "$2" >/dev/null' _ "$ST" "$W/body" "$S"
-put /api/settings '{"verify":"hash"}'
-check "pending: PUT settings 503" err_is 503 unavailable
-post /api/backup/run '{}'
-check "pending: backup run 503" err_is 503 unavailable
-post /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S\"}"
-check "pending: a second restore is refused" sh -c '[ "$1" = 409 ] || [ "$1" = 503 ]' _ "$ST"
-get /api/settings
-check "pending: GET settings 200" st_is 200
+DPID=$PID DURL=$URL
 get /api/status
-check "pending: GET status 200" st_is 200
-check "pending: catalog still unchanged" assets_are "$R" 5
-check "pending: settings unchanged" eq "$(sql "$R" "SELECT json_extract(value, '\$.verify') FROM settings WHERE key = 'config'")" size
-stop
-start "$R" || fail "restart installs the restore: $(tail -3 "$W/log")"
-check "installed: 25 assets" assets_are "$R" 25
+check "before the restore: the daemon serves 5 assets" eq "$(jb .library.assets)" 5
+restore "{\"replace\":true,\"snapshot\":\"$S\"}"
+check "restore job done ($JSTATE: $JMSG)" eq "$JSTATE" done
+check "result: a success asks for no restart" eq "$(jm 'has("restart_required")')" false
+check "result: library_id is the root's" eq "$(jm .library_id)" "$LIB"
+check "result: snapshot and assets" sh -c '[ "$1" = "$2" ] && [ "$3" = 25 ]' _ "$(jm .snapshot.name)" "$S" "$(jm .assets)"
+check "the same process serves on (same pid, same endpoint)" sh -c 'kill -0 "$1" && [ "$1" = "$2" ] && [ "$3" = "$4" ]' _ "$DPID" "$PID" "$DURL" "$URL"
+check "the job is still the restore job after the swap" sh -c '[ "$1" = restore ]' _ "$(jb .job.kind)"
+check "installed: 25 assets in the catalog file" assets_are "$R" 25
+get /api/status
+check "installed: the running daemon serves 25 assets" sh -c '[ "$1" = 200 ] && [ "$2" = 25 ]' _ "$ST" "$(jb .library.assets)"
 check "installed: journal gone" [ ! -e "$(journal "$R")" ]
 check "installed: no staging" no_staging "$R"
 check "installed: previous catalog kept beside" eq "$(n_replaced "$R")" 1
+check "installed: no -wal/-shm left beside the previous catalog" sh -c '! ls "$1"/state/catalog/okphotos.db.replaced-*-wal "$1"/state/catalog/okphotos.db.replaced-*-shm >/dev/null 2>&1' _ "$R"
 check "installed: integrity ok" integrity_ok "$R"
 check "installed: library_id is the root's" eq "$(sql "$R" "SELECT value FROM settings WHERE key = 'library_id'")" "$LIB"
 check "installed: reconcile flag" eq "$(sql "$R" "SELECT count(*) FROM settings WHERE key = 'restore.reconcile_needed'")" 1
@@ -363,16 +360,28 @@ check "installed: settings kept (keep_settings default)" eq "$(sql "$R" "SELECT 
 REPL=$(ls "$R/state/catalog" | grep '^okphotos\.db\.replaced-' | head -n 1)
 check "the replaced catalog is the previous one" eq "$(sqlite3 "$R/state/catalog/$REPL" 'SELECT count(*) FROM assets')" 5
 get /api/backup
-check "GET /api/backup: last_restore installed" sh -c '[ "$1" = 200 ] && jq -e ".last_restore.state == \"installed\" and .last_restore.snapshot == \"$3\" and .restore_pending == null" "$2" >/dev/null' _ "$ST" "$W/body" "$S"
-put /api/settings '{"verify":"size"}'
-check "installed: writes allowed again" st_is 200
+check "GET /api/backup: last_restore installed, nothing pending" sh -c '[ "$1" = 200 ] && jq -e ".last_restore.state == \"installed\" and .last_restore.snapshot == \"$3\" and .restore_pending == null and .reconcile_needed.snapshot == \"$3\"" "$2" >/dev/null' _ "$ST" "$W/body" "$S"
+get /api/settings
+check "the running daemon reads the kept settings from the restored catalog" eq "$(jb .verify)" size
+# Edits made by the same process after the restore land in the restored catalog.
+post /api/assets/marks '{"ids":[25],"rating":4}'
+check "after the restore: an edit of a restored asset is accepted" st_is 200
+check "... and is in the restored catalog" eq "$(sql "$R" 'SELECT rating FROM assets WHERE id = 25')" 4
+put /api/settings '{"transfers_per_root":3}'
+check "after the restore: settings are written" st_is 200
+check "... into the restored catalog" eq "$(sql "$R" "SELECT json_extract(value, '\$.transfers_per_root') FROM settings WHERE key = 'config'")" 3
+stop
+check "the previous catalog was not written after it was replaced" eq "$(sqlite3 "$R/state/catalog/$REPL" 'SELECT count(*) FROM assets')" 5
+start "$R" || fail "a new process opens the restored catalog: $(tail -3 "$W/log")"
+get /api/status
+check "a new process: 25 assets and the edit" sh -c '[ "$1" = 25 ] && [ "$2" = 4 ]' _ "$(jb .library.assets)" "$(sql "$R" 'SELECT rating FROM assets WHERE id = 25')"
 
 # keep_settings false: the snapshot's settings
-job /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S\",\"keep_settings\":false}"
-check "restore keep_settings=false staged" eq "$JSTATE" done
-stop
-start "$R" || fail "restart (keep_settings=false)"
+restore "{\"replace\":true,\"snapshot\":\"$S\",\"keep_settings\":false}"
+check "restore keep_settings=false done ($JSTATE: $JMSG)" eq "$JSTATE" done
 check "snapshot settings taken" eq "$(sql "$R" "SELECT ifnull(json_extract(value, '\$.verify'), 'hash') FROM settings WHERE key = 'config'")" hash
+get /api/settings
+check "... and served by the running daemon" eq "$(jb .verify)" hash
 
 # snapshot null: manifest gone, newest file damaged -> the newest valid one; then an older copy.
 OLD=okphotos-20261101T000000Z.db.gz NEWEST=okphotos-29990101T000000Z.db.gz
@@ -380,82 +389,115 @@ cp "$R/backup/catalog/$S" "$R/backup/catalog/$OLD"
 head -c 300 "$R/backup/catalog/$S" > "$R/backup/catalog/$NEWEST"
 cp "$R/backup/catalog/latest.json" "$W/latest.json"
 rm -f "$R/backup/catalog/latest.json"
-job /api/backup/restore '{"replace":true,"snapshot":null}'
-check "restore null skips the damaged newest" sh -c '[ "$1" = done ] && [ "$2" = "$3" ]' _ "$JSTATE" "$(jm .snapshot.name)" "$S"
-stop
-start "$R" || fail "restart (null)"
+restore '{"replace":true,"snapshot":null}'
+check "restore null skips the damaged newest ($JSTATE: $JMSG)" sh -c '[ "$1" = done ] && [ "$2" = "$3" ]' _ "$JSTATE" "$(jm .snapshot.name)" "$S"
 cp "$R/backup/catalog/$S" "$W/s.gz"
 head -c 400 "$W/s.gz" > "$R/backup/catalog/$S"
-job /api/backup/restore '{"replace":true}'
-check "restore null falls back to an older copy" sh -c '[ "$1" = done ] && [ "$2" = "$3" ]' _ "$JSTATE" "$(jm .snapshot.name)" "$OLD"
-stop
-start "$R" || fail "restart (older copy)"
+restore '{"replace":true}'
+check "restore null falls back to an older copy ($JSTATE: $JMSG)" sh -c '[ "$1" = done ] && [ "$2" = "$3" ]' _ "$JSTATE" "$(jm .snapshot.name)" "$OLD"
 check "older copy installed" assets_are "$R" 25
+get /api/status
+check "older copy served" eq "$(jb .library.assets)" 25
 cp "$W/s.gz" "$R/backup/catalog/$S"
 cp "$W/latest.json" "$R/backup/catalog/latest.json"
 rm -f "$R/backup/catalog/$NEWEST" "$R/backup/catalog/$OLD"
 stop
 
-# ---- a staged copy that fails its checks is never installed ------------------------------------
-# stage ROOT: 7 assets in the catalog, then a staged restore of $S; the daemon is stopped after.
-stage() {
+# ---- a staged copy that fails its checks is never installed (HOOKS_BIN) ---------------------------
+# The install checks the staged copy again right before it swaps (the checks a start runs on a
+# journal a crash left). hold_restore ROOT: 7 assets in the catalog, then the hooks daemon holds
+# the restore of $S at hold point 32: staged and journaled, the library quiet, nothing swapped.
+# release: lets it go on and waits for the job; the daemon keeps running.
+hold_restore() {
   sql "$1" "DELETE FROM assets WHERE id > 7"
-  start "$1" || { fail "start to stage"; return 1; }
-  job /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S\"}"
-  [ "$JSTATE" = done ] || fail "staging ($JSTATE: $JMSG)"
-  stop
-  [ -f "$(journal "$1")" ]
+  HOLD32="$W/hold32"; : > "$HOLD32"; log_mark
+  USE=$HOOKS; start "$1" BK_HOLD_AT=32 BK_HOLD_FILE="$HOLD32" || { USE=; fail "start to hold a restore"; return 1; }; USE=
+  _n=0
+  while :; do
+    post /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S\"}"
+    [ "$ST" = 409 ] && [ $_n -lt 200 ] || break
+    _n=$((_n + 1)); sleep 0.05
+  done
+  [ "$ST" = 202 ] || { fail "restore to hold: HTTP $ST"; return 1; }
+  RJ=$(jb .job_id)
+  log_wait "test hold point 32" && [ -f "$(journal "$1")" ]
 }
-before=$(n_replaced "$R")
-stage "$R"
-F="$R/$(staged_of "$R")"
-flip_byte "$F" 100
-check "tampered copy: the daemon starts" start "$R"
-check "tampered copy: not installed" assets_are "$R" 7
-check "tampered copy: journal gone" [ ! -e "$(journal "$R")" ]
-check "tampered copy: removed" [ ! -e "$F" ]
-check "tampered copy: nothing moved aside" eq "$(n_replaced "$R")" "$before"
-get /api/backup
-check "tampered copy: last_restore rejected" sh -c 'jq -e ".last_restore.state == \"rejected\" and (.last_restore.message | test(\"does not match\"))" "$1" >/dev/null' _ "$W/body"
-stop
+release() { rm -f "$HOLD32"; wait_job "$RJ"; }
+# refused WHAT PATTERN: the held restore was refused by the install's checks; the same process
+# serves the catalog it served before, and writes.
+refused() {
+  check "$1: the job failed ($JSTATE: $JMSG)" sh -c '[ "$1" = failed ] && case "$2" in snapshot_invalid:*) exit 0;; esac; exit 1' _ "$JSTATE" "$JMSG"
+  check "$1: not installed" assets_are "$R" 7
+  check "$1: journal gone" [ ! -e "$(journal "$R")" ]
+  check "$1: no staging left" no_staging "$R"
+  check "$1: nothing moved aside" eq "$(n_replaced "$R")" "$before"
+  get /api/backup
+  check "$1: last_restore rejected" sh -c 'jq -e ".last_restore.state == \"rejected\" and (.last_restore.message | test(\"$2\")) and .restore_pending == null" "$1" >/dev/null' _ "$W/body" "$2"
+  get /api/status
+  check "$1: the same process serves the unchanged catalog" sh -c '[ "$1" = 200 ] && [ "$2" = 7 ]' _ "$ST" "$(jb .library.assets)"
+  put /api/settings '{}'
+  check "$1: writes are served again" st_is 200
+}
+if [ -n "$HOOKS" ]; then
+  before=$(n_replaced "$R")
+  if hold_restore "$R"; then
+    get /api/status
+    check "while installing: requests that read the catalog get 503" err_is 503 unavailable
+    get "/api/jobs/$RJ"
+    check "while installing: the job is still served" sh -c '[ "$1" = 200 ] && [ "$2" = running ]' _ "$ST" "$(jb .job.state)"
+    F="$R/$(staged_of "$R")"
+    flip_byte "$F" 100
+    release
+    refused "tampered copy" "does not match"
+    check "tampered copy: removed" [ ! -e "$F" ]
+  else
+    fail "tampered copy: the restore was not held after its journal"
+  fi
+  stop
 
-stage "$R"
-F="$R/$(staged_of "$R")"
-mv "$F" "$W/outside.db"
-OSHA=$(sha256sum "$W/outside.db" | cut -c1-64)
-ln -s "$W/outside.db" "$F"
-check "symlinked copy: the daemon starts" start "$R"
-check "symlinked copy: not installed" assets_are "$R" 7
-check "symlinked copy: the link is gone" sh -c '[ ! -e "$1" ] && [ ! -L "$1" ]' _ "$F"
-check "symlinked copy: its target untouched" eq "$(sha256sum "$W/outside.db" | cut -c1-64)" "$OSHA"
-get /api/backup
-check "symlinked copy: last_restore rejected" eq "$(jb .last_restore.state)" rejected
-stop
+  if hold_restore "$R"; then
+    F="$R/$(staged_of "$R")"
+    mv "$F" "$W/outside.db"
+    OSHA=$(sha256sum "$W/outside.db" | cut -c1-64)
+    ln -s "$W/outside.db" "$F"
+    release
+    refused "symlinked copy" "private regular file"
+    check "symlinked copy: the link is gone" sh -c '[ ! -e "$1" ] && [ ! -L "$1" ]' _ "$F"
+    check "symlinked copy: its target untouched" eq "$(sha256sum "$W/outside.db" | cut -c1-64)" "$OSHA"
+  else
+    fail "symlinked copy: the restore was not held after its journal"
+  fi
+  stop
 
-stage "$R"
-F="$R/$(staged_of "$R")"
-sqlite3 "$F" "PRAGMA journal_mode=DELETE; UPDATE settings SET value = 'ffffffffffffffffffffffffffffffff' WHERE key = 'library_id'" > /dev/null
-H=$(sha256sum "$F" | cut -c1-64) Z=$(wc -c < "$F" | tr -d ' ')
-jq -c --arg h "$H" --argjson z "$Z" '.staged_sha256 = $h | .staged_size = $z' "$(journal "$R")" > "$W/j" && cat "$W/j" > "$(journal "$R")"
-check "other library with a matching hash: the daemon starts" start "$R"
-check "other library: not installed" assets_are "$R" 7
-get /api/backup
-check "other library: last_restore rejected (library)" sh -c 'jq -e ".last_restore.state == \"rejected\" and (.last_restore.message | test(\"library\"))" "$1" >/dev/null' _ "$W/body"
-stop
+  if hold_restore "$R"; then
+    F="$R/$(staged_of "$R")"
+    sqlite3 "$F" "PRAGMA journal_mode=DELETE; UPDATE settings SET value = 'ffffffffffffffffffffffffffffffff' WHERE key = 'library_id'" > /dev/null
+    H=$(sha256sum "$F" | cut -c1-64) Z=$(wc -c < "$F" | tr -d ' ')
+    jq -c --arg h "$H" --argjson z "$Z" '.staged_sha256 = $h | .staged_size = $z' "$(journal "$R")" > "$W/j" && cat "$W/j" > "$(journal "$R")"
+    release
+    refused "other library with a matching hash" "library"
+  else
+    fail "other library: the restore was not held after its journal"
+  fi
+  stop
 
-# A staged copy that records work in progress (an earlier build staged it, or it was changed with
-# a matching hash): checked again at the start and never installed.
-stage "$R"
-F="$R/$(staged_of "$R")"
-sqlite3 "$F" "PRAGMA journal_mode=DELETE; $LIVE_OP" > /dev/null
-H=$(sha256sum "$F" | cut -c1-64) Z=$(wc -c < "$F" | tr -d ' ')
-jq -c --arg h "$H" --argjson z "$Z" '.staged_sha256 = $h | .staged_size = $z' "$(journal "$R")" > "$W/j" && cat "$W/j" > "$(journal "$R")"
-check "staged copy with work in progress: the daemon starts" start "$R"
-check "staged copy with work in progress: not installed" assets_are "$R" 7
-check "staged copy with work in progress: no op came in" eq "$(sql "$R" "SELECT count(*) FROM ops")" 0
-get /api/backup
-check "staged copy with work in progress: last_restore rejected" sh -c 'jq -e ".last_restore.state == \"rejected\" and (.last_restore.message | test(\"work in progress\"))" "$1" >/dev/null' _ "$W/body"
-stop
+  # A staged copy that records work in progress (changed with a matching hash): never installed.
+  if hold_restore "$R"; then
+    F="$R/$(staged_of "$R")"
+    sqlite3 "$F" "PRAGMA journal_mode=DELETE; $LIVE_OP" > /dev/null
+    H=$(sha256sum "$F" | cut -c1-64) Z=$(wc -c < "$F" | tr -d ' ')
+    jq -c --arg h "$H" --argjson z "$Z" '.staged_sha256 = $h | .staged_size = $z' "$(journal "$R")" > "$W/j" && cat "$W/j" > "$(journal "$R")"
+    release
+    refused "staged copy with work in progress" "work in progress"
+    check "staged copy with work in progress: no op came in" eq "$(sql "$R" "SELECT count(*) FROM ops")" 0
+  else
+    fail "staged copy with work in progress: the restore was not held after its journal"
+  fi
+  stop
+else
+  skip "staged copies that fail the install's checks: HOOKS_BIN is not set"
+  sql "$R" "DELETE FROM assets WHERE id > 7"
+fi
 
 # ---- fail closed: refused starts --------------------------------------------------------------
 printf '{"format":"okphotos-native-restore","version":1}' > "$(journal "$R")"
@@ -518,7 +560,12 @@ if [ -n "$HOOKS" ]; then
   # Crash in the restore job right after the journal: the next start installs.
   sql "$R" "DELETE FROM assets WHERE id > 7"
   USE=$HOOKS; start "$R" BK_CRASH_AT=19 || fail "hooks daemon starts"; USE=
-  post /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S\"}"
+  _n=0
+  while :; do
+    post /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S\"}"
+    [ "$ST" = 409 ] && [ $_n -lt 200 ] || break
+    _n=$((_n + 1)); sleep 0.05
+  done
   wait_exit
   check "crash 19: the daemon ended at the crash point ($RC)" eq "$RC" 77
   check "crash 19: journal staged" eq "$(jq -r .phase "$(journal "$R")" 2>/dev/null)" staged
@@ -526,11 +573,19 @@ if [ -n "$HOOKS" ]; then
   check "crash 19: next start installs" start "$R"
   check "crash 19: restored" assets_are "$R" 25
   stop
-  # Crashes during the install at start: the next start completes it.
+  # Crashes during the live install (the same points a start's install has): the next start
+  # completes it.
   for n in 20 21 22 23; do
-    stage "$R"
-    run_fg "$R" "$HOOKS" BK_CRASH_AT=$n
-    check "crash $n: the start ended at the crash point ($RC)" eq "$RC" 77
+    sql "$R" "DELETE FROM assets WHERE id > 7"
+    USE=$HOOKS; start "$R" BK_CRASH_AT=$n || fail "hooks daemon starts ($n)"; USE=
+    _n=0
+    while :; do
+      post /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S\"}"
+      [ "$ST" = 409 ] && [ $_n -lt 200 ] || break
+      _n=$((_n + 1)); sleep 0.05
+    done
+    wait_exit
+    check "crash $n: the daemon ended at the crash point ($RC)" eq "$RC" 77
     check "crash $n: journal kept" [ -f "$(journal "$R")" ]
     [ "$n" = 21 ] && check "crash 21: catalog moved aside (no catalog file)" [ ! -e "$(cat_of "$R")" ]
     check "crash $n: next start recovers" start "$R"
@@ -616,13 +671,12 @@ RP1=$(jm .plan_id)
 job /api/backup/run '{}'
 check "r4: backup done" eq "$JSTATE" done
 S4=$(manifest_snap "$R4")
-job /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S4\"}"
-check "r4: restore staged" eq "$JSTATE" done
-stop
 # The install with the picked root away: no reconcile verify can start, the flag holds storage.
 mv "$PR4" "$PR4.away"
 log_mark
-start "$R4" || fail "r4: restart installs"
+restore "{\"replace\":true,\"snapshot\":\"$S4\"}"
+check "r4: restore installed live ($JSTATE: $JMSG)" eq "$JSTATE" done
+check "r4: no verify job in the result while a tier root is offline" eq "$(jm .verify_job_id)" null
 check "r4: no reconcile verify while a tier root is offline" log_wait "a tier root is not online"
 check "r4: flag set after the install" eq "$(reconcile_flag "$R4")" 1
 get /api/backup
@@ -674,7 +728,7 @@ wait_job "$(jb .job_id)"
 check "r4: empty trash done" eq "$JSTATE" done
 stop
 
-# ---- staging is atomic with the writers (HOOKS_BIN) ----------------------------------------------
+# ---- the install is atomic with the writers (HOOKS_BIN) -------------------------------------------
 if [ -n "$HOOKS" ]; then
   R5="$W/r5"
   new_root "$R5"
@@ -710,30 +764,40 @@ if [ -n "$HOOKS" ]; then
   stop
   sql "$R5" "UPDATE ops SET state = 'failed' WHERE id = $OP5"
 
-  # Inside the window (hold point 31: the gate is closed) writes are refused and writer jobs not
-  # submitted; reads go on. Then the restore is staged and the gate stays closed.
+  # Inside the window (hold point 31: the library is quiet) writes are refused, writer jobs not
+  # submitted and requests that read the catalog wait outside (503); the jobs and the event
+  # stream are served. Then the restore is installed and everything is served again, by the same
+  # process.
   USE=$HOOKS; start "$R5" BK_HOLD_AT=31 BK_HOLD_FILE="$HOLD" || fail "r5 restarts"; USE=
+  P5=$PID
   : > "$HOLD"; log_mark
   post /api/backup/restore "{\"replace\":true,\"snapshot\":\"$S5\"}"
   RJ=$(jb .job_id)
-  check "r5: restore job held with the gate closed" log_wait "test hold point 31"
+  check "r5: restore job held with the library quiet" log_wait "test hold point 31"
   put /api/settings '{"verify":"hash"}'
-  check "r5: write while staging: 503 unavailable" err_is 503 unavailable
-  check "r5: ... saying a restore is being staged" sh -c 'jq -e ".message | test(\"being staged\")" "$1" >/dev/null' _ "$W/body"
+  check "r5: write while installing: 503 unavailable" err_is 503 unavailable
+  check "r5: ... saying the catalog is being replaced" sh -c 'jq -e ".message | test(\"restore in progress\")" "$1" >/dev/null' _ "$W/body"
   post /api/storage/ops/retry "{\"ids\":[$OP5]}"
-  check "r5: retry while staging: 503" err_is 503 unavailable
+  check "r5: retry while installing: 503" err_is 503 unavailable
   get /api/status
-  check "r5: reads while staging: 200" st_is 200
+  check "r5: a catalog read while installing: 503 unavailable" err_is 503 unavailable
+  get /api/assets
+  check "r5: the asset list while installing: 503 unavailable" err_is 503 unavailable
+  get "/api/jobs/$RJ"
+  check "r5: the restore job is served while installing" sh -c '[ "$1" = 200 ] && [ "$2" = running ]' _ "$ST" "$(jb .job.state)"
+  get /api/jobs
+  check "r5: the job list is served while installing" st_is 200
+  get /
+  check "r5: the UI is served while installing" st_is 200
   check "r5: the refused retry changed nothing" eq "$(sql "$R5" "SELECT state FROM ops WHERE id = $OP5")" failed
   rm -f "$HOLD"
   wait_job "$RJ"
-  check "r5: restore staged after the window ($JSTATE: $JMSG)" eq "$JSTATE" done
+  check "r5: restore installed after the window ($JSTATE: $JMSG)" eq "$JSTATE" done
+  check "r5: same process" sh -c 'kill -0 "$1" && [ "$1" = "$2" ]' _ "$P5" "$PID"
   put /api/settings '{"verify":"hash"}'
-  check "r5: staged: writes 503 (restore is staged)" sh -c '[ "$1" = 503 ] && jq -e ".message | test(\"is staged\")" "$2" >/dev/null' _ "$ST" "$W/body"
-  stop
-  start "$R5" || fail "r5: restart installs"
+  check "r5: installed: writes are served again" st_is 200
   get /api/backup
-  check "r5: installed" sh -c '[ "$1" = installed ] && [ "$2" = 3 ]' _ "$(jb .last_restore.state)" "$(sql "$R5" 'SELECT count(*) FROM assets')"
+  check "r5: installed" sh -c '[ "$1" = installed ] && [ "$2" = 3 ] && [ "$3" = null ]' _ "$(jb .last_restore.state)" "$(sql "$R5" 'SELECT count(*) FROM assets')" "$(jb .restore_pending)"
   stop
 
   # A write request that outlasts the drain wait: the restore is refused (not staged, nothing
@@ -771,10 +835,10 @@ if [ -n "$HOOKS" ]; then
   rm -f "$HOLD"
   wait_job "$RJ"
   wait "$SLOW"
-  check "r5: the restore waited for the write and was staged ($JSTATE: $JMSG)" eq "$JSTATE" done
+  check "r5: the restore waited for the write and was installed ($JSTATE: $JMSG)" eq "$JSTATE" done
   check "r5: the write in progress completed (200)" eq "$(cat "$W/slow.code")" 200
-  check "r5: ... and committed before the journal" eq "$(sql "$R5" "SELECT json_extract(value, '\$.verify') FROM settings WHERE key = 'config'")" hash
-  check "r5: journal staged" eq "$(jq -r .phase "$(journal "$R5")" 2>/dev/null)" staged
+  check "r5: ... and its settings are the ones the restore kept" eq "$(sql "$R5" "SELECT json_extract(value, '\$.verify') FROM settings WHERE key = 'config'")" hash
+  check "r5: journal gone" [ ! -e "$(journal "$R5")" ]
   stop
 
   # An end of the server loop that nobody asked for is a failure, and is logged.
@@ -785,6 +849,54 @@ if [ -n "$HOOKS" ]; then
 else
   skip "staging atomicity and server-loop checks: HOOKS_BIN is not set"
 fi
+
+# ---- requests keep coming while restores are installed live ---------------------------------------
+# Readers and writers hammer the daemon through three restores in a row: every answer is a 200
+# or the 503 of the closed gates (never a 500, never a hang), the process stays, and what is
+# served afterwards is the restored catalog.
+R6="$W/r6"
+new_root "$R6"
+seed "$R6" 40
+start "$R6" || fail "start r6"
+P6=$PID
+job /api/backup/run '{}'
+check "r6: backup done" eq "$JSTATE" done
+S6=$(manifest_snap "$R6")
+: > "$W/hammer"; : > "$W/hammer.codes"
+hammer() { # N: one client looping until $W/hammer is removed
+  while [ -e "$W/hammer" ]; do
+    for _u in "GET /api/assets?limit=5" "GET /api/status" "GET /api/backup" "GET /api/folders"; do
+      curl -q --noproxy 127.0.0.1 -g -sS --max-time 30 -o /dev/null -w "%{http_code} ${_u#* }\n" -X "${_u%% *}" "$URL${_u#* }"
+    done
+    curl -q --noproxy 127.0.0.1 -sS --max-time 30 -o /dev/null -w '%{http_code} marks\n' -X POST -H 'X-OKPhotos: 1' \
+      -H 'Content-Type: application/json' --data-binary "{\"ids\":[$1],\"rating\":$1}" "$URL/api/assets/marks"
+    curl -q --noproxy 127.0.0.1 -sS --max-time 30 -o /dev/null -w '%{http_code} settings\n' -X PUT -H 'X-OKPhotos: 1' \
+      -H 'Content-Type: application/json' --data-binary '{}' "$URL/api/settings"
+  done >> "$W/hammer.codes.$1" 2>&1
+}
+hammer 1 & H1=$!
+hammer 2 & H2=$!
+hammer 3 & H3=$!
+for _k in 1 2 3; do
+  restore "{\"replace\":true,\"snapshot\":\"$S6\"}"
+  check "r6: restore $_k under load ($JSTATE: $JMSG)" eq "$JSTATE" done
+done
+sleep 0.3
+rm -f "$W/hammer"
+wait "$H1" "$H2" "$H3"
+cat "$W"/hammer.codes.? > "$W/hammer.codes"
+check "r6: the clients got answers" [ "$(grep -c '^200 ' "$W/hammer.codes")" -gt 20 ]
+check "r6: every answer is 200 or 503 ($(cut -d' ' -f1 "$W/hammer.codes" | sort | uniq -c | tr -s ' \n' ' '))" sh -c '! grep -qv "^200 \|^503 " "$1"' _ "$W/hammer.codes"
+check "r6: the same process served all of it" sh -c 'kill -0 "$1" && [ "$1" = "$2" ]' _ "$P6" "$PID"
+get /api/status
+check "r6: the restored catalog is served" sh -c '[ "$1" = 200 ] && [ "$2" = 40 ]' _ "$ST" "$(jb .library.assets)"
+post /api/assets/marks '{"ids":[40],"rating":2}'
+check "r6: an edit after the last restore" st_is 200
+stop
+check "r6: ... is in the catalog file" eq "$(sql "$R6" 'SELECT rating FROM assets WHERE id = 40')" 2
+check "r6: three previous catalogs kept" eq "$(n_replaced "$R6")" 3
+check "r6: integrity" integrity_ok "$R6"
+check "r6: no journal, no staging" sh -c '[ ! -e "$1" ] && ! ls "$2"/state/snapshots/restore-* >/dev/null 2>&1' _ "$(journal "$R6")" "$R6"
 
 echo "backup.sh: $PASSES passed, $FAILS failed, $SKIPS skipped"
 [ "$FAILS" -eq 0 ]

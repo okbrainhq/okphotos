@@ -236,6 +236,15 @@ int go_select(const go_opts *o, go_layout *L, char *err, size_t errcap)
         struct dirent *de;
         while (d && (de = readdir(d)) != NULL) {
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            /* A lost catalog: the rebuild's own directory (storageapi RebuildDir: a candidate is
+             * only ever installed on request) and the previous catalogs a restore or a rebuild
+             * kept (okphotos.db.replaced-<stamp>, never opened) are not a catalog. */
+            struct stat est;
+            char ep[PATH_MAX + 300];
+            snprintf(ep, sizeof ep, "%s/%.255s", dir, de->d_name);
+            if (lstat(ep, &est) == 0 && ((strcmp(de->d_name, "rebuild") == 0 && S_ISDIR(est.st_mode)) ||
+                                         (strncmp(de->d_name, "okphotos.db.replaced-", 21) == 0 && S_ISREG(est.st_mode))))
+                continue;
             snprintf(err, errcap, "%s has no okphotos.db but holds %.200s; not served (okphotosd's files are not guessed at)", dir,
                      de->d_name);
             closedir(d);
@@ -813,17 +822,24 @@ sqlite3 *go_catalog_open(go_layout *L, int count, const char *(*sha_of)(int vers
         snprintf(err, errcap, "%s has no schema_migrations table: not a catalog of okphotosd", L->catalog);
         goto rollback;
     }
-    if (sqlite3_prepare_v2(db, "SELECT version, sha256 FROM schema_migrations ORDER BY version", -1, &st, NULL) != SQLITE_OK)
+    if (sqlite3_prepare_v2(db, "SELECT version, name, sha256 FROM schema_migrations ORDER BY version", -1, &st, NULL) != SQLITE_OK)
         goto sqlerr;
     int want = 1, rc;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
         long long ver = sqlite3_column_int64(st, 0);
-        const char *sum = (const char *)sqlite3_column_text(st, 1);
+        const char *name = (const char *)sqlite3_column_text(st, 1);
+        const char *sum = (const char *)sqlite3_column_text(st, 2);
         if (ver != want || ver > count) {
             if (ver > count)
                 snprintf(err, errcap, "%s: schema version %lld is newer than this program knows (%d); refusing", L->catalog, ver, count);
             else
                 snprintf(err, errcap, "%s: schema_migrations has a gap at version %d; refusing", L->catalog, want);
+            goto rollback;
+        }
+        const char *want_name = go_catalog_migration_name(want);
+        if (want_name[0] && (!name || strcmp(name, want_name) != 0)) {
+            snprintf(err, errcap, "%s: migration %d was recorded with name %s, not this program's %s; refusing", L->catalog, want,
+                     name ? name : "NULL", want_name);
             goto rollback;
         }
         if (!sum || strcmp(sum, sha_of(want)) != 0) {
@@ -837,9 +853,7 @@ sqlite3 *go_catalog_open(go_layout *L, int count, const char *(*sha_of)(int vers
     sqlite3_finalize(st);
     st = NULL;
     if (want - 1 != count) {
-        snprintf(err, errcap, "%s: schema version %d, this program needs %d; open it with okphotosd of the same release "
-                              "(the native daemon never migrates a Go catalog)",
-                 L->catalog, want - 1, count);
+        snprintf(err, errcap, "%s: schema version %d, this program needs %d; refusing", L->catalog, want - 1, count);
         goto rollback;
     }
     if (sql_text(db, "PRAGMA user_version", "", NULL, v, sizeof v, NULL) != 0 || atoi(v) != count) {

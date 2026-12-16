@@ -10,18 +10,18 @@
 # a failed C build exits non-zero and leaves the selection on Go, and that empty and invalid
 # BACKEND values fail before anything is built, that make -j4 works, and that a symlinked
 # selected/ or a real file at selected/okphotosd is refused, never written through or replaced. It runs no daemon and uses no state (var/ or
-# a native root). Offline: GOPROXY=off GOTOOLCHAIN=local. Needs Go and the OkCore 0.4.1 SDK
-# (OKCORE_SDK, default build/okcore-0.4.1; native/README.md "SDK").
+# a native root). Offline: GOPROXY=off GOTOOLCHAIN=local. Needs Go and the OkCore 0.4.2 SDK
+# (OKCORE_SDK, default build/okcore-0.4.2; native/README.md "SDK").
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 unset MAKEFLAGS MFLAGS MAKELEVEL BACKEND NATIVE_SDK
 MAKE=${MAKE:-make}
 B=${SWITCH_BUILD:-build/backend-switch}
-SDK=${OKCORE_SDK:-$PWD/build/okcore-0.4.1}
+SDK=${OKCORE_SDK:-$PWD/build/okcore-0.4.2}
 export GOPROXY=off GOTOOLCHAIN=local
 [ "$(uname -s)" = Linux ] || { echo "switch: SKIPPED: Linux only"; exit 0; }
 [ -f "$SDK/VERSION" ] || { echo "switch: no OkCore SDK at $SDK (OKCORE_SDK=...); fetch it offline:" >&2
-  echo "  make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.1" >&2; exit 2; }
+  echo "  make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2" >&2; exit 2; }
 
 L=$B/selected/okphotosd
 work=$B/switch-test; rm -rf "$work"; mkdir -p "$work/shim"

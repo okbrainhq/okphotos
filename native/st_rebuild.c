@@ -10,8 +10,8 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "st_rebuild.h"
-#include "st_adopt.h"
+#include "st_rebuild_int.h"
+#include "go_setup.h"
 #include "wire_jobs.h"
 
 #include <errno.h>
@@ -25,6 +25,7 @@
 int st_rebuild_stage(int rbfd, const char *rebuild_id, const char *library_id, const char *sha, long long size, long long assets);
 
 #define RB_DIR "state/catalog/rebuild"
+#define RB_DIR_GO "catalog/rebuild" /* below STATE (storageapi RebuildDir) */
 
 /* reconcile.NotRecovered, verbatim */
 static const char *const not_recovered[] = {
@@ -52,15 +53,25 @@ static const char *const other_catalog_jobs[] = {"import", "import_in_place", "b
 /* ---- the rebuild directory ------------------------------------------------------------------- */
 
 static int open_rbdir(st_state *st, int create) {
+    if (st->go) return st_rbgo_open_dir(st, create);
     int fd = st_sub_dir(st, RB_DIR, create);
     if (fd >= 0 && create) fchmod(fd, 0700);
     return fd;
 }
+int st_rb_open_dir(st_state *st, int create) { return open_rbdir(st, create); }
+
+/* the candidate's absolute path */
+static void cand_path(st_state *st, char *out, size_t cap) {
+    if (st->go) snprintf(out, cap, "%s/" RB_DIR_GO "/candidate.db", st->a->state_dir ? st->a->state_dir : "");
+    else snprintf(out, cap, "%s/" RB_DIR "/candidate.db", st->root);
+}
+void st_rb_cand_path(st_state *st, char *out, size_t cap) { cand_path(st, out, cap); }
 
 /* Removes what an earlier rebuild left: only the names a rebuild writes, never anything else. */
 static void reset_rbdir(int rbfd) {
-    static const char *const names[] = {"candidate.db", "candidate.db-journal", "candidate.db-wal", "candidate.db-shm",
-                                        "rebuild.json", "rebuild.json.tmp", "report.json", "report.json.tmp", NULL};
+    /* rebuild.json first: a candidate without it is never installed */
+    static const char *const names[] = {"rebuild.json", "rebuild.json.tmp", "candidate.db", "candidate.db-journal",
+                                        "candidate.db-wal", "candidate.db-shm", "report.json", "report.json.tmp", NULL};
     for (int i = 0; names[i]; i++) unlinkat(rbfd, names[i], 0);
     fsync(rbfd);
 }
@@ -69,12 +80,11 @@ static int staged(int rbfd) {
     struct stat fst;
     return fstatat(rbfd, "install.json", &fst, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT;
 }
+int st_rb_staged(int rbfd) { return staged(rbfd); }
 
-/* rebuild.json: the complete candidate. 0 with the fields, 1 none, -1 unreadable. */
-typedef struct rbmeta {
-    char rebuild_id[64], library_id[40], working[PATH_MAX], picked[PATH_MAX], sha[72];
-    long long size, assets;
-} rbmeta;
+/* rebuild.json: the complete candidate. 0 with the fields, 1 none, -1 unreadable (also one
+ * okphotosd built: it records no SHA-256, size or count to check the file against). */
+typedef st_rb_meta rbmeta;
 
 static int meta_read(int rbfd, rbmeta *m) {
     memset(m, 0, sizeof *m);
@@ -96,9 +106,14 @@ static int meta_read(int rbfd, rbmeta *m) {
     const sj *sz = ok ? sj_get(o, "size") : NULL, *as = ok ? sj_get(o, "assets") : NULL;
     ok = ok && sz && sz->t == SJ_NUM && sz->is_int && as && as->t == SJ_NUM && as->is_int;
     if (ok) m->size = sz->i, m->assets = as->i;
+    /* How much of the roots the candidate does not cover. A candidate that records no count (or
+     * not a whole number >= 0) is never taken for a complete scan: -1, unknown. */
+    const sj *ur = ok ? sj_get(o, "unread") : NULL;
+    m->unread = ur && ur->t == SJ_NUM && ur->is_int && ur->i >= 0 ? ur->i : -1;
     sj_free(o);
     return ok ? 0 : -1;
 }
+int st_rb_meta_read(int rbfd, st_rb_meta *m) { return meta_read(rbfd, m); }
 
 /* ---- the candidate's schema: a copy of the running catalog's ---------------------------------- */
 
@@ -251,18 +266,20 @@ fail:
 
 /* ---- the job -------------------------------------------------------------------------------- */
 
-typedef struct rbarg {
-    st_state *st;
-    unsigned token;
-    char working[PATH_MAX], picked[PATH_MAX];
-    char rebuild_id[64];
-} rbarg;
+typedef st_rb_arg rbarg;
 
 static void rbarg_destroy(void *p) {
     rbarg *r = p;
     if (!r) return;
     st_slot_release(r->st, 0, r->token);
     free(r);
+}
+void st_rb_arg_destroy(void *p) { rbarg_destroy(p); }
+
+/* The root is still the library's (an unmounted root reads as empty): 0, else not. */
+static int root_lost(const st_root *r, const char *library_id, const char *role) {
+    if (r->od) return st_rbgo_root_lost(r);
+    return st_marker_check(r->fd, library_id, role, NULL);
 }
 
 typedef struct rfile {
@@ -273,7 +290,8 @@ typedef struct rfile {
 
 typedef struct rlist { rfile *v; size_t n, cap; int bad; } rlist;
 
-typedef struct walkctx { rlist *l; int role; ok_job *job; strs *failed_rel; strs *failed_why; int walk_err; } walkctx;
+typedef struct walkctx { rlist *l; int role; ok_job *job; strs *failed_rel; strs *failed_why; int walk_err; int quiet; } walkctx;
+/* (an okdisk:// root lists regular files only: the server never follows or reports a link) */
 
 static int rl_add(rlist *l, int role, const char *rel, int64_t size) {
     if (l->n == l->cap) {
@@ -311,7 +329,8 @@ static int walk_bad(const char *rel, int64_t size, time_t mtime, void *user) {
     (void)mtime;
     walkctx *w = user;
     if (size < 0) { w->walk_err = 1; return 0; }
-    if (st_ignored_rel(rel) || st_is_sidecar_rel(rel)) return 0;
+    /* a Go library: fsx's Walk passes regular files only, so okphotosd's report has no such entry */
+    if (w->quiet || st_ignored_rel(rel) || st_is_sidecar_rel(rel)) return 0;
     if (strs_add(w->failed_rel, rel) || strs_add(w->failed_why, w->role ? "picked" : "working")) return -ENOMEM;
     return 0;
 }
@@ -357,6 +376,59 @@ static void re_json(sb *b, const rents *l) {
         sb_printf(b, ",\"root\":\"%s\"}", e->role ? "picked" : "working");
     }
     sb_puts(b, "]");
+}
+
+/* The report (reconcile.RebuildReport as RebuildResult marshals it: keys sorted). max 0: whole;
+ * else every list is cut to its first max entries ((size_t)-1: none) and "truncated" gives the
+ * full counts. malloc'd or NULL. */
+typedef struct rbrep {
+    long long assets, by_tier[2], edited, folders, used, stacks, unread;
+    const rents *damaged, *dups, *failed, *no_sidecar, *renamed;
+    const char *lib, *picked, *working, *rid;
+    int go;
+} rbrep;
+
+static void re_json_cut(sb *b, const rents *l, size_t max) {
+    rents part = *l;
+    if (max == (size_t)-1) part.n = 0;
+    else if (max && part.n > max) part.n = max;
+    re_json(b, &part);
+}
+
+static char *report_json(const rbrep *r, size_t max) {
+    static const char *const roles[2] = {"working", "picked"};
+    sb rep;
+    sb_init(&rep);
+    sb_printf(&rep, "{\"assets\":%lld,\"by_tier\":{", r->assets);
+    int nt = 0;
+    for (int i = 1; i >= 0; i--) /* sorted keys: picked, working */
+        if (r->by_tier[i]) sb_printf(&rep, "%s\"%s\":%lld", nt++ ? "," : "", roles[i], r->by_tier[i]);
+    sb_puts(&rep, "},\"damaged\":");
+    re_json_cut(&rep, r->damaged, max);
+    sb_puts(&rep, ",\"duplicates\":");
+    re_json_cut(&rep, r->dups, max);
+    sb_printf(&rep, ",\"edited\":%lld,\"failed\":", r->edited);
+    re_json_cut(&rep, r->failed, max);
+    sb_printf(&rep, ",\"folders\":%lld,\"library_id\":\"%s\",\"no_sidecar\":", r->folders, r->lib);
+    re_json_cut(&rep, r->no_sidecar, max);
+    sb_puts(&rep, ",\"not_recovered\":[");
+    for (int i = 0; not_recovered[i]; i++) {
+        if (i) sb_puts(&rep, ",");
+        sb_jstr(&rep, not_recovered[i]);
+    }
+    sb_puts(&rep, "],\"picked\":");
+    sb_jstr(&rep, r->picked);
+    sb_printf(&rep, ",\"rebuild_id\":\"%s\",\"renamed\":", r->rid);
+    re_json_cut(&rep, r->renamed, max);
+    sb_printf(&rep, ",\"sidecars_used\":%lld,\"stacks\":%lld,", r->used, r->stacks);
+    if (max)
+        sb_printf(&rep, "\"truncated\":{\"damaged\":%zu,\"duplicates\":%zu,\"failed\":%zu,\"no_sidecar\":%zu,\"renamed\":%zu},",
+                  r->damaged->n, r->dups->n, r->failed->n, r->no_sidecar->n, r->renamed->n);
+    if (r->go) sb_printf(&rep, "\"unread\":%lld,", r->unread); /* (native addition: 0 = every file was read and catalogued) */
+    sb_puts(&rep, "\"working\":");
+    sb_jstr(&rep, r->working);
+    sb_puts(&rep, "}");
+    return sb_take(&rep);
 }
 
 /* a set of folded names */
@@ -448,7 +520,6 @@ static int rb_end(ok_job *job, int rbfd, const char *code, const char *msg) {
 static int rebuild_fn(ok_job *job, void *arg) {
     rbarg *ra = arg;
     st_state *st = ra->st;
-    app *a = st->a;
     const char *roles[2] = {"working", "picked"};
     const char *paths[2] = {ra->working, ra->picked};
     wire_job_unit(job, "files"); /* reconcile Rebuild */
@@ -464,8 +535,11 @@ static int rebuild_fn(ok_job *job, void *arg) {
     rents no_sidecar = {0}, damaged = {0}, dups = {0}, renamed = {0}, failed = {0};
     nset taken = {0};
     char why[256] = "";
+    const char *lib = ra->library_id; /* the library of the roots' markers (the catalog's, when there is one) */
+    long long unread = 0;             /* files that could not be read or judged: the candidate is partial */
     for (int i = 0; i < 2; i++) {
-        st_root_resolve(st, roles[i], paths[i], a->library_id, &roots[i]);
+        if (st->go) st_rbgo_open_root(st, roles[i], paths[i], lib, &roots[i]);
+        else st_root_resolve(st, roles[i], paths[i], lib, &roots[i]);
         if (roots[i].state != ST_ONLINE) {
             snprintf(why, sizeof why, "the %s root is not online", roles[i]);
             rc = rb_end(job, -1, "root_offline", why);
@@ -481,19 +555,21 @@ static int rebuild_fn(ok_job *job, void *arg) {
     }
     reset_rbdir(rbfd);
     char cand[PATH_MAX + 64];
-    snprintf(cand, sizeof cand, "%s/" RB_DIR "/candidate.db", st->root);
-    if (!(db = make_candidate(st, rbfd, cand, ra->working, ra->picked, why, sizeof why))) {
+    cand_path(st, cand, sizeof cand);
+    db = st->go ? st_rbgo_make_candidate(st, rbfd, cand, lib, ra->working, ra->picked, why, sizeof why)
+                : make_candidate(st, rbfd, cand, ra->working, ra->picked, why, sizeof why);
+    if (!db) {
         rc = rb_end(job, rbfd, "internal_error", why);
         goto out;
     }
     /* 1. list both roots */
     for (int i = 0; i < 2; i++) {
-        walkctx w = {&files, i, job, &bad_rel, &bad_role, 0};
-        int r = st_walk(roots[i].fd, "", 1, walk_cb, walk_bad, &w);
+        walkctx w = {&files, i, job, &bad_rel, &bad_role, 0, st->go};
+        int r = st_t_walk(&roots[i], "", 1, walk_cb, walk_bad, &w);
         if (r == ST_E_CANCEL) { rc = rb_end(job, rbfd, NULL, NULL); goto out; }
         if (r || w.walk_err) {
             snprintf(why, sizeof why, "the %s root cannot be listed to the end", roles[i]);
-            rc = rb_end(job, rbfd, st_marker_check(roots[i].fd, a->library_id, roles[i], NULL) ? "root_offline" : "io_error", why);
+            rc = rb_end(job, rbfd, r == ST_E_OFFLINE || root_lost(&roots[i], lib, roles[i]) ? "root_offline" : "io_error", why);
             goto out;
         }
     }
@@ -517,16 +593,18 @@ static int rebuild_fn(ok_job *job, void *arg) {
             continue;
         }
         rread *x = &reads[nreads];
-        int r = st_cat_fetch(&cat, roots[fl->role].fd, role, fl->rel, 1, &x->f);
+        int r = st->go ? st_rbgo_fetch(st, job, &roots[fl->role], fl->rel, &x->f)
+                       : st_cat_fetch(&cat, roots[fl->role].fd, role, fl->rel, 1, &x->f);
         if (r == ST_E_CANCEL) { st_found_free(&x->f); rc = rb_end(job, rbfd, NULL, NULL); goto out; }
         if (r) {
             st_found_free(&x->f);
-            if (st_marker_check(roots[fl->role].fd, a->library_id, role, NULL)) {
+            if (r == ST_E_OFFLINE || root_lost(&roots[fl->role], lib, role)) {
                 snprintf(why, sizeof why, "the %s root went offline", role);
                 rc = rb_end(job, rbfd, "root_offline", why);
                 goto out;
             }
             re_add(&failed, fl->role, fl->rel, st_strerror(r), 0);
+            unread++;
             continue;
         }
         if (x->f.size == 0) {
@@ -534,12 +612,18 @@ static int rebuild_fn(ok_job *job, void *arg) {
             re_add(&damaged, fl->role, fl->rel, "empty: not catalogued", 0);
             continue;
         }
-        r = st_sc_read(roots[fl->role].fd, fl->rel, x->f.sha, &x->sr);
+        r = st_sc_read_root(&roots[fl->role], fl->rel, x->f.sha, &x->sr);
         if (r) {
             char m[160];
             snprintf(m, sizeof m, "reading its sidecar: %s", st_strerror(r));
             st_found_free(&x->f);
+            if (r == ST_E_OFFLINE || root_lost(&roots[fl->role], lib, role)) {
+                snprintf(why, sizeof why, "the %s root went offline", role);
+                rc = rb_end(job, rbfd, "root_offline", why);
+                goto out;
+            }
             re_add(&failed, fl->role, fl->rel, m, 0);
+            unread++;
             continue;
         }
         /* renditions now, while the bytes are known (keyed by the file's hash: a new catalog has
@@ -608,13 +692,15 @@ static int rebuild_fn(ok_job *job, void *arg) {
         }
         free(key);
         st_cat_out o;
-        int r = st_cat_insert(&cat, -1, &best->f, final, &best->sr, &o, NULL, NULL);
+        int r = st->go ? st_rbgo_insert(db, &best->f, final, &best->sr, &o) : st_cat_insert(&cat, -1, &best->f, final, &best->sr, &o, NULL, NULL);
         if (r) {
             re_add(&failed, bi, best->f.rel, "the candidate catalog refused it", 0);
+            unread++;
         } else if (o.status != ST_CAT_ADDED) {
             char m[300];
             snprintf(m, sizeof m, "%s %s", st_cat_status_name(o.status), o.message);
             re_add(&failed, bi, best->f.rel, m, 0);
+            unread++;
         } else {
             n_assets++;
             by_tier[bi]++;
@@ -642,16 +728,19 @@ static int rebuild_fn(ok_job *job, void *arg) {
     if (dups.n > 1) qsort(dups.v, dups.n, sizeof *dups.v, re_cmp_path);
     /* the roots must still be the library's (an unmounted root reads as empty) */
     for (int i = 0; i < 2; i++)
-        if (st_marker_check(roots[i].fd, a->library_id, roles[i], NULL)) {
+        if (root_lost(&roots[i], lib, roles[i])) {
             snprintf(why, sizeof why, "the %s root went offline", roles[i]);
             rc = rb_end(job, rbfd, "root_offline", why);
             goto out;
         }
+    /* a Go catalog is a WAL database: everything into the file, so the close leaves no -wal */
+    if (st->go && exec1(db, "PRAGMA wal_checkpoint(TRUNCATE)") != SQLITE_OK) { rc = rb_end(job, rbfd, "io_error", "writing the candidate"); goto out; }
     if (sqlite3_close(db) != SQLITE_OK) { db = NULL; rc = rb_end(job, rbfd, "io_error", "closing the candidate"); goto out; }
     db = NULL;
+    if (st->go && st_rbgo_sync_candidate(rbfd)) { rc = rb_end(job, rbfd, "io_error", "syncing the candidate"); goto out; }
     char sha[65];
     long long size = 0, cassets = 0;
-    if (st_rebuild_check_candidate(rbfd, cand, a->library_id, NULL, -1, sha, &size, &cassets, why, sizeof why) || cassets != n_assets) {
+    if (st_rebuild_check_candidate(rbfd, cand, lib, NULL, -1, sha, &size, &cassets, why, sizeof why) || cassets != n_assets) {
         rc = rb_end(job, rbfd, "internal_error", why[0] ? why : "the candidate does not hold what was catalogued");
         goto out;
     }
@@ -663,43 +752,19 @@ static int rebuild_fn(ok_job *job, void *arg) {
     char rid[64], stamp[32];
     strftime(stamp, sizeof stamp, "%Y%m%dT%H%M%S", &tm);
     snprintf(rid, sizeof rid, "rb_%s.%03ldZ", stamp, ts.tv_nsec / 1000000);
-    sb rep;
-    sb_init(&rep);
-    sb_printf(&rep, "{\"assets\":%lld,\"by_tier\":{", n_assets);
-    int nt = 0;
-    for (int i = 1; i >= 0; i--) /* sorted keys: picked, working */
-        if (by_tier[i]) sb_printf(&rep, "%s\"%s\":%lld", nt++ ? "," : "", roles[i], by_tier[i]);
-    sb_puts(&rep, "},\"damaged\":");
-    re_json(&rep, &damaged);
-    sb_puts(&rep, ",\"duplicates\":");
-    re_json(&rep, &dups);
-    sb_printf(&rep, ",\"edited\":%lld,\"failed\":", edited);
-    re_json(&rep, &failed);
-    sb_printf(&rep, ",\"folders\":%lld,\"library_id\":\"%s\",\"no_sidecar\":", n_folders, a->library_id);
-    re_json(&rep, &no_sidecar);
-    sb_puts(&rep, ",\"not_recovered\":[");
-    for (int i = 0; not_recovered[i]; i++) {
-        if (i) sb_puts(&rep, ",");
-        sb_jstr(&rep, not_recovered[i]);
-    }
-    sb_puts(&rep, "],\"picked\":");
-    sb_jstr(&rep, ra->picked);
-    sb_printf(&rep, ",\"rebuild_id\":\"%s\",\"renamed\":", rid);
-    re_json(&rep, &renamed);
-    sb_printf(&rep, ",\"sidecars_used\":%lld,\"stacks\":%lld,\"working\":", used, n_stacks);
-    sb_jstr(&rep, ra->working);
-    sb_puts(&rep, "}");
-    char *report = sb_take(&rep);
+    rbrep rr = {n_assets, {by_tier[0], by_tier[1]}, edited, n_folders, used, n_stacks, unread, &damaged, &dups, &failed, &no_sidecar,
+                &renamed, lib, ra->picked, ra->working, rid, st->go};
+    char *report = report_json(&rr, 0); /* the whole report: report.json */
     sb mb;
     sb_init(&mb);
-    sb_printf(&mb, "{\n  \"rebuild_id\": \"%s\",\n  \"library_id\": \"%s\",\n  \"working\": ", rid, a->library_id);
+    sb_printf(&mb, "{\n  \"rebuild_id\": \"%s\",\n  \"library_id\": \"%s\",\n  \"working\": ", rid, lib);
     sb_jstr(&mb, ra->working);
     sb_puts(&mb, ",\n  \"picked\": ");
     sb_jstr(&mb, ra->picked);
     char built[32];
     st_fmt_time(ts.tv_sec, built);
-    sb_printf(&mb, ",\n  \"built_at\": \"%s\",\n  \"sha256\": \"%s\",\n  \"size\": %lld,\n  \"assets\": %lld\n}\n", built, sha, size,
-              n_assets);
+    sb_printf(&mb, ",\n  \"built_at\": \"%s\",\n  \"sha256\": \"%s\",\n  \"size\": %lld,\n  \"assets\": %lld,\n  \"unread\": %lld\n}\n",
+              built, sha, size, n_assets, unread);
     char *meta = sb_take(&mb);
     if (!report || !meta || st_rebuild_write_file(rbfd, "report.json", report) || st_rebuild_write_file(rbfd, "rebuild.json", meta)) {
         free(report);
@@ -714,8 +779,21 @@ static int rebuild_fn(ok_job *job, void *arg) {
      * rebuild_id, working and picked, keys sorted as Go marshals a map) */
     wire_job_log(job, "info", "rebuild: %lld photos (%lld working, %lld picked), %lld with their sidecar, %zu without; "
                               "%zu duplicates, %zu failed", n_assets, by_tier[0], by_tier[1], used, no_sidecar.n, dups.n, failed.n);
+    if (unread)
+        wire_job_log(job, "warn", "%lld files could not be read or catalogued (see \"failed\"): the candidate is partial and is "
+                                  "never installed over an existing catalog", unread);
     wire_job_log(job, "info", "candidate %s built; install it with POST /api/storage/rebuild/install", rid);
-    if (wire_job_result(job, report)) {
+    /* a report too long for a job result (a large library lists every photo without a sidecar) is
+     * cut there, never the reason to fail: the whole one is report.json */
+    int res_ok = strlen(report) <= WIRE_JOBS_MAX_RESULT && wire_job_result(job, report) == 0;
+    static const size_t cuts[] = {200, 20, (size_t)-1};
+    for (size_t c = 0; !res_ok && c < sizeof cuts / sizeof cuts[0]; c++) {
+        char *cut = report_json(&rr, cuts[c]);
+        res_ok = cut && strlen(cut) <= WIRE_JOBS_MAX_RESULT && wire_job_result(job, cut) == 0;
+        free(cut);
+        if (res_ok) wire_job_log(job, "info", "the lists of this result are cut; the whole report is state/catalog/rebuild/report.json");
+    }
+    if (!res_ok) {
         free(report);
         free(meta);
         rc = rb_end(job, rbfd, "internal_error", "cannot encode the job result");
@@ -823,6 +901,8 @@ static int body_or_empty(const ok_request *req, ok_response *res, sj **out) {
 
 /* 409 job_running when a catalog job runs: slot 0 (storage) is taken by the caller */
 /* storageapi runningCatalogJob: "a KIND job is running; WHAT waits until it has ended" + job_id */
+static int other_job_running(st_state *st, ok_response *res, const char *what);
+int st_rb_other_job_running(st_state *st, ok_response *res, const char *what) { return other_job_running(st, res, what); }
 static int other_job_running(st_state *st, ok_response *res, const char *what) {
     int n = app_jobs_active(st->a, other_catalog_jobs);
     if (n == 0) return 0;
@@ -841,6 +921,8 @@ static int other_job_running(st_state *st, ok_response *res, const char *what) {
     return 1;
 }
 
+static int busy_slot(st_state *st, ok_response *res, long long busy, const char *what);
+int st_rb_busy_slot(st_state *st, ok_response *res, long long busy, const char *what) { return busy_slot(st, res, busy, what); }
 static int busy_slot(st_state *st, ok_response *res, long long busy, const char *what) {
     char extra[64], jid[32], m[160], kind[24];
     pthread_mutex_lock(&st->mu);
@@ -879,6 +961,7 @@ int st_h_rebuild(st_state *st, const ok_request *req, ok_response *res) {
         const sj *v = sj_get(b, roles[i]);
         if (v && v->t != SJ_NULL && v->t != SJ_STR) { rc = st_bad(res, roles[i], "must be a path"); goto out; }
         if (v && v->t == SJ_STR) paths[i] = st_dup(v->s);
+        else if (st->go) paths[i] = st_rbgo_config_root(st, i); /* config.json is the authority (it outlives the catalog) */
         else {
             char key[32];
             snprintf(key, sizeof key, "root.%s", roles[i]);
@@ -894,9 +977,13 @@ int st_h_rebuild(st_state *st, const ok_request *req, ok_response *res) {
         }
     }
     for (int i = 0; i < 2; i++) {
-        char why[32];
+        char why[32], m[200];
+        if (st->go) {
+            if (st_rbgo_path_ok(st, roles[i], paths[i], why, sizeof why, m, sizeof m)) continue;
+            rc = root_err(res, 400, "root_invalid", m, roles[i], why);
+            goto out;
+        }
         if (!st_root_confined_rel(st, roles[i], paths[i], why, sizeof why)) {
-            char m[160];
             snprintf(m, sizeof m, "the %s path must be a clean absolute path below the root's originals folder", roles[i]);
             rc = root_err(res, 400, "root_invalid", m, roles[i], why);
             goto out;
@@ -908,11 +995,14 @@ int st_h_rebuild(st_state *st, const ok_request *req, ok_response *res) {
         rc = root_err(res, 400, "root_invalid", "the working and picked roots overlap", "picked", "overlap");
         goto out;
     }
+    /* the library: the catalog's when there is one, else the one the roots' markers name */
+    const char *have_lib = st->go && app_go_no_library() ? "" : st->a->library_id;
     long long busy = 0;
     if (!(tok = st_slot_take(st, 0, "catalog_rebuild", &busy))) { rc = busy_slot(st, res, busy, "a rebuild"); goto out; }
     if (other_job_running(st, res, "a rebuild")) goto out;
     for (int i = 0; i < 2; i++) {
-        st_root_resolve(st, roles[i], paths[i], "", &r[i]);
+        if (st->go) st_rbgo_open_root(st, roles[i], paths[i], "", &r[i]);
+        else st_root_resolve(st, roles[i], paths[i], "", &r[i]);
         char m[160];
         if (r[i].state == ST_ONLINE) continue;
         if (r[i].state == ST_FOREIGN) {
@@ -931,7 +1021,7 @@ int st_h_rebuild(st_state *st, const ok_request *req, ok_response *res) {
         rc = root_err(res, 409, "root_foreign", "the working and picked roots belong to different libraries", "\"working\",\"picked\"", NULL);
         goto out;
     }
-    if (strcmp(r[0].marker.library_id, st->a->library_id)) {
+    if (have_lib[0] && strcmp(r[0].marker.library_id, have_lib)) {
         rc = root_err(res, 409, "root_foreign", "the roots carry the marker of another library", "\"working\",\"picked\"", NULL);
         goto out;
     }
@@ -950,6 +1040,7 @@ int st_h_rebuild(st_state *st, const ok_request *req, ok_response *res) {
         ra->token = tok;
         snprintf(ra->working, sizeof ra->working, "%s", paths[0]);
         snprintf(ra->picked, sizeof ra->picked, "%s", paths[1]);
+        snprintf(ra->library_id, sizeof ra->library_id, "%s", r[0].marker.library_id);
         id = app_jobs_submit(st->a->jobs, "catalog_rebuild", rebuild_fn, ra, rbarg_destroy);
     }
     if (id <= 0) {
@@ -972,7 +1063,10 @@ out:
     return rc;
 }
 
+int st_h_rebuild_status(st_state *st, const ok_request *req, ok_response *res) { return st_rbgo_h_status(st, req, res); }
+
 int st_h_rebuild_install(st_state *st, const ok_request *req, ok_response *res) {
+    if (st->go) return st_rbgo_h_install(st, req, res); /* a Go library: st_rebuild_go.c */
     if (st_check_query(req, res, NULL)) return 0;
     sj *b;
     if (st_body(req, res, &b)) return 0;

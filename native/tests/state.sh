@@ -211,8 +211,8 @@ req POST /api/storage/apply '{}'
 eq "storage apply served" "$ST/$(jq -r .param "$S/body")" 400/plan_id
 req GET /api/storage/ops
 eq "storage ops served" "$ST" 200
-req POST /api/storage/rebuild '{}'
-eq "storage rebuild stays okphotosd's" "$ST" 503
+req POST /api/storage/rebuild '{"nope":1}'
+eq "storage rebuild served (native/tests/state_rebuild.sh tests it): a bad body reads nothing" "$ST/$(jq -r .param "$S/body")" 400/nope
 req GET /api/no-such-path
 eq "unknown path" "$ST" 404
 stop
@@ -310,8 +310,12 @@ cat_refuse() { # NAME PATTERN SQL|-  [SHELL]
   rm -rf "$t"
 }
 LAST=$(ls internal/catalog/migrations/*.sql | wc -l)
-cat_refuse "older schema" "schema version $((LAST - 1)), this program needs $LAST" \
+cat_refuse "tampered older schema" "already contains migration" \
   "DELETE FROM schema_migrations WHERE version = $LAST; PRAGMA user_version = $((LAST - 1));"
+cat_refuse "schema gap" "has a gap at version 2" \
+  "DELETE FROM schema_migrations WHERE version = 2;"
+cat_refuse "edited migration name" "was recorded with name" \
+  "UPDATE schema_migrations SET name = '0001_other.sql' WHERE version = 1"
 cat_refuse "newer schema" "newer than this program knows" \
   "INSERT INTO schema_migrations VALUES($((LAST + 1)), '9999_future.sql', 'x', '2026-12-16T00:00:00Z')"
 cat_refuse "edited migration" "was recorded with sha256" "UPDATE schema_migrations SET sha256 = 'x' WHERE version = 1"

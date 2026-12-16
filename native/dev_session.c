@@ -807,6 +807,21 @@ void dv_sweep(void)
     pthread_mutex_unlock(&M.mu);
 }
 
+/* app.h "Live catalog maintenance": another catalog was installed. Every session is closed (its
+ * asset row and edit revision were the old catalog's; the client opens it again), as an idle
+ * session is. Sources and bases are keyed by the original's content and stay. */
+void develop_catalog_replaced(app *a)
+{
+    (void)a;
+    if (!M.init) return;
+    pthread_mutex_lock(&M.mu);
+    for (dv_sess *s = M.sess, *n; s; s = n) {
+        n = s->next;
+        sess_close_locked(s);
+    }
+    pthread_mutex_unlock(&M.mu);
+}
+
 static int sess_closed(void *arg)
 {
     return ((dv_sess *)arg)->closed;

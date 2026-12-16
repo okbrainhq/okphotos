@@ -22,7 +22,8 @@
  *   working, picked                  config.json roots: local directories, or okdisk:// roots of
  *                                    an endpoint the operator authorized (--okdisk), st_tier.c
  * Roots and settings come from config.json (go_config.h), never from catalog settings; the
- * roots endpoints are go_api.c's; previews endpoints belong to the backup module there. */
+ * roots endpoints are go_api.c's; previews endpoints belong to the backup module there. The
+ * catalog rebuild (st_rebuild*.c) is served there too, also before the library exists. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -979,6 +980,7 @@ static const struct {
     {"PUT", "/api/storage/temp", st_h_temp_put, 0},
     {"POST", "/api/storage/verify", st_h_verify, 1},
     {"POST", "/api/storage/trash/empty", st_h_trash_empty, 1},
+    {"GET", "/api/storage/rebuild", st_h_rebuild_status, 0},
     {"POST", "/api/storage/rebuild", st_h_rebuild, 0},
     {"POST", "/api/storage/rebuild/install", st_h_rebuild_install, 0},
 };
@@ -1002,15 +1004,18 @@ int storage_handle(app *a, const ok_request *req, ok_response *res) {
         if (!strcmp(path, "/api/storage/roots") || !strcmp(path, "/api/storage/roots/probe") ||
             !strcmp(path, "/api/storage/previews/build") || !strcmp(path, "/api/storage/previews/warm"))
             return 1;
-        /* Rebuilding the catalog of an existing Go library stays okphotosd's: refused before
-         * anything is read or written (the native rebuild works on a ROOT library only). */
-        if (found >= 0 && (!strcmp(path, "/api/storage/rebuild") || !strcmp(path, "/api/storage/rebuild/install")))
-            return st_err(res, 503, "unavailable",
-                          "rebuilding the catalog of an existing Go library is okphotosd's (native/EXISTING.md); nothing was read "
-                          "or written",
-                          "\"owner\":\"okphotosd\"");
+        /* The catalog rebuild (st_rebuild_go.c) needs neither a catalog nor storage's recovery:
+         * it is how a library whose catalog is lost comes back (main.c routes it here before
+         * the library exists). Its handlers check what they use. */
+        if (found >= 0 && (!strcmp(path, "/api/storage/rebuild") || !strcmp(path, "/api/storage/rebuild/install"))) {
+            st_state *gst = st_get(a);
+            if (!gst) return st_internal(res, "no storage state");
+            return routes[found].fn(gst, req, res);
+        }
     }
     if (found < 0) return st_err(res, 405, "method_not_allowed", "method not allowed for this path", NULL);
+    /* (GET /api/storage/rebuild is the Go layout's only: okphotosd and a native root answer 405) */
+    if (routes[found].fn == st_h_rebuild_status) return st_err(res, 405, "method_not_allowed", "method not allowed for this path", NULL);
     st_state *st = st_get(a);
     if (!st) return st_internal(res, "no storage state");
     if (st_ready(st, res)) return 0;

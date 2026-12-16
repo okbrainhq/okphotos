@@ -30,7 +30,7 @@
 #   4. a stop of the daemon with a kick pending: nothing more is run, the operations are queued
 #      at the next start and run there.
 #   5. the writer gate: a restore is refused (job_running) while a runner is at any of the
-#      points, also after it gave its slot up; once a restore is staged no runner starts.
+#      points, also after it gave its slot up; while a restore installs no runner starts.
 # Needs curl, jq, sqlite3, sha256sum.
 set -u
 
@@ -355,7 +355,9 @@ stop "stop with a kick pending"
 eq "stop: they were not run by the stopping runner" "$(q "SELECT count(*) || '/' || sum(attempts) FROM ops WHERE state = 'queued'")" "2/0"
 eq "stop: the runner did not look again" "$(($(tcount idle) - base))" 1
 rm -f "$TR.idle"
-start "OKPHOTOS_TEST_RUNNER_TRACE=$TR" -- --state "$T/state" --cache "$T/cache"
+HOLDF="$S/restore.hold"
+rm -f "$HOLDF"
+start "OKPHOTOS_TEST_RUNNER_TRACE=$TR" BK_HOLD_AT=32 "BK_HOLD_FILE=$HOLDF" -- --state "$T/state" --cache "$T/cache"
 drained "stop: they run at the next start"
 eq "stop: every operation done once, the failed one as it was" \
   "$(q "SELECT ifnull(sum(state = 'done' AND attempts = 1), 0) FROM ops")/$(q "SELECT state || ':' || attempts || ':' || step || ':' || json_extract(last_error, '$.error') FROM ops WHERE state NOT IN ('done')")" "$N/$FAILED"
@@ -402,27 +404,38 @@ for point in idle exit destroy; do
 done
 eq "gate: every operation done" "$(q "SELECT count(*) || '/' || ifnull(sum(state = 'done'), 0) FROM ops")" "$N/$N"
 for _ in $(seq 100); do [ "$(tcount exit)" = "$(tcount destroy)" ] && break; sleep 0.1; done
-# a staged restore keeps the gate closed: no runner starts, whatever asks
+# a restore that is installing keeps the gates closed: no runner starts, whatever asks (hold point
+# 32: staged and journaled, the swap not begun); released, it is installed by the same process
+: >"$HOLDF"
 for _ in $(seq 100); do
   req POST /api/backup/restore "{\"snapshot\":\"$SNAP\",\"replace\":true}"
   [ "$ST/$(j '.error // empty')" = 409/job_running ] || break
   sleep 0.1
 done
-eq "staged: restore accepted" "$ST" 202
-wait_job "$(j .job_id)"
-eq "staged: the job ends failed restart_required" "$JSTATE/$(j .job.error.error)" failed/restart_required
-[ -f "$T/state/snapshots/restore.json" ] && pass || fail "staged: no journal"
+eq "restore: accepted" "$ST" 202
+RJ=$(j .job_id)
+for _ in $(seq 200); do grep -q 'test hold point 32' "$S/d.err" 2>/dev/null && break; sleep 0.1; done
+grep -q 'test hold point 32' "$S/d.err" && pass || fail "restore: not held"
+[ -f "$T/state/snapshots/restore.json" ] && pass || fail "restore: no journal at the hold"
 HELD="$(tlines)/$(ops)"
 newdir 2
 req POST /api/import/scan "{\"source\":\"$SRC\",\"dest_folder\":\"Z\"}"
-eq "staged: an import scan is refused" "$ST" 503
+eq "restore: an import scan is refused" "$ST" 503
 req GET /api/storage/ops
-eq "staged: GET /api/storage/ops" "$ST" 200
+eq "restore: GET /api/storage/ops waits outside" "$ST" 503
 req GET /api/storage/plan
-eq "staged: GET /api/storage/plan" "$ST" 200
+eq "restore: GET /api/storage/plan waits outside" "$ST" 503
 sleep 1
-eq "staged: no runner started, no operation changed" "$(tlines)/$(ops)" "$HELD"
-stop "staged"
+eq "restore: no runner started, no operation changed" "$(tlines)/$(ops)" "$HELD"
+rm -f "$HOLDF"
+wait_job "$RJ"
+eq "restore: installed by the same process" "$JSTATE/$(j '.job.error.error // empty')" done/
+[ -f "$T/state/snapshots/restore.json" ] && fail "restore: the journal is left" || pass
+req GET /api/storage/ops
+eq "restore: GET /api/storage/ops served again" "$ST" 200
+req GET /api/backup
+eq "restore: last_restore" "$(j .last_restore.state)/$(j .restore_pending)" installed/null
+stop "restored"
 
 echo "state_store_drain.sh: $PASSES passed, $FAILS failed"
 [ "$FAILS" = 0 ]

@@ -34,8 +34,16 @@ static void bkg_crash_point(int n)
     const char *s = getenv("BK_CRASH_AT");
     if (s && atoi(s) == n) _exit(77);
 }
+/* BK_FAIL_AT=N: step N of a live install fails without ending the process (45: completing the
+ * restore, after config.json took the snapshot's settings). */
+static int bkg_fail_point(int n)
+{
+    const char *s = getenv("BK_FAIL_AT");
+    return s && atoi(s) == n;
+}
 #else
 #define bkg_crash_point(n) ((void)0)
+#define bkg_fail_point(n) 0
 #endif
 
 static int bkg_fail(char *err, size_t cap, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -774,7 +782,8 @@ static char *setting(sqlite3 *db, const char *key)
 }
 
 /* The completion of Recover with the catalog now in place: 1 (config.json written), -1. */
-static int complete(const go_layout *L, const bkg_journal *j, const char *(*sha_of)(int), char *err, size_t errcap)
+static int complete(const go_layout *L, go_store *live, const bkg_journal *j, const char *(*sha_of)(int), char *err,
+                    size_t errcap)
 {
     char lib[33] = "", e[600];
     sqlite3 *db = open_strict(L, j->catalog, sha_of, lib, e, sizeof e);
@@ -792,7 +801,9 @@ static int complete(const go_layout *L, const bkg_journal *j, const char *(*sha_
     }
     bkg_crash_point(44);
     cfg_arg *c = calloc(1, sizeof *c);
-    go_store *s = c ? go_store_open(L, NULL, 0, e, sizeof e) : NULL;
+    /* The running daemon's own store when there is one (live install): config.json and what the
+     * daemon holds of it change together. At start: a store of this call's own. */
+    go_store *s = !c ? NULL : live ? live : go_store_open(L, NULL, 0, e, sizeof e);
     int rc = -1;
     if (!s) {
         bkg_fail(err, errcap, "completing the restore of %s: config.json: %s", j->name, c ? e : "out of memory");
@@ -830,9 +841,13 @@ static int complete(const go_layout *L, const bkg_journal *j, const char *(*sha_
         goto out;
     }
     bkg_crash_point(45);
+    if (live && bkg_fail_point(45)) {
+        bkg_fail(err, errcap, "completing the restore of %s: test failure after config.json was written", j->name);
+        goto out;
+    }
     rc = 1;
 out:
-    go_store_free(s);
+    if (s != live) go_store_free(s);
     if (c) free(c->settings);
     free(c);
     if (sqlite3_close(db) != SQLITE_OK && rc == 1) rc = bkg_fail(err, errcap, "closing the restored catalog");
@@ -879,12 +894,32 @@ static int end_journal(const go_layout *L, char *err, size_t errcap)
     return 0;
 }
 
-int backup_go_recover(const go_layout *L, int count, const char *(*sha_of)(int), char *err, size_t errcap)
+static const char *(*bkg_sha_of)(int); /* the shipped migrations' hashes (backup_go_recover) */
+
+char *bkg_shipped_migrations(void)
 {
-    bkg_count = count;
+    bkg_buf b = {0};
+    if (!bkg_sha_of || bkg_count <= 0) return NULL;
+    for (int v = 1; v <= bkg_count; v++) bb_f(&b, "%s%d:%s", v > 1 ? "," : "", v, bkg_sha_of(v));
+    if (b.bad) {
+        free(b.p);
+        return NULL;
+    }
+    return b.p;
+}
+
+/* The journal handled as bk_restore_go.h says. live: the running daemon's store, during a live
+ * install (the catalog closed by app_maint_catalog_close); NULL at start. *outcome: BKG_*; why:
+ * what happened, for the job and GET /api/backup. */
+static int recover(const go_layout *L, go_store *live, int is_live, int *outcome, char *why, size_t whycap, char *err,
+                   size_t errcap)
+{
+    const char *(*sha_of)(int) = bkg_sha_of;
     struct stat st;
-    char catdir[PATH_MAX], why[800] = "";
+    char catdir[PATH_MAX];
     err[0] = 0;
+    why[0] = 0;
+    *outcome = BKG_NOTHING;
     if (lstat(L->snapshots, &st) != 0) {
         if (errno == ENOENT) return 0; /* okphotosd makes it with its first restore */
         return bkg_fail(err, errcap, "%s: %s", L->snapshots, strerror(errno));
@@ -907,9 +942,13 @@ int backup_go_recover(const go_layout *L, int count, const char *(*sha_of)(int),
     int rc = -1;
     int have_staged = bkg_exists(j->staged), have_cat = bkg_exists(j->catalog);
     int have_repl = j->replaced[0] && bkg_exists(j->replaced);
-    if (j->native && have_staged) {
+    /* A restore on a new install (no catalog before, "replaced": "") is installed only by the
+     * job that staged it; at start it is undone below, as okphotosd's Recover undoes it (no
+     * library; the owner restores again). */
+    int fresh = !j->replaced[0] && !have_cat;
+    if (j->native && have_staged && (is_live || !fresh)) {
         /* Staged by this daemon: install it when it still checks out. */
-        int v = verify_staged(L, j, sha_of, why, sizeof why);
+        int v = verify_staged(L, j, sha_of, why, whycap);
         if (v == -1) {
             bkg_fail(err, errcap, "cannot check the staged restore of %s: %s; refusing to start", j->name, why);
             goto out;
@@ -925,21 +964,21 @@ int backup_go_recover(const go_layout *L, int count, const char *(*sha_of)(int),
                      sc.st_dev == sr.st_dev && sc.st_ino == sr.st_ino;
             if (!linked) {
                 v = -2;
-                snprintf(why, sizeof why, "the name for the previous catalog (%.300s) is taken", j->replaced);
+                snprintf(why, whycap, "the name for the previous catalog (%.300s) is taken", j->replaced);
             }
         }
         if (v == 0 && have_cat && !j->replaced[0]) {
             v = -2;
-            snprintf(why, sizeof why, "the journal names no file for the previous catalog");
+            snprintf(why, whycap, "the journal names no file for the previous catalog");
         }
         if (v == 0 && have_cat) {
-            v = settle_current(L, j, sha_of, why, sizeof why);
+            v = settle_current(L, j, sha_of, why, whycap);
             if (v == -1) {
                 bkg_fail(err, errcap, "the staged restore of %s: %s; refusing to start", j->name, why);
                 goto out;
             }
         }
-        if (v == 0 && !have_cat && !have_repl) {
+        if (v == 0 && !have_cat && !have_repl && !(is_live && fresh)) {
             bkg_fail(err, errcap, "the staged restore of %s: neither the catalog nor %s exists; refusing to guess", j->name,
                      j->replaced[0] ? j->replaced : "a previous one");
             goto out;
@@ -950,6 +989,7 @@ int backup_go_recover(const go_layout *L, int count, const char *(*sha_of)(int),
             fprintf(stderr, "backup: recover: the staged restore of %s was NOT installed: %s; the current catalog stays\n",
                     j->name, why);
             backup_note_restore("rejected", j->name, why);
+            *outcome = BKG_REJECTED;
             rc = 0;
             goto out;
         }
@@ -970,13 +1010,17 @@ int backup_go_recover(const go_layout *L, int count, const char *(*sha_of)(int),
         }
         bkg_crash_point(43);
         have_staged = 0, have_cat = 1;
-    } else if (j->native && !have_staged && have_cat && !have_repl) {
-        /* Staged by this daemon, the copy gone before the swap began: the restore did not
-         * happen (never "complete" it on the catalog it was to replace). */
+    } else if (j->native && !have_staged && have_cat && !have_repl && j->replaced[0]) {
+        /* Staged by this daemon, the copy gone before the swap began (the hard link for the
+         * previous catalog is made before the rename): the restore did not happen (never
+         * "complete" it on the catalog it was to replace). Not so on a new install ("replaced":
+         * ""): there the catalog in place can only be the staged copy, moved in - completed
+         * below, as okphotosd's Recover completes it. */
         if (end_journal(L, err, errcap) != 0) goto out;
-        snprintf(why, sizeof why, "the staged copy %.300s is gone; the current catalog stays", j->staged);
+        snprintf(why, whycap, "the staged copy %.300s is gone; the current catalog stays", j->staged);
         fprintf(stderr, "backup: recover: the staged restore of %s was NOT installed: %s\n", j->name, why);
         backup_note_restore("failed", j->name, why);
+        *outcome = BKG_UNDONE;
         rc = 0;
         goto out;
     }
@@ -984,13 +1028,18 @@ int backup_go_recover(const go_layout *L, int count, const char *(*sha_of)(int),
         /* Recover: the swap did not get to the rename of the staged copy. */
         if (undo_swap(j, catdir, L->snapshots, err, errcap) != 0 || end_journal(L, err, errcap) != 0) goto out;
         fprintf(stderr, "backup: recover: an interrupted restore of %s was undone; the previous catalog is back\n", j->name);
-        backup_note_restore("failed", j->name, "an interrupted restore was undone; the previous catalog is back");
+        snprintf(why, whycap, "an interrupted restore was undone; the previous catalog is back");
+        backup_note_restore("failed", j->name, why);
+        *outcome = BKG_UNDONE;
         rc = 0;
         goto out;
     }
-    rc = complete(L, j, sha_of, err, errcap);
+    rc = complete(L, live, j, sha_of, err, errcap);
     if (rc < 0) goto out;
-    if (end_journal(L, err, errcap) != 0) {
+    /* A live install keeps the journal until the daemon serves the restored catalog
+     * (backup_go_install_commit): a crash before that is completed again by the next start, and
+     * a catalog that does not open is undone with the journal still saying what there is. */
+    if (!is_live && end_journal(L, err, errcap) != 0) {
         rc = -1;
         goto out;
     }
@@ -998,7 +1047,185 @@ int backup_go_recover(const go_layout *L, int count, const char *(*sha_of)(int),
     snprintf(msg, sizeof msg, "installed; the previous catalog is kept as %s", j->replaced[0] ? j->replaced : "(none)");
     fprintf(stderr, "backup: recover: the restore of %s was installed (%lld assets); %s\n", j->name, j->assets, msg);
     backup_note_restore("installed", j->name, msg);
+    snprintf(why, whycap, "%s", msg);
+    *outcome = BKG_INSTALLED;
 out:
     free(j);
     return rc;
+}
+
+int backup_go_recover(const go_layout *L, int count, const char *(*sha_of)(int), char *err, size_t errcap)
+{
+    char why[800];
+    int outcome = BKG_NOTHING;
+    bkg_count = count;
+    bkg_sha_of = sha_of;
+    return recover(L, NULL, 0, &outcome, why, sizeof why, err, errcap);
+}
+
+/* ---- the live install: what comes back when it cannot be finished ------------------------- */
+
+/* config.json as the running daemon held it when the live install began (one maintenance at a
+ * time, app.h): what complete() may change, kept to be put back. */
+static go_file *bkg_before;
+
+static int cfg_put(go_file *f, void *arg)
+{
+    memcpy(f, arg, sizeof *f);
+    return 0;
+}
+
+/* config.json and the daemon's copy of it as they were before the install. 0, or -1 with err. */
+static int config_back(go_store *live, char *err, size_t errcap)
+{
+    if (!live || !bkg_before) return 0;
+    go_file *now = malloc(sizeof *now);
+    if (!now) return bkg_fail(err, errcap, "out of memory");
+    go_store_get(live, now);
+    char *a = go_file_marshal(now), *b = go_file_marshal(bkg_before);
+    int same = a && b && strcmp(a, b) == 0;
+    free(a);
+    free(b);
+    free(now);
+    if (same) return 0;
+    char param[96] = "", e[600] = "";
+    if (go_store_update(live, cfg_put, bkg_before, NULL, NULL, param, sizeof param, e, sizeof e) != 0)
+        return bkg_fail(err, errcap, "putting config.json back as it was before the restore: %s", e[0] ? e : "refused");
+    fprintf(stderr, "backup: restore: config.json is again what it was before the restore\n");
+    return 0;
+}
+
+/* The catalog a live install put in place goes and the previous one takes its name again in one
+ * rename (there is a catalog file at every instant); on a new install there was none, so there
+ * is none again. The side files beside the catalog are the installed file's own and go first. */
+static int put_back(const bkg_journal *j, const char *catdir, char *err, size_t errcap)
+{
+    char q[PATH_MAX + 16];
+    for (int i = 1; i < 4; i++) {
+        snprintf(q, sizeof q, "%s%s", j->catalog, bkg_sfx[i]);
+        if (unlink(q) != 0 && errno != ENOENT) return bkg_fail(err, errcap, "removing %s: %s", q, strerror(errno));
+    }
+    if (!j->replaced[0]) {
+        if (unlink(j->catalog) != 0 && errno != ENOENT) return bkg_fail(err, errcap, "removing %s: %s", j->catalog, strerror(errno));
+    } else {
+        struct stat sr, sc;
+        if (lstat(j->replaced, &sr) != 0 || !S_ISREG(sr.st_mode))
+            return bkg_fail(err, errcap, "the previous catalog %s is gone", j->replaced);
+        if (stat(j->catalog, &sc) == 0 && sc.st_dev == sr.st_dev && sc.st_ino == sr.st_ino) {
+            /* a second name of the catalog in place: nothing was installed over it */
+            if (unlink(j->replaced) != 0) return bkg_fail(err, errcap, "removing %s: %s", j->replaced, strerror(errno));
+        } else if (rename(j->replaced, j->catalog) != 0) {
+            return bkg_fail(err, errcap, "putting back %s: %s", j->replaced, strerror(errno));
+        }
+    }
+    return bkg_fsync_dir(catdir) ? bkg_fail(err, errcap, "syncing %s: %s", catdir, strerror(errno)) : 0;
+}
+
+/* A live install that could not be made certain, or whose catalog the daemon cannot open: the
+ * previous catalog back in place, as okphotosd's Restore rolls back when the restored catalog
+ * does not open or cannot be completed. The journal says which files there are:
+ *   the staged copy still there - nothing was installed: the copy goes (a hard link made for the
+ *     previous catalog is dropped), then the journal;
+ *   gone, the catalog in place - installed: the journal goes FIRST (a kill right after it leaves
+ *     an installed restore with the previous catalog kept as replaced-*, a state every start
+ *     serves; never a journal over the previous catalog, which okphotosd's Recover would
+ *     "complete"), then the previous catalog takes the name back in one rename (none on a new
+ *     install: the installed file is removed);
+ *   gone, no catalog (a swap of okphotosd's kind) - Recover's undo, then the journal.
+ * 0 (journal and staging gone too), or -1: nothing certain, the journal stays. */
+static int rollback_live(const go_layout *L, char *err, size_t errcap)
+{
+    bkg_journal *j = malloc(sizeof *j);
+    char catdir[PATH_MAX];
+    if (!j) return bkg_fail(err, errcap, "out of memory");
+    int r = bkg_journal_read(L, j, err, errcap), rc = -1;
+    if (r <= 0) {
+        free(j);
+        return r; /* no journal: nothing was begun (0); unreadable: -1 */
+    }
+    snprintf(catdir, sizeof catdir, "%s", j->catalog);
+    *strrchr(catdir, '/') = 0;
+    struct stat sc, sr;
+    if (bkg_exists(j->staged)) {
+        if (j->replaced[0] && stat(j->catalog, &sc) == 0 && lstat(j->replaced, &sr) == 0 && S_ISREG(sr.st_mode) &&
+            sc.st_dev == sr.st_dev && sc.st_ino == sr.st_ino) {
+            if (unlink(j->replaced) != 0) {
+                bkg_fail(err, errcap, "removing %s: %s", j->replaced, strerror(errno));
+                goto out;
+            }
+            bkg_fsync_dir(catdir);
+        }
+        if (undo_swap(j, catdir, L->snapshots, err, errcap) != 0 || end_journal(L, err, errcap) != 0) goto out;
+    } else if (bkg_exists(j->catalog)) {
+        if (j->replaced[0] && !bkg_exists(j->replaced)) {
+            bkg_fail(err, errcap, "the previous catalog %s is gone", j->replaced);
+            goto out;
+        }
+        if (end_journal(L, err, errcap) != 0) goto out;
+        bkg_crash_point(47);
+        if (put_back(j, catdir, err, errcap) != 0) goto out;
+    } else if (undo_swap(j, catdir, L->snapshots, err, errcap) != 0 || end_journal(L, err, errcap) != 0) {
+        goto out;
+    }
+    rc = 0;
+out:
+    free(j);
+    return rc;
+}
+
+int backup_go_install_live(const go_layout *L, go_store *live, int *outcome, char *why, size_t whycap, char *err, size_t errcap)
+{
+    *outcome = BKG_NOTHING;
+    if (!bkg_sha_of || bkg_count <= 0) return bkg_fail(err, errcap, "the shipped schema is not known to the restore");
+    if (!live) return bkg_fail(err, errcap, "a live install needs the daemon's config store");
+    free(bkg_before);
+    bkg_before = malloc(sizeof *bkg_before);
+    int rc = -1;
+    if (!bkg_before) {
+        bkg_fail(err, errcap, "out of memory");
+    } else {
+        go_store_get(live, bkg_before);
+        rc = recover(L, live, 1, outcome, why, whycap, err, errcap);
+    }
+    if (rc >= 0) {
+        if (*outcome != BKG_INSTALLED) { /* refused or undone before anything of config.json changed */
+            free(bkg_before);
+            bkg_before = NULL;
+        }
+        return 0;
+    }
+    /* Not certain: the settings first (a kill in between leaves the journal, which the next start
+     * completes with the snapshot's settings again), then the previous catalog; never a
+     * half-installed catalog served, never the previous catalog under the snapshot's settings. */
+    char rerr[600] = "";
+    fprintf(stderr, "backup: restore: the install could not be completed: %s; putting the previous catalog and settings back\n", err);
+    if (config_back(live, rerr, sizeof rerr) != 0 || rollback_live(L, rerr, sizeof rerr) != 0) {
+        char first[600];
+        snprintf(first, sizeof first, "%s", err);
+        return bkg_fail(err, errcap, "%.500s; and the previous catalog could not be put back: %.300s", first, rerr);
+    }
+    free(bkg_before);
+    bkg_before = NULL;
+    snprintf(why, whycap, "%s", err);
+    backup_note_restore("failed", "", why);
+    *outcome = BKG_UNDONE;
+    fprintf(stderr, "backup: restore: the previous catalog is back in place\n");
+    return 0;
+}
+
+int backup_go_install_commit(const go_layout *L, char *err, size_t errcap)
+{
+    free(bkg_before);
+    bkg_before = NULL;
+    return end_journal(L, err, errcap);
+}
+
+int backup_go_install_revert(const go_layout *L, go_store *live, char *err, size_t errcap)
+{
+    bkg_crash_point(46);
+    if (config_back(live, err, errcap) != 0 || rollback_live(L, err, errcap) != 0) return -1;
+    free(bkg_before);
+    bkg_before = NULL;
+    fprintf(stderr, "backup: restore: the installed catalog was taken out again; the previous catalog and settings are back\n");
+    return 0;
 }

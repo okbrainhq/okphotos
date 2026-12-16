@@ -9,10 +9,16 @@
  * backup.Recover (at start, before the catalog opens) completes a swap that got that far or
  * undoes one that did not.
  *
- * The native daemon never swaps the catalog it serves. Its restore job (backup.c) stages the
- * checked snapshot at the same path and writes the same journal, plus one member okphotosd
- * ignores ("native": the staged copy's SHA-256 and size), then keeps every write refused until
- * the restart. At the next start, with STATE/lock held and before the catalog is opened
+ * The native daemon swaps it live too, with the same journal and the same file states. Its
+ * restore job (backup.c) stages the checked snapshot at the same path and writes the same
+ * journal, plus one member okphotosd ignores ("native": the staged copy's SHA-256 and size);
+ * then, inside a live maintenance (app.h: no writer, no job, no reader, the catalog closed), it
+ * runs backup_go_install_live, which is the start-up recovery below on the same journal. So a
+ * crash at any point leaves exactly a state the next start - of this daemon or of okphotosd -
+ * already resolves. A snapshot of an older catalog schema is migrated on its staged copy before
+ * the journal is written (backup.c bk_stage_schema: go_catalog_upgrade_staged, after the copy's
+ * hash, integrity and library were checked), so what the journal names is always a catalog of
+ * exactly the shipped schema. At a start, with STATE/lock held and before the catalog is opened
  * (main.c go_prepare), backup_go_recover:
  *   - a journal staged by this daemon: re-checks the staged copy (private regular file, SHA-256,
  *     WAL, quick_check, exactly the shipped migrations, the journal's library_id = the current
@@ -75,6 +81,45 @@ void bkg_stamp(long long t, char out[24]);
  * Returns 0 (nothing to do, or done without touching config.json), 1 (done; config.json was
  * rewritten: read it again), -1 (do not start; err says why). */
 int backup_go_recover(const go_layout *L, int count, const char *(*sha_of)(int version), char *err, size_t errcap);
+
+/* What became of the journal. */
+enum {
+    BKG_NOTHING = 0,   /* there was none */
+    BKG_INSTALLED = 1, /* the restored catalog is in place and completed */
+    BKG_REJECTED = 2,  /* the staged copy failed its checks: the previous catalog stays */
+    BKG_UNDONE = 3,    /* the swap was undone: the previous catalog is back (none on a new install) */
+};
+
+/* The same install while the daemon runs: the restore job calls it right after it wrote the
+ * journal, inside a live maintenance with the catalog closed (app.h; a->db NULL, a->tier_mu and
+ * a->mu held), so every check, every file step and every crash point is the start's. live: the
+ * daemon's own store (config.json changes there and in memory together). A new install (no
+ * catalog, "replaced": "") is installed here and only here. Returns 0 when the file at
+ * STATE/catalog/okphotos.db is certain: *outcome BKG_REJECTED or BKG_UNDONE (why: the reason; the
+ * previous catalog is in place and the journal is gone - also after an install that could not be
+ * completed and was rolled back, as okphotosd's Restore does: config.json is then again what it
+ * was before, in the file and in the running daemon), or BKG_INSTALLED (why: where the previous
+ * catalog is kept): the restored catalog is in place and completed, config.json holds what the
+ * restore gives it, and THE JOURNAL IS STILL THERE - the caller opens the catalog and then calls
+ * backup_go_install_commit, or backup_go_install_revert when it does not open. -1 (err): not
+ * certain and not undone; the journal stays for the next start and nothing may be served. */
+struct go_store;
+int backup_go_install_live(const go_layout *L, struct go_store *live, int *outcome, char *why, size_t whycap, char *err,
+                           size_t errcap);
+/* After BKG_INSTALLED, the restored catalog open in the daemon: the journal and the staging go.
+ * 0, or -1 (the journal could not be removed: the next start would complete the restore again
+ * over whatever was written since - serve nothing). */
+int backup_go_install_commit(const go_layout *L, char *err, size_t errcap);
+/* After BKG_INSTALLED, the restored catalog closed (it does not open, or must not be served):
+ * config.json and the daemon's copy are put back as they were before the install, the journal
+ * goes, and the previous catalog takes the catalog's name again in one rename (a new install has
+ * none: the installed file is removed and there is no library again). 0, or -1 (err): nothing
+ * certain, serve nothing. */
+int backup_go_install_revert(const go_layout *L, struct go_store *live, char *err, size_t errcap);
+
+/* The shipped schema as one text, "1:<sha256>,2:<sha256>,..." (what a catalog's schema_migrations
+ * must read, in order; known after backup_go_recover ran at start). malloc'd, or NULL. */
+char *bkg_shipped_migrations(void);
 
 /* backup.c: GET /api/backup last_restore (what the start did with a staged restore). */
 void backup_note_restore(const char *state, const char *snapshot, const char *msg);

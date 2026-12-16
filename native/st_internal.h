@@ -250,6 +250,7 @@ int st_h_temp_put(st_state *st, const ok_request *req, ok_response *res);
 /* the catalog rebuild (st_rebuild.c, st_rebuild.h) */
 int st_h_rebuild(st_state *st, const ok_request *req, ok_response *res);
 int st_h_rebuild_install(st_state *st, const ok_request *req, ok_response *res);
+int st_h_rebuild_status(st_state *st, const ok_request *req, ok_response *res); /* Go layout: GET */
 /* The place below ROOT a root path of role may have (tier roots: ROOT/originals/<sub>, backup:
  * ROOT/backup[/...]): the relative path, or NULL with why ("not_absolute", "outside_root"...). */
 const char *st_root_confined_rel(st_state *st, const char *role, const char *path, char *why, size_t cap);
