@@ -233,9 +233,11 @@ try {
         await page.waitFor(`location.hash.split('/')[0] === '#${MODULES[i]}' && !!document.querySelector('section.module[data-module=${MODULES[i]}] :is(.page-head, .lib, .imp)')`, {what: `module ${MODULES[i]}`});
       }
     });
-    await check("Develop start page renders the chart card cleanly", async () => {
+    await check("Develop start page renders cleanly without requesting /api/dev/chart", async () => {
       await page.press("2", {mods: [MOD, "Alt"]});
-      await page.waitFor("['rendered through cgo', 'failed'].includes(document.querySelector('[data-chart-badge]')?.textContent || '')", {timeout: 10000, what: "chart badge settled"});
+      await page.waitFor("!!document.querySelector('section.module[data-module=develop] .page-head')", {timeout: 10000, what: "Develop start page"});
+      assert(await page.eval("!document.querySelector('[data-chart-badge]')"), "unexpected WP-00 chart card on native daemon");
+      assert(!page.network.some((t) => t.includes("/api/dev/chart")), `unexpected /api/dev/chart request: ${page.network.join("; ")}`);
     });
     await check("system tab shows /api/status", async () => {
       await page.eval("location.hash = '#settings/system'");
@@ -243,7 +245,7 @@ try {
     });
     if (shots) {
       await page.eval("location.hash = '#develop'");
-      await page.waitFor("['rendered through cgo', 'failed'].includes(document.querySelector('[data-chart-badge]')?.textContent || '')");
+      await page.waitFor("!!document.querySelector('section.module[data-module=develop] .page-head')");
       await page.screenshot(join(shots, "daemon-develop.png"));
     }
     await check("daemon pass: no exceptions, console errors or CSP violations", async () => {
