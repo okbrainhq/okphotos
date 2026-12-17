@@ -5,10 +5,10 @@
 #   3 commits after v1.2.3     -> 1.2.3-3-gabcdef123456
 #   no v* tag yet              -> 0.1.0-dev-gabcdef123456
 #   uncommitted changes        -> ...-dirty
-#   not a git checkout         -> 0.1.0-dev (the default compiled into internal/server)
+#   not a git checkout         -> 0.1.0-dev (the default compiled into okphotos-native)
 #
-# Stamped into okphotosd (-X okphotos/internal/server.Version) by the root Makefile, shown by
-# `okphotosd --version` and GET /api/status "version", and used in the tarball and bundle names.
+# Stamped into okphotos-native (-DOKPHOTOS_VERSION=...) by the root Makefile, shown by
+# `okphotos-native --version` and GET /api/status "version", and used in the tarball and bundle names.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 base=0.1.0-dev

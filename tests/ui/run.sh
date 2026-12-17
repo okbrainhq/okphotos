@@ -21,7 +21,7 @@
 # Needs Node 22 or later (built-in test runner, WebSocket) and, for step 2, a Chromium: $CHROME,
 # Playwright's cached headless shell, or chromium/google-chrome in the usual places. No npm
 # packages. Missing tools make a step SKIPPED (a failure with STRICT=1).
-# Environment: OKPHOTOS_DAEMON (default build/okphotosd), UI_SHOTS=dir to keep screenshots.
+# Environment: OKPHOTOS_DAEMON (default build/okphotos-native), UI_SHOTS=dir to keep screenshots.
 set -eu
 cd "$(dirname "$0")/../.."
 strict="${STRICT:-0}"
@@ -38,8 +38,8 @@ if [ "$major" -lt 22 ]; then skip "Node $major is too old (22 or later)"; exit 0
 echo "test-ui: unit tests (node --test)"
 node --test --test-reporter=dot "tests/ui/*.test.mjs"
 
-daemon="${OKPHOTOS_DAEMON:-build/okphotosd}"
-if [ ! -x "$daemon" ]; then echo "test-ui: daemon $daemon not built (run make build)" >&2; exit 1; fi
+daemon="${OKPHOTOS_DAEMON:-build/okphotos-native}"
+if [ ! -x "$daemon" ]; then echo "test-ui: daemon $daemon not built (run make native)" >&2; exit 1; fi
 echo "test-ui: browser smoke pass"
 if [ -n "${UI_SHOTS:-}" ]; then
   node tests/ui/smoke.mjs --daemon "$daemon" --shots "$UI_SHOTS"

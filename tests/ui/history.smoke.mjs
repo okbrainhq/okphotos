@@ -1,7 +1,7 @@
 // tests/ui/history.smoke.mjs - real-daemon Chromium end-to-end tests for global Undo/Redo
 // across Library and Develop (isolated scratch state/cache/roots, zero live data/services).
 //
-//   node tests/ui/history.smoke.mjs --daemon build/okphotosd [--chrome PATH] [--shots DIR]
+//   node tests/ui/history.smoke.mjs --daemon build/okphotos-native [--chrome PATH] [--shots DIR]
 //
 // Verifies:
 //   1. Cross-module chronological undo/redo across Library (marks/flags/ratings/color labels,
@@ -53,7 +53,7 @@ try {
 
   // Import 6 synthetic RAW DNG files into the isolated scratch daemon.
   const src = h.source("hist", {files: 6, seed: 17});
-  assert(src, "Go toolchain required to build seedlib synthetic DNG source");
+  assert(src, "failed to build seedlib synthetic DNG source");
   const scan = await d.api("POST", "/api/import/scan", {source: src, dest_folder: "Session"});
   assert(scan.status === 202, `scan failed: ${JSON.stringify(scan)}`);
   await d.job(scan.data.job_id);

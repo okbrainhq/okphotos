@@ -2,7 +2,7 @@
 // through tests/ui/lib/cdp.mjs, against the in-browser mock (?mock=1), plus a mount check against
 // the daemon (?mock=0).
 //
-//   node tests/ui/settings.smoke.mjs --daemon build/okphotosd [--chrome PATH] [--shots DIR]
+//   node tests/ui/settings.smoke.mjs --daemon build/okphotos-native [--chrome PATH] [--shots DIR]
 //
 // Checks: the first run (no library: the other modules point here; the first save of the three
 // folders creates the library), path checks before saving, errors on the field of the role they

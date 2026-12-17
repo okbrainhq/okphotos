@@ -3,7 +3,7 @@
 // presence vs color groups in Copy/Paste/Sync/Presets, mock preview rendering, persistence,
 // and concrete editing UX/WB/crop control fixes. No external dependencies.
 //
-//   node tests/ui/presence.smoke.mjs [--static | --daemon build/okphotosd] [--chrome PATH] [--shots DIR]
+//   node tests/ui/presence.smoke.mjs [--static | --daemon build/okphotos-native] [--chrome PATH] [--shots DIR]
 import {spawn} from "node:child_process";
 import http from "node:http";
 import {mkdtempSync, rmSync, mkdirSync, existsSync, readFileSync} from "node:fs";
@@ -18,7 +18,7 @@ const STATIC_DIR = resolve(here, "../../internal/server/static");
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (
   a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1] && !all[i + 1].startsWith("--") ? all[i + 1] : "1"]] : acc
 ), []));
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const useStatic = Boolean(args.static) || !existsSync(daemonPath);
 const chrome = args.chrome || findChromium();
 const shots = args.shots ? resolve(args.shots) : null;

@@ -53,7 +53,7 @@ export async function harness(name) {
   let base = args.base || null;
   let daemonLog = "";
   if (!base) {
-    const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+    const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
     const port = await new Promise((res) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const {port: p} = s.address(); s.close(() => res(p)); }); });
     scratch = mkdtempSync(join(tmpdir(), `okphotos-ui-${name}-`));
     daemon = spawn(daemonPath, ["--state", join(scratch, "state"), "--cache", join(scratch, "cache"), "--port", String(port)], {stdio: ["ignore", "pipe", "pipe"]});

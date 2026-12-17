@@ -12,13 +12,14 @@
 // Scratch goes under $UI_SCRATCH, else ~/data/okphotos-ui-scratch when ~/data exists (the
 // daemon's inbox high-water mark wants real free space, and /tmp is a small tmpfs here), else
 // the system temp directory. Everything is removed by finish(), also after a failure.
-import {spawn, execFileSync} from "node:child_process";
-import {mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync} from "node:fs";
+import {spawn} from "node:child_process";
+import {mkdtempSync, rmSync, mkdirSync, existsSync} from "node:fs";
 import {createServer, connect} from "node:net";
 import {tmpdir, homedir} from "node:os";
 import {join, resolve, dirname} from "node:path";
 import {fileURLToPath} from "node:url";
 import {launch, findChromium} from "./cdp.mjs";
+import {seedState, writeSource} from "../seedlib.mjs";
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
@@ -36,12 +37,6 @@ export function scratchBase() {
   const data = join(homedir(), "data");
   if (existsSync(data)) return join(data, "okphotos-ui-scratch");
   return tmpdir();
-}
-
-export function findGo() {
-  const candidates = [process.env.GO, "/opt/homebrew/bin/go", "/usr/local/go/bin/go", "/usr/local/bin/go", join(homedir(), ".local/go/bin/go"), join(homedir(), ".local/bin/go"), "/usr/bin/go"].filter(Boolean);
-  try { const p = execFileSync("sh", ["-c", "command -v go"], {encoding: "utf8"}).trim(); if (p) candidates.unshift(p); } catch { /* not on PATH */ }
-  return candidates.find((p) => existsSync(p)) || null;
 }
 
 // One daemon process with a fixed port, STATE and CACHE: start(), stop() (SIGTERM), kill()
@@ -281,7 +276,7 @@ export async function harness(name, {needChrome = true} = {}) {
   const args = parseArgs();
   const chrome = args.chrome || findChromium();
   const shots = args.shots ? resolve(args.shots) : null;
-  const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || join(REPO, "build/okphotosd"));
+  const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || join(REPO, "build/okphotos-native"));
   if (needChrome && !chrome) {
     console.log(`${name}: SKIPPED: no Chromium found (set CHROME=/path/to/chrome)`);
     process.exit(process.env.STRICT === "1" ? 1 : 0);
@@ -295,7 +290,6 @@ export async function harness(name, {needChrome = true} = {}) {
   let passed = 0;
   const daemons = [];
   let browser = null;
-  let seedlibPath;
 
   const cleanup = async () => {
     if (browser) await browser.close().catch(() => {});
@@ -326,29 +320,10 @@ export async function harness(name, {needChrome = true} = {}) {
       failures.push(`harness: ${err.stack || err.message}`);
       console.log(`  FAIL harness: ${err.stack || err.message}`);
     },
-    // Builds tests/ui/seedlib once (null without a Go toolchain).
-    seedlib() {
-      if (seedlibPath !== undefined) return seedlibPath;
-      const go = findGo();
-      seedlibPath = null;
-      if (!go) return null;
-      const bin = join(scratch, "seedlib");
-      const cgoEnv = {
-        ...process.env,
-        CGO_ENABLED: "1",
-        CGO_CFLAGS: process.env.CGO_CFLAGS || `-g -O2 -I${join(REPO, "core", "include")}`,
-        CGO_LDFLAGS: process.env.CGO_LDFLAGS || `-L${join(REPO, "build")}${process.platform === "darwin" ? " -framework Metal -framework Foundation" : ""}`,
-      };
-      execFileSync(go, ["build", "-o", bin, "./tests/ui/seedlib"], {cwd: REPO, env: cgoEnv, stdio: ["ignore", "pipe", "pipe"]});
-      seedlibPath = bin;
-      return bin;
-    },
-    // A new import source directory with synthetic files (seedlib -source).
+    // A new import source directory with synthetic files (tests/ui/seedlib.mjs).
     source(label, {files = 12, seed = 1} = {}) {
-      const bin = h.seedlib();
-      if (!bin) return null;
       const dir = join(scratch, `source-${label}`);
-      execFileSync(bin, ["-source", dir, "-files", String(files), "-seed", String(seed)], {stdio: ["ignore", "pipe", "pipe"]});
+      writeSource(dir, files, seed);
       return dir;
     },
     // A daemon of its own. seed: {assets, originals} writes a seedlib catalog first (a library
@@ -357,36 +332,10 @@ export async function harness(name, {needChrome = true} = {}) {
       const dir = join(scratch, label);
       const state = join(dir, "state");
       const cache = join(dir, "cache");
-      mkdirSync(state, {recursive: true});
       if (seed) {
-        const bin = h.seedlib();
-        if (!bin) throw new Error("no Go toolchain to build tests/ui/seedlib");
-        const a = ["-state", state, "-assets", String(seed.assets || 40), "-seed", String(seed.seed || 1)];
-        if (seed.originals) a.push("-cache", cache);
-        execFileSync(bin, a, {stdio: ["ignore", "pipe", "pipe"], timeout: 600000});
-        if (seed.originals) {
-          // Default originals cap is 0 (on-demand); allow the isolated test daemon to keep seedlib's cached DNGs.
-          writeFileSync(join(state, "config.json"), JSON.stringify({
-            version: 1,
-            roots: {working: null, picked: null, backup: null},
-            settings: {
-              apply: {policy: "manual", at: "02:00", idle_minutes: 15},
-              auto_demote: false,
-              verify: "hash",
-              transfers_per_root: 2,
-              watchdog_seconds: 30,
-              cache: {
-                originals_cap_bytes: 500000000,
-                previews_cap_bytes: 1000000000,
-                embedded_cap_bytes: 0,
-                proxies_cap_bytes: 1000000000,
-                inbox_min_free_bytes: 1073741824,
-              },
-              backup: {schedule: {mode: "daily", at: "03:00"}, retention: {daily: 7, weekly: 4, monthly: 12}},
-              deep_verify: {mode: "off", at: "01:00", slice_minutes: 60},
-            },
-          }));
-        }
+        seedState({state, cache, assets: seed.assets || 40, seed: seed.seed || 1, originals: Boolean(seed.originals)});
+      } else {
+        mkdirSync(dir, {recursive: true, mode: 0o700});
       }
       const d = new Daemon(daemonPath, {state, cache, port: await freePort(), env});
       daemons.push(d);

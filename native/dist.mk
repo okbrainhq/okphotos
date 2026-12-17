@@ -1,7 +1,7 @@
-# native/dist.mk - Go-free offline package of the native Linux daemon (native/dist/README.md).
+# native/dist.mk - standalone offline package of the native Linux x86_64 daemon (native/dist/README).
 # Included by the root Makefile AFTER native/native.mk (it uses NATIVE_BIN, NATIVE_SDK, ...).
-# Opt-in like native.mk: nothing in build, test, ci or dist depends on these targets. No Go,
-# npm or network; the only input from outside the tree is the verified OkCore SDK (NATIVE_SDK).
+# Opt-in: nothing in build, test, ci or dist depends on these targets. No Go, npm or network;
+# the only input from outside the tree is the verified OkCore SDK (NATIVE_SDK).
 #
 #   make native-dist         $(BUILD)/okphotos-native-linux-x86_64.tar.gz (+ .sha256 beside it):
 #                            bin/okphotos-native (stripped), bin/okphotos-native-launch (new

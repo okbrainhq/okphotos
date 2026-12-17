@@ -1,93 +1,51 @@
 #!/bin/sh
-# native/compat/events/run.sh - checks of the native wire layer (native/wire_*.c) against the real
-# Go daemon packages and the real OkCore 0.3 SDK. From the repository root:
+# native/compat/events/run.sh - standalone C unit and HTTP/SSE checks of the native wire layer
+# (native/wire_json.c, wire_events.c, wire_jobs.c) on the real OkCore SDK. No Go required.
 #
 #   sh native/compat/events/run.sh
 #
-# Environment: NATIVE_SDK / OKCORE_SDK (default in-tree third_party/okcore/<os>-<arch>/), GO (default go; ~/.local/go/bin/go if
-# that is missing), WIRE_BUILD (default build/wire-compat, git-ignored), SEEDS (default "1 2 3"),
-# CASES (per seed, default 400), SAN=1 (ASan + UBSan build), CC.
+# Environment: NATIVE_SDK / OKCORE_SDK (default in-tree third_party/okcore/<os>-<arch>/),
+# WIRE_BUILD (default build/wire-compat, git-ignored), SAN=1 (ASan + UBSan build), CC.
 #
-# 1. differential: random cases (strings with invalid UTF-8, embedded JSON valid and broken, job
-#    objects, log lines, every event payload, hello data, whole streams of a new hub) answered by
-#    the C wire layer and by oracle.go (encoding/json, internal/jobs, internal/server/events):
-#    byte-identical or the run fails;
-# 2. unit: hub policies, the registry on the real runner, a crash and restart of the history;
-# 3. the history written by C loads the same in Go's jobs.Manager and back;
-# 4. HTTP: the wire behind the real OkCore host on 127.0.0.1 (curl): SSE framing, job events
+# 1. unit: hub policies, memory/registry on the real OkCore runner, crash and restart of job history;
+# 2. HTTP: the wire behind the real OkCore host on 127.0.0.1 (curl): SSE framing, job events
 #    through a job's life, GET/list/cancel bodies, the stream limit, module events.
 set -eu
 
 SDK=$(sh third_party/okcore/resolve-sdk.sh --path)
 B=${WIRE_BUILD:-build/wire-compat}
-SEEDS=${SEEDS:-1 2 3}
-CASES=${CASES:-400}
-GO=${GO:-go}
-command -v "$GO" >/dev/null 2>&1 || GO=$HOME/.local/go/bin/go
 CC=${CC:-cc}
 
 [ -f "$SDK/include/ok/jobs.h" ] || { echo "run.sh: no OkCore SDK at $SDK (set NATIVE_SDK=... or OKCORE_SDK=...)" >&2; exit 1; }
-[ -f go.mod ] && [ -d native ] || { echo "run.sh: run from the repository root" >&2; exit 1; }
+[ -d native ] && [ -f native/wire_events.c ] || { echo "run.sh: run from the repository root" >&2; exit 1; }
 mkdir -p "$B"
 chmod 700 "$B"
 
-FLAGS="-std=c11 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Wall -Wextra -Wpedantic -Wshadow -Werror -O1 -g -pthread"
+if [ "$(uname -s)" = Darwin ]; then
+  PLAT_FLAGS="-D_DARWIN_C_SOURCE"
+else
+  PLAT_FLAGS="-D_GNU_SOURCE -D_FILE_OFFSET_BITS=64"
+fi
+FLAGS="-std=c11 $PLAT_FLAGS -Wall -Wextra -Wpedantic -Wshadow -Werror -O1 -g -pthread"
 [ "${SAN:-0}" = 1 ] && FLAGS="$FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
 SRC="native/wire_json.c native/wire_events.c native/wire_jobs.c"
-for p in cases unit host; do
+for p in unit host; do
   # shellcheck disable=SC2086
   $CC $FLAGS -I"$SDK/include" -Inative $SRC "native/compat/events/$p.c" "$SDK/lib/libokcore.a" -o "$B/$p"
 done
-echo "built $B/{cases,unit,host}${SAN:+ (SAN=$SAN)}"
+echo "built $B/{unit,host}${SAN:+ (SAN=$SAN)}"
 
 fail=0
 
-# ---- 1. differential against Go -----------------------------------------------------------
-command -v "$GO" >/dev/null 2>&1 || { echo "run.sh: no Go toolchain (GO=...): the differential needs it" >&2; exit 1; }
-"$GO" build -o "$B/oracle" native/compat/events/oracle.go
-for s in $SEEDS; do
-  "$B/cases" gen "$s" "$CASES" > "$B/cases.$s.tsv"
-  "$B/cases" run < "$B/cases.$s.tsv" > "$B/c.$s.out" &
-  cpid=$!
-  "$B/oracle" < "$B/cases.$s.tsv" > "$B/go.$s.out"
-  wait "$cpid"
-  if cmp -s "$B/c.$s.out" "$B/go.$s.out"; then
-    echo "differential seed $s: $(wc -l < "$B/cases.$s.tsv") cases identical"
-  else
-    n=$(paste -d'\n' "$B/c.$s.out" "$B/go.$s.out" | awk 'NR%2==1{c=$0} NR%2==0{if(c!=$0){print NR/2; exit}}')
-    echo "FAIL differential seed $s: first difference at case $n:" >&2
-    sed -n "${n}p" "$B/cases.$s.tsv" | cut -c1-400 >&2
-    echo "  C:  $(sed -n "${n}p" "$B/c.$s.out" | xxd -r -p | head -c 600)" >&2
-    echo "  Go: $(sed -n "${n}p" "$B/go.$s.out" | xxd -r -p | head -c 600)" >&2
-    fail=1
-  fi
-done
-
-# ---- 2. unit ---------------------------------------------------------------------------------
+# ---- 1. unit ---------------------------------------------------------------------------------
 "$B/unit" hub x || fail=1
 "$B/unit" memory x || fail=1
 rm -rf "$B/hist"
 mkdir -m 700 "$B/hist"
 "$B/unit" persist1 "$B/hist/jobs" || fail=1 # ends with a "crash" while jobs run
-cp -a "$B/hist/jobs" "$B/hist/c"
-cp -a "$B/hist/jobs" "$B/hist/g"
 "$B/unit" persist2 "$B/hist/jobs" || fail=1
 
-# ---- 3. the history: C records in Go, Go's rewrite in C ---------------------------------------
-norm() { sed -E 's/"finished_at":"[^"]*","error":\{"error":"interrupted"/"finished_at":"X","error":{"error":"interrupted"/g' "$1"; }
-"$B/unit" load "$B/hist/c" > "$B/hist/c.json"
-"$B/oracle" load "$B/hist/g" > "$B/hist/g.json"
-if [ "$(norm "$B/hist/c.json")" = "$(norm "$B/hist/g.json")" ] && [ "$(ls "$B/hist/c")" = "$(ls "$B/hist/g")" ]; then
-  "$B/unit" load "$B/hist/g" > "$B/hist/gc.json"
-  "$B/oracle" load "$B/hist/g" > "$B/hist/gg.json"
-  if cmp -s "$B/hist/gc.json" "$B/hist/gg.json"; then echo "history: C and Go load the same jobs"; else echo "FAIL history: Go-written records differ in C" >&2; fail=1; fi
-else
-  echo "FAIL history: C-written records load differently in Go" >&2
-  diff "$B/hist/c.json" "$B/hist/g.json" | head -5 >&2 || true
-  fail=1
-fi
-
-# ---- 4. HTTP / SSE behind the real host -------------------------------------------------------
+# ---- 2. HTTP / SSE behind the real host -------------------------------------------------------
 rm -rf "$B/http"
 mkdir -m 700 "$B/http"
 "$B/host" "$B/http/jobs" > "$B/http/url" 2> "$B/http/log" &
@@ -144,6 +102,6 @@ check "unknown 404" '[ "$(cat "$B/http/nfcode")" = 404 ]'
 check "17th stream 503" '[ "$(cat "$B/http/fullcode")" = 503 ] && grep -q "too many event streams are open (at most 16)" "$B/http/full"'
 check "streams free again" '[ "$(cat "$B/http/againcode")" = 200 ]'
 check "history written" '[ -f "$B/http/jobs/$J.json" ] && [ -f "$B/http/jobs/$J.log" ]'
-[ $fail = 0 ] && echo "http: SSE and job endpoints behind the OkCore host as Go answers them"
+[ $fail = 0 ] && echo "http: SSE and job endpoints behind the OkCore host passed"
 
 [ $fail = 0 ] && echo "native/compat/events: all checks passed" || { echo "native/compat/events: FAILED" >&2; exit 1; }

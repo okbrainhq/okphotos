@@ -79,7 +79,7 @@ state_dirs() {
 if [ "$purge" = 1 ]; then
   state_dirs
   if [ -f "$st/lock" ] && command -v flock >/dev/null 2>&1 && ! flock -n "$st/lock" true; then
-    echo "uninstall.sh: an okphotosd is running on $st; stop it first (nothing was removed)" >&2
+    echo "uninstall.sh: an okphotos-native daemon is running on $st; stop it first (nothing was removed)" >&2
     exit 1
   fi
   inbox="$st/inbox"

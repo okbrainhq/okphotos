@@ -5,9 +5,8 @@ okphotos-native --state DIR [--cache DIR] [--temp DIR] [--okdisk URI]... [--okdi
                 [--okdisk-mac-app [--okdisk-roots-cap-fd N]] [--port N] [--log-requests]
 ```
 
-(okphotosd's spellings work too: `-state DIR`, `--state=DIR`, `--log-requests=true`; the one
-launch line for both daemons is `make run BACKEND=go|c STATE=... CACHE=... PORT=... [OKDISK=...]`,
-README.md "Running either backend")
+(legacy flag spellings work too: `-state DIR`, `--state=DIR`, `--log-requests=true`; the root
+launch entry point is `make run STATE=... CACHE=... PORT=... [OKDISK=...]`, README.md "Running")
 
 serves the library of the Go daemon (`okphotosd --state ... --cache ...`) **in place**: the same
 directories, the same catalog file, the same lock, the same `config.json`. Nothing about the
@@ -75,8 +74,7 @@ once on STATE: max(1 GiB, min(free/4, 20 GB))). No catalog: `"library": null`.
   (roots; `originals_cap_bytes` 0 as `OriginalsCapFor`) and the catalog copies; probes start.
 - Refused before any write: a STATE without `config.json` holding anything else (an unknown
   directory is never adopted), no explicit `--cache`, nested or shared directories, a STATE
-  writable by others; a held lock is exit 3. Go -> C and C -> Go switch freely on one STATE:
-  `tests/backend/launch.sh`.
+  writable by others; a held lock is exit 3.
 
 ## Roots and settings: config.json is the authority
 
@@ -110,10 +108,9 @@ in the catalog.
 authorizes that endpoint: a configured root at or below it is used through the OKDisk v1 client
 (`native/od_client.h`, libcurl, no proxy, no redirect, the server's identity guard on every call).
 `--okdisk-from-config` grants, in addition, exactly the numeric-IP `okdisk://` roots that
-`config.json` holds when the daemon starts (folders the user already saved, e.g. with okphotosd;
-read under the lock after strict ownership/mode checks; a root whose host is not numeric stays
-ungranted and offline, logged). `make run BACKEND=c OKDISK='URI ... | config'` passes these
-grants.
+`config.json` holds when the daemon starts (read under the lock after strict ownership/mode
+checks; a root whose host is not numeric stays ungranted and offline, logged). `make run
+OKDISK='URI ... | config'` passes these grants.
 
 On macOS only, `OKPhotos.app` launches `okphotos-native` in its Mac-specific launch mode
 (`--okdisk-mac-app`) together with a random 256-bit per-launch capability passed privately over an
@@ -647,12 +644,9 @@ handlers as for a native root; what differs in a Go layout:
   `config.json` bytes and reserve), the `no_library` gate and write guards, `config_only`, library
   creation (catalog, markers, inbox, copies), restart, an existing library's marked folders (config
   only), refusals that write nothing (unknown STATE content, half catalog, older catalog, nested,
-  no `--cache`, locked), okphotosd flag spellings, okdisk grants (`--okdisk-from-config`; an
+  no `--cache`, locked), flag spellings, okdisk grants (`--okdisk-from-config`; an
   ungranted or request-named endpoint gets no connection, counted by a listener on 127.0.0.1).
-- `tests/backend/launch.sh` (`make test-backend-launch`, opt-in, Go + SDK): `make run BACKEND=c|go`
-  on one STATE: C first -> Go -> C, Go first -> C -> Go, Go `config_only` -> C creates -> Go; C
-  launches with a trapped `go` shim.
-- `native/tests/state.sh` (in `make native-check`, no Go): Go-shaped trees, every refusal leaves
+- `native/tests/state.sh` (in `make native-check`, no Go): standard STATE/CACHE trees, every refusal leaves
   the tree byte for byte unchanged, shared lock both ways, 503 gating, native `--root` intact.
 - `native/tests/state_develop.sh` (in `make native-check`, no Go): DNGs imported by native onto a
   Go-shaped tree; develop from the working root and from STATE/inbox, 503 root_offline for an
@@ -661,10 +655,6 @@ handlers as for a native root; what differs in a Go layout:
   outside the library (modes from the start umask, suffix/skip never clobber, STATE/CACHE/temp/
   every root refused also through a symlink, a symlink to another folder followed, fs_not_dir);
   everything persists over a restart; STATE gets only catalog, jobs and inbox changes.
-- `native/compat/state/develop.sh` (opt-in, real Go): okphotosd makes a library and imports two
-  DNGs; native develops, edits, pastes, saves a preset and an export preset, applies the sidecar
-  plan and exports; okphotosd reopens it and sees the same edits, history and presets, no
-  sidecar left to write, develops and exports the edited photo (same geometry as native's).
 - `native/tests/go_config.sh` (in `make native-check`, no Go): settings and roots through HTTP,
   config.json bytes against the MarshalIndent form, catalog copies, refusals that change nothing,
   live offline/foreign states, markers only with `create_markers`, okdisk unauthorized (never
@@ -687,11 +677,6 @@ handlers as for a native root; what differs in a Go layout:
   stop, cancel, no_space; add in place with sidecars, the pick rule, the SSD copy, the okdisk
   refusal); then the held stores run end to end (bytes in the working root, a foreign file at a
   destination never overwritten); the shared previews published after an import.
-- `native/compat/state/import.sh` (opt-in, real Go): native imports (working root offline) and
-  okphotosd stores and finishes them (one interrupted at a crash point), okphotosd's import
-  killed at the inbox mark is finished by native; native's storage engine stores okphotosd's
-  queued import and its own, okphotosd reopens and sees every asset stored; a differential of
-  every decided catalog column of an import and of an add in place done by each daemon.
 - `native/tests/state_backup_previews.sh` (in `make native-check`, no Go): backups to an
   authorized okdisk backup root on the OKDisk v1 fixture (snapshot, latest.json bytes and hashes,
   rows, listing and validate over OKDisk, same-day and damaged-snapshot retention, a bad manifest
@@ -700,26 +685,13 @@ handlers as for a native root; what differs in a Go layout:
   checked by an independent python reader, reruns skip current objects, edit_rev changes and
   corrupt objects republish, missing renditions reported), warm, request validation, 409, and a
   cancelled build (hooks binary, `PV_TEST_DELAY_MS`).
-- `native/compat/okdisk/backup_previews.sh` (opt-in, real Go okdisk-dav built from the OKDisk
-  repository's tracked sources as run.sh does, and real okphotosd): okphotosd makes and imports a
-  library; native moves backup and previews to okdisk folders, backs up and publishes; a Go
-  checker (fsx.FetchBatch + sharedpreview.UnwrapJPEG) accepts every native object; okphotosd lists
-  and validates native's snapshot as its latest, finds every shared object current and warms a
-  thumbnail from it.
-- `native/compat/state/roundtrip.sh` (opt-in, real Go; or `OKPHOTOS_COMPAT_GO=1` with state.sh):
-  okphotosd makes a library and imports, native reopens it, verifies files/catalog, changes
-  marks/keywords/collections/folders, okphotosd reopens and sees them, and back; then native
-  changes settings and the picked root (with its marker) and backs up; okphotosd starts on that
-  config.json, sees them, lists the snapshot and rewrites config.json byte for byte the same;
-  locks both ways; integrity and foreign keys checked.
-- `native/tests/go_migrate.sh` (in `make native-check`, no Go; with `OKPHOTOSD=...` also runs
-  real Go reopen and first-open WAL crash recovery): upgrades real generated v1/v2/v3 Go catalogs
-  under `--state` (verifying durable 0600 `.replaced-v*` pre-upgrade rollback copies), verifies
-  zero-copy current-schema WAL startup checks (including 0500 read-only dir proof), tests direct
-  `go_catalog_upgrade` (live, keeps rollback copy) vs `go_catalog_upgrade_staged` (staged
-  snapshots, zero rollback copies), fail-closed refusals (tampered/future/corrupt/dirty-WAL/
-  interrupted-work/simultaneous journals/bad `--okdisk`/unsupported config/held lock), and
-  HOOKS_BIN fault & crash points.
+- `native/tests/go_migrate.sh` (in `make native-check`, no Go): upgrades real generated v1/v2/v3
+  catalogs under `--state` (verifying durable 0600 `.replaced-v*` pre-upgrade rollback copies),
+  verifies zero-copy current-schema WAL startup checks (including 0500 read-only dir proof),
+  live WAL SIGKILL recovery, direct `go_catalog_upgrade` (live, keeps rollback copy) vs
+  `go_catalog_upgrade_staged` (staged snapshots, zero rollback copies), fail-closed refusals
+  (tampered/future/corrupt/dirty-WAL/interrupted-work/simultaneous journals/bad `--okdisk`/
+  unsupported config/held lock), and HOOKS_BIN fault & crash points.
 - `native/tests/live_restore_wal.sh` (in `make native-check`, no Go): verifies live restore
   refuses when an external SQLite reader blocks `PRAGMA wal_checkpoint(TRUNCATE)` or leaves
   `-wal`/`-shm` files beside the catalog after close (reattaching the previous catalog in the
@@ -731,24 +703,22 @@ handlers as for a native root; what differs in a Go layout:
   no unread count, tampered candidates, a new catalog that does not open (the kept one put
   back), kills at every install step both in the running daemon and while the next start
   completes it, a journal refused when the catalog changed, okdisk:// roots on the OKDisk
-  fixture. Opt-in with Go: `native/compat/state/rebuild.sh` (okphotosd's own rebuild as the
-  oracle, okphotosd reopens the live-installed catalog) and `native/compat/okdisk/rebuild.sh`
-  (the same on a real OKDisk server, `OKDISK_SERVER=go` or `OKDISK_SERVER=c`).
+  fixture.
 - `native/tests/state_restore_safety.sh` (in `make native-check`, no Go): a snapshot of an older
   catalog schema restored live (migrated on the staged copy after its checks; older snapshots of
   another library or with work in progress and a newer-schema snapshot refused with nothing
   staged); a restore failing after config.json took the snapshot's settings (catalog and
   settings back in the same process; kills inside that undo; a new install left without a
-  library); okphotosd's moved-aside catalog recovered and served; a restore into a STATE with
+  library); moved-aside catalog recovered and served; a restore into a STATE with
   folders but no catalog (folders kept, not adopted; an inherited okdisk:// root never
   contacted until the operator authorizes it).
 - `native/tests/state_storage.sh` (in `make native-check`, no Go): the storage engine on
-  Go-shaped trees with inbox assets as okphotosd's ingest leaves them: store (queued by ingest or
+  standard STATE/CACHE trees with inbox assets: store (queued by ingest or
   by recovery), promote, demote, move, trash and empty trash, deep verify, retry, cache and temp
   (config.json only) on local roots and on authorized okdisk roots of the python OKDisk fixture
   (files checked on the fixture; no `.part` name sent); an unauthorized okdisk root never
   contacted, an authorized one without marker blocking until it has one; SIGKILL at steps
-  (`OKPHOTOS_STORAGE_KILL_AT`, HOOKS_BIN) and a release row left by okphotosd resumed; catalog
+  (`OKPHOTOS_STORAGE_KILL_AT`, HOOKS_BIN) and interrupted release rows resumed; catalog
   integrity, foreign keys and live_ops counters. `STATE_STORAGE_XDEV=DIR` (another filesystem)
   adds CACHE across filesystems (inbox -> cache copy, fetch staged in temp).
 - `native/tests/state_store_drain.sh` (in `make native-check`, no Go): the wake-up of the
@@ -760,29 +730,6 @@ handlers as for a native root; what differs in a Go layout:
   again by kicks and the runner stays ended; a stop with a kick pending runs nothing more (they
   run at the next start); manual policy: no batch; a restore is refused (`job_running`) while a
   runner is at any of those points, and a staged one starts no runner.
-- `native/compat/okdisk/tiers.sh` (opt-in, real Go and a real OKDisk server built from OKDisk's
-  tracked sources as `native/compat/okdisk/run.sh` does): okphotosd makes a library with
-  okdisk:// working and picked roots and imports while the server is away; native resumes
-  okphotosd's blocked stores, promotes (one original fetched from okdisk into the cache),
-  demotes, moves, trashes, empties the trash, imports two more photos itself (stored on the
-  server) and deep-verifies; files read back over plain DAV; okphotosd reopens it: empty plan,
-  its deep verify finds nothing, no failed operation.
 - `native/compat/okdisk/run.sh` (opt-in, real OKDisk server): the `od_*` client of this
-  checkout against okdisk-dav (`OD_CLIENT_REV=worktree`, the default; no pinned commit).
-
-- `native/compat/state/restore.sh` (opt-in, real Go, HOOKS_BIN): two okphotosd libraries;
-  wrong-library roots and snapshots refused before staging; the live restore (job `done`, same
-  pid and endpoint, catalog, replaced, rows, reconcile flag and verify, config.json bytes);
-  inside the install (journal members, paths, WAL copy, requests refused); okphotosd and native
-  reopen; keep_settings false; power loss at 40/41 (staging) and 42-45 (install) restarted by
-  native or okphotosd; a tampered copy rejected; a malformed journal stops the start untouched;
-  a new install; and a snapshot written by an OLDER okphotosd (built from this repository's
-  history, the commit before the newest migration; `OKPHOTOSD_OLD=/path` or `=skip`) of a
-  library the current okphotosd then migrated: restored live by native, no restart, reopened by
-  the current okphotosd with no conversion.
-- `native/compat/state/adopt.sh` (opt-in, real Go): a misplaced photo of an okphotosd library
-  re-pointed by native, a plan with a new photo refused whole, other bytes never re-pointed or
-  added; okphotosd's own verify then finds nothing missing or misplaced.
-
-Opt-in runs need `GO=/abs/go` (with `GOPROXY=off GOTOOLCHAIN=local`), `BIN` (and `HOOKS_BIN`
-for import.sh); every server listens on 127.0.0.1 only, all state is under `build/`.
+  checkout against an external OKDisk server (`OD_CLIENT_REV=worktree`, the default;
+  `OKDISK_SERVER=c` for the C server or `OKDISK_SERVER=go` for external okdisk-dav).

@@ -1,7 +1,7 @@
 // tests/ui/folders.smoke.mjs - end-to-end browser interaction test for Library Folders and
 // Import destination selection against the real daemon on an isolated temporary fixture.
 //
-//   node tests/ui/folders.smoke.mjs --daemon build/okphotosd [--chrome PATH]
+//   node tests/ui/folders.smoke.mjs --daemon build/okphotos-native [--chrome PATH]
 import {spawn} from "node:child_process";
 import {mkdtempSync, mkdirSync, writeFileSync, rmSync} from "node:fs";
 import {createServer} from "node:net";
@@ -10,7 +10,7 @@ import {join, resolve} from "node:path";
 import {launch, findChromium} from "./lib/cdp.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const chrome = args.chrome || findChromium();
 if (!chrome) {
   console.log("folders smoke: SKIPPED: no Chromium found (set CHROME=/path/to/chrome)");

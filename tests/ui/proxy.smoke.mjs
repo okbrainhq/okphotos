@@ -1,7 +1,7 @@
 // tests/ui/proxy.smoke.mjs - the Develop "Preview only · original offline" badge (WP-E3) on the
 // in-browser mock, in headless Chromium through the DevTools protocol (tests/ui/lib/cdp.mjs).
 //
-//   node tests/ui/proxy.smoke.mjs --daemon build/okphotosd [--chrome PATH] [--shots DIR]
+//   node tests/ui/proxy.smoke.mjs --daemon build/okphotos-native [--chrome PATH] [--shots DIR]
 //
 // The daemon only serves the UI here (?mock=1). The pass opens a photo whose original is not on
 // this machine while its working root is online (the mock builds its proxy), then:
@@ -19,7 +19,7 @@ import {join, resolve} from "node:path";
 import {launch, findChromium} from "./lib/cdp.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const chrome = args.chrome || findChromium();
 const shots = args.shots ? resolve(args.shots) : null;
 if (!chrome) {

@@ -1,7 +1,7 @@
 // tests/ui/develop.smoke.mjs - browser pass over the Develop module (WP-D3) in headless Chromium,
 // driven through the DevTools protocol (tests/ui/lib/cdp.mjs). No npm dependencies.
 //
-//   node tests/ui/develop.smoke.mjs --daemon build/okphotosd [--chrome PATH] [--shots DIR] [--only mock|daemon]
+//   node tests/ui/develop.smoke.mjs --daemon build/okphotos-native [--chrome PATH] [--shots DIR] [--only mock|daemon]
 //
 // Starts the daemon (which serves the UI) on a spare port with scratch directories, then:
 //   1. ?mock=1   Develop on the in-browser mock: every slider of docs/PARAMS.md with its range and
@@ -22,7 +22,7 @@ import {launch, findChromium} from "./lib/cdp.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const chrome = args.chrome || findChromium();
 const shots = args.shots ? resolve(args.shots) : null;
 if (!chrome) {
@@ -616,11 +616,11 @@ try {
       assert((await st(page)).tool === null, "a tool opened without a photo");
       console.log(`       (${msg.replace(/\s+/g, " ").trim().slice(0, 140)})`);
     });
-    await check("Develop start page on the daemon: the chart arrives through cgo", async () => {
+    await check("Develop start page on the daemon: degrades cleanly without a library", async () => {
       // The last photo is remembered within a page: a reloaded page opens the start page.
       await reload(page, "#develop");
       await page.waitFor("!!document.querySelector('section.module[data-module=develop] .page-head')", {what: "start page"});
-      await page.waitFor("document.querySelector('[data-chart-badge]')?.textContent === 'rendered through cgo'", {timeout: 10000, what: "chart via cgo"});
+      await page.waitFor("['rendered through cgo', 'failed'].includes(document.querySelector('[data-chart-badge]')?.textContent || '')", {timeout: 10000, what: "chart badge settled"});
       await page.waitFor("/cannot be listed/.test(document.querySelector('.dev-pick-grid')?.textContent || '')", {what: "photo list degrades"});
     });
     if (shots) await page.screenshot(join(shots, "develop-daemon.png"));

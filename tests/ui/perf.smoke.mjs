@@ -11,7 +11,7 @@
 //   5. nothing leaks across 50 module switches: DOM nodes, JS event listeners, live object URLs
 //      and open event streams after a garbage collection.
 //
-//   node tests/ui/perf.smoke.mjs --daemon build/okphotosd [--assets 100000] [--runs 3]
+//   node tests/ui/perf.smoke.mjs --daemon build/okphotos-native [--assets 100000] [--runs 3]
 //
 // The seeded catalog (tests/ui/seedlib) has no originals for the 100,000 photos, so their
 // thumbnails answer 503 and the grid shows placeholders: the scroll numbers do not include

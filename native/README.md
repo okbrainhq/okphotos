@@ -1,13 +1,12 @@
 # Native OkPhotos daemon (Linux and macOS, C, OkCore 0.4)
 
-`build/okphotos-native` is the Go-free OkPhotos daemon: one C program on the
+`build/okphotos-native` is the OkPhotos daemon: one native C program on the
 OkCore host (consumed only as a binary SDK), linked with `libokphoto`, the system SQLite,
 zlib, libcurl and POSIX threads (plus Metal/Foundation frameworks on macOS when `METAL=1`).
-It is opt-in on Linux (`make build`, `make test`, `make ci`, the Go `okphotosd`, and the OkCore
-pilot `pilot/` are unchanged); on macOS, plain `make build` and `make macos-app` also bundle
-`build/okphotos-native` alongside `build/okphotosd` in `build/OKPhotos.app` (defaulting to Go;
-explicit `make build BACKEND=go` skips it). The root `Makefile` only includes `native/native.mk`
-and, after it, `native/dist.mk` (which remains Linux x86_64 only).
+It is built by default via `make build` / `make native` (and bundled in `build/OKPhotos.app`
+on macOS via `make macos-app`) and tested by `make test` / `make native-check`. The root
+`Makefile` includes `native/native.mk` and `native/dist.mk` (standalone offline Linux x86_64
+tarball).
 
 ```
 make native                  # build/okphotos-native
@@ -48,7 +47,7 @@ Explicit local SDK overrides remain supported (including on unshipped or custom 
 
 ```
 SHA=$( (sha256sum < /path/to/okcore-sdk/SHA256SUMS 2>/dev/null || shasum -a 256 < /path/to/okcore-sdk/SHA256SUMS) | cut -c1-64 )
-make build BACKEND=c OKCORE_SDK=/path/to/okcore-sdk NATIVE_SDK_SHA256="$SHA"
+make native OKCORE_SDK=/path/to/okcore-sdk NATIVE_SDK_SHA256="$SHA"
 make native-check NATIVE_SDK=/path/to/okcore-sdk NATIVE_SDK_SHA256="$SHA"
 ```
 
@@ -250,14 +249,12 @@ launches from `/` with an empty environment on port 0 (UI bytes, `/api/status`, 
 - No `assets`/`folders`/`plan`/develop SSE events (clients refetch); a root without working and
   picked roots answers `GET /api/storage/plan` with `503 root_offline`, as API.md 8.2 says.
 - Offline tarball packaging (`make native-dist`, `make native-dist-check`) is Linux x86_64 only
-  (refused on macOS). On macOS, `build/OKPhotos.app` bundles both Go (`okphotosd`, default) and
-  C (`okphotos-native`), switchable via the **Backend** menu bar submenu (`macos/README.md`);
-  `OKPhotos.app` launches `okphotos-native` with `--okdisk-mac-app` and a private per-launch
+  (refused on macOS; `make dist` / `make test-dist` provide the Linux release tarball with
+  systemd user unit and desktop entry). On macOS, `build/OKPhotos.app` bundles `okphotos-native`
+  (`macos/README.md`) and launches it with `--okdisk-mac-app` and a private per-launch
   capability pipe (`--okdisk-roots-cap-fd`), so owner-configured saved `okdisk://` roots work
-  automatically on launch/switch/offline recovery and new roots can be saved via **Open OKPhotos**
-  (standalone CLI keeps default-deny; see `native/EXISTING.md` and `macos/README.md`). No launchd/systemd
-  auto-start integration, and no upgrade path between package versions other than serving the
-  same root with a newer binary.
+  automatically on launch/offline recovery and new roots can be saved via **Open OKPhotos**
+  (standalone CLI keeps default-deny; see `native/EXISTING.md` and `macos/README.md`).
 - macOS platform notes: confined storage opens (`st_fs.c`) walk segment by segment below the open
   root fd with `O_NOFOLLOW` and `st_dev` verification (Darwin has no `openat2` syscall); exclusive
   renames use `renameatx_np(..., RENAME_EXCL)`; anonymous temp files use `O_CREAT|O_EXCL|O_NOFOLLOW`

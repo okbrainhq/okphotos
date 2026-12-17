@@ -1,6 +1,6 @@
 #!/bin/bash
-# okphotos-open - open the OKPhotos web UI, starting the daemon first if it is not running
-# (WP-E4). The desktop entry runs this.
+# okphotos-open - open the OKPhotos web UI, starting the daemon first if it is not running.
+# The desktop entry runs this.
 #
 #   okphotos-open            start if needed, then open http://127.0.0.1:PORT/ in the browser
 #   okphotos-open --no-browser   start if needed, print the URL
@@ -21,15 +21,16 @@ case "${1:-}" in
 esac
 
 OKPHOTOS_PORT=8780
-OKPHOTOS_STATE=
-OKPHOTOS_CACHE=
+OKPHOTOS_STATE="${XDG_DATA_HOME:-$HOME/.local/share}/okphotos"
+OKPHOTOS_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/okphotos"
 envfile="${XDG_CONFIG_HOME:-$HOME/.config}/okphotos/okphotos.env"
 if [ -r "$envfile" ]; then
   # Only the three known keys, never `source` (the file is also read by systemd).
   while IFS="=" read -r key value || [ -n "$key" ]; do
     value="${value%\"}"; value="${value#\"}"
     case "$key" in
-      OKPHOTOS_PORT|OKPHOTOS_STATE|OKPHOTOS_CACHE) printf -v "$key" '%s' "$value" ;;
+      OKPHOTOS_PORT|OKPHOTOS_STATE|OKPHOTOS_CACHE)
+        [ -n "$value" ] && printf -v "$key" '%s' "$value" ;;
     esac
   done < "$envfile"
 fi
@@ -74,7 +75,7 @@ if ! running; then
     logdir="${XDG_STATE_HOME:-$HOME/.local/state}/okphotos"
     mkdir -p "$logdir" && chmod 700 "$logdir"
     log="$logdir/okphotos.log"
-    OKPHOTOS_CTL="$bindir/okphotoctl" setsid -f "$bindir/okphotosd" \
+    setsid -f "$bindir/okphotos-native" \
       --state "$OKPHOTOS_STATE" --cache "$OKPHOTOS_CACHE" --port "$OKPHOTOS_PORT" \
       </dev/null >>"$log" 2>&1
     where="$log"

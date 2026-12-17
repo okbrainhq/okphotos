@@ -1,13 +1,11 @@
 // tests/ui/export.smoke.mjs - browser pass over the Export dialog (WP-D6), headless Chromium
 // through tests/ui/lib/cdp.mjs.
 //
-//   node tests/ui/export.smoke.mjs --daemon build/okphotosd [--chrome PATH] [--shots DIR] [--only mock|daemon]
+//   node tests/ui/export.smoke.mjs --daemon build/okphotos-native [--chrome PATH] [--shots DIR] [--only mock|daemon]
 //
-// One daemon serves the UI for both passes. Before it starts, tests/ui/seedlib (a Go program) puts
-// a small synthetic library into its STATE, so the daemon pass exports real files through C3's
-// POST /api/export (assets develop as the synthetic chart before WP-A4, and from the synthetic
-// DNG originals seedlib puts into the daemon's CACHE once the core builds real bases). Without a Go toolchain the
-// daemon pass only checks that the dialog shows the daemon's answer (no library), and says so.
+// One daemon serves the UI for both passes. Before it starts, tests/ui/seedlib.mjs puts
+// a small synthetic library into its STATE and synthetic DNG originals into CACHE, so the daemon
+// pass exports real files through POST /api/export.
 //
 // Mock pass (?mock=1): the key and the toolbar buttons in Library and Develop; the form (photos
 // as ids or as the view's filter with its count, the capability note, TIFF disabled while the core
@@ -30,11 +28,12 @@ import {homedir, tmpdir} from "node:os";
 import {join, resolve, dirname} from "node:path";
 import {fileURLToPath} from "node:url";
 import {launch, findChromium} from "./lib/cdp.mjs";
+import {seedState} from "./seedlib.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "..", "..");
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const chrome = args.chrome || findChromium();
 const shots = args.shots ? resolve(args.shots) : null;
 if (!chrome) {
@@ -69,52 +68,13 @@ const scratch = mkdtempSync(join(scratchBase, "okphotos-ui-export-"));
 const state = join(scratch, "state");
 const outDir = join(scratch, "out");
 
-function findGo() {
-  const list = [process.env.GO, ...String(process.env.PATH || "").split(":").map((d) => join(d, "go")),
-    "/opt/homebrew/bin/go", "/usr/local/go/bin/go", "/usr/local/bin/go", join(homedir(), ".local/go/bin/go"), join(homedir(), ".local/bin/go")];
-  return list.find((p) => p && existsSync(p)) || null;
-}
 let seeded = false;
 let seedNote = "";
-const go = findGo();
-if (go) {
-  try {
-    const bin = join(scratch, "seedlib");
-    const cgoEnv = {
-      ...process.env,
-      CGO_ENABLED: "1",
-      CGO_CFLAGS: process.env.CGO_CFLAGS || `-g -O2 -I${join(repo, "core", "include")}`,
-      CGO_LDFLAGS: process.env.CGO_LDFLAGS || `-L${join(repo, "build")}${process.platform === "darwin" ? " -framework Metal -framework Foundation" : ""}`,
-    };
-    execFileSync(go, ["build", "-o", bin, "./tests/ui/seedlib"], {cwd: repo, env: cgoEnv, stdio: ["ignore", "pipe", "pipe"]});
-    seedNote = execFileSync(bin, ["-state", state, "-cache", join(scratch, "cache"), "-assets", "40", "-seed", "1"], {stdio: ["ignore", "pipe", "pipe"]}).toString().trim();
-    // Default originals cap is 0 (on-demand); allow the isolated test daemon to keep seedlib's cached DNGs.
-    writeFileSync(join(state, "config.json"), JSON.stringify({
-      version: 1,
-      roots: {working: null, picked: null, backup: null},
-      settings: {
-        apply: {policy: "manual", at: "02:00", idle_minutes: 15},
-        auto_demote: false,
-        verify: "hash",
-        transfers_per_root: 2,
-        watchdog_seconds: 30,
-        cache: {
-          originals_cap_bytes: 500000000,
-          previews_cap_bytes: 1000000000,
-          embedded_cap_bytes: 0,
-          proxies_cap_bytes: 1000000000,
-          inbox_min_free_bytes: 1073741824,
-        },
-        backup: {schedule: {mode: "daily", at: "03:00"}, retention: {daily: 7, weekly: 4, monthly: 12}},
-        deep_verify: {mode: "off", at: "01:00", slice_minutes: 60},
-      },
-    }));
-    seeded = true;
-  } catch (err) {
-    seedNote = `seeding failed: ${err.stderr?.toString() || err.message}`;
-  }
-} else {
-  seedNote = "no Go toolchain found: the daemon pass runs without a library";
+try {
+  seedNote = seedState({state, cache: join(scratch, "cache"), assets: 40, seed: 1, originals: true});
+  seeded = true;
+} catch (err) {
+  seedNote = `seeding failed: ${err.message}`;
 }
 
 const port = await freePort();

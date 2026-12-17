@@ -1,5 +1,5 @@
 #!/bin/sh
-# tests/sdk/verify.sh - isolated standalone-clone, override, unknown-platform, Go-independence,
+# tests/sdk/verify.sh - isolated standalone-clone, override, unknown-platform, core-only,
 # and negative tamper tests for vendored OkCore SDKs (`make test-sdk`).
 #
 # Creates an isolated temporary git repository + fresh clone under ${TMPDIR:-/tmp} (never touches
@@ -14,14 +14,7 @@ cd "$REPO"
 MAKE=${MAKE:-make}
 KEEP=${KEEP:-0}
 TEST_SDK_SRC=${TEST_SDK_SRC:-}
-
-# Resolve Go offline (same search as root Makefile).
-GOBIN=${GO:-$(command -v go 2>/dev/null || true)}
-if [ -z "$GOBIN" ]; then
-  for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go "$HOME/.local/go/bin/go" "$HOME/.local/bin/go"; do
-    [ -x "$p" ] && { GOBIN=$p; break; }
-  done
-fi
+TEST_SDK_BUILD_TARGET=${TEST_SDK_BUILD_TARGET:-build}
 
 if command -v sha256sum >/dev/null 2>&1; then
   sha256_file() { sha256sum < "$1" | cut -c1-64; }
@@ -215,11 +208,8 @@ do
   fi
 done
 
-# Isolated env: preserve GOCACHE/GOPATH offline, isolate HOME/TMPDIR, clear overrides.
-export GOCACHE="${GOCACHE:-$([ -n "$GOBIN" ] && "$GOBIN" env GOCACHE || echo "$W/gocache")}"
-export GOPATH="${GOPATH:-$([ -n "$GOBIN" ] && "$GOBIN" env GOPATH || echo "$W/gopath")}"
-export GOPROXY=off GOTOOLCHAIN=local
-unset OKCORE_SDK NATIVE_SDK OKCORE_SDK_SHA256 NATIVE_SDK_SHA256 OKCORE_HOST_OS OKCORE_HOST_ARCH BACKEND
+# Isolated env: isolate HOME/TMPDIR, clear SDK overrides.
+unset OKCORE_SDK NATIVE_SDK OKCORE_SDK_SHA256 NATIVE_SDK_SHA256 OKCORE_HOST_OS OKCORE_HOST_ARCH
 
 run_mk() {
   tag=$1; shift
@@ -227,21 +217,32 @@ run_mk() {
   HOME="$W/home" TMPDIR="$W/tmp" "$MAKE" -C "$CLONE" "$@" >"$log" 2>&1
 }
 
+# Trapped Go shim: prove normal C builds never invoke Go.
+mkdir -p "$W/shim"
+cat > "$W/shim/go" <<SHIM
+#!/bin/sh
+echo "go \$*" >> "$W/go-calls.log"
+exit 97
+SHIM
+chmod 755 "$W/shim/go"
+
 echo "test-sdk: scratch $W, host $HOST_OS $HOST_ARCH (platform ${PLAT:-unknown}), mode $SDK_MODE"
 
-# 1. Go-only independence (even on an unknown platform and with broken SDK overrides).
-if [ -n "$GOBIN" ]; then
-  if run_mk go-only build BACKEND=go GO="$GOBIN" OKCORE_HOST_OS=Linux OKCORE_HOST_ARCH=riscv64 OKCORE_SDK=/nonexistent NATIVE_SDK=/nonexistent; then
-    ok "BACKEND=go succeeds independently on unknown platform without SDK"
+# 1. Core-only independence (even on an unknown platform and with broken SDK overrides).
+if PATH="$W/shim:$PATH" run_mk core-only core OKCORE_HOST_OS=Linux OKCORE_HOST_ARCH=riscv64 OKCORE_SDK=/nonexistent NATIVE_SDK=/nonexistent; then
+  if [ -x "$CLONE/build/okphotoctl" ] && [ -f "$CLONE/build/libokphoto.a" ] && [ ! -s "$W/go-calls.log" ]; then
+    ok "make core succeeds independently on unknown platform without SDK and with 0 Go calls"
   else
-    bad "BACKEND=go failed (see $W/go-only.log): $(tail -n 3 "$W/go-only.log")"
+    bad "make core missing outputs or invoked Go"
   fi
+else
+  bad "make core failed (see $W/core-only.log): $(tail -n 3 "$W/core-only.log")"
 fi
 
 # 2. Unknown platform helpful error (both native and pilot).
 if run_mk unk-native native OKCORE_HOST_OS=Linux OKCORE_HOST_ARCH=riscv64; then
   bad "native unexpectedly succeeded on unknown platform"
-elif grep -q "Linux riscv64" "$W/unk-native.log" && grep -q "BACKEND=go" "$W/unk-native.log"; then
+elif grep -q "Linux riscv64" "$W/unk-native.log" && grep -q "OKCORE_SDK=/path/to/sdk" "$W/unk-native.log"; then
   ok "unknown platform fails with helpful error on make native"
 else
   bad "unknown platform error unclear: $(cat "$W/unk-native.log")"
@@ -249,7 +250,7 @@ fi
 
 if run_mk unk-pilot okcore-pilot OKCORE_HOST_OS=Linux OKCORE_HOST_ARCH=riscv64; then
   bad "okcore-pilot unexpectedly succeeded on unknown platform"
-elif grep -q "Linux riscv64" "$W/unk-pilot.log" && grep -q "BACKEND=go" "$W/unk-pilot.log"; then
+elif grep -q "Linux riscv64" "$W/unk-pilot.log" && grep -q "OKCORE_SDK=/path/to/sdk" "$W/unk-pilot.log"; then
   ok "unknown platform fails with helpful error on make okcore-pilot"
 else
   bad "unknown platform pilot error unclear: $(cat "$W/unk-pilot.log")"
@@ -287,15 +288,7 @@ SDK_IN_CLONE="$CLONE/third_party/okcore/$PLAT"
 PIN=$(sha256_file "$SDK_IN_CLONE/SHA256SUMS")
 
 # 5. Standalone clone build: make native with NO siblings, NO overrides, and trapped Go shim.
-mkdir -p "$W/shim"
-cat > "$W/shim/go" <<SHIM
-#!/bin/sh
-echo "go \$*" >> "$W/go-calls.log"
-exit 97
-SHIM
-chmod 755 "$W/shim/go"
-
-if PATH="$W/shim:$PATH" run_mk standalone-native native GO="$W/shim/go"; then
+if PATH="$W/shim:$PATH" run_mk standalone-native native; then
   if [ -x "$CLONE/build/okphotos-native" ] && [ ! -s "$W/go-calls.log" ] && grep -qF "$SDK_IN_CLONE/include" "$CLONE/build/native/sdk.stamp"; then
     ok "standalone clone make native succeeded with in-tree SDK and 0 Go calls"
   else
@@ -312,7 +305,7 @@ printf '0.4.2\n' > "$CLONE/build/okcore-0.4.2/VERSION"
 printf 'POISON\n' > "$W/isolated/okcore/build/sdk/SHA256SUMS"
 printf 'POISON\n' > "$CLONE/build/okcore-0.4.2/SHA256SUMS"
 
-if PATH="$W/shim:$PATH" run_mk prefer-intree native BUILD=build-pref GO="$W/shim/go"; then
+if PATH="$W/shim:$PATH" run_mk prefer-intree native BUILD=build-pref; then
   if grep -qF "$SDK_IN_CLONE/include" "$CLONE/build-pref/native/sdk.stamp"; then
     ok "in-tree SDK preferred even when sibling ../okcore/build/sdk and build/okcore-0.4.2 exist"
   else
@@ -323,37 +316,37 @@ else
 fi
 rm -rf "$W/isolated/okcore" "$CLONE/build/okcore-0.4.2"
 
-# 7. Standalone clone make build (full default build: Go + on macOS dual-backend OKPhotos.app, NO overrides).
-if [ -n "$GOBIN" ]; then
-  if run_mk standalone-build build BUILD=build-full GO="$GOBIN"; then
-    if [ -x "$CLONE/build-full/okphotosd" ] && [ -L "$CLONE/build-full/selected/okphotosd" ]; then
-      if [ "$HOST_OS" = "Darwin" ]; then
-        if [ -x "$CLONE/build-full/OKPhotos.app/Contents/Helpers/okphotos-native" ] && [ -x "$CLONE/build-full/OKPhotos.app/Contents/Helpers/okphotosd" ]; then
-          ok "standalone clone make build succeeded (okphotosd + okphotos-native + OKPhotos.app)"
-        else
-          bad "standalone make build on macOS missing bundled helpers"
-        fi
+# 7. Standalone clone default build (C core + okphotos-native, and on macOS OKPhotos.app, NO Go).
+#    TEST_SDK_BUILD_TARGET defaults to "build" (can be set to "core native" for C-only checks).
+# shellcheck disable=SC2086
+if PATH="$W/shim:$PATH" run_mk standalone-build $TEST_SDK_BUILD_TARGET BUILD=build-full; then
+  if [ -x "$CLONE/build-full/okphotos-native" ] && [ -x "$CLONE/build-full/okphotoctl" ] && [ ! -s "$W/go-calls.log" ]; then
+    if [ "$HOST_OS" = "Darwin" ] && [ "$TEST_SDK_BUILD_TARGET" = "build" ]; then
+      if [ -x "$CLONE/build-full/OKPhotos.app/Contents/Helpers/okphotos-native" ] && [ ! -e "$CLONE/build-full/OKPhotos.app/Contents/Helpers/okphotosd" ]; then
+        ok "standalone clone make build succeeded (okphotos-native + OKPhotos.app, 0 Go calls)"
       else
-        ok "standalone clone make build succeeded (okphotosd)"
+        bad "standalone make build on macOS has unexpected OKPhotos.app helpers"
       fi
     else
-      bad "standalone make build missing outputs"
+      ok "standalone clone make $TEST_SDK_BUILD_TARGET succeeded (okphotos-native + okphotoctl, 0 Go calls)"
     fi
   else
-    bad "standalone clone make build failed (see $W/standalone-build.log): $(tail -n 5 "$W/standalone-build.log")"
+    bad "standalone make $TEST_SDK_BUILD_TARGET missing outputs or invoked Go"
   fi
+else
+  bad "standalone clone make $TEST_SDK_BUILD_TARGET failed (see $W/standalone-build.log): $(tail -n 5 "$W/standalone-build.log")"
 fi
 
 # 8. Explicit overrides OKCORE_SDK and NATIVE_SDK (including trusted custom local SDK + NATIVE_SDK_SHA256).
 EXT_SDK="$W/ext-sdk"
 cp -Rp "$SDK_IN_CLONE" "$EXT_SDK"
-if PATH="$W/shim:$PATH" run_mk ov-okcore native BUILD=build-ov1 OKCORE_SDK="$EXT_SDK" GO="$W/shim/go"; then
+if PATH="$W/shim:$PATH" run_mk ov-okcore native BUILD=build-ov1 OKCORE_SDK="$EXT_SDK"; then
   grep -qF "$EXT_SDK/include" "$CLONE/build-ov1/native/sdk.stamp" && ok "explicit OKCORE_SDK override works" || bad "OKCORE_SDK not recorded"
 else
   bad "explicit OKCORE_SDK override failed: $(tail -n 5 "$W/ov-okcore.log")"
 fi
 
-if PATH="$W/shim:$PATH" run_mk ov-native native BUILD=build-ov2 NATIVE_SDK="$EXT_SDK" GO="$W/shim/go"; then
+if PATH="$W/shim:$PATH" run_mk ov-native native BUILD=build-ov2 NATIVE_SDK="$EXT_SDK"; then
   grep -qF "$EXT_SDK/include" "$CLONE/build-ov2/native/sdk.stamp" && ok "explicit NATIVE_SDK override works" || bad "NATIVE_SDK not recorded"
 else
   bad "explicit NATIVE_SDK override failed: $(tail -n 5 "$W/ov-native.log")"
@@ -380,7 +373,7 @@ else
   bad "unexpected error for unpinned custom SDK: $(cat "$W/ov-custom-unpinned.log")"
 fi
 
-if PATH="$W/shim:$PATH" run_mk ov-custom-pinned native BUILD=build-ov3 NATIVE_SDK="$CUSTOM_SDK" NATIVE_SDK_SHA256="$CUSTOM_PIN" GO="$W/shim/go"; then
+if PATH="$W/shim:$PATH" run_mk ov-custom-pinned native BUILD=build-ov3 NATIVE_SDK="$CUSTOM_SDK" NATIVE_SDK_SHA256="$CUSTOM_PIN"; then
   ok "trusted override with explicit NATIVE_SDK_SHA256 succeeds"
 else
   bad "trusted override with explicit NATIVE_SDK_SHA256 failed: $(tail -n 5 "$W/ov-custom-pinned.log")"

@@ -1,6 +1,6 @@
 # native/native.mk - the native OkPhotos C daemon, build/okphotos-native (native/README.md).
-# Included by the root Makefile; opt-in: nothing in build, test or ci depends on these targets,
-# and the Go daemon, its defaults and the OkCore pilot are unchanged. No Go, npm or network.
+# Included by the root Makefile (built by `make build` / `make native`, tested by `make test` /
+# `make native-check`). No Go, npm or network.
 #
 #   make native                  build $(BUILD)/okphotos-native (needs NATIVE_SDK, OkCore 0.4+, and
 #                                libcurl >= 7.85 via pkg-config or curl-config for okdisk:// roots)
@@ -71,8 +71,8 @@ NATIVE_TESTS  := $(sort $(wildcard native/tests/*.sh))
 NATIVE_MIG    := $(sort $(wildcard internal/catalog/migrations/*.sql))
 NATIVE_GEN    := $(NATIVE_OUT)/gen/assets.h $(NATIVE_OUT)/gen/migrations.h $(NATIVE_OUT)/gen/version.h
 
-# internal/server/static.go: every file below static/ whose name (and directories) do not start
-# with "." or "_" (go:embed) and whose extension has a type (staticTypes).
+# Shared static UI files under internal/server/static/ whose name (and directories) do not start
+# with "." or "_" and whose extension has a known MIME type.
 NATIVE_STATIC_DIR := internal/server/static
 NATIVE_STATIC_EXT := html css js mjs json svg png jpg jpeg webp gif ico woff2 woff ttf txt map
 NATIVE_STATIC := $(sort $(filter $(addprefix %.,$(NATIVE_STATIC_EXT)),$(shell find $(NATIVE_STATIC_DIR) \

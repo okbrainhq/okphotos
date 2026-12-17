@@ -3,7 +3,7 @@
 // and Library multi-selection > right-click > Export > preset > direct export without reopening
 // the Export dialog, against the real daemon (?mock=0) on isolated scratch fixtures.
 //
-//   node tests/ui/export_presets.smoke.mjs --daemon build/okphotosd [--chrome PATH]
+//   node tests/ui/export_presets.smoke.mjs --daemon build/okphotos-native [--chrome PATH]
 import {spawn, execFileSync} from "node:child_process";
 import {mkdtempSync, rmSync, mkdirSync, readdirSync, existsSync, writeFileSync} from "node:fs";
 import {createServer} from "node:net";
@@ -11,11 +11,12 @@ import {homedir, tmpdir} from "node:os";
 import {join, resolve, dirname} from "node:path";
 import {fileURLToPath} from "node:url";
 import {launch, findChromium} from "./lib/cdp.mjs";
+import {seedState} from "./seedlib.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "..", "..");
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const chrome = args.chrome || findChromium();
 if (!chrome) {
   console.log("export presets smoke: SKIPPED: no Chromium found (set CHROME=/path/to/chrome)");
@@ -47,48 +48,7 @@ const askedDir = join(scratchHome, "asked-1");
 const fixedDir = join(scratchHome, "fixed-out");
 mkdirSync(askedDir, {recursive: true});
 
-function findGo() {
-  const list = [process.env.GO, ...String(process.env.PATH || "").split(":").map((d) => join(d, "go")),
-    "/opt/homebrew/bin/go", "/usr/local/go/bin/go", "/usr/local/bin/go", join(homedir(), ".local/go/bin/go"), join(homedir(), ".local/bin/go")];
-  return list.find((p) => p && existsSync(p)) || null;
-}
-
-const go = findGo();
-if (!go) {
-  console.log("export presets smoke: SKIPPED: no Go toolchain found to seed isolated library");
-  rmSync(scratch, {recursive: true, force: true});
-  process.exit(process.env.STRICT === "1" ? 1 : 0);
-}
-const seedBin = join(scratch, "seedlib");
-const cgoEnv = {
-  ...process.env,
-  CGO_ENABLED: "1",
-  CGO_CFLAGS: process.env.CGO_CFLAGS || `-g -O2 -I${join(repo, "core", "include")}`,
-  CGO_LDFLAGS: process.env.CGO_LDFLAGS || `-L${join(repo, "build")}${process.platform === "darwin" ? " -framework Metal -framework Foundation" : ""}`,
-};
-execFileSync(go, ["build", "-o", seedBin, "./tests/ui/seedlib"], {cwd: repo, env: cgoEnv, stdio: ["ignore", "pipe", "pipe"]});
-execFileSync(seedBin, ["-state", state, "-cache", cache, "-assets", "24", "-seed", "2"], {stdio: ["ignore", "pipe", "pipe"]});
-// Default originals cap is 0 (on-demand); allow the isolated test daemon to keep seedlib's cached DNGs.
-writeFileSync(join(state, "config.json"), JSON.stringify({
-  version: 1,
-  roots: {working: null, picked: null, backup: null},
-  settings: {
-    apply: {policy: "manual", at: "02:00", idle_minutes: 15},
-    auto_demote: false,
-    verify: "hash",
-    transfers_per_root: 2,
-    watchdog_seconds: 30,
-    cache: {
-      originals_cap_bytes: 500000000,
-      previews_cap_bytes: 1000000000,
-      embedded_cap_bytes: 0,
-      proxies_cap_bytes: 1000000000,
-      inbox_min_free_bytes: 1073741824,
-    },
-    backup: {schedule: {mode: "daily", at: "03:00"}, retention: {daily: 7, weekly: 4, monthly: 12}},
-    deep_verify: {mode: "off", at: "01:00", slice_minutes: 60},
-  },
-}), "utf8");
+seedState({state, cache, assets: 24, seed: 2, originals: true});
 
 const port = await freePort();
 // Isolate HOME for the daemon so GET /api/fs/list defaults into scratchHome (never touches live user home).

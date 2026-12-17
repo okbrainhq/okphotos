@@ -1,13 +1,13 @@
 // tests/ui/layers.smoke.mjs - browser smoke pass for non-destructive selective Develop editing
 // in headless Chromium via CDP (tests/ui/lib/cdp.mjs). No npm dependencies.
 //
-//   node tests/ui/layers.smoke.mjs [--daemon build/okphotosd | --static] [--only mock|daemon] [--chrome PATH] [--shots DIR]
+//   node tests/ui/layers.smoke.mjs [--daemon build/okphotos-native | --static] [--only mock|daemon] [--chrome PATH] [--shots DIR]
 //
 // Runs two passes when a daemon binary is available:
 //   1. ?mock=1  Full UI interaction pass on the in-browser mock (?mock=1&mock_persist=1), plus
 //               visual/contrast/focus audit across three viewports.
 //   2. ?mock=0  Real-daemon end-to-end pass with NO mock on an isolated scratch library seeded
-//               with synthetic DNGs (tests/ui/seedlib): create brush layer via UI, paint, layer-only
+//               with synthetic DNGs (tests/ui/seedlib.mjs): create brush layer via UI, paint, layer-only
 //               exposure, masked vs unmasked pixels, hide/show, long UTF-8/emoji layer names + undo
 //               autosave, reload persistence, and real JPEG export.
 // When --static is passed or no daemon binary is present, runs the mock pass against static files.
@@ -19,14 +19,15 @@ import {tmpdir} from "node:os";
 import {join, resolve, dirname, extname} from "node:path";
 import {fileURLToPath} from "node:url";
 import {launch, findChromium} from "./lib/cdp.mjs";
-import {AUDIT, Daemon, findGo, REPO, scratchBase} from "./lib/e2.mjs";
+import {AUDIT, Daemon, REPO, scratchBase} from "./lib/e2.mjs";
+import {seedState} from "./seedlib.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const STATIC_DIR = resolve(here, "../../internal/server/static");
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (
   a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1] && !all[i + 1].startsWith("--") ? all[i + 1] : "1"]] : acc
 ), []));
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const useStatic = Boolean(args.static) || !existsSync(daemonPath);
 const chrome = args.chrome || findChromium();
 const shots = args.shots ? resolve(args.shots) : null;
@@ -635,45 +636,13 @@ try {
 
   // ---- real-daemon pass (?mock=0, synthetic DNGs, NO mock) ------------------------------------
   if (runReal) {
-    const go = findGo();
-    if (!go) {
-      console.log("layers smoke: SKIPPED real-daemon pass (no Go toolchain for tests/ui/seedlib)");
-    } else {
+    {
       const sb = scratchBase();
       mkdirSync(sb, {recursive: true});
       realScratch = mkdtempSync(join(sb, "okphotos-ui-layers-real-"));
-      const seedBin = join(realScratch, "seedlib");
-      const cgoEnv = {
-        ...process.env,
-        CGO_ENABLED: "1",
-        CGO_CFLAGS: process.env.CGO_CFLAGS || `-g -O2 -I${join(REPO, "core", "include")}`,
-        CGO_LDFLAGS: process.env.CGO_LDFLAGS || `-L${join(REPO, "build")}${process.platform === "darwin" ? " -framework Metal -framework Foundation" : ""}`,
-      };
-      execFileSync(go, ["build", "-o", seedBin, "./tests/ui/seedlib"], {cwd: REPO, env: cgoEnv, stdio: ["ignore", "pipe", "pipe"]});
       const rState = join(realScratch, "state");
       const rCache = join(realScratch, "cache");
-      mkdirSync(rState, {recursive: true});
-      execFileSync(seedBin, ["-state", rState, "-cache", rCache, "-assets", "6", "-seed", "7"], {stdio: ["ignore", "pipe", "pipe"]});
-      writeFileSync(join(rState, "config.json"), JSON.stringify({
-        version: 1,
-        roots: {working: null, picked: null, backup: null},
-        settings: {
-          apply: {policy: "manual", at: "02:00", idle_minutes: 15},
-          auto_demote: false,
-          verify: "hash",
-          transfers_per_root: 2,
-          watchdog_seconds: 30,
-          cache: {
-            originals_cap_bytes: 500000000,
-            previews_cap_bytes: 1000000000,
-            embedded_cap_bytes: 0,
-            proxies_cap_bytes: 1000000000,
-            inbox_min_free_bytes: 1073741824,
-          },
-          backup: {schedule: {mode: "daily", at: "03:00"}, retention: {daily: 7, weekly: 4, monthly: 12}},
-          deep_verify: {mode: "off", at: "01:00", slice_minutes: 60},
-        },
-      }));
+      seedState({state: rState, cache: rCache, assets: 6, seed: 7, originals: true});
       realDaemon = new Daemon(daemonPath, {state: rState, cache: rCache, port: await freePort()});
       await realDaemon.start();
 

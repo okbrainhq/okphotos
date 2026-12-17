@@ -2,7 +2,7 @@
 // through the DevTools protocol (tests/ui/lib/cdp.mjs), against the in-browser mock (?mock=1) with
 // its 100,000-asset catalog, plus a mount check against the daemon (?mock=0).
 //
-//   node tests/ui/library.smoke.mjs --daemon build/okphotosd [--chrome PATH] [--shots DIR]
+//   node tests/ui/library.smoke.mjs --daemon build/okphotos-native [--chrome PATH] [--shots DIR]
 //
 // Measures and prints: grid scrolling (frame times, long tasks, cells in the DOM), the time from
 // a key press to the pick flag on the cell, and filter-change repaint times. Fails on a missed
@@ -15,7 +15,7 @@ import {join, resolve} from "node:path";
 import {launch, findChromium} from "./lib/cdp.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const chrome = args.chrome || findChromium();
 const shots = args.shots ? resolve(args.shots) : null;
 if (!chrome) {

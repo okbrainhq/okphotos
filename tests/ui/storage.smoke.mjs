@@ -2,7 +2,7 @@
 // through tests/ui/lib/cdp.mjs, against the in-browser mock (?mock=1), plus a mount check against
 // the daemon (?mock=0).
 //
-//   node tests/ui/storage.smoke.mjs --daemon build/okphotosd [--chrome PATH] [--shots DIR]
+//   node tests/ui/storage.smoke.mjs --daemon build/okphotos-native [--chrome PATH] [--shots DIR]
 //
 // Checks: the plan grouped by kind → Apply → two-phase progress → result, with the held
 // demotions untouched until approved separately (an explicit dialog that is never the default);

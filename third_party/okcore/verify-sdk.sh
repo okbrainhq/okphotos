@@ -67,7 +67,7 @@ if [ -z "$sdk" ]; then
   echo "$label: no vendored OkCore 0.4.2 SDK for host platform '$host_os $host_arch'" >&2
   echo "  supported vendored platforms: darwin-arm64, darwin-x86_64, linux-x86_64, linux-aarch64" >&2
   echo "  pass an explicit verified SDK with OKCORE_SDK=/path/to/sdk NATIVE_SDK_SHA256=<64-hex>" >&2
-  echo "  (or NATIVE_SDK=/path/to/sdk NATIVE_SDK_SHA256=<64-hex>); for Go-only builds use: make build BACKEND=go" >&2
+  echo "  (or NATIVE_SDK=/path/to/sdk NATIVE_SDK_SHA256=<64-hex>)" >&2
   exit 1
 fi
 
@@ -76,7 +76,7 @@ if [ ! -d "$sdk" ] || [ ! -e "$sdk/SHA256SUMS" ]; then
     echo "$label: no OkCore SDK at $sdk (platform ${platform:-$host_os-$host_arch})" >&2
     echo "  the vendored OkCore 0.4.2 SDK for ${platform:-$host_os-$host_arch} is not present in this checkout." >&2
     echo "  pass an explicit verified SDK with OKCORE_SDK=/path/to/sdk NATIVE_SDK_SHA256=<64-hex>" >&2
-    echo "  (or NATIVE_SDK=...); for Go-only builds use: make build BACKEND=go" >&2
+    echo "  (or NATIVE_SDK=/path/to/sdk NATIVE_SDK_SHA256=<64-hex>)" >&2
   else
     echo "$label: no OkCore SDK at $sdk (OKCORE_SDK=... or NATIVE_SDK=...)" >&2
   fi
@@ -93,7 +93,7 @@ if [ -z "$pin" ]; then
   if [ "$source_kind" = "vendored" ] && [ -n "$platform" ]; then
     echo "$label: no pinned SHA256SUMS digest in third_party/okcore/sdk.mk for platform '$platform'" >&2
     echo "  (SDK at $sdk has SHA256SUMS sha256 $got_manifest)" >&2
-    echo "  pass NATIVE_SDK_SHA256=$got_manifest to pin a trusted local SDK, or use: make build BACKEND=go" >&2
+    echo "  pass NATIVE_SDK_SHA256=$got_manifest to pin a trusted local SDK" >&2
   else
     echo "$label: NATIVE_SDK_SHA256 must be the 64-digit lowercase hex sha256 of the SDK's SHA256SUMS" >&2
     echo "  (pass NATIVE_SDK_SHA256=$got_manifest to pin a trusted local SDK)" >&2
