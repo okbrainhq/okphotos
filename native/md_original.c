@@ -139,6 +139,42 @@ static int md_rows(app *a, const char *sha, const char *tier, const char *stored
     return n;
 }
 
+/* ---- cooperative cancellation --------------------------------------------------------------- */
+
+void md_cancel_init(md_cancel *c)
+{
+    memset(c, 0, sizeof *c);
+    pthread_mutex_init(&c->mu, NULL);
+}
+
+void md_cancel_destroy(md_cancel *c)
+{
+    pthread_mutex_destroy(&c->mu);
+}
+
+void md_cancel_request(md_cancel *c)
+{
+    if (!c) return;
+    pthread_mutex_lock(&c->mu);
+    c->cancelled = 1;
+    if (c->od) od_cancel(c->od);
+    pthread_mutex_unlock(&c->mu);
+}
+
+int md_cancel_requested(md_cancel *c)
+{
+    if (!c) return 0;
+    pthread_mutex_lock(&c->mu);
+    int r = c->cancelled;
+    pthread_mutex_unlock(&c->mu);
+    return r;
+}
+
+static int md_cancel_cb(void *cu)
+{
+    return md_cancel_requested((md_cancel *)cu) || app_stopping();
+}
+
 /* ---- one fetch per file at a time ----------------------------------------------------------- */
 
 typedef struct md_flight {
@@ -147,22 +183,40 @@ typedef struct md_flight {
 } md_flight;
 
 static pthread_mutex_t fl_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t fl_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t fl_cv;
+static pthread_once_t fl_once = PTHREAD_ONCE_INIT;
 static md_flight *fl_head;
 
-static void flight_begin(md_flight *f, const char *key)
+static void fl_init(void) { app_cond_init_mono(&fl_cv); }
+
+static int flight_begin(md_flight *f, const char *key, md_cancel *cancel)
 {
+    pthread_once(&fl_once, fl_init);
     snprintf(f->key, sizeof f->key, "%s", key);
     pthread_mutex_lock(&fl_mu);
     for (;;) {
+        if (cancel && (md_cancel_requested(cancel) || app_stopping())) {
+            pthread_mutex_unlock(&fl_mu);
+            return -ECANCELED;
+        }
         md_flight *o = fl_head;
         while (o && strcmp(o->key, f->key) != 0) o = o->next;
         if (!o) break;
-        pthread_cond_wait(&fl_cv, &fl_mu);
+        if (cancel) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            long ns = ts.tv_nsec + 25000000L; /* 25 ms */
+            ts.tv_sec += ns / 1000000000L;
+            ts.tv_nsec = ns % 1000000000L;
+            app_cond_timedwait_mono(&fl_cv, &fl_mu, &ts);
+        } else {
+            pthread_cond_wait(&fl_cv, &fl_mu);
+        }
     }
     f->next = fl_head;
     fl_head = f;
     pthread_mutex_unlock(&fl_mu);
+    return 0;
 }
 
 static void flight_end(md_flight *f)
@@ -252,23 +306,29 @@ static int md_err(int st)
 }
 
 /* Opens the tier root of row r for reading: local (confined, marker checked) or okdisk
- * (authorized, server-guarded identity). 0 with *root set (st_root_close it), or -errno. */
+ * (authorized, server-guarded identity). For okdisk://, skips the separate marker-probe RTT
+ * because app_root_okdisk binds library_id + role and the server enforces the marker on every
+ * file GET (409 offline -> ST_E_OFFLINE -> -EHOSTDOWN). 0 with *root set, or -errno. */
 static int root_open(app *a, const md_row *r, st_root *root, int *remote)
 {
     memset(root, 0, sizeof *root);
     root->fd = -1;
     *remote = 0;
-    if (strcmp(r->tier, "working") != 0 && strcmp(r->tier, "picked") != 0) return -ENOENT;
+    int role = go_role_index(r->tier);
+    if (role != GO_WORKING && role != GO_PICKED) return -ENOENT;
     if (!r->stored_path[0] || !st_rel_ok(r->stored_path, 0)) return -ENOENT;
-    app_root v;
-    if (app_root_get(a, r->tier, &v) != 0) return -EIO;
-    if (v.state == APP_ROOT_UNSET) return -ENOENT;
-    if (v.state != APP_ROOT_ONLINE) return -EHOSTDOWN; /* offline, foreign, unauthorized okdisk */
+    if (!a->go) return -EIO;
+    go_file *f = malloc(sizeof *f);
+    if (!f) return -ENOMEM;
+    go_store_get(a->go, f);
+    int set = f->root_set[role];
+    int is_od = set && strncmp(f->root[role], "okdisk://", 9) == 0;
+    free(f);
+    if (!set) return -ENOENT;
     snprintf(root->role, sizeof root->role, "%s", r->tier);
     root->state = ST_ONLINE;
-    if (v.okdisk) {
+    if (is_od) {
         char err[256];
-        if (!v.authorized) return -EHOSTDOWN;
         root->od = app_root_okdisk(a, r->tier, err, sizeof err);
         if (!root->od) {
             fprintf(stderr, "okphotos: original %s: the %s root: %s\n", r->stored_path, r->tier, err);
@@ -303,21 +363,40 @@ static long long originals_cap(app *a)
 
 /* Fetches row r's file into fd (truncated first) and checks it against the catalog's size and
  * the file hash. sync_file: fsync fd before returning (only needed when publishing to SSD cache,
- * not for an unlinked anonymous temp file). 0, or -errno (-EBADMSG: the root's copy is not this file). */
-static int fetch_row(app *a, const md_row *r, const uint8_t want[32], int fd, int sync_file)
+ * not for an unlinked anonymous temp file). 0, or -errno (-EBADMSG: the root's copy is not this file,
+ * -ECANCELED: cooperative cancellation). */
+static int fetch_row(app *a, const md_row *r, const uint8_t want[32], int fd, int sync_file, md_cancel *cancel)
 {
+    if (cancel && (md_cancel_requested(cancel) || app_stopping())) return -ECANCELED;
     st_root root;
     int remote = 0;
     int e = root_open(a, r, &root, &remote);
     if (e) return e;
     if (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) != 0) {
+        int en = -errno;
         root_close(&root);
-        return -errno;
+        return en;
+    }
+    if (cancel) {
+        pthread_mutex_lock(&cancel->mu);
+        if (cancel->cancelled || app_stopping()) {
+            pthread_mutex_unlock(&cancel->mu);
+            root_close(&root);
+            return -ECANCELED;
+        }
+        cancel->od = root.od;
+        pthread_mutex_unlock(&cancel->mu);
     }
     uint8_t got[32];
     int64_t n = 0;
-    int st = st_t_fetch_fd(&root, r->stored_path, fd, got, &n, NULL, NULL);
+    int st = st_t_fetch_fd(&root, r->stored_path, fd, got, &n, cancel ? md_cancel_cb : NULL, cancel);
+    if (cancel) {
+        pthread_mutex_lock(&cancel->mu);
+        cancel->od = NULL;
+        pthread_mutex_unlock(&cancel->mu);
+    }
     root_close(&root);
+    if (st == ST_E_CANCEL || (cancel && md_cancel_requested(cancel))) return -ECANCELED;
     if (st) {
         e = md_err(st);
         fprintf(stderr, "okphotos: original %s:%s: cannot be read from its %s root: %s\n", r->tier, r->stored_path,
@@ -415,9 +494,11 @@ static int publish(int bfd, const char *tmp, int tfd, const char *name, long lon
     return e;
 }
 
-int md_open_original_go(app *a, const char *tier, const char *stored_path, const char *sha_hex, const char *name)
+int md_open_original_go_ex(app *a, const char *tier, const char *stored_path, const char *sha_hex, const char *name,
+                           md_cancel *cancel)
 {
     if (!a || !lower_hex64(sha_hex)) return -ENOENT;
+    if (cancel && (md_cancel_requested(cancel) || app_stopping())) return -ECANCELED;
     char ext[17], rel[160], fname[96];
     st_ext_of(name ? name : "", ext);
     md_row *rows = calloc(MD_MAX_ROWS, sizeof *rows);
@@ -455,7 +536,10 @@ int md_open_original_go(app *a, const char *tier, const char *stored_path, const
         goto out;
     }
     md_flight fl;
-    flight_begin(&fl, fname);
+    if (flight_begin(&fl, fname, cancel) != 0) {
+        rc = -ECANCELED;
+        goto out;
+    }
     int bad = 0;
     struct stat bst = {0};
     fd = open_sized(a, APP_DIR_CACHE, rel, size); /* fetched by the flight we waited for */
@@ -486,9 +570,13 @@ int md_open_original_go(app *a, const char *tier, const char *stored_path, const
         int got = -ENOENT;
         for (int i = 0; i < n; i++) {
             if (!rows[i].tier[0]) continue;
-            int e = fetch_row(a, &rows[i], want, tfd, keep);
+            int e = fetch_row(a, &rows[i], want, tfd, keep, cancel);
             if (e == 0) {
                 got = 0;
+                break;
+            }
+            if (e == -ECANCELED) {
+                got = -ECANCELED;
                 break;
             }
             got = worse(got, e);
@@ -513,4 +601,121 @@ int md_open_original_go(app *a, const char *tier, const char *stored_path, const
 out:
     free(rows);
     return rc;
+}
+
+int md_open_original_go(app *a, const char *tier, const char *stored_path, const char *sha_hex, const char *name)
+{
+    return md_open_original_go_ex(a, tier, stored_path, sha_hex, name, NULL);
+}
+
+int md_open_original_local_go(app *a, const char *tier, const char *stored_path, const char *sha_hex, const char *name)
+{
+    if (!a || !lower_hex64(sha_hex)) return -ENOENT;
+    char ext[17], rel[160], fname[96];
+    st_ext_of(name ? name : "", ext);
+    md_row *rows = calloc(MD_MAX_ROWS, sizeof *rows);
+    if (!rows) return -ENOMEM;
+    int n = md_rows(a, sha_hex, tier, stored_path, ext, rows, MD_MAX_ROWS);
+    int rc = -ENOENT;
+    if (n <= 0) goto out;
+    for (int i = 0; i < n; i++) {
+        const char *cands[2] = {rows[i].inbox, rows[i].inbox2};
+        for (int k = 0; k < 2; k++) {
+            if (!cands[k][0]) continue;
+            int fd = open_sized(a, APP_DIR_INBOX, cands[k], rows[i].size);
+            if (fd >= 0) {
+                rc = fd;
+                goto out;
+            }
+        }
+    }
+    snprintf(fname, sizeof fname, "%s.%s", sha_hex, ext);
+    snprintf(rel, sizeof rel, "originals/%.2s/%.2s/%s", sha_hex, sha_hex + 2, fname);
+    int fd = open_sized(a, APP_DIR_CACHE, rel, rows[0].size);
+    if (fd >= 0) rc = fd;
+out:
+    free(rows);
+    return rc;
+}
+
+int md_original_local_go(app *a, const char *tier, const char *stored_path, const char *sha_hex, const char *name)
+{
+    if (!a || !lower_hex64(sha_hex)) return 0;
+    char ext[17], rel[160], fname[96];
+    st_ext_of(name ? name : "", ext);
+    md_row *rows = calloc(MD_MAX_ROWS, sizeof *rows);
+    if (!rows) return 0;
+    int n = md_rows(a, sha_hex, tier, stored_path, ext, rows, MD_MAX_ROWS);
+    int rc = 0;
+    if (n <= 0) goto out;
+    /* 1. Inbox */
+    for (int i = 0; i < n; i++) {
+        const char *cands[2] = {rows[i].inbox, rows[i].inbox2};
+        for (int k = 0; k < 2; k++) {
+            if (!cands[k][0]) continue;
+            int fd = open_sized(a, APP_DIR_INBOX, cands[k], rows[i].size);
+            if (fd >= 0) {
+                close(fd);
+                rc = 1;
+                goto out;
+            }
+        }
+    }
+    /* 2. SSD originals cache */
+    snprintf(fname, sizeof fname, "%s.%s", sha_hex, ext);
+    snprintf(rel, sizeof rel, "originals/%.2s/%.2s/%s", sha_hex, sha_hex + 2, fname);
+    int fd = open_sized(a, APP_DIR_CACHE, rel, rows[0].size);
+    if (fd >= 0) {
+        close(fd);
+        rc = 1;
+        goto out;
+    }
+    /* 3. Tier roots (never contact OKDisk here) */
+    if (!a->go) goto out;
+    go_file *f = malloc(sizeof *f);
+    if (!f) goto out;
+    go_store_get(a->go, f);
+    for (int i = 0; i < n; i++) {
+        int role = go_role_index(rows[i].tier);
+        if ((role != GO_WORKING && role != GO_PICKED) || !rows[i].stored_path[0] || !st_rel_ok(rows[i].stored_path, 0))
+            continue;
+        if (!f->root_set[role]) continue;
+        if (strncmp(f->root[role], "okdisk://", 9) == 0) {
+            if (go_store_okdisk_allowed(a->go, f->root[role])) rc = 2; /* remote probe needed */
+        } else {
+            int dfd = app_root_dirfd(a, rows[i].tier);
+            if (dfd >= 0) {
+                int have = st_stat(dfd, rows[i].stored_path, NULL, NULL) == 0;
+                close(dfd);
+                if (have) {
+                    rc = 1;
+                    break;
+                }
+            }
+        }
+    }
+    free(f);
+out:
+    free(rows);
+    return rc;
+}
+
+int md_original_probe_remote_go(app *a, const char *tier, const char *stored_path, const char *sha_hex, const char *name)
+{
+    if (!a || !a->go || !lower_hex64(sha_hex)) return 0;
+    char ext[17];
+    st_ext_of(name ? name : "", ext);
+    md_row *rows = calloc(MD_MAX_ROWS, sizeof *rows);
+    if (!rows) return 0;
+    int n = md_rows(a, sha_hex, tier, stored_path, ext, rows, MD_MAX_ROWS);
+    int online = 0;
+    for (int i = 0; i < n && !online; i++) {
+        int role = go_role_index(rows[i].tier);
+        if ((role != GO_WORKING && role != GO_PICKED) || !rows[i].stored_path[0] || !st_rel_ok(rows[i].stored_path, 0))
+            continue;
+        app_root v;
+        if (app_root_get(a, rows[i].tier, &v) == 0 && v.state == APP_ROOT_ONLINE) online = 1;
+    }
+    free(rows);
+    return online;
 }

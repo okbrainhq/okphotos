@@ -11,9 +11,9 @@
  *
  * Gaps (contract points this module cannot meet through the host API it is given):
  *   - Events (wire_events.h, as internal/develop): `develop` on each session state change
- *     (dev_session.c: fetching, decoding, ready, failed; full_res always true, no proxies) and
- *     `assets` (reason edit) after a changed edit or paste; edits bump meta_rev, so sidecar sync
- *     sees them.
+ *     (dev_session.c: fetching, decoding, ready, failed, with `full_res` reflecting proxy vs
+ *     original availability) and `assets` (reason edit) after a changed edit or paste; edits
+ *     bump meta_rev, so sidecar sync sees them.
  *   - Export job (dev_export.c): unit "assets", the API.md 6.6 result via wire_job_result, the
  *     task log of export_batch.go; no refs (Go sets none).
  *   - Export by `filter` resolves the scope with the library's parser and SQL (lib_filter.h,
@@ -23,14 +23,16 @@
  *     outside the root is created or written, and symlinks there are not followed. An existing
  *     Go library (develop_go_layout, native/EXISTING.md "Develop") exports anywhere outside
  *     STATE, CACHE, temp and its roots, checked by inode (dev_export.c open_dest_go).
- *   - Originals: the tier root or CACHE/originals (app_open_original), in a Go layout first
- *     okphotosd's inbox copy; else the synthetic chart for a stub core only. Proxies
- *     (CACHE/proxies, .okpx) are neither read nor written.
+ *   - Originals & proxies: the tier root or CACHE/originals (app_open_original), in a Go layout
+ *     first okphotosd's inbox copy; else the synthetic chart for a stub core only. Matching SSD
+ *     proxies (CACHE/proxies, .okpx) are opened directly and written asynchronously for selected
+ *     preview bases (respecting cache.proxies_cap_bytes).
  *   - Saved edits (Go layout): storage_publish_plan (EditsChanged) and pv_schedule
  *     (OnEditsSaved); a native root has neither follow-up.
  *   - A dropped HTTP connection does not cancel its render (no API to see it); a newer seq and
  *     closing the session do.
- *   - Prefetch answers 204 when the host can send it, else 200 {}.
+ *   - Prefetch replaces the bounded latest-wins background warmup queue and answers 204
+ *     immediately (non-blocking), without holding an HTTP worker or browser connection.
  *   - Name folding (presets) covers Latin, Greek and Cyrillic; other scripts compare as is.
  *   - Body errors from app_body are all 400 invalid_json (413/415 are the host's to send).
  *   - No shutdown hook: sessions and bases end by idle time and LRU only.
