@@ -11,6 +11,7 @@
 # against the contract and against oracle queries on the same catalog. Needs bash, sqlite3, curl,
 # jq. TMPDIR chooses where the temporary root goes; KEEP=1 keeps it. Exit status 0 = all passed.
 set -euo pipefail
+. "$(dirname "$0")/lib/compat.sh"
 
 : "${BIN:?BIN=/path/to/native/daemon is required}"
 cd "$(dirname "$0")/../.."
@@ -254,7 +255,7 @@ req POST /api/assets/batch '{"ids":[]}'; expect "batch empty" 400 bad_request id
 req POST /api/assets/batch '{"ids":[0]}'; expect "batch zero" 400 bad_request ids
 req POST /api/assets/batch '{"ids":["1"]}'; expect "batch string id (element path, as encoding/json)" 400 bad_request ids.0
 req POST /api/assets/batch '{"ids":[1.0]}'; expect "batch real id" 400 bad_request ids.0
-req POST /api/assets/batch "{\"ids\":[$(seq -s, 1 1001)]}"; expect "batch 1001" 400 bad_request ids
+req POST /api/assets/batch "{\"ids\":[$(seq_csv 1 1001)]}"; expect "batch 1001" 400 bad_request ids
 
 # ---- detail ----------------------------------------------------------------------------------
 req GET /api/assets/1
@@ -333,7 +334,7 @@ req POST /api/assets/virtual-copy "{\"ids\":[$VC1]}"; VC2=$(j '.assets[0].id'); 
 req POST /api/assets/virtual-copy '{"ids":[4]}'; VC4=$(j '.assets[0].id')
 eq "vc snapshots edit" "$(sql "SELECT edit_rev || '|' || edit_json || '|' || (SELECT label FROM edit_history WHERE asset_id = $VC4) || '|' || (SELECT count(*) FROM asset_keywords WHERE asset_id = $VC4) FROM assets WHERE id = $VC4")" '1|{"exposure":0.5}|Virtual copy|1'
 req POST /api/assets/virtual-copy '{"ids":[9]}'; expect "vc of trashed" 409 trashed
-req POST /api/assets/virtual-copy "{\"ids\":[$(seq -s, 1 101)]}"; expect "vc 101 ids" 400 bad_request ids
+req POST /api/assets/virtual-copy "{\"ids\":[$(seq_csv 1 101)]}"; expect "vc 101 ids" 400 bad_request ids
 req GET /api/assets/10; eq "master detail vcs" "$(j '[.asset.virtual_copy_count,.asset.virtual_copies]')" "[2,[$VC1,$VC2]]"
 req GET "/api/assets/$VC1"; eq "vc detail" "$(j '[.asset.copy_master_name,.asset.stored_path]')" "[\"IMG_0010.DNG\",$(sql "SELECT json_quote(stored_path) FROM assets WHERE id = 10")]"
 req POST /api/assets/trash '{"ids":[10],"trashed":true}'; expect "trash master with copies" 409 has_virtual_copies; eq "surviving ids" "$(j .ids)" "[$VC1,$VC2]"
@@ -427,7 +428,7 @@ put "thumbs/${S4:0:2}/${S4:2:2}/$S4-1.jpg" "THUMB-4-REV1"
 put "outside.jpg" "OUTSIDE"
 mkdir -p "$ROOT/cache/thumbs/${S10:0:2}/${S10:2:2}"
 ln -s "$ROOT/cache/outside.jpg" "$ROOT/cache/thumbs/${S10:0:2}/${S10:2:2}/$S10-0.jpg"
-touch -d '2020-01-01' "$ROOT/cache/previews/${S1:0:2}/${S1:2:2}/$S1-0.jpg"
+touch_utc '2020-01-01' "$ROOT/cache/previews/${S1:0:2}/${S1:2:2}/$S1-0.jpg"
 req GET "/img/thumb/$S1/0"; expect "thumb" 200
 eq "thumb bytes" "$(cat "$W/body")" THUMB-1
 eq "thumb headers" "$(hdr Content-Type)|$(hdr ETag)|$(hdr Cache-Control)" "image/jpeg|\"t-$S1-0\"|private, max-age=31536000, immutable"
@@ -438,13 +439,13 @@ req GET "/img/thumb/$S10/0"; expect "symlinked entry is not served" 503 unavaila
 req GET "/img/thumb/$(sha 3)/0"; expect "inbox miss" 503 unavailable; eq "root null" "$(j 'has("root"),.root')" "$(printf 'true\nnull')"
 req GET "/img/thumb/$(sha 7)/0"; expect "video" 404 no_preview
 req GET "/img/thumb/$(sha 8)/0"; expect "tiff scan miss" 503 unavailable
-req GET "/img/thumb/${S1^^}/0"; expect "uppercase sha" 400 bad_request sha
+req GET "/img/thumb/$(printf '%s' "$S1" | tr a-f A-F)/0"; expect "uppercase sha" 400 bad_request sha
 req GET "/img/thumb/$S1/-1"; expect "negative rev" 400 bad_request rev
 req GET "/img/thumb/$(printf 'f%.0s' $(seq 64))/0"; expect "unknown sha" 404 asset_not_found
 req GET "/img/thumb/$S1/0?x=1"; expect "image query" 400 bad_request x
 req POST "/img/thumb/$S1/0" '{}'; expect "POST thumb" 405 method_not_allowed
 req GET "/img/preview/$S1/0"; eq "preview" "$STATUS|$(hdr ETag)|$(cat "$W/body")" "200|\"p-$S1-0\"|PREVIEW-1"
-eq "preview LRU touch" "$(test "$(stat -c %Y "$ROOT/cache/previews/${S1:0:2}/${S1:2:2}/$S1-0.jpg")" -gt 1600000000 && echo yes)" yes
+eq "preview LRU touch" "$(test "$(st_mtime "$ROOT/cache/previews/${S1:0:2}/${S1:2:2}/$S1-0.jpg")" -gt 1600000000 && echo yes)" yes
 req GET "/img/embedded/$S1"; eq "embedded" "$STATUS|$(hdr ETag)|$(hdr Cache-Control)|$(cat "$W/body")" "200|\"e-$S1\"|private, max-age=31536000, immutable|EMBEDDED-1"
 req GET "/img/embedded/$S1" '' -H "If-None-Match: *"; eq "embedded 304" "$STATUS" 304
 req GET "/img/embedded/$(sha 3)"; expect "no embedded" 404 no_preview

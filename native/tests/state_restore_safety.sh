@@ -31,6 +31,7 @@
 # Isolated HOME, scratch under TMPDIR, numeric 127.0.0.1 only. Needs curl, jq, sqlite3, gzip,
 # sha256sum, python3 and okphotoctl (OKPHOTOCTL, default build/okphotoctl).
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "state_restore_safety.sh: $BIN is not executable" >&2; exit 1; }
@@ -228,7 +229,7 @@ if [ "$NMIG" -ge 2 ]; then
   mkold "$S/foreign.db" "$OLDV" "$(printf '%032d' 7)"
   snap "$S/foreign.db" "$SFOR"
   start "${N[@]}"
-  PID0=$SERVER URL0=$URL INO=$(stat -c %i "$DB") NR0=$(nrepl)
+  PID0=$SERVER URL0=$URL INO=$(st_ino "$DB") NR0=$(nrepl)
   # refused first: another library, work in progress, a newer schema
   post_restore "{\"snapshot\":\"$SFOR\",\"replace\":true}"
   eq "older snapshot of another library: refused before any migration" "$(jobstate "$(j .job_id)")/$(jq -r .job.error.error "$S/job")" failed/snapshot_invalid
@@ -247,7 +248,7 @@ if [ "$NMIG" -ge 2 ]; then
   post_restore "{\"snapshot\":\"$SNEW\",\"replace\":true}"
   eq "snapshot of a newer schema: refused" "$(jobstate "$(j .job_id)")/$(jq -r .job.error.error "$S/job")" failed/snapshot_invalid
   jq -r .job.error.message "$S/job" | grep -q 'another OKPhotos' && pass || fail "newer snapshot: $(jq -c .job.error "$S/job")"
-  eq "refusals: the catalog is the same file, nothing staged, no journal, nothing kept" "$(stat -c %i "$DB")/$(staged)/$([ -e "$J" ] && echo journal)/$(nrepl)" "$INO/0//$NR0"
+  eq "refusals: the catalog is the same file, nothing staged, no journal, nothing kept" "$(st_ino "$DB")/$(staged)/$([ -e "$J" ] && echo journal)/$(nrepl)" "$INO/0//$NR0"
   req GET /api/status
   eq "refusals: served as before" "$CODE/$(j .library.assets)" 200/3
   req POST /api/assets/marks "{\"ids\":[$P1],\"rating\":4}"
@@ -305,7 +306,7 @@ if [ -n "$HOOKS" ] && [ -x "$HOOKS" ]; then
     start BK_FAIL_AT=$n "${H[@]}"
     PID0=$SERVER
     idle
-    CFG0=$(sha256sum <"$ST/config.json") INO=$(stat -c %i "$DB") NR0=$(nrepl)
+    CFG0=$(sha256sum <"$ST/config.json") INO=$(st_ino "$DB") NR0=$(nrepl)
     req GET /api/settings
     cp "$S/body" "$S/settings.before"
     post_restore "{\"snapshot\":\"$S1\",\"replace\":true,\"keep_settings\":false}"
@@ -317,7 +318,7 @@ if [ -n "$HOOKS" ] && [ -x "$HOOKS" ]; then
     req GET /api/settings
     cmp -s "$S/body" "$S/settings.before" && pass || fail "fail $n: the running daemon serves other settings: $(cat "$S/body")"
     eq "fail $n: the previous catalog is the catalog (same file, one name), nothing kept of the attempt" \
-      "$(stat -c %i "$DB")/$(stat -c %h "$DB")/$(nrepl)/$(staged)/$([ -e "$J" ] && echo journal)" "$INO/1/$NR0/0/"
+      "$(st_ino "$DB")/$(st_nlink "$DB")/$(nrepl)/$(staged)/$([ -e "$J" ] && echo journal)" "$INO/1/$NR0/0/"
     req GET /api/status
     eq "fail $n: served by the same process" "$CODE/$(j .library.assets)" 200/3
     eq "fail $n: its rows and its copy of the settings" "$(state_of)/$(sql "SELECT value FROM settings WHERE key = 'config'" | jq -cS .)" "3/5/$SETX"

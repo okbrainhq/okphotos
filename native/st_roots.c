@@ -3,9 +3,10 @@
  * root.backup, library_id), as STORAGE.md 7.1 keys them. The native engine accepts only roots
  * inside the library ROOT (tiers below ROOT/originals, the backup root at or below
  * ROOT/backup); the previews root (okdisk) is not supported and is refused. */
-#ifndef _GNU_SOURCE
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "plat.h"
 #include "st_internal.h"
 #include "wire_events.h"
 #include "wire_jobs.h"
@@ -145,9 +146,9 @@ static int probe_put_large(int fd, const char *rel, const char *tag, uint8_t sha
     if (!buf) return -ENOMEM;
     int dfd = st_open_dir(fd, ".okphotos");
     if (dfd < 0) { free(buf); return dfd; }
-    int tfd = openat(dfd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    int tfd = app_open_tmpfile_at(dfd);
     close(dfd);
-    if (tfd < 0) { free(buf); return -errno; }
+    if (tfd < 0) { free(buf); return tfd; }
     int err = 0;
     for (long long off = 0; off < PROBE_LARGE && !err; off += 1 << 20) {
         fill_random(buf, 1 << 20, (uint64_t)off * 2654435761ULL + 7);

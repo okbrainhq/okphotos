@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #endif
 #include "lib_dup.h"
+#include "plat.h"
 
 #include "lib_util.h"
 #include "st_internal.h"
@@ -259,7 +260,7 @@ int dup_go_stage(app *a, const char *tier, const char *stored_path, const char *
     if (!err) err = copy_verified(src, dst, size, sha);
     if (src >= 0) close(src);
     if (dst >= 0 && close(dst) != 0 && !err) err = -errno;
-    if (!err && renameat2(dirfd, part, dirfd, final, RENAME_NOREPLACE) != 0) err = -errno;
+    if (!err && app_rename_noreplace(dirfd, part, dirfd, final) != 0) err = -errno;
     if (!err) err = fsync_dir(dirfd);
     if (!err) err = fsync_dir(inboxfd);
     close(dirfd);

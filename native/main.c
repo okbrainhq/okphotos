@@ -31,6 +31,7 @@
  * A second signal exits at once with status 1.
  */
 #include "app.h"
+#include "plat.h"
 #include "go_config.h"
 #include "go_layout.h"
 #include "go_setup.h"
@@ -472,6 +473,7 @@ static sqlite3 *catalog_open(const char *path, int create, int *schema, char *er
         sqlite3_close(db);
         return NULL;
     }
+    APP_SQLITE_NO_PERSIST_WAL(db);
     sqlite3_extended_result_codes(db, 1);
     sqlite3_busy_timeout(db, 5000);
     sqlite3_stmt *st = NULL;
@@ -833,7 +835,7 @@ static int init_root(const char *arg)
         free(d);
     }
     fsync_path(partial);
-    if (renameat2(AT_FDCWD, partial, AT_FDCWD, final, RENAME_NOREPLACE) != 0) {
+    if (app_rename_noreplace(AT_FDCWD, partial, AT_FDCWD, final) != 0) {
         logf_("init: cannot rename %s to %s: %s", partial, final, strerror(errno));
         goto fail;
     }
@@ -2031,7 +2033,7 @@ static int go_install_locked(struct app *a, const char *from, int undo, char *er
     char dir[PATH_MAX + 16];
     int schema = 0;
     snprintf(dir, sizeof dir, "%s/catalog", L->state);
-    if (renameat2(AT_FDCWD, from, AT_FDCWD, L->catalog, RENAME_NOREPLACE) != 0) {
+    if (app_rename_noreplace(AT_FDCWD, from, AT_FDCWD, L->catalog) != 0) {
         snprintf(err, errcap, "cannot install %s: %s", L->catalog, strerror(errno));
         return -1;
     }
@@ -2048,7 +2050,7 @@ static int go_install_locked(struct app *a, const char *from, int undo, char *er
                 snprintf(p, sizeof p, "%s%s", L->catalog, side[k]);
                 unlink(p); /* only what this failed open made; the file's own bytes are unchanged */
             }
-            if (renameat2(AT_FDCWD, L->catalog, AT_FDCWD, from, RENAME_NOREPLACE) != 0)
+            if (app_rename_noreplace(AT_FDCWD, L->catalog, AT_FDCWD, from) != 0)
                 logf_("go layout: %s was refused and could not be moved back to %s: %s", L->catalog, from, strerror(errno));
             fsync_path(dir);
         }

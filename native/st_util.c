@@ -1,7 +1,8 @@
 /* st_util.c - storage helpers (see st_util.h). */
-#ifndef _GNU_SOURCE
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "plat.h"
 #include "st_util.h"
 
 #include <errno.h>
@@ -10,7 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <unistd.h>
 
 /* ---- string builder ------------------------------------------------------------------------ */
@@ -493,17 +493,12 @@ int64_t st_now_ms(void) {
 void st_random_hex(char *out, size_t nbytes) {
     uint8_t buf[64];
     if (nbytes > sizeof buf) nbytes = sizeof buf;
-    size_t got = 0;
-    while (got < nbytes) {
-        ssize_t k = getrandom(buf + got, nbytes - got, 0);
-        if (k < 0) {
-            if (errno == EINTR) continue;
-            /* getrandom is always present on supported Linux; fall back to time+pid mix */
-            uint64_t x = (uint64_t)st_now_ms() ^ ((uint64_t)getpid() << 32);
-            for (; got < nbytes; got++) { x = x * 6364136223846793005ULL + 1442695040888963407ULL; buf[got] = (uint8_t)(x >> 56); }
-            break;
+    if (app_random_bytes(buf, nbytes) != 0) {
+        uint64_t x = (uint64_t)st_now_ms() ^ ((uint64_t)getpid() << 32);
+        for (size_t i = 0; i < nbytes; i++) {
+            x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+            buf[i] = (uint8_t)(x >> 56);
         }
-        got += (size_t)k;
     }
     st_hex(buf, nbytes, out);
 }

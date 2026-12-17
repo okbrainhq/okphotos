@@ -10,6 +10,7 @@
  */
 #include "im.h"
 #include "od_client.h"
+#include "plat.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -20,6 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifdef __APPLE__
+#include <sys/mount.h>
+#endif
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <time.h>
@@ -42,7 +46,7 @@ static int code_of(int e) {
 
 int im_go_open(const char *abs, int want) {
     if (!abs || !im_clean_abs(abs)) return -IM_E_DENIED;
-    int dfd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int dfd = open("/", APP_O_SEARCH | O_CLOEXEC);
     if (dfd < 0) return -IM_E_IO;
     if (strcmp(abs, "/") == 0) {
         close(dfd);
@@ -60,7 +64,7 @@ int im_go_open(const char *abs, int want) {
         comp[n] = 0;
         int last = slash == NULL, fd, e;
         if (!last) {
-            fd = openat(dfd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            fd = openat(dfd, comp, APP_O_SEARCH | O_NOFOLLOW | O_CLOEXEC);
         } else {
             int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NOATIME | (want == 'd' ? O_DIRECTORY : O_NONBLOCK);
             fd = openat(dfd, comp, flags);
@@ -226,15 +230,56 @@ static void unescape_mount(char *s) {
 
 static int by_vol(const void *x, const void *y) { return strcmp(((const volume *)x)->path, ((const volume *)y)->path); }
 
-/* mountedVolumes: mounts below /run/media/, /media/ and /mnt/ of /proc/self/mountinfo. */
+/* mountedVolumes: mounts below /run/media/, /media/ and /mnt/ of /proc/self/mountinfo on Linux,
+ * and /Volumes on macOS (internal/ingest/sources_darwin.go). */
 static size_t mounted_volumes(volume **out) {
-    const char *file = "/proc/self/mountinfo";
+    const char *file = NULL;
+#ifndef __APPLE__
+    file = "/proc/self/mountinfo";
+#endif
 #ifdef APP_TEST_HOOKS
     /* Tests only: a mountinfo file instead of the machine's (the real mounts are never touched). */
     const char *t = getenv("OKPHOTOS_TEST_MOUNTINFO");
     if (t && *t) file = t;
 #endif
     *out = NULL;
+#ifdef __APPLE__
+    if (!file) {
+        DIR *d = opendir("/Volumes");
+        if (!d) return 0;
+        volume *v = NULL;
+        size_t n = 0, cap = 0;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (!de->d_name[0] || de->d_name[0] == '.') continue;
+            char p[PATH_MAX];
+            if (snprintf(p, sizeof p, "/Volumes/%s", de->d_name) >= (int)sizeof p) continue;
+            struct stat lst;
+            if (lstat(p, &lst) != 0) continue;
+            if (S_ISLNK(lst.st_mode)) {
+                char real[PATH_MAX];
+                if (!realpath(p, real) || strcmp(real, "/") == 0) continue;
+            }
+            struct statfs sf;
+            if (statfs(p, &sf) != 0 || (sf.f_flags & MNT_ROOTFS)) continue;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 8;
+                volume *nv = realloc(v, cap * sizeof *nv);
+                if (!nv) break;
+                v = nv;
+            }
+            v[n].path = im_strdup(p);
+            v[n].fstype = im_strdup(sf.f_fstypename);
+            v[n].ro = (sf.f_flags & MNT_RDONLY) != 0;
+            if (!v[n].path || !v[n].fstype) { free(v[n].path); free(v[n].fstype); break; }
+            n++;
+        }
+        closedir(d);
+        if (n) qsort(v, n, sizeof *v, by_vol);
+        *out = v;
+        return n;
+    }
+#endif
     FILE *f = fopen(file, "re");
     if (!f) return 0;
     static const char *const parents[] = {"/run/media/", "/media/", "/mnt/"};
@@ -335,7 +380,8 @@ int im_go_sources_json(app *a, im_jb *b) {
             snprintf(label, sizeof label, "%s", base_of(v[i].path));
             struct statvfs sv;
             int sp = statvfs(v[i].path, &sv) == 0;
-            int64_t total = sp ? (int64_t)sv.f_blocks * (int64_t)sv.f_bsize : 0, freeb = sp ? (int64_t)sv.f_bavail * (int64_t)sv.f_bsize : 0;
+            int64_t unit = (int64_t)(sv.f_frsize ? sv.f_frsize : sv.f_bsize);
+            int64_t total = sp ? (int64_t)sv.f_blocks * unit : 0, freeb = sp ? (int64_t)sv.f_bavail * unit : 0;
             if (sp) {
                 char h[32];
                 human_gb(total, h, sizeof h);

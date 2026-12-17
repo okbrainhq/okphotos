@@ -29,6 +29,7 @@
 # (verified, then reused from the SSD), an unauthorized one is never contacted. Needs cc, curl,
 # jq, sqlite3, sha256sum, python3.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "state_media.sh: $BIN is not executable" >&2; exit 1; }
@@ -122,7 +123,7 @@ dng "$G/I5.DNG" 900 600 5         # an import still in the inbox
 "$CTL" export synthetic:640x480 --out "$G/other.jpg" --quality 85 --metadata none >/dev/null || exit 1
 "$CTL" export synthetic:700x500 --out "$G/B4.JPG" --quality 85 --metadata none >/dev/null || exit 1
 shaf() { sha256sum "$1" | cut -c1-64; }
-sizef() { stat -c %s "$1"; }
+sizef() { st_size "$1"; }
 SHA1=$(shaf "$G/L1.DNG") SHA2=$(shaf "$G/L2.DNG") SHA3=$(shaf "$G/C3.JPG") SHA4=$(shaf "$G/B4.JPG") SHA5=$(shaf "$G/I5.DNG")
 SHA6=$(printf 'okphotos:dup %s' "$SHA1" | sha256sum | cut -c1-64) # a duplicate row: its own rendition key
 
@@ -321,7 +322,7 @@ start --state "$T/state" --cache "$T/cache" || exit 1
 req GET "/img/preview/$SHA3/0"
 eq "cap: JPEG preview" "$CODE/$(dim)" 200/800x600
 O3=$(oentry "$SHA3" jpg)
-eq "cap: SSD copy kept, verified" "$(shaf "$O3" 2>/dev/null)/$(stat -c %a "$O3" 2>/dev/null)" "$SHA3/600"
+eq "cap: SSD copy kept, verified" "$(shaf "$O3" 2>/dev/null)/$(st_mode "$O3" 2>/dev/null)" "$SHA3/600"
 eq "cap: no temp left" "$(leftovers)" 0
 n0=$(fetches local)
 req GET "/img/thumb/$SHA3/0"

@@ -38,6 +38,7 @@
 #      untouched), Go reopen right after after_rollback crash (zero stale hard link risk), and
 #      Go SIGKILL WAL recovery (both first-open and normal current-schema active WAL).
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 HBIN=${HOOKS_BIN:-}
@@ -205,6 +206,7 @@ build_db() { # DBPATH VER [ROOT_PREFIX]
     echo "PRAGMA foreign_key_check;"
     echo "PRAGMA wal_checkpoint(TRUNCATE);"
   } | sqlite3 -bail "$db" >/dev/null || { echo "go_migrate.sh: build_db v$ver failed" >&2; exit 1; }
+  sqlite3_clean_wal "$db"
   chmod 600 "$db"
 }
 
@@ -267,10 +269,7 @@ mkgo_ver() { # T VER
   build_db "$t/state/catalog/okphotos.db" "$ver" "$t"
 }
 
-manifest() {
-  (cd "$1" && find . \( -path ./state/lock -printf '%p %y %m\n' \) -o -printf '%p %y %m %s\n' | LC_ALL=C sort &&
-    find . -type f ! -path ./state/lock -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
-}
+manifest() { tree_manifest "$1" nolock; }
 
 URL=
 start_bin() { # KIND CMD ARGS...
@@ -340,10 +339,10 @@ verify_rollback_copy() { # LABEL DB VER ORIG_SHA [WANT_COUNT]
   eq "$label: rollback copy count" "$cnt" "$want_n"
   rb=$(find "$d" -maxdepth 1 -name "${b}.replaced-v${ver}-*" | LC_ALL=C sort | head -n 1)
   [ -f "$rb" ] && pass || { fail "$label: missing rollback copy"; return; }
-  eq "$label: rollback mode 600" "$(stat -c '%a' "$rb")" 600
-  eq "$label: rollback nlink 1" "$(stat -c '%h' "$rb")" 1
-  eq "$label: live db nlink 1" "$(stat -c '%h' "$db")" 1
-  [ "$(stat -c '%i' "$rb")" != "$(stat -c '%i' "$db")" ] && pass || fail "$label: rollback shares inode with live db"
+  eq "$label: rollback mode 600" "$(st_mode "$rb")" 600
+  eq "$label: rollback nlink 1" "$(st_nlink "$rb")" 1
+  eq "$label: live db nlink 1" "$(st_nlink "$db")" 1
+  [ "$(st_ino "$rb")" != "$(st_ino "$db")" ] && pass || fail "$label: rollback shares inode with live db"
   eq "$label: rollback sha matches pre-upgrade" "$(sha256sum <"$rb" | cut -c1-64)" "$orig_sha"
   eq "$label: rollback user_version" "$(sqlite3 "file:$rb?immutable=1" 'PRAGMA user_version;')" "$ver"
   eq "$label: rollback integrity_check" "$(sqlite3 "file:$rb?immutable=1" 'PRAGMA integrity_check;')" ok
@@ -354,6 +353,7 @@ verify_rollback_copy() { # LABEL DB VER ORIG_SHA [WANT_COUNT]
 
 verify_upgraded_db() { # LABEL DB VER
   local label=$1 db=$2 orig_ver=$3
+  no_leftovers "$label" "$db"
   eq "$label: integrity_check" "$(sqlite3 "$db" 'PRAGMA integrity_check;')" ok
   eq "$label: foreign_key_check" "$(sqlite3 "$db" 'PRAGMA foreign_key_check;' | wc -l)" 0
   eq "$label: journal_mode" "$(sqlite3 "$db" 'PRAGMA journal_mode;')" wal
@@ -387,11 +387,11 @@ verify_upgraded_db() { # LABEL DB VER
   else
     eq "$label: verify tables added" "$(sqlite3 "$db" "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('verify_runs','verify_findings');")" 2
   fi
-  no_leftovers "$label" "$db"
+  sqlite3_clean_wal "$db"
 }
 
 # ---- 1. Real generated older schemas (v1, v2, v3) upgrade on --state startup -------------------
-declare -A UP_ORIG_SHA
+UP_ORIG_SHA=()
 for ver in 1 2 3; do
   T="$S/up_v$ver"
   mkgo_ver "$T" "$ver"
@@ -432,7 +432,7 @@ RB_ORIG_SHA=$(sha256sum <"$TRB/state/catalog/okphotos.db" | cut -c1-64)
 NOW_S=$(date -u +%s)
 CLOBBER_FILES=()
 for dt in 0 1 2 3; do
-  stmp=$(date -u -d "@$((NOW_S + dt))" +%Y%m%dT%H%M%SZ)
+  stmp=$(date_epoch_fmt "$((NOW_S + dt))" +%Y%m%dT%H%M%SZ)
   cf="$TRB/state/catalog/okphotos.db.replaced-v2-$stmp"
   if [ "$dt" -eq 0 ]; then
     ln -s /nonexistent-sentinel "$cf"
@@ -452,7 +452,7 @@ REAL_RB=$(find "$TRB/state/catalog" -maxdepth 1 -name 'okphotos.db.replaced-v2-*
 [ -f "$REAL_RB" ] && pass || fail "rollback non-clobber: expected non-colliding -1 rollback copy"
 if [ -f "$REAL_RB" ]; then
   eq "rollback non-clobber: sha matches pre-upgrade" "$(sha256sum <"$REAL_RB" | cut -c1-64)" "$RB_ORIG_SHA"
-  eq "rollback non-clobber: mode 600" "$(stat -c '%a' "$REAL_RB")" 600
+  eq "rollback non-clobber: mode 600" "$(st_mode "$REAL_RB")" 600
   # Perform actual rollback by moving the preserved copy back to okphotos.db.
   mv -f "$REAL_RB" "$TRB/state/catalog/okphotos.db"
   eq "rollback restore: sha matches original v2" "$(sha256sum <"$TRB/state/catalog/okphotos.db" | cut -c1-64)" "$RB_ORIG_SHA"
@@ -464,7 +464,7 @@ fi
 CUR="$S/up_v3"
 DB="$CUR/state/catalog/okphotos.db"
 B_SUM=$(sha256sum <"$DB" | cut -c1-64)
-B_STAT=$(stat -c '%i %s %Y' "$DB")
+B_STAT=$(st_ism "$DB")
 B_RB_CNT=$(count_rollbacks "$DB" 3)
 start_bin native "$BIN" --state "$CUR/state" --cache "$CUR/cache" || fail "current no-op: start: $(cat "$S/d.err")"
 req GET /api/status
@@ -472,7 +472,7 @@ eq "current no-op: status" "$ST/$(jq -r .library.schema "$S/body")" "200/$LAST"
 grep -q "upgraded catalog" "$S/d.err" && fail "current no-op: unexpectedly logged upgrade" || pass
 stop_srv
 eq "current no-op: sha256 unchanged" "$(sha256sum <"$DB" | cut -c1-64)" "$B_SUM"
-eq "current no-op: inode/size/mtime unchanged" "$(stat -c '%i %s %Y' "$DB")" "$B_STAT"
+eq "current no-op: inode/size/mtime unchanged" "$(st_ism "$DB")" "$B_STAT"
 eq "current no-op: rollback count unchanged" "$(count_rollbacks "$DB" 3)" "$B_RB_CNT"
 no_leftovers "current no-op" "$DB"
 
@@ -500,10 +500,11 @@ for shm_mode in with_shm no_shm; do
   req GET /api/folders
   eq "cur_wal $shm_mode: WalFresh served from WAL" "$ST/$(jq '[.folders[] | select(.name=="WalFresh")] | length' "$S/body")" 200/1
   stop_srv
+  no_leftovers "cur_wal $shm_mode" "$WDB"
   eq "cur_wal $shm_mode: integrity_check" "$(sqlite3 "$WDB" 'PRAGMA integrity_check;')" ok
   eq "cur_wal $shm_mode: foreign_key_check" "$(sqlite3 "$WDB" 'PRAGMA foreign_key_check;' | wc -l)" 0
   eq "cur_wal $shm_mode: no rollback copy created" "$(count_rollbacks "$WDB")" 0
-  no_leftovers "cur_wal $shm_mode" "$WDB"
+  sqlite3_clean_wal "$WDB"
 done
 
 # ---- 2c. Current schema FIRST-OPEN CRASH (all tables/migrations/library_id ONLY in -wal) -------
@@ -577,11 +578,11 @@ EOF
     # Current staged backup without WAL: strict no-op (bytes, inode, mtime unchanged)
     STGC="$RWS/staged-v3.db"
     HS=$(sha256sum <"$STGC" | cut -c1-64)
-    HSTAT=$(stat -c '%i %s %Y' "$STGC")
+    HSTAT=$(st_ism "$STGC")
     "$S/hook_test" staged "$STGC" 2>"$S/h.err"
     eq "hook staged current: rc" "$?" 0
     eq "hook staged current: sha unchanged" "$(sha256sum <"$STGC" | cut -c1-64)" "$HS"
-    eq "hook staged current: stat unchanged" "$(stat -c '%i %s %Y' "$STGC")" "$HSTAT"
+    eq "hook staged current: stat unchanged" "$(st_ism "$STGC")" "$HSTAT"
     # Staged snapshot with -wal is refused outright.
     STGW_REF="$RWS/staged-with-wal.db"
     build_first_open_wal_db "$STGW_REF" "$LAST" "$RWS"
@@ -594,6 +595,7 @@ EOF
     STGB="$RWS/staged-bad.db"
     build_db "$STGB" 2 "$RWS"
     sqlite3 "$STGB" "UPDATE schema_migrations SET name='0001_bad.sql' WHERE version=1; PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null
+    sqlite3_clean_wal "$STGB"
     BS=$(sha256sum <"$STGB" | cut -c1-64)
     "$S/hook_test" staged "$STGB" 2>"$S/h.err"
     eq "hook staged bad name: rc" "$?" 1
@@ -648,6 +650,7 @@ refuse_ver() { # NAME VER WANT_RC PAT SQL|- [SHELL]
   if [ "$sql" != - ]; then
     sqlite3 "$db" "$sql" >/dev/null
     sqlite3 "$db" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null
+    sqlite3_clean_wal "$db"
   fi
   if [ -n "$shcmd" ]; then
     eval "$shcmd"
@@ -688,9 +691,9 @@ refuse_ver "non-WAL DELETE mode" 2 1 "not in WAL mode" \
 refuse_ver "forged v4 claiming v3" 4 1 "already contains migration 4 columns" \
   "DELETE FROM schema_migrations WHERE version = 4; PRAGMA user_version = 3;"
 refuse_ver "corrupt older db" 2 1 "damaged" - \
-  'sz=$(stat -c %s "$db"); dd if=/dev/zero of="$db" bs=1 seek=$((sz - 2000)) count=1500 conv=notrunc status=none; printf "\xff\xff\xff\xff" | dd of="$db" bs=1 seek=$((4096 + 8)) conv=notrunc status=none'
+  'sz=$(st_size "$db"); dd if=/dev/zero of="$db" bs=1 seek=$((sz - 2000)) count=1500 conv=notrunc status=none; printf "\xff\xff\xff\xff" | dd of="$db" bs=1 seek=$((4096 + 8)) conv=notrunc status=none'
 refuse_ver "corrupt current db" 4 1 "damaged" - \
-  'sz=$(stat -c %s "$db"); dd if=/dev/zero of="$db" bs=1 seek=$((sz - 2000)) count=1500 conv=notrunc status=none; printf "\xff\xff\xff\xff" | dd of="$db" bs=1 seek=$((4096 + 8)) conv=notrunc status=none'
+  'sz=$(st_size "$db"); dd if=/dev/zero of="$db" bs=1 seek=$((sz - 2000)) count=1500 conv=notrunc status=none; printf "\xff\xff\xff\xff" | dd of="$db" bs=1 seek=$((4096 + 8)) conv=notrunc status=none'
 refuse_ver "broken FK in older db" 2 1 "foreign key check failed" \
   "PRAGMA foreign_keys = OFF; INSERT INTO asset_keywords(keyword_id, asset_id) VALUES(1, 99999);"
 refuse_ver "read-only older db" 2 1 "read-only" - \
@@ -734,7 +737,7 @@ refuse_ver "pending restore.json before upgrade" 2 1 "restore" - \
 refuse_ver "simultaneous restore + rebuild journals before upgrade" 2 1 "both a restore" - \
   'mkdir -m 700 -p "$t/state/catalog/rebuild" && echo "{}" >"$t/state/snapshots/restore.json" && echo "{}" >"$t/state/catalog/rebuild/install.json" && chmod 600 "$t/state/snapshots/restore.json" "$t/state/catalog/rebuild/install.json"'
 refuse_ver "unsupported config version before upgrade" 2 1 "version must be from 1 to 1" - \
-  'sed -i "s/\"version\": 1,/\"version\": 2,/" "$t/state/config.json"'
+  'sed_i "s/\"version\": 1,/\"version\": 2,/" "$t/state/config.json"'
 
 # Current v4 DB with tampered schema_migrations in active WAL (user_version still 4):
 # go_catalog_upgrade defers without copying; go_catalog_open validates WAL and refuses startup.
@@ -779,14 +782,14 @@ if [ -n "$HBIN" ]; then
   TF="$S/fault_v1"
   mkgo_ver "$TF" 1
   BF=$(manifest "$TF")
-  FSTAT=$(stat -c '%i %s %Y' "$TF/state/catalog/okphotos.db")
+  FSTAT=$(st_ism "$TF/state/catalog/okphotos.db")
   F_ORIG_SHA=$(sha256sum <"$TF/state/catalog/okphotos.db" | cut -c1-64)
   OKPHOTOS_MIGRATE_FAIL_AT=4 timeout 20 "$HBIN" --state "$TF/state" --cache "$TF/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
   eq "fault fail_at=4: exit 1" "$?" 1
   grep -q "injected failure" "$S/r.err" && pass || fail "fault fail_at=4: err: $(cat "$S/r.err")"
   eq "fault fail_at=4: tree byte-for-byte untouched" "$(manifest "$TF")" "$BF"
-  eq "fault fail_at=4: inode/size/mtime untouched" "$(stat -c '%i %s %Y' "$TF/state/catalog/okphotos.db")" "$FSTAT"
-  eq "fault fail_at=4: still v1" "$(sqlite3 "$TF/state/catalog/okphotos.db" 'PRAGMA user_version;')" 1
+  eq "fault fail_at=4: inode/size/mtime untouched" "$(st_ism "$TF/state/catalog/okphotos.db")" "$FSTAT"
+  eq "fault fail_at=4: still v1" "$(sqlite3 "file:$TF/state/catalog/okphotos.db?immutable=1" 'PRAGMA user_version;')" 1
   eq "fault fail_at=4: zero rollback copies" "$(count_rollbacks "$TF/state/catalog/okphotos.db")" 0
   no_leftovers "fault fail_at=4" "$TF/state/catalog/okphotos.db"
   # Normal retry start after failed upgrade succeeds cleanly and preserves rollback copy.
@@ -818,19 +821,19 @@ if [ -n "$HBIN" ]; then
     mkgo_ver "$TC" 1
     CDB="$TC/state/catalog/okphotos.db"
     ORIG_SHA=$(sha256sum <"$CDB" | cut -c1-64)
-    ORIG_STAT=$(stat -c '%i %s %Y' "$CDB")
+    ORIG_STAT=$(st_ism "$CDB")
     OKPHOTOS_MIGRATE_CRASH_AT="$stage" timeout 20 "$HBIN" --state "$TC/state" --cache "$TC/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
     eq "crash $stage: exit 77" "$?" 77
     eq "crash $stage: original sha unchanged" "$(sha256sum <"$CDB" | cut -c1-64)" "$ORIG_SHA"
-    eq "crash $stage: original inode/size/mtime unchanged" "$(stat -c '%i %s %Y' "$CDB")" "$ORIG_STAT"
-    eq "crash $stage: still v1" "$(sqlite3 "$CDB" 'PRAGMA user_version;')" 1
+    eq "crash $stage: original inode/size/mtime unchanged" "$(st_ism "$CDB")" "$ORIG_STAT"
+    eq "crash $stage: still v1" "$(sqlite3 "file:$CDB?immutable=1" 'PRAGMA user_version;')" 1
     eq "crash $stage: zero rollback copies before install" "$(count_rollbacks "$CDB")" 0
     for sfx in .pre-upgrade .pre-upgrade.tmp -wal -shm -journal; do
       [ ! -e "${CDB}${sfx}" ] && pass || fail "crash $stage: unexpected ${CDB}${sfx}"
     done
     SDIR=$(find "$TC/state/catalog" -maxdepth 1 -name ".okphotos.db.upgrade-*" | head -1)
     [ -d "$SDIR" ] && pass || fail "crash $stage: expected private scratch dir"
-    [ -n "$SDIR" ] && eq "crash $stage: scratch dir mode 700" "$(stat -c '%a' "$SDIR")" 700
+    [ -n "$SDIR" ] && eq "crash $stage: scratch dir mode 700" "$(st_mode "$SDIR")" 700
     # Clean retry succeeds, removes abandoned scratch dir, and creates rollback copy.
     start_bin native "$BIN" --state "$TC/state" --cache "$TC/cache" || { fail "crash $stage retry: start failed: $(cat "$S/d.err")"; continue; }
     req GET /api/status
@@ -851,7 +854,7 @@ if [ -n "$HBIN" ]; then
   eq "crash after_commit 0644: exit 77" "$?" 77
   start_bin native "$BIN" --state "$T644/state" --cache "$T644/cache" || fail "crash after_commit 0644 retry: $(cat "$S/d.err")"
   stop_srv
-  eq "crash after_commit 0644 retry: mode preserved" "$(stat -c '%a' "$DB644")" 644
+  eq "crash after_commit 0644 retry: mode preserved" "$(st_mode "$DB644")" 644
   verify_upgraded_db "crash after_commit 0644 retry" "$DB644" 2
   verify_rollback_copy "crash after_commit 0644 retry" "$DB644" 2 "$SHA644" 1
 
@@ -862,21 +865,21 @@ if [ -n "$HBIN" ]; then
   mkgo_ver "$TR" 1
   RDB="$TR/state/catalog/okphotos.db"
   R_ORIG_SHA=$(sha256sum <"$RDB" | cut -c1-64)
-  R_ORIG_STAT=$(stat -c '%i %s %Y' "$RDB")
+  R_ORIG_STAT=$(st_ism "$RDB")
   OKPHOTOS_MIGRATE_CRASH_AT=after_rollback timeout 20 "$HBIN" --state "$TR/state" --cache "$TR/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
   eq "crash after_rollback: exit 77" "$?" 77
   eq "crash after_rollback: original sha unchanged" "$(sha256sum <"$RDB" | cut -c1-64)" "$R_ORIG_SHA"
-  eq "crash after_rollback: original inode/size/mtime unchanged" "$(stat -c '%i %s %Y' "$RDB")" "$R_ORIG_STAT"
-  eq "crash after_rollback: still v1" "$(sqlite3 "$RDB" 'PRAGMA user_version;')" 1
+  eq "crash after_rollback: original inode/size/mtime unchanged" "$(st_ism "$RDB")" "$R_ORIG_STAT"
+  eq "crash after_rollback: still v1" "$(sqlite3 "file:$RDB?immutable=1" 'PRAGMA user_version;')" 1
   verify_rollback_copy "crash after_rollback" "$RDB" 1 "$R_ORIG_SHA" 1
   FIRST_RB=$(find "$TR/state/catalog" -maxdepth 1 -name 'okphotos.db.replaced-v1-*' | head -n 1)
-  FIRST_RB_STAT=$(stat -c '%i %s %Y' "$FIRST_RB")
+  FIRST_RB_STAT=$(st_ism "$FIRST_RB")
   start_bin native "$BIN" --state "$TR/state" --cache "$TR/cache" || fail "crash after_rollback retry: $(cat "$S/d.err")"
   req GET /api/status
   eq "crash after_rollback retry: status" "$ST/$(jq -r .library.schema "$S/body")/$(jq -r .library.library_id "$S/body")" "200/$LAST/$LIB"
   stop_srv
   verify_upgraded_db "crash after_rollback retry" "$RDB" 1
-  eq "crash after_rollback retry: first rollback untouched" "$(stat -c '%i %s %Y' "$FIRST_RB")" "$FIRST_RB_STAT"
+  eq "crash after_rollback retry: first rollback untouched" "$(st_ism "$FIRST_RB")" "$FIRST_RB_STAT"
   eq "crash after_rollback retry: first rollback sha intact" "$(sha256sum <"$FIRST_RB" | cut -c1-64)" "$R_ORIG_SHA"
   eq "crash after_rollback retry: non-clobbering second rollback" "$(count_rollbacks "$RDB" 1)" 2
 
@@ -889,12 +892,12 @@ if [ -n "$HBIN" ]; then
   I_ORIG_SHA=$(sha256sum <"$IDB" | cut -c1-64)
   OKPHOTOS_MIGRATE_CRASH_AT=after_install timeout 20 "$HBIN" --state "$TI/state" --cache "$TI/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
   eq "crash after_install: exit 77" "$?" 77
-  eq "crash after_install: already schema $LAST" "$(sqlite3 "$IDB" 'PRAGMA user_version;')" "$LAST"
-  eq "crash after_install: integrity_check" "$(sqlite3 "$IDB" 'PRAGMA integrity_check;')" ok
+  eq "crash after_install: already schema $LAST" "$(sqlite3 "file:$IDB?immutable=1" 'PRAGMA user_version;')" "$LAST"
+  eq "crash after_install: integrity_check" "$(sqlite3 "file:$IDB?immutable=1" 'PRAGMA integrity_check;')" ok
   verify_rollback_copy "crash after_install" "$IDB" 1 "$I_ORIG_SHA" 1
   SDIR=$(find "$TI/state/catalog" -maxdepth 1 -name ".okphotos.db.upgrade-*" | head -1)
   [ -d "$SDIR" ] && pass || fail "crash after_install: expected empty scratch dir"
-  [ -n "$SDIR" ] && eq "crash after_install: scratch dir mode 700" "$(stat -c '%a' "$SDIR")" 700
+  [ -n "$SDIR" ] && eq "crash after_install: scratch dir mode 700" "$(st_mode "$SDIR")" 700
   start_bin native "$BIN" --state "$TI/state" --cache "$TI/cache" || fail "crash after_install retry: start failed: $(cat "$S/d.err")"
   grep -q "upgraded catalog" "$S/d.err" && fail "crash after_install retry: unexpectedly re-upgraded" || pass
   req GET /api/status
@@ -986,8 +989,8 @@ if [ -n "$GOD" ]; then
       req GET /api/folders
       eq "go sigkill native: WAL folder served" "$ST/$(jq '[.folders[] | select(.name=="GoFirstOpenWal")] | length' "$S/body")" 200/1
       stop_srv
-      eq "go sigkill native: integrity_check" "$(sqlite3 "$GKDB" 'PRAGMA integrity_check;')" ok
       no_leftovers "go sigkill native" "$GKDB"
+      eq "go sigkill native: integrity_check" "$(sqlite3 "$GKDB" 'PRAGMA integrity_check;')" ok
     else
       fail "go sigkill: native failed to open first-open crash DB: $(cat "$S/d.err")"
     fi

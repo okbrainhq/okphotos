@@ -30,6 +30,7 @@
 # Isolated HOME, scratch under TMPDIR, numeric 127.0.0.1 only. Needs curl, jq, sqlite3,
 # sha256sum, python3, cc and okphotoctl (OKPHOTOCTL, default build/okphotoctl).
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "state_rebuild.sh: $BIN is not executable" >&2; exit 1; }
@@ -132,7 +133,9 @@ tree() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha
 id_of() { sql "SELECT id FROM assets WHERE name = '$1'"; }
 N=("$BIN" --state "$ST" --cache "$CA")
 rebuild() { # [BODY]: RID, $S/job
-  req POST /api/storage/rebuild "${1:-{\}}"
+  local body=${1:-}
+  [ -n "$body" ] || body='{}'
+  req POST /api/storage/rebuild "$body"
   eq "rebuild accepted" "$CODE" 202
   waitjob "$(j .job_id)"
   RID=$(jq -r .job.result.rebuild_id "$S/job")
@@ -213,7 +216,7 @@ eq "report" "$(jq -c '[.assets, .by_tier, .folders, .stacks, .edited, .sidecars_
   "[6,{\"picked\":1,\"working\":5},2,1,1,3,0,\"$LIB\"]"
 eq "report: lists" "$(jq -c '[(.duplicates | map(.path)), (.damaged | map(.path + ": " + .reason)), (.failed | map(.path)), (.no_sidecar | length), .renamed]' "$S/rep.json")" \
   '[["Copies/a-copy.jpg"],["Trip/empty.jpg: empty: not catalogued"],["README.txt"],3,[]]'
-eq "candidate: private file, nothing beside it but its records" "$(stat -c %a "$RB/candidate.db")/$(ls "$RB" | tr '\n' ' ')" "600/candidate.db rebuild.json report.json "
+eq "candidate: private file, nothing beside it but its records" "$(st_mode "$RB/candidate.db")/$(ls "$RB" | tr '\n' ' ')" "600/candidate.db rebuild.json report.json "
 req GET /api/storage/rebuild
 eq "candidate shown with its report" "$(j -c '[.candidate.rebuild_id, .candidate.assets, .candidate.complete, .candidate.report.stacks, .candidate.library_id]')" "[\"$RID\",6,true,1,\"$LIB\"]"
 req GET /api/status
@@ -297,7 +300,7 @@ eq "reads from the new catalog at once" "$CODE/$(j '.items | length')" 200/5
 req GET /api/storage/rebuild
 eq "installed" "$(j -c '[.candidate, .install_pending, .last_install.state, .last_install.rebuild_id, .last_install.replaced]')" "[null,null,\"installed\",\"$RID\",\"$REPL\"]"
 eq "no journal, no candidate left" "$(ls "$RB" | grep -c -e '^install.json$' -e '^candidate.db$' -e '^rebuild.json$')" 0
-eq "previous catalog kept whole, one name each" "$(sqlite3 "file:$ST/catalog/$REPL?immutable=1" "SELECT rating FROM assets WHERE name = 'b.jpg'")/$(stat -c %h "$DB")/$(stat -c %a "$DB")/$(stat -c %h "$ST/catalog/$REPL")" 2/1/600/1
+eq "previous catalog kept whole, one name each" "$(sqlite3 "file:$ST/catalog/$REPL?immutable=1" "SELECT rating FROM assets WHERE name = 'b.jpg'")/$(st_nlink "$DB")/$(st_mode "$DB")/$(st_nlink "$ST/catalog/$REPL")" 2/1/600/1
 eq "the rebuilt catalog: what the sidecars say" "$(sql "SELECT rating FROM assets WHERE name = 'b.jpg'")/$(sql 'SELECT count(*) FROM assets')" 0/6
 eq "config.json's copies in the new catalog" "$(sql "SELECT value FROM settings WHERE key = 'root.working'")|$(sql "SELECT json_valid(value) FROM settings WHERE key = 'config'")" "$WK|1"
 req POST /api/assets/marks "{\"ids\":[$(id_of b.jpg)],\"rating\":1}"
@@ -314,7 +317,8 @@ waitjob "$(j .job_id)"
 eq "a second live install: both previous catalogs kept" "$(jq -r .job.state "$S/job")/$(ls "$ST/catalog" | grep -c '^okphotos.db.replaced-')" "done/$((NR0 + 2))"
 kill -0 "$PID0" 2>/dev/null && pass || fail "the daemon did not survive the second install"
 stop
-eq "integrity after the live installs" "$(sql 'PRAGMA integrity_check')/$(sql 'PRAGMA foreign_key_check' | wc -l)/$(ls "$DB-wal" "$DB-shm" 2>/dev/null | wc -l)" ok/0/0
+WAL_LEFT=$(ls "$DB-wal" "$DB-shm" 2>/dev/null | wc -l)
+eq "integrity after the live installs" "$(sql 'PRAGMA integrity_check')/$(sql 'PRAGMA foreign_key_check' | wc -l)/$WAL_LEFT" ok/0/0
 start "${N[@]}"
 req GET /api/status
 eq "a restart opens the live-installed catalog as any other" "$(j -c '[.library.library_id, .library.assets]')" "[\"$LIB\",6]"
@@ -429,7 +433,7 @@ if [ -n "$HOOKS" ] && [ -x "$HOOKS" ]; then
     eq "live point $P: completed" "$(j -c '[.install_pending, .last_install.state, .last_install.rebuild_id]')" "[null,\"installed\",\"$RID\"]"
     [ -f "$ST/catalog/$(j .last_install.replaced)" ] && pass || fail "live point $P: previous catalog not kept"
     req GET /api/status
-    eq "live point $P: library" "$(j .library.assets)/$(stat -c %h "$DB")" 6/1
+    eq "live point $P: library" "$(j .library.assets)/$(st_nlink "$DB")" 6/1
     stop
   done
   # (b) the journal a kill left (point 10: staged, nothing swapped) and a second kill while the
@@ -450,7 +454,7 @@ if [ -n "$HOOKS" ] && [ -x "$HOOKS" ]; then
     eq "point $P: completed" "$(j -c '[.install_pending, .last_install.state, .last_install.rebuild_id]')" "[null,\"installed\",\"$RID\"]"
     [ -f "$ST/catalog/$(j .last_install.replaced)" ] && pass || fail "point $P: previous catalog not kept"
     req GET /api/status
-    eq "point $P: library" "$(j .library.assets)/$(stat -c %h "$DB")" 6/1
+    eq "point $P: library" "$(j .library.assets)/$(st_nlink "$DB")" 6/1
     stop
   done
   # a journal left staged, then the catalog changes before the next start (another daemon served
@@ -474,12 +478,12 @@ if [ -n "$HOOKS" ] && [ -x "$HOOKS" ]; then
   start OKPHOTOS_TEST_REBUILD_FAIL=open "${H[@]}"
   PID0=$SERVER
   rebuild
-  INO=$(stat -c %i "$DB")
+  INO=$(st_ino "$DB")
   req POST /api/storage/rebuild/install "{\"rebuild_id\":\"$RID\",\"replace\":true}"
   waitjob "$(j .job_id)" failed
   eq "a new catalog that does not open: not installed" "$(jq -r .job.error.error "$S/job")/$(jq -r '.job.result // "none"' "$S/job")" snapshot_invalid/none
   kill -0 "$PID0" 2>/dev/null && pass || fail "the daemon did not survive the refused catalog"
-  eq "the previous catalog is the catalog again (same file), nothing kept of the attempt" "$(stat -c %i "$DB")/$(stat -c %h "$DB")/$(ls "$ST/catalog" | grep -c '^okphotos.db.replaced-')/$(ls "$RB" | grep -c '^install.json$')" "$INO/1/$NREPL/0"
+  eq "the previous catalog is the catalog again (same file), nothing kept of the attempt" "$(st_ino "$DB")/$(st_nlink "$DB")/$(ls "$ST/catalog" | grep -c '^okphotos.db.replaced-')/$(ls "$RB" | grep -c '^install.json$')" "$INO/1/$NREPL/0"
   req GET /api/status
   eq "served again by the same process" "$CODE/$(j .library.assets)" 200/6
   eq "its rows, not the candidate's" "$(sql "SELECT rating FROM assets WHERE name = 'b.jpg'")" 4
@@ -551,7 +555,7 @@ okd_put() { # SHARE ROLE REL FILE
 okd_rm() { curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'X-OKDisk-API: 1' "$FURL/remove?library=$LIB3&path=$(qe "$3")&role=$2&root=$1"; }
 sidecar() { # FILE OUT MARKS-JSON [EXTRA]
   printf '{"format":"okphotos-sidecar","version":1,"sha256":"%s","size":%s,"meta_rev":4,"marks":%s,"keywords":["remote"],"edit_rev":0,"edit":null,"imported_at":"2026-11-01T08:00:00Z"%s}\n' \
-    "$(sha256sum <"$1" | cut -c1-64)" "$(stat -c %s "$1")" "$3" "${4-}" >"$2"
+    "$(sha256sum <"$1" | cut -c1-64)" "$(st_size "$1")" "$3" "${4-}" >"$2"
 }
 okd_mkdir() { curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'X-OKDisk-API: 1' "$FURL/mkdir?library=$LIB3&path=$(qe "$3")&role=$2&root=$1"; }
 eq "shares" "$(okd_marker W3 working)/$(okd_marker P3 picked)/$(okd_mkdir W3 working Remote)/$(okd_mkdir P3 picked Remote)" 204/204/204/204

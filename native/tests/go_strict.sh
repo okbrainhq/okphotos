@@ -18,6 +18,7 @@
 # accept or refuse it the same, and okphotosd reopens the library after the native daemon wrote
 # config.json.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 GOD=${OKPHOTOSD:-}
@@ -240,7 +241,7 @@ stop
 # ---- 3. temp_dir: checked as CheckTempDir, never created ---------------------------------------
 cfg_temp() { # T DIR
   cp "$S/base.json" "$1/state/config.json"
-  sed -i "s|^  \"roots\": {|  \"roots\": {|; s|$T0|$1|g" "$1/state/config.json"
+  sed_i "s|^  \"roots\": {|  \"roots\": {|; s|$T0|$1|g" "$1/state/config.json"
   variant "$1" '  }
 }' "  },
   \"temp_dir\": \"$2\"

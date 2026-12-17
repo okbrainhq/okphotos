@@ -30,6 +30,7 @@
 # the import still finishes).
 # Needs curl, jq, sqlite3, sha256sum, cc.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "state_import.sh: $BIN is not executable" >&2; exit 1; }
@@ -122,17 +123,14 @@ hold_stores() { mv "$1/working/.okphotos/root.json" "$1/working/.okphotos/held-r
 release_stores() { mv "$1/working/.okphotos/held-root.json" "$1/working/.okphotos/root.json"; }
 
 # Every path below DIR with type, mode, size, mtime and content hash.
-manifest() {
-  (cd "$1" && find . -printf '%p %y %m %s %T@\n' | LC_ALL=C sort &&
-    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum)
-}
+manifest() { tree_manifest "$1" mtime; }
 
 URL=
 start() { # start [ENV=VALUE...] -- ARGS...: serve with $DAEMON (default $BIN), set URL
   local envs=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
   shift
-  env "${envs[@]}" "${DAEMON:-$BIN}" "$@" --port 0 >"$S/d.out" 2>>"$S/d.err" </dev/null &
+  env ${envs[@]+"${envs[@]}"} "${DAEMON:-$BIN}" "$@" --port 0 >"$S/d.out" 2>>"$S/d.err" </dev/null &
   SERVER=$!
   URL=
   for _ in $(seq 150); do
@@ -224,7 +222,7 @@ inbox_ok() { # NAME IMPORT_ID
     local ext
     ext=$(inbox_ext "$rel")
     local f="$T/state/inbox/$id/$hex.$ext"
-    [ -f "$f" ] && [ "$(stat -c %s "$f")" = "$size" ] && [ "$(sha "$f")" = "$hex" ] || { echo "  inbox file $f wrong" >&2; bad=1; }
+    [ -f "$f" ] && [ "$(st_size "$f")" = "$size" ] && [ "$(sha "$f")" = "$hex" ] || { echo "  inbox file $f wrong" >&2; bad=1; }
     local op
     op=$(q "SELECT count(*) || '|' || group_concat(src_root || ' ' || src || ' ' || dst_root || ' ' || dst || ' ' || step || ' ' || state || ' ' || bytes)
            FROM ops WHERE asset_id = $aid AND kind = 'store'")
@@ -269,7 +267,7 @@ jpg 440x240 "$IMG/q.jpg"
 dng 256 192 1 "$IMG/r1.dng"
 dng 256 192 2 "$IMG/r2.dng"
 dng 256 192 3 "$IMG/r3.dng"
-"$S/mkdng" 256 192 9 "$S/full.dng" && head -c $(($(stat -c %s "$S/full.dng") - 20000)) "$S/full.dng" >"$IMG/trunc.dng"
+"$S/mkdng" 256 192 9 "$S/full.dng" && head -c $(($(st_size "$S/full.dng") - 20000)) "$S/full.dng" >"$IMG/trunc.dng"
 
 # ---- 1. a Go tree, the source checks ------------------------------------------------------------
 T="$S/go1"
@@ -291,7 +289,7 @@ cp "$IMG/d.jpg" "$SRC/day2/d.jpg"
 cp "$IMG/e.jpg" "$SRC/day2/Name.ext-way-too-long-x"  # no usable extension: inbox name <sha>.bin
 mkdir -p "$SRC/day2/sub"
 cp "$IMG/f.jpg" "$SRC/day2/sub/f.jpg"
-TZ=UTC touch -d '2026-11-01 10:00:00' "$SRC"/day1/* "$SRC"/day2/*
+touch_utc '2026-11-01 10:00:00' "$SRC"/day1/* "$SRC"/day2/*
 SRC_BEFORE=$(manifest "$SRC")
 
 
@@ -327,7 +325,7 @@ eq "fs/list: 200" "$ST" 200
 eq "fs/list: entries (dot names left out, symlink listed by its target)" "$(jq -c '[.entries[] | [.name, .dir, .readable]]' "$S/body")" \
   '[["a.jpg",false,true],["empty.jpg",false,true],["L1000.DNG",false,true],["L1000.JPG",false,true],["link.jpg",false,true],["same-as-a.jpg",false,true]]'
 eq "fs/list: parent, in_root" "$(jq -c '[.parent, .in_root, .truncated]' "$S/body")" "[\"$SRC\",null,false]"
-eq "fs/list: size and whole-second UTC mtime" "$(jq -r '.entries[0] | "\(.size) \(.mtime)"' "$S/body")" "$(stat -c %s "$SRC/day1/a.jpg") 2026-11-01T10:00:00Z"
+eq "fs/list: size and whole-second UTC mtime" "$(jq -r '.entries[0] | "\(.size) \(.mtime)"' "$S/body")" "$(st_size "$SRC/day1/a.jpg") 2026-11-01T10:00:00Z"
 req GET "/api/fs/list?path=$SRC"
 eq "fs/list: directories only by default" "$(jq -c '[.entries[] | .name]' "$S/body")" '["day1","day2"]'
 req GET /api/fs/list
@@ -388,12 +386,12 @@ eq "folders" "$(q "SELECT group_concat(path, ',') FROM (SELECT path FROM folders
 inbox_ok "import 1" i_00001
 eq "inbox name without a usable extension" "$(ls "$T/state/inbox/i_00001" | grep -c "^$(sha "$IMG/e.jpg").bin$")" 1
 eq "inbox file of a DNG" "$(ls "$T/state/inbox/i_00001" | grep -c "^$(sha "$IMG/r1.dng").dng$")" 1
-eq "inbox file mode" "$(stat -c %a "$T/state/inbox/i_00001/$(sha "$IMG/a.jpg").jpg")" 600
+eq "inbox file mode" "$(st_mode "$T/state/inbox/i_00001/$(sha "$IMG/a.jpg").jpg")" 600
 H=$(sha "$IMG/a.jpg") R=$(sha "$IMG/r1.dng")
 ok "thumbnail in CACHE" "[ -s '$T/cache/thumbs/${H:0:2}/${H:2:2}/$H-0.jpg' ]"
 ok "preview in CACHE" "[ -s '$T/cache/previews/${H:0:2}/${H:2:2}/$H-0.jpg' ]"
 ok "DNG thumbnail in CACHE" "[ -s '$T/cache/thumbs/${R:0:2}/${R:2:2}/$R-0.jpg' ]"
-eq "CACHE and inbox directories are private (0700, as okphotosd makes them)" "$(stat -c %a "$T/cache/thumbs/${H:0:2}/${H:2:2}" "$T/state/inbox/i_00001")" "700
+eq "CACHE and inbox directories are private (0700, as okphotosd makes them)" "$(st_mode "$T/cache/thumbs/${H:0:2}/${H:2:2}" "$T/state/inbox/i_00001")" "700
 700"
 ok "embedded JPEG of the DNG in CACHE" "[ -s '$T/cache/embedded/${R:0:2}/${R:2:2}/$R.jpg' ]"
 eq "embedded dimensions recorded" "$(q "SELECT embedded_width > 0 AND embedded_height > 0 FROM assets WHERE name = 'L1000.DNG'")" 1
@@ -408,23 +406,55 @@ req GET "/api/assets?limit=50"
 eq "the library lists the imported assets with tier inbox" "$(jq -c '[.items[] | .tier] | unique' "$S/body")" '["inbox"]'
 
 # ---- 4. again: duplicates; a collision; the trash rule ---------------------------------------------
+CASE_INSENS=0
+: >"$S/.CaseCheck" && [ -e "$S/.casecheck" ] && CASE_INSENS=1
+rm -f "$S/.CaseCheck"
 scan "$SRC" "Trip"
 eq "rescan: everything a duplicate" "$(jq -c .counts "$S/scan")" '{"total":9,"new":0,"duplicate":8,"damaged":1,"collision":0}'
 SRC2="$S/src2"
 mkdir -p "$SRC2/day1"
-cp "$IMG/g.jpg" "$SRC2/day1/a.jpg"        # another file named a.jpg in Trip/day1: a-2.jpg
-cp "$IMG/h.jpg" "$SRC2/day1/A.JPG"        # and one more, case-folded: a-3.jpg... A-3.JPG
-cp "$IMG/r1.dng" "$SRC2/day1/again.dng"   # the bytes of an asset: a duplicate
-scan "$SRC2" "Trip"
-eq "scan 2: collisions" "$(jq -c .counts "$S/scan")" '{"total":3,"new":0,"duplicate":1,"damaged":0,"collision":2}'
-req GET "/api/import/scan/$SCAN/items"
-eq "scan 2: dest names" "$(jq -c '[.items[] | [.rel, .status, .dest_name]]' "$S/body")" \
-  '[["day1/A.JPG","collision","A-2.JPG"],["day1/a.jpg","collision","a-3.jpg"],["day1/again.dng","duplicate","again.dng"]]'
-import
-wait_job "$IJOB"
-eq "import 2: done" "$JSTATE/$IMPORT" done/i_00002
-eq "import 2: collisions" "$(jq -c '[.imported, .duplicates, [.collisions[] | [.rel, .dest_name]]]' "$S/result")" '[2,1,[["day1/A.JPG","A-2.JPG"],["day1/a.jpg","a-3.jpg"]]]'
-inbox_ok "import 2" i_00002
+if [ "$CASE_INSENS" = 0 ]; then
+  cp "$IMG/g.jpg" "$SRC2/day1/a.jpg"        # another file named a.jpg in Trip/day1: a-2.jpg
+  cp "$IMG/h.jpg" "$SRC2/day1/A.JPG"        # and one more, case-folded: a-3.jpg... A-3.JPG
+  cp "$IMG/r1.dng" "$SRC2/day1/again.dng"   # the bytes of an asset: a duplicate
+  scan "$SRC2" "Trip"
+  eq "scan 2: collisions" "$(jq -c .counts "$S/scan")" '{"total":3,"new":0,"duplicate":1,"damaged":0,"collision":2}'
+  req GET "/api/import/scan/$SCAN/items"
+  eq "scan 2: dest names" "$(jq -c '[.items[] | [.rel, .status, .dest_name]]' "$S/body")" \
+    '[["day1/A.JPG","collision","A-2.JPG"],["day1/a.jpg","collision","a-3.jpg"],["day1/again.dng","duplicate","again.dng"]]'
+  import
+  wait_job "$IJOB"
+  eq "import 2: done" "$JSTATE/$IMPORT" done/i_00002
+  eq "import 2: collisions" "$(jq -c '[.imported, .duplicates, [.collisions[] | [.rel, .dest_name]]]' "$S/result")" '[2,1,[["day1/A.JPG","A-2.JPG"],["day1/a.jpg","a-3.jpg"]]]'
+  inbox_ok "import 2" i_00002
+  IMP_A3=i_00002
+else
+  # On a case-insensitive filesystem (default macOS APFS), A.JPG and a.jpg cannot coexist in one
+  # source directory; exercise the same case-folded collision sequence across two imports.
+  cp "$IMG/h.jpg" "$SRC2/day1/A.JPG"        # collides case-insensitively with a.jpg -> A-2.JPG
+  cp "$IMG/r1.dng" "$SRC2/day1/again.dng"   # the bytes of an asset: a duplicate
+  scan "$SRC2" "Trip"
+  eq "scan 2: collisions" "$(jq -c .counts "$S/scan")" '{"total":2,"new":0,"duplicate":1,"damaged":0,"collision":1}'
+  req GET "/api/import/scan/$SCAN/items"
+  eq "scan 2: dest names" "$(jq -c '[.items[] | [.rel, .status, .dest_name]]' "$S/body")" \
+    '[["day1/A.JPG","collision","A-2.JPG"],["day1/again.dng","duplicate","again.dng"]]'
+  import
+  wait_job "$IJOB"
+  eq "import 2: done" "$JSTATE/$IMPORT" done/i_00002
+  eq "import 2: collisions" "$(jq -c '[.imported, .duplicates, [.collisions[] | [.rel, .dest_name]]]' "$S/result")" '[1,1,[["day1/A.JPG","A-2.JPG"]]]'
+  inbox_ok "import 2" i_00002
+  # Reuse $SRC2 so recent-import sources stay [src5, src4, src3, src2, src].
+  rm -f "$SRC2/day1/A.JPG" "$SRC2/day1/again.dng"
+  cp "$IMG/g.jpg" "$SRC2/day1/a.jpg"        # collides with a.jpg and A-2.JPG -> a-3.jpg
+  scan "$SRC2" "Trip"
+  eq "scan 2b: second collision" "$(jq -c .counts "$S/scan")" '{"total":1,"new":0,"duplicate":0,"damaged":0,"collision":1}'
+  import
+  wait_job "$IJOB"
+  eq "import 2b: done" "$JSTATE/$IMPORT" done/i_00003
+  eq "import 2b: a-3.jpg" "$(jq -c '[.imported, [.collisions[] | [.rel, .dest_name]]]' "$S/result")" '[1,[["day1/a.jpg","a-3.jpg"]]]'
+  inbox_ok "import 2b" i_00003
+  IMP_A3=i_00003
+fi
 # Trash a.jpg: the same bytes import again (independent copy, a derived rendition key), and
 # the name is still reserved (Trash keeps names): a collision.
 AID=$(q "SELECT id FROM assets WHERE name = 'a.jpg'")
@@ -437,14 +467,15 @@ scan "$SRC3" "Trip"
 eq "scan 3: only Trash has the bytes: imported, the name is taken" "$(jq -c .counts "$S/scan")" '{"total":1,"new":0,"duplicate":0,"damaged":0,"collision":1}'
 import
 wait_job "$IJOB"
+IMP_TRASH=$IMPORT
 eq "import 3: done" "$JSTATE/$(r .imported)" done/1
-NEWID=$(q "SELECT id FROM assets WHERE import_id = 'i_00003'")
+NEWID=$(q "SELECT id FROM assets WHERE import_id = '$IMP_TRASH'")
 eq "re-import of Trash: file_sha256 is the content, sha256 a derived key" \
   "$(q "SELECT lower(hex(file_sha256)) = '$H' AND lower(hex(sha256)) <> '$H' AND name = 'a-4.jpg' FROM assets WHERE id = $NEWID")" 1
 DK=$(q "SELECT lower(hex(sha256)) FROM assets WHERE id = $NEWID")
 ok "renditions seeded under the derived key" "[ -s '$T/cache/thumbs/${DK:0:2}/${DK:2:2}/$DK-0.jpg' ]"
-inbox_ok "import 3" i_00003
-eq "import 3: inbox file named by the content hash" "$(ls "$T/state/inbox/i_00003")" "$H.jpg"
+inbox_ok "import 3" "$IMP_TRASH"
+eq "import 3: inbox file named by the content hash" "$(ls "$T/state/inbox/$IMP_TRASH")" "$H.jpg"
 sound "duplicates"
 stop
 
@@ -512,14 +543,14 @@ stop
 # no_space: an empty inbox cannot fit the file either -> failed, not waiting forever.
 T2="$S/go2"
 mkgo "$T2"
-sed -i 's/"inbox_min_free_bytes": 1073741824/"inbox_min_free_bytes": 1000000000000000/' "$T2/state/config.json"
+sed_i 's/"inbox_min_free_bytes": 1073741824/"inbox_min_free_bytes": 1000000000000000/' "$T2/state/config.json"
 start -- --state "$T2/state" --cache "$T2/cache"
 scan "$SRC4" "Full"
 import
 wait_job "$IJOB"
 eq "no_space: the import ends" "$JSTATE" done
 eq "no_space: every file failed" "$(jq -c '[.imported, (.failed_count // (.failed | length))]' "$S/result")" '[0,2]'
-eq "no_space: the rows" "$(sqlite3 -batch "$T2/state/catalog/okphotos.db" "SELECT group_concat(state || ':' || error || ':' || message, '|') FROM import_files")" "failed:no_space:$(stat -c %s "$SRC4/d/i.jpg") bytes do not fit under the inbox high-water mark|failed:no_space:$(stat -c %s "$SRC4/d/k.jpg") bytes do not fit under the inbox high-water mark"
+eq "no_space: the rows" "$(sqlite3 -batch "$T2/state/catalog/okphotos.db" "SELECT group_concat(state || ':' || error || ':' || message, '|') FROM import_files")" "failed:no_space:$(st_size "$SRC4/d/i.jpg") bytes do not fit under the inbox high-water mark|failed:no_space:$(st_size "$SRC4/d/k.jpg") bytes do not fit under the inbox high-water mark"
 stop
 DB="$T2/state/catalog/okphotos.db"
 sound "no_space"
@@ -591,7 +622,9 @@ cp "$IMG/n.jpg" "$T/working/Trip/IP/s.jpg"
 cp "$IMG/c.jpg" "$T/working/top.jpg"                 # top of the root: photos live in folders
 cp "$IMG/o.jpg" "$T/working/Trip/day1/a-3.jpg"       # where a queued store operation writes: known
 cp "$IMG/o.jpg" "$T/working/Trip/IP/ZZ.jpg"
-cp "$IMG/m.jpg" "$T/working/Trip/IP/zz.jpg"           # the folder has ZZ.jpg (case-folded): dest_exists
+if [ "$CASE_INSENS" = 0 ]; then
+  cp "$IMG/m.jpg" "$T/working/Trip/IP/zz.jpg"           # the folder has ZZ.jpg (case-folded): dest_exists
+fi
 cp "$IMG/q.jpg" "$T/picked/P/y.jpg"                  # picked without a sidecar: flag pick (R4)
 cp "$IMG/k.jpg" "$T/picked/P/k.jpg"                  # the bytes of an asset (import 4): known
 cp "$IMG/l.jpg" "$T/picked/P/bad.jpg"
@@ -610,10 +643,15 @@ eq "in-place: 202" "$ST" 202
 wait_job "$(j .job_id)"
 eq "in-place: done" "$JSTATE" done
 # (The job result is the progress message, at most 255 bytes: counts only when it is longer.)
-eq "in-place: result" "$(jq -c '[.added, .known, (.damaged_count // (.damaged | length)), (.failed_count // (.failed | length))]' "$S/result")" \
-  '[6,3,1,2]'
-grep -q 'add in place: working:Trip/IP/zz.jpg: the folder "Trip/IP" already has another photo named "zz.jpg"' "$S/d.err" && pass ||
-  fail "in-place: dest_exists of zz.jpg: $(grep 'add in place' "$S/d.err" | tail -5)"
+if [ "$CASE_INSENS" = 0 ]; then
+  eq "in-place: result" "$(jq -c '[.added, .known, (.damaged_count // (.damaged | length)), (.failed_count // (.failed | length))]' "$S/result")" \
+    '[6,3,1,2]'
+  grep -q 'add in place: working:Trip/IP/zz.jpg: the folder "Trip/IP" already has another photo named "zz.jpg"' "$S/d.err" && pass ||
+    fail "in-place: dest_exists of zz.jpg: $(grep 'add in place' "$S/d.err" | tail -5)"
+else
+  eq "in-place: result" "$(jq -c '[.added, .known, (.damaged_count // (.damaged | length)), (.failed_count // (.failed | length))]' "$S/result")" \
+    '[6,3,1,1]'
+fi
 grep -q 'add in place: working:top.jpg: working:top.jpg is at the top of the root; photos live in folders' "$S/d.err" && pass ||
   fail "in-place: top of the root"
 eq "in-place: a place a queued store operation writes is known, not added" "$(q "SELECT count(*) FROM assets WHERE stored_path = 'Trip/day1/a-3.jpg'")" 0
@@ -632,7 +670,11 @@ eq "in-place: stacked pair" "$(q "SELECT group_concat(name || ':' || stack_top, 
 ok "in-place: thumbnail in CACHE" "[ -s '$T/cache/thumbs/${XH:0:2}/${XH:2:2}/$XH-0.jpg' ]"
 req POST /api/import/in-place '{"folder":"Trip/IP","tier":"working"}'
 wait_job "$(j .job_id)"
-eq "in-place again: everything known" "$(jq -c '[.added, .known, (.damaged_count // (.damaged | length)), (.failed_count // (.failed | length))]' "$S/result")" '[0,5,1,1]'
+if [ "$CASE_INSENS" = 0 ]; then
+  eq "in-place again: everything known" "$(jq -c '[.added, .known, (.damaged_count // (.damaged | length)), (.failed_count // (.failed | length))]' "$S/result")" '[0,5,1,1]'
+else
+  eq "in-place again: everything known" "$(jq -c '[.added, .known, (.damaged_count // (.damaged | length)), (.failed_count // (.failed | length))]' "$S/result")" '[0,5,1,0]'
+fi
 req POST /api/import/in-place '{"folder":"Nope","tier":"working"}'
 wait_job "$(j .job_id)"
 eq "in-place: a missing folder is nothing to add" "$JSTATE/$(jq -c '[.added, .known]' "$S/result")" 'done/[0,0]'
@@ -652,7 +694,7 @@ eq "stores: a foreign file at the destination fails the store" "$(q "SELECT a.na
   "a-3.jpg:put:dest_exists"
 eq "stores: the foreign file is untouched" "$(sha "$T/working/Trip/day1/a-3.jpg")" "$(sha "$IMG/o.jpg")"
 eq "stores: that asset stays in the inbox" "$(q "SELECT tier || '|' || local_state FROM assets WHERE name = 'a-3.jpg'")" "|inbox"
-eq "stores: its inbox copy is kept" "$(find "$T/state/inbox" -type f | wc -l)/$(sha "$T/state/inbox/i_00002/$(sha "$IMG/g.jpg").jpg")" "1/$(sha "$IMG/g.jpg")"
+eq "stores: its inbox copy is kept" "$(find "$T/state/inbox" -type f | wc -l)/$(sha "$T/state/inbox/$IMP_A3/$(sha "$IMG/g.jpg").jpg")" "1/$(sha "$IMG/g.jpg")"
 bad=0
 while IFS='|' read -r name tier sp want st hex ls; do
   [ "$tier/$sp/$ls" = "working/$want/none" ] && [ "$st" = 1 ] && [ "$(sha "$T/working/$sp")" = "$hex" ] ||
@@ -720,7 +762,7 @@ DB="$T/state/catalog/okphotos.db"
 mkgo "$T"
 mkdir -m 700 "$T/pv"
 marker "$T/pv" previews
-sed -i "s#    \"backup\": \"$T/backup\"#    \"backup\": \"$T/backup\",\n    \"previews\": \"$T/pv\"#" "$T/state/config.json"
+python3 -I -c 'import sys; p,b,pv=sys.argv[1:4]; s=open(p).read().replace(f"    \"backup\": \"{b}\"", f"    \"backup\": \"{b}\",\n    \"previews\": \"{pv}\""); open(p,"w").write(s)' "$T/state/config.json" "$T/backup" "$T/pv"
 SRC9="$S/src9"
 mkdir -p "$SRC9/d"
 cp "$IMG/a.jpg" "$SRC9/d/a.jpg"
@@ -756,7 +798,7 @@ DB="$T/state/catalog/okphotos.db"
 mkgo "$T"
 mkdir -m 700 "$T/pv"
 marker "$T/pv" previews
-sed -i "s#    \"backup\": \"$T/backup\"#    \"backup\": \"$T/backup\",\n    \"previews\": \"$T/pv\"#" "$T/state/config.json"
+python3 -I -c 'import sys; p,b,pv=sys.argv[1:4]; s=open(p).read().replace(f"    \"backup\": \"{b}\"", f"    \"backup\": \"{b}\",\n    \"previews\": \"{pv}\""); open(p,"w").write(s)' "$T/state/config.json" "$T/backup" "$T/pv"
 SRC10="$S/src10"
 mkdir -p "$SRC10/d" "$SRC10/e"
 cp "$IMG/b.jpg" "$SRC10/d/b.jpg"

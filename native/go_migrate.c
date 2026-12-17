@@ -35,6 +35,7 @@
  *      is atomically installed with renameat() + fsync(dirfd).
  */
 #include "go_layout.h"
+#include "plat.h"
 #include "migrations.h"
 
 #include <dirent.h>
@@ -248,8 +249,8 @@ static int same_file_meta(const struct stat *a, const struct stat *b)
 {
     return S_ISREG(a->st_mode) && S_ISREG(b->st_mode) && a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
            a->st_uid == b->st_uid && a->st_mode == b->st_mode && a->st_size == b->st_size &&
-           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
-           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+           APP_STAT_MTIM(*a).tv_sec == APP_STAT_MTIM(*b).tv_sec && APP_STAT_MTIM(*a).tv_nsec == APP_STAT_MTIM(*b).tv_nsec &&
+           APP_STAT_CTIM(*a).tv_sec == APP_STAT_CTIM(*b).tv_sec && APP_STAT_CTIM(*a).tv_nsec == APP_STAT_CTIM(*b).tv_nsec;
 }
 
 static uint32_t read_be32(const unsigned char *p)
@@ -1339,8 +1340,8 @@ static int install_rollback_copy(int dirfd, const char *base, const struct stat 
     }
     if (pick_rollback_name(dirfd, base, cur, rollback_name, path, err, errcap) != 0) return -1;
 
-    int r = renameat2(sfd, "rollback.db", dirfd, rollback_name, RENAME_NOREPLACE);
-    if (r != 0 && (errno == EINVAL || errno == ENOSYS)) {
+    int r = app_rename_noreplace(sfd, "rollback.db", dirfd, rollback_name);
+    if (r != 0 && app_rename_noreplace_unsupported(errno)) {
         /* Filesystem without RENAME_NOREPLACE: link our independent scratch copy (never replaces,
          * never links to the live catalog), fsync dirfd, then remove the scratch entry. */
         r = linkat(sfd, "rollback.db", dirfd, rollback_name, 0);
@@ -1689,6 +1690,7 @@ static int upgrade_catalog_impl(const char *path, int keep_rollback, char *err, 
         set_err(err, errcap, "cannot open scratch copy of %s for upgrade: %s", path, rw ? sqlite3_errmsg(rw) : "out of memory");
         goto fail_scratch;
     }
+    APP_SQLITE_NO_PERSIST_WAL(rw);
     sqlite3_extended_result_codes(rw, 1);
     sqlite3_busy_timeout(rw, 5000);
     if (query_text(rw, "PRAGMA journal_mode", NULL, v, sizeof v, NULL) != 0 || strcmp(v, "wal") != 0) {

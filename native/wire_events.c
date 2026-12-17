@@ -10,6 +10,7 @@
  * except send(2) on a non-blocking socket. The hub thread is the only one that closes a stream's
  * socket or frees a started stream. */
 #include "wire_events.h"
+#include "plat.h"
 #include "wire_json.h"
 
 #include <errno.h>
@@ -380,7 +381,13 @@ static void *hub_main(void *arg)
                 if (c->stuck_ms + H.stall < next) next = c->stuck_ms + H.stall;
             }
             pf[np].fd = c->fd;
+#ifdef __APPLE__
+            /* macOS poll() does not report POLLHUP on a SHUT_RD socketpair with events=0;
+             * watching POLLIN on an un-shutdown read side wakes immediately on peer close. */
+            pf[np].events = POLLIN | (pending ? POLLOUT : 0);
+#else
             pf[np].events = pending ? POLLOUT : 0;
+#endif
             pf[np].revents = 0;
             who[np++] = c;
         }
@@ -398,7 +405,11 @@ static void *hub_main(void *arg)
         for (int k = 1; k < np; k++) {
             wire_sub *c = who[k]; /* only this thread frees a started stream: still valid */
             if (c->closed || !pf[k].revents) continue;
+#ifdef __APPLE__
+            if (pf[k].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))
+#else
             if (pf[k].revents & (POLLERR | POLLHUP | POLLNVAL))
+#endif
                 shut(c);
             else if (pf[k].revents & POLLOUT)
                 write_some(c, now);
@@ -430,7 +441,7 @@ int wire_events_start(const wire_events_opts *o)
     H.cl = calloc((size_t)H.ncl, sizeof *H.cl);
     int e = ENOMEM;
     if (!H.cl) goto fail;
-    if (pipe2(H.wake, O_CLOEXEC | O_NONBLOCK) != 0) {
+    if (app_pipe_cloexec(H.wake, 1) != 0) {
         e = errno;
         H.wake[0] = H.wake[1] = -1;
         goto fail;
@@ -595,7 +606,7 @@ int wire_events_stream(wire_sub *c, const char *hello_data)
         wire_buf_puts(&b, hello_data);
         wire_buf_puts(&b, "\n\n");
         if (b.oom) e = ENOMEM;
-        else if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) e = errno;
+        else if (app_socketpair_cloexec(AF_UNIX, SOCK_STREAM, 0, sv) != 0) e = errno;
         else if (fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK) != 0) e = errno;
     }
     pthread_mutex_lock(&H.mu);
@@ -610,7 +621,9 @@ int wire_events_stream(wire_sub *c, const char *hello_data)
         errno = e;
         return -1;
     }
+#ifndef __APPLE__
     shutdown(sv[0], SHUT_RD); /* we only write; the host only reads */
+#endif
     c->fd = sv[0];
     c->pre_len = b.n;
     c->pre_off = 0;

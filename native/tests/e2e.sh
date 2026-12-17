@@ -15,6 +15,7 @@
 # DNGs from native/tests/mkdng.c and a JPEG of the core's synthetic chart (build/okphotoctl).
 # Only the daemon's own 127.0.0.1 port is used. Needs cc, curl, jq, sqlite3, sha256sum.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 die() { echo "e2e.sh: $*" >&2; exit 2; }
 [ -n "${BIN:-}" ] || die "set BIN to the native daemon binary"

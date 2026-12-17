@@ -4,6 +4,7 @@
  * One thread. State is guarded by P.mu, which is never held while calling into storage or backup
  * (they call back: backup_publish -> policy_backup_times) or while taking a->mu. */
 #include "policy.h"
+#include "plat.h"
 
 #include "go_config.h"
 #include "go_setup.h"
@@ -493,7 +494,7 @@ static void *worker(void *arg)
         }
         pthread_mutex_lock(&P.mu);
         while (!P.stop && !P.poked && !app_stopping())
-            if (pthread_cond_timedwait(&P.cv, &P.mu, &ts) == ETIMEDOUT) break;
+            if (app_cond_timedwait_mono(&P.cv, &P.mu, &ts) == ETIMEDOUT) break;
         pthread_mutex_unlock(&P.mu);
     }
     return NULL;
@@ -502,16 +503,7 @@ static void *worker(void *arg)
 static int init_cv_locked(void)
 {
     if (P.cv_ready) return 0;
-    pthread_condattr_t ca;
-    int rc = pthread_condattr_init(&ca);
-    if (rc != 0) return rc;
-    rc = pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-    if (rc != 0) {
-        pthread_condattr_destroy(&ca);
-        return rc;
-    }
-    rc = pthread_cond_init(&P.cv, &ca);
-    pthread_condattr_destroy(&ca);
+    int rc = app_cond_init_mono(&P.cv);
     if (rc == 0) P.cv_ready = 1;
     return rc;
 }

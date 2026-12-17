@@ -13,9 +13,10 @@
  *             done, so a crash anywhere is completed forward. Any other combination of files is
  *             not certain: the start stops and nothing is touched.
  * Only these files are ever renamed or removed; nothing outside ROOT/state/catalog is touched. */
-#ifndef _GNU_SOURCE
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "plat.h"
 #include "st_rebuild.h"
 #include "st_util.h"
 
@@ -238,7 +239,7 @@ static int move_db(int fromfd, const char *from, int tofd, const char *to) {
         char f[160], t[160];
         snprintf(f, sizeof f, "%s%s", from, suf[i]);
         snprintf(t, sizeof t, "%s%s", to, suf[i]);
-        if (renameat2(fromfd, f, tofd, t, RENAME_NOREPLACE) < 0 && !(errno == ENOENT && i < 2)) return -errno;
+        if (app_rename_noreplace(fromfd, f, tofd, t) < 0 && !(errno == ENOENT && i < 2)) return -errno;
     }
     return 0;
 }
@@ -282,7 +283,7 @@ int storage_rebuild_recover(app *a) {
             char stamp[32], rej[96];
             st_fmt_stamp(time(NULL), stamp);
             snprintf(rej, sizeof rej, "install.rejected-%s.json", stamp);
-            if (renameat2(rbfd, JOURNAL, rbfd, rej, RENAME_NOREPLACE) < 0 || fsync(rbfd) < 0) {
+            if (app_rename_noreplace(rbfd, JOURNAL, rbfd, rej) < 0 || fsync(rbfd) < 0) {
                 lg("rejecting the staged candidate failed: %s%s", strerror(errno), NULL);
                 goto out;
             }
@@ -309,7 +310,7 @@ int storage_rebuild_recover(app *a) {
         rep = 1;
     }
     if (cand && !cat && rep) {
-        if (renameat2(rbfd, CAND, cfd, "okphotos.db", RENAME_NOREPLACE) < 0 || fsync(cfd) < 0 || fsync(rbfd) < 0) {
+        if (app_rename_noreplace(rbfd, CAND, cfd, "okphotos.db") < 0 || fsync(cfd) < 0 || fsync(rbfd) < 0) {
             lg("installing the candidate failed: %s%s", strerror(errno), NULL);
             goto out;
         }

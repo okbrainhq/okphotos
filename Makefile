@@ -2,13 +2,13 @@
 #
 #   make build             C core (build/libokphoto.a, build/okphotoctl), daemon (build/okphotosd),
 #                          tools (build/goldendiff), and on macOS the signed app (build/OKPhotos.app)
-#   make build BACKEND=go  the same (the default). Linux: build/selected/okphotosd -> ../okphotosd
-#   make build BACKEND=c   Linux: C core + `make native` (build/okphotos-native; OKCORE_SDK=DIR, no
+#   make build BACKEND=go  the same (the default). build/selected/okphotosd -> ../okphotosd
+#   make build BACKEND=c   C core + `make native` (build/okphotos-native; OKCORE_SDK=DIR, no
 #                          Go), then build/selected/okphotosd -> ../okphotos-native (README.md)
 #   make test              QUICK BASELINE: C unit tests + `go vet` + `go test ./...` with scratch
 #                          directories. Passing it does NOT mean the gates below pass.
 #   make run               build, then start the daemon on 127.0.0.1:$(PORT) with state in var/
-#   make run BACKEND=c     the same launch with the Go-free C daemon (Linux, no Go needed): the same
+#   make run BACKEND=c     the same launch with the Go-free C daemon (Linux/macOS, no Go needed): the same
 #                          STATE, CACHE, PORT; OKDISK='okdisk://IP:PORT/Share ...|config' grants
 #                          okdisk endpoints to the C daemon (README.md "Running either backend")
 #
@@ -93,13 +93,14 @@ endif
 
 # ---- backend selection: make build BACKEND=go|c -------------------------------------------
 # Unset means go, the unchanged default. Anything other than exactly `go` or `c` (also empty) is
-# an error before anything is built. BACKEND=c is Linux only and applies to `make build` only: it
+# an error before anything is built. BACKEND=c applies to `make build` and `make run` only: it
 # builds the C core and the existing `native` target (NATIVE_SDK, or OKCORE_SDK=DIR given on the
-# command line or in the environment) and never runs Go. On Linux every build then points
+# command line or in the environment) and never runs Go. Every build then points
 # $(BUILD)/selected/okphotosd at the backend just built: a relative symlink, replaced atomically
 # (rename) and only after the whole backend built; a failed build exits non-zero and leaves the
 # previous selection as it was. Both backends keep their own outputs ($(BUILD)/okphotosd,
-# $(BUILD)/okphotos-native); nothing here runs a daemon or touches var/ or a native root.
+# $(BUILD)/okphotos-native); on macOS plain `make build` / `BACKEND=go` still builds OKPhotos.app.
+# Nothing here runs a daemon or touches var/ or a native root.
 ifeq ($(origin BACKEND),undefined)
 BACKEND_SEL := go
 else ifeq ($(BACKEND),)
@@ -112,9 +113,6 @@ else
 $(error BACKEND='$(BACKEND)' is not valid: use BACKEND=go (the default) or BACKEND=c)
 endif
 ifeq ($(BACKEND_SEL),c)
-ifneq ($(HOST_OS),Linux)
-$(error BACKEND=c is Linux only; on $(HOST_OS) use BACKEND=go (the default))
-endif
 ifneq ($(filter-out build all run,$(or $(MAKECMDGOALS),build)),)
 $(error BACKEND=c applies to `make build` and `make run` only, not to: $(filter-out build all run,$(MAKECMDGOALS)) (native targets: native/README.md))
 endif
@@ -131,6 +129,7 @@ endif
 SELECTED_LINK := $(BUILD)/selected/okphotosd
 SELECTED_BIN  := $(if $(filter c,$(BACKEND_SEL)),okphotos-native,okphotosd)
 SELECTED_REL  := ../$(SELECTED_BIN)
+SELECTED_MV   := $(if $(filter Darwin,$(HOST_OS)),mv -hf,mv -fT)
 
 # cgo: the header comes from core/include, the library from $(BUILD). The stamp changes whenever
 # libokphoto.a changes; Go's build cache keys on flags, not on the contents of a linked archive,
@@ -154,16 +153,16 @@ BACKEND_PARTS := core native
 else
 BACKEND_PARTS := core daemon tools
 endif
-build: $(BACKEND_PARTS)
+build: $(BACKEND_PARTS) build-selected
 ifeq ($(HOST_OS),Darwin)
+ifeq ($(BACKEND_SEL),go)
 build: macos-app
-else
-build: build-selected
+endif
 endif
 
 # After every part of the backend built (so never after a failure, also under -j or -k).
-# ln to a temporary name in the same directory, then rename(2) over the link (mv -T): a reader
-# sees the old or the new link, never none. Unchanged when it already points there.
+# ln to a temporary name in the same directory, then rename(2) over the link (mv -fT on Linux,
+# mv -hf on macOS): a reader sees the old or the new link, never none. Unchanged when it already points there.
 build-selected: $(BACKEND_PARTS)
 	@bin="$(BUILD)/$(SELECTED_BIN)"; [ -f "$$bin" ] && [ -x "$$bin" ] || { \
 	  echo "build: BACKEND=$(BACKEND_SEL): $$bin is missing; $(SELECTED_LINK) left as it was" >&2; exit 1; }
@@ -175,7 +174,7 @@ build-selected: $(BACKEND_PARTS)
 	mkdir -p "$$sel"; want='$(SELECTED_REL)'; \
 	if [ "$$(readlink "$(SELECTED_LINK)" 2>/dev/null)" != "$$want" ]; then \
 	  tmp="$(BUILD)/selected/.okphotosd.tmp.$$$$"; rm -f "$$tmp"; \
-	  ln -s "$$want" "$$tmp" && mv -fT "$$tmp" "$(SELECTED_LINK)" || { rm -f "$$tmp"; exit 1; }; \
+	  ln -s "$$want" "$$tmp" && $(SELECTED_MV) "$$tmp" "$(SELECTED_LINK)" || { rm -f "$$tmp"; exit 1; }; \
 	fi; echo "build: BACKEND=$(BACKEND_SEL): $(SELECTED_LINK) -> $$want"
 
 # Opt-in (not in test or ci): the switch test, tests/backend/switch.sh. Needs Go and the SDK.
@@ -231,7 +230,7 @@ test-go: $(CORE_LIB) $(CORE_CLI) $(BUILD)/goldendiff
 # STATE/config.json already holds at start). okphotosd has no such switch: it uses the okdisk
 # roots of config.json as before, so OKDISK only prints a note there.
 OKDISK ?=
-RUN_BIN := $(if $(filter Linux,$(HOST_OS)),$(SELECTED_LINK),$(BUILD)/okphotosd)
+RUN_BIN := $(SELECTED_LINK)
 RUN_OKDISK := $(if $(filter c,$(BACKEND_SEL)),$(foreach g,$(OKDISK),$(if $(filter config,$(g)),--okdisk-from-config,--okdisk '$(g)')))
 run: build
 	@case '$(STATE)' in '') echo "run: STATE is empty" >&2; exit 2;; esac; case '$(CACHE)' in '') echo "run: CACHE is empty" >&2; exit 2;; esac

@@ -28,9 +28,10 @@
  *    "installing","rebuild_id","library_id","sha256","size","assets","catalog_state":"<64 hex>",
  *    "replaced":"okphotos.db.replaced-<stamp>" (installing),"staged_at"}
  * last-install.json beside it records how the last staged install ended (installed, rejected). */
-#ifndef _GNU_SOURCE
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "plat.h"
 #include "st_rebuild_int.h"
 #include "go_config.h"
 #include "go_setup.h"
@@ -240,6 +241,7 @@ sqlite3 *st_rbgo_make_candidate(st_state *st, int rbfd, const char *path, const 
         sqlite3_close(db);
         return NULL;
     }
+    APP_SQLITE_NO_PERSIST_WAL(db);
     sqlite3_extended_result_codes(db, 1);
     sqlite3_busy_timeout(db, 5000);
     /* one sync at the end (the checkpoint and st_rbgo_sync_candidate): a candidate a crash cut
@@ -318,7 +320,7 @@ int st_rbgo_fetch(st_state *st, ok_job *job, const st_root *r, const char *rel, 
         f->size = total;
         f->dev = before.st_dev;
         f->ino = before.st_ino;
-        f->mtime = before.st_mtim;
+        f->mtime = APP_STAT_MTIM(before);
     }
     if (f->size > 0) {
         int has_emb = 0;
@@ -327,8 +329,9 @@ int st_rbgo_fetch(st_state *st, ok_job *job, const st_root *r, const char *rel, 
     }
     if (!err && !r->od) {
         struct stat after;
-        if (fstat(fd, &after) < 0 || after.st_size != before.st_size || after.st_mtim.tv_sec != before.st_mtim.tv_sec ||
-            after.st_mtim.tv_nsec != before.st_mtim.tv_nsec)
+        if (fstat(fd, &after) < 0 || after.st_size != before.st_size ||
+            APP_STAT_MTIM(after).tv_sec != APP_STAT_MTIM(before).tv_sec ||
+            APP_STAT_MTIM(after).tv_nsec != APP_STAT_MTIM(before).tv_nsec)
             err = -EAGAIN;
     }
     close(fd);
@@ -1081,7 +1084,7 @@ static int reject(int rbfd, const gjournal *j, const char *why, char *err, size_
     st_fmt_stamp(time(NULL), stamp);
     snprintf(rej, sizeof rej, "install.rejected-%s.json", stamp);
     for (int k = 2; k < 100 && exists_at(rbfd, rej, NULL) != 0; k++) snprintf(rej, sizeof rej, "install.rejected-%s-%d.json", stamp, k);
-    if (renameat2(rbfd, JOURNAL, rbfd, rej, RENAME_NOREPLACE) < 0 || fsync(rbfd) < 0) {
+    if (app_rename_noreplace(rbfd, JOURNAL, rbfd, rej) < 0 || fsync(rbfd) < 0) {
         snprintf(err, errcap, "storage: rebuild install: rejecting the staged candidate %s failed: %s; not starting (remove "
                               "state/catalog/rebuild/" JOURNAL " with the daemon stopped to start without installing it)",
                  j->rebuild_id, strerror(errno));
@@ -1120,6 +1123,7 @@ static int precheck(const struct go_layout *L, int cfd, int rbfd, const gjournal
     char state[65] = "", lib[40] = "";
     int ok = sqlite3_open_v2(L->catalog, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK;
     if (ok) {
+        APP_SQLITE_NO_PERSIST_WAL(db);
         sqlite3_busy_timeout(db, 5000);
         sqlite3_stmt *s = NULL;
         ok = sqlite3_prepare_v2(db, "SELECT value FROM settings WHERE key = 'library_id'", -1, &s, NULL) == SQLITE_OK &&

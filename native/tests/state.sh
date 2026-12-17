@@ -18,6 +18,7 @@
 # mode is unchanged. Everything lives in a scratch directory below TMPDIR with HOME pointed into
 # it; only 127.0.0.1. Needs curl, jq, sqlite3, flock, sha256sum.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "state.sh: $BIN is not executable" >&2; exit 1; }
@@ -92,6 +93,7 @@ mkgo() { # T: a fresh tree as okphotosd leaves it after a library was made and s
   # The catalog copies of the root paths (storageapi syncCatalogConfig).
   sqlite3 "$t/state/catalog/okphotos.db" "INSERT INTO settings(key, value) VALUES('root.working', '$t/working'),
     ('root.picked', '$t/picked'), ('root.backup', '$t/backup'); PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null
+  sqlite3_clean_wal "$t/state/catalog/okphotos.db"
   marker "$t/working" working
   marker "$t/picked" picked
   marker "$t/backup" backup
@@ -101,10 +103,7 @@ mkgo() { # T: a fresh tree as okphotosd leaves it after a library was made and s
 
 # Every path with type, mode, size and content hash (STATE/lock content excluded: okphotosd and
 # this daemon both write their pid into it once they hold the lock).
-manifest() {
-  (cd "$1" && find . \( -path ./state/lock -printf '%p %y %m\n' \) -o -printf '%p %y %m %s\n' | LC_ALL=C sort &&
-    find . -type f ! -path ./state/lock -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
-}
+manifest() { tree_manifest "$1" nolock; }
 
 N=0
 # refuse NAME WANT_STATUS PATTERN TREE ARGS...: the daemon exits with WANT_STATUS, says PATTERN,
@@ -226,7 +225,8 @@ eq "after serving: the verify's job record" "$(echo "$NEWJOBS" | grep -c '^\./st
 A0=$(echo "$A0" | awk -v n="$NEWJOBS" 'BEGIN { split(n, a, "\n"); for (i in a) if (a[i] != "") skip[a[i]] = 1 }
   !(($1 in skip) || ($2 in skip))')
 # Only the catalog changed (the folder row); WAL and SHM files are gone again.
-eq "after serving: changed files" "$(diff <(echo "$B0") <(echo "$A0") | grep '^>' | grep -v ' f 600 ' | awk '{print $3}' | sort -u | tr '\n' ' ')" "./state/catalog/okphotos.db "
+# (Adding job records in ./state/jobs changes that directory's size on APFS.)
+eq "after serving: changed files" "$(diff <(echo "$B0") <(echo "$A0") | grep '^>' | grep -v ' f 600 ' | grep -v '^> \./state/jobs d ' | awk '{print $3}' | sort -u | tr '\n' ' ')" "./state/catalog/okphotos.db "
 eq "no files added" "$(diff <(echo "$B0" | awk '$2 ~ /^[fdl]$/{print $1}') <(echo "$A0" | awk '$2 ~ /^[fdl]$/{print $1}') | grep -c '^[<>]')" 0
 flock -n "$G/state/lock" true && pass || fail "STATE/lock still held after stop"
 # Held by another process (okphotosd): exit 3, nothing written.
@@ -241,9 +241,14 @@ wait "$FL"
 refuse "no --state" 2 "needs an explicit" "$G" --cache "$G/cache"
 refuse "--root with --state" 2 "exclusive" "$G" --root "$S/tpl" --state "$G/state"
 refuse "init --state" 2 "init --state is refused" "$G" init --state "$G/state"
-mkdir -p "$HOME/.cache" && cp -a "$G/cache" "$HOME/.cache/okphotos"
+if [ "$(uname -s)" = Darwin ]; then
+  DEF_CACHE="$HOME/Library/Caches/OKPhotos"
+else
+  DEF_CACHE="$HOME/.cache/okphotos"
+fi
+mkdir -p "$(dirname "$DEF_CACHE")" && cp -a "$G/cache" "$DEF_CACHE"
 start --state "$G/state" || exit 1
-grep -q "cache $HOME/.cache/okphotos" "$S/d.err" && pass || fail "default cache: $(cat "$S/d.err")"
+grep -q "cache $DEF_CACHE" "$S/d.err" && pass || fail "default cache: $(cat "$S/d.err")"
 stop
 OKPHOTOS_CACHE="$G/cache" start --state "$G/state" || exit 1
 grep -q "cache $G/cache, temp $G/cache/tmp" "$S/d.err" && pass || fail "OKPHOTOS_CACHE: $(cat "$S/d.err")"
@@ -276,7 +281,7 @@ refuse "a native root's state" 1 "config.json" "$S/tpl" --state "$S/tpl/state" -
 cfg_refuse() { # NAME PATTERN SED_EXPR | EXTRA
   local t="$S/c$N"
   mkgo "$t"
-  if [ -n "$3" ]; then sed -i -e "$3" "$t/state/config.json"; else config "$t" "$4"; fi
+  if [ -n "$3" ]; then sed_i "$3" "$t/state/config.json"; else config "$t" "$4"; fi
   refuse "config: $1" 1 "$2" "$t" --state "$t/state" --cache "$t/cache"
   rm -rf "$t"
 }
@@ -304,7 +309,7 @@ cat_refuse() { # NAME PATTERN SQL|-  [SHELL]
   local t="$S/k$N"
   mkgo "$t"
   local db="$t/state/catalog/okphotos.db"
-  [ "$3" != - ] && sqlite3 "$db" "$3" && sqlite3 "$db" "PRAGMA wal_checkpoint(TRUNCATE)" >/dev/null
+  [ "$3" != - ] && sqlite3 "$db" "$3" && sqlite3 "$db" "PRAGMA wal_checkpoint(TRUNCATE)" >/dev/null && sqlite3_clean_wal "$db"
   [ -n "${4-}" ] && eval "$4"
   refuse "catalog: $1" 1 "$2" "$t" --state "$t/state" --cache "$t/cache"
   rm -rf "$t"
@@ -323,7 +328,7 @@ cat_refuse "user_version" "user_version" "PRAGMA user_version = 1"
 cat_refuse "no library_id" "no valid library_id" "DELETE FROM settings WHERE key = 'library_id'"
 cat_refuse "not WAL" "not in WAL mode" "PRAGMA journal_mode = DELETE"
 cat_refuse "not SQLite" "not an SQLite database" - 'printf "not a database at all, padded to more than one hundred bytes ......................................................." >"$db"'
-cat_refuse "damaged" "damaged" - 'sz=$(stat -c %s "$db"); dd if=/dev/zero of="$db" bs=1 seek=$((sz - 2000)) count=1500 conv=notrunc status=none; printf "\xff\xff\xff\xff" | dd of="$db" bs=1 seek=$((4096 + 8)) conv=notrunc status=none'
+cat_refuse "damaged" "damaged" - 'sz=$(st_size "$db"); dd if=/dev/zero of="$db" bs=1 seek=$((sz - 2000)) count=1500 conv=notrunc status=none; printf "\xff\xff\xff\xff" | dd of="$db" bs=1 seek=$((4096 + 8)) conv=notrunc status=none'
 cat_refuse "restore journal" "interrupted during a restore" - 'echo "{}" >"$t/state/snapshots/restore.json"'
 cat_refuse "catalog symlink" "not a regular file" - 'mv "$db" "$db.real" && ln -s "$db.real" "$db"'
 
@@ -331,7 +336,7 @@ cat_refuse "catalog symlink" "not a regular file" - 'mv "$db" "$db.real" && ln -
 R="$S/roots"
 mkgo "$R"
 marker "$R/picked" picked ffffffffffffffffffffffffffffffff
-sed -i 's#"working": "[^"]*"#"working": "okdisk://nas.local:8773/Photos"#' "$R/state/config.json"
+sed_i 's#"working": "[^"]*"#"working": "okdisk://nas.local:8773/Photos"#' "$R/state/config.json"
 BR=$(manifest "$R")
 start --state "$R/state" --cache "$R/cache" || exit 1
 grep -q "working root okdisk://nas.local:8773/Photos: left alone" "$S/d.err" && pass || fail "okdisk not left alone: $(cat "$S/d.err")"

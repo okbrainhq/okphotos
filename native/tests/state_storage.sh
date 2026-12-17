@@ -20,6 +20,7 @@
 # (ops.detail); config.json is the only place temp_dir is written; catalog integrity and foreign
 # keys after every phase. Needs curl, jq, sqlite3, sha256sum, python3.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "state_storage.sh: $BIN is not executable" >&2; exit 1; }
@@ -152,7 +153,7 @@ start() { # [ENV=V...] -- ARGS...: serve with BIN (or DAEMON), set URL
   local envs=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
   shift
-  env "${envs[@]}" "${DAEMON:-$BIN}" "$@" --port 0 >"$S/d.out" 2>>"$S/d.err" </dev/null &
+  env ${envs[@]+"${envs[@]}"} "${DAEMON:-$BIN}" "$@" --port 0 >"$S/d.out" 2>>"$S/d.err" </dev/null &
   SERVER=$!
   URL=
   for _ in $(seq 100); do
@@ -494,7 +495,7 @@ eq "promote blocked" "$(db "SELECT state || ':' || json_extract(last_error, '$.e
 eq "unauthorized share never contacted" "$(grep -c '"share": "U2"' "$S/fix.log")" 0
 stop
 # the same picked root authorized, but its share has no marker yet: offline, then online
-sed -i "s#$OKD/U2#$OKD/M2#" "$T/state/config.json"
+sed_i "s#$OKD/U2#$OKD/M2#" "$T/state/config.json"
 start -- --state "$T/state" --cache "$T/cache" --okdisk "$OKD/W2" --okdisk "$OKD/M2" || exit 1
 req GET /api/storage/ops
 eq "no marker: still blocked" "$(db "SELECT state FROM ops WHERE kind = 'promote'")" blocked
@@ -519,7 +520,7 @@ if [ -n "${STATE_STORAGE_XDEV:-}" ]; then
   T="$S/xdev"
   CAP=100000000 mkgo "$T" "$T/working" "$T/picked"
   mv "$T/cache" "$X/cache"
-  [ "$(stat -c %d "$X/cache")" != "$(stat -c %d "$T/state")" ] && pass || fail "STATE_STORAGE_XDEV is on the same filesystem"
+  [ "$(st_dev "$X/cache")" != "$(st_dev "$T/state")" ] && pass || fail "STATE_STORAGE_XDEV is on the same filesystem"
   mkdir -m 700 "$T/tmp"
   A=$(addasset "$T" a.jpg 'across filesystems')
   ASHA=$(shaof 'across filesystems')

@@ -15,6 +15,7 @@
  *
  * Locks: R.io (files) before R.mu (everything else) before the hub's lock. */
 #include "wire_jobs.h"
+#include "plat.h"
 #include "wire_events.h"
 #include "wire_json.h"
 
@@ -1478,7 +1479,7 @@ int wire_jobs_open(const char *dir, const wire_jobs_ops *ops)
             return -1;
         }
     }
-    if (pipe2(R.stop, O_CLOEXEC) != 0) goto fail;
+    if (app_pipe_cloexec(R.stop, 0) != 0) goto fail;
     sigset_t all, old;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old);

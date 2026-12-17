@@ -1,9 +1,9 @@
-# native/native.mk - the native Linux OkPhotos daemon, build/okphotos-native (native/README.md).
+# native/native.mk - the native OkPhotos C daemon, build/okphotos-native (native/README.md).
 # Included by the root Makefile; opt-in: nothing in build, test or ci depends on these targets,
 # and the Go daemon, its defaults and the OkCore pilot are unchanged. No Go, npm or network.
 #
 #   make native                  build $(BUILD)/okphotos-native (needs NATIVE_SDK, OkCore 0.4+, and
-#                                libcurl >= 7.85 via pkg-config for okdisk:// roots, native/od_*.c)
+#                                libcurl >= 7.85 via pkg-config or curl-config for okdisk:// roots)
 #   make native-init ROOT=DIR    create a NEW native root at DIR (DIR must not exist)
 #   make native-run              create a new isolated root under $(BUILD)/native/run/ and serve
 #                                it on 127.0.0.1:$(NATIVE_PORT) (0 = any); first line is the URL
@@ -28,10 +28,30 @@ NATIVE_SDK    ?= $(abspath build/okcore-0.4.2)
 # OkCore 0.4.2 release this daemon was verified against. Another SDK needs a new pin here
 # (or NATIVE_SDK_SHA256=<its manifest sha256> on the command line, never empty).
 NATIVE_SDK_SHA256 ?= ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9
-# libcurl of the OKDisk client: pkg-config only (never a vendored copy), C build only.
+# libcurl of the OKDisk client: pkg-config on Linux; on macOS pkg-config if present, else system
+# curl-config (never a vendored copy), C build only.
 NATIVE_CURL_MIN := 7.85
 NATIVE_PKG_CONFIG ?= pkg-config
-native_curl = $(shell $(NATIVE_PKG_CONFIG) $(1) libcurl 2>/dev/null)
+NATIVE_CURL_CONFIG ?= curl-config
+NATIVE_UNAME_S := $(shell uname -s)
+ifeq ($(NATIVE_UNAME_S),Darwin)
+NATIVE_CURL_USE_PC := $(shell $(NATIVE_PKG_CONFIG) --exists libcurl 2>/dev/null && echo 1)
+ifeq ($(NATIVE_CURL_USE_PC),1)
+native_curl_cflags := $(shell $(NATIVE_PKG_CONFIG) --cflags libcurl 2>/dev/null)
+native_curl_libs   := $(shell $(NATIVE_PKG_CONFIG) --libs libcurl 2>/dev/null)
+native_curl_ver    := $(shell $(NATIVE_PKG_CONFIG) --modversion libcurl 2>/dev/null)
+else
+native_curl_cflags := $(shell $(NATIVE_CURL_CONFIG) --cflags 2>/dev/null)
+native_curl_libs   := $(shell $(NATIVE_CURL_CONFIG) --libs 2>/dev/null)
+native_curl_ver    := $(shell $(NATIVE_CURL_CONFIG) --version 2>/dev/null | awk '{print $$2}')
+endif
+NATIVE_PLAT_FLAGS := -D_DARWIN_C_SOURCE
+else
+native_curl_cflags := $(shell $(NATIVE_PKG_CONFIG) --cflags libcurl 2>/dev/null)
+native_curl_libs   := $(shell $(NATIVE_PKG_CONFIG) --libs libcurl 2>/dev/null)
+native_curl_ver    := $(shell $(NATIVE_PKG_CONFIG) --modversion libcurl 2>/dev/null)
+NATIVE_PLAT_FLAGS := -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
+endif
 NATIVE_PORT   ?= 0
 NATIVE_CFLAGS ?= -O2 -g
 
@@ -61,11 +81,12 @@ NATIVE_DEFS := $(call native_mod,library,LIBRARY) $(call native_mod,develop,DEVE
                $(call native_mod,import,IMPORT) $(call native_mod,storage,STORAGE) \
                $(call native_mod,backup,BACKUP)
 
-NATIVE_CC   = $(CC) -std=c11 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Wall -Wextra -Wpedantic -Wshadow \
+NATIVE_CC   = $(CC) -std=c11 $(NATIVE_PLAT_FLAGS) -Wall -Wextra -Wpedantic -Wshadow \
               -fstack-protector-strong $(NATIVE_CFLAGS) -pthread -I$(NATIVE_SDK)/include -Icore/include \
-              -Inative -I$(NATIVE_OUT)/gen $(call native_curl,--cflags)
-NATIVE_LIBS = $(CORE_LIB) $(NATIVE_SDK)/lib/libokcore.a -lsqlite3 -lz $(call native_curl,--libs) -lm -pthread
+              -Inative -I$(NATIVE_OUT)/gen $(native_curl_cflags)
+NATIVE_LIBS = $(CORE_LIB) $(NATIVE_SDK)/lib/libokcore.a -lsqlite3 -lz $(native_curl_libs) -lm -pthread $(CORE_FRAMEWORKS)
 native_sq   = '$(subst ','\'',$(1))'
+native_sha256 = { sha256sum < $(1) 2>/dev/null || shasum -a 256 < $(1); } | cut -c1-64
 
 .PHONY: native native-init native-run native-check
 .PRECIOUS: $(NATIVE_OUT)/obj/%.stamp $(NATIVE_OUT)/hobj/%.stamp
@@ -81,8 +102,17 @@ native_stamp = @mkdir -p $(dir $@); t=$@.tmp.$$$$; { printf '%s\n' $(call native
 # The SDK: a verified 0.4+ copy with <ok/jobs.h>. Its SHA256SUMS stands for all of its files.
 # libcurl is checked here too (every object depends on this stamp).
 $(NATIVE_OUT)/sdk.stamp: FORCE
-	@$(NATIVE_PKG_CONFIG) --atleast-version=$(NATIVE_CURL_MIN) libcurl 2>/dev/null || { \
-	  echo "native: libcurl >= $(NATIVE_CURL_MIN) development files not found by $(NATIVE_PKG_CONFIG) (okdisk:// client)" >&2; exit 1; }
+	@if [ "$(NATIVE_UNAME_S)" = Darwin ] && [ "$(NATIVE_CURL_USE_PC)" != 1 ]; then \
+	  ver='$(native_curl_ver)'; \
+	  [ -n "$$ver" ] && awk -v v="$$ver" -v m="$(NATIVE_CURL_MIN)" 'BEGIN { \
+	    split(v,a,"."); split(m,b,"."); \
+	    if (a[1]+0 > b[1]+0 || (a[1]+0 == b[1]+0 && a[2]+0 >= b[2]+0)) exit 0; exit 1 \
+	  }' || { \
+	    echo "native: libcurl >= $(NATIVE_CURL_MIN) not found by $(NATIVE_PKG_CONFIG) or $(NATIVE_CURL_CONFIG) (got '$${ver:-none}')" >&2; exit 1; }; \
+	else \
+	  $(NATIVE_PKG_CONFIG) --atleast-version=$(NATIVE_CURL_MIN) libcurl 2>/dev/null || { \
+	    echo "native: libcurl >= $(NATIVE_CURL_MIN) development files not found by $(NATIVE_PKG_CONFIG) (okdisk:// client)" >&2; exit 1; }; \
+	fi
 	@test -f $(call native_sq,$(NATIVE_SDK)/VERSION) || { \
 	  echo "native: no OkCore SDK at $(NATIVE_SDK) (NATIVE_SDK=...). Fetch a local copy, offline:" >&2; \
 	  echo "  make -C /path/to/okcore/build/sdk fetch DEST=$(NATIVE_SDK)" >&2; exit 1; }
@@ -93,10 +123,10 @@ $(NATIVE_OUT)/sdk.stamp: FORCE
 	@sh $(call native_sq,$(NATIVE_SDK)/bin/ok-sdk) verify $(call native_sq,$(NATIVE_SDK)) >/dev/null
 	@want=$(call native_sq,$(NATIVE_SDK_SHA256)); printf '%s\n' "$$want" | grep -Eqx '[0-9a-f]{64}' || { \
 	  echo "native: NATIVE_SDK_SHA256 must be the 64-digit sha256 of the SDK's SHA256SUMS" >&2; exit 1; }; \
-	got=$$(sha256sum < $(call native_sq,$(NATIVE_SDK)/SHA256SUMS) | cut -c1-64); [ "$$got" = "$$want" ] || { \
+	got=$$($(call native_sha256,$(call native_sq,$(NATIVE_SDK)/SHA256SUMS))); [ "$$got" = "$$want" ] || { \
 	  echo "native: $(NATIVE_SDK)/SHA256SUMS has sha256 $$got, not the pinned $$want" >&2; \
-	  echo "  (NATIVE_SDK_SHA256 in native/native.mk: the verified OkCore 0.4.2 release)" >&2; exit 1; }
-	$(call native_stamp,$(NATIVE_CC) | $(NATIVE_LIBS) | $(NATIVE_SDK_SHA256) | curl $(call native_curl,--modversion),$(call native_sq,$(NATIVE_SDK)/SHA256SUMS))
+	  echo "  (NATIVE_SDK_SHA256 in native/native.mk: pass NATIVE_SDK_SHA256=$$got to pin a trusted local SDK)" >&2; exit 1; }
+	$(call native_stamp,$(NATIVE_CC) | $(NATIVE_LIBS) | $(NATIVE_SDK_SHA256) | curl $(native_curl_ver),$(call native_sq,$(NATIVE_SDK)/SHA256SUMS))
 
 # Generated headers, each rewritten only when its content changes.
 $(NATIVE_OUT)/gen/version.h: FORCE
@@ -130,7 +160,7 @@ $(NATIVE_OUT)/gen/migrations.h: $(NATIVE_OUT)/mig.stamp
 	  [ $$n -gt 0 ] || { echo "native: no migrations" >&2; exit 1; }; \
 	  echo 'static const app_migration app_migrations[] = {'; n=0; \
 	  for f in $(NATIVE_MIG); do n=$$((n + 1)); b=$${f##*/}; \
-	    printf '    {%d, "%s", "%s", (const char *)app_mig_sql_%d},\n' $$n "$$b" "$$(sha256sum "$$f" | cut -c1-64)" $$n; done; \
+	    printf '    {%d, "%s", "%s", (const char *)app_mig_sql_%d},\n' $$n "$$b" "$$($(call native_sha256,"$$f"))" $$n; done; \
 	  echo '};'; printf '#define APP_MIGRATION_COUNT %d\n' $$n; } > $$t; mv -f $$t $@
 
 # One object per native/*.c. Only main.c sees the module list (APP_HAVE_*) and UI/version
@@ -180,7 +210,7 @@ native-run: $(NATIVE_BIN)
 # Tests run again only when the binary or the tests changed (by content, above). The SDK's own
 # tests are never run here. The stamp is removed first and written only after every test passed.
 $(NATIVE_OUT)/tests.stamp: FORCE
-	$(call native_stamp,tests,$(NATIVE_TESTS))
+	$(call native_stamp,tests,$(NATIVE_TESTS) $(wildcard native/tests/lib/*.sh))
 
 native-check: $(NATIVE_OUT)/check.stamp
 
@@ -188,6 +218,7 @@ $(NATIVE_OUT)/check.stamp: $(NATIVE_BIN) $(NATIVE_HOOKS) $(NATIVE_OUT)/tests.sta
 	@rm -f $@
 	@mkdir -p $(NATIVE_OUT)/tmp && chmod 700 $(NATIVE_OUT)/tmp
 	@for t in $(NATIVE_TESTS); do echo "native-check: $$t"; \
+	  shbin=sh; case "$$(head -n1 "$$t")" in *bash*) shbin=bash;; esac; \
 	  TMPDIR=$(call native_sq,$(abspath $(NATIVE_OUT))/tmp) BIN=$(call native_sq,$(abspath $(NATIVE_BIN))) HOOKS_BIN=$(call native_sq,$(abspath $(NATIVE_HOOKS))) \
-	  sh "$$t" || exit 1; done
+	  "$$shbin" "$$t" || exit 1; done
 	@touch $@

@@ -1,8 +1,9 @@
 /* lib_util.c - helpers of the native library API; see lib_util.h. */
-#ifndef _GNU_SOURCE
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE /* getrandom, futimens, fdopendir, strtok_r */
 #endif
 #include "lib_util.h"
+#include "plat.h"
 
 #include "lib_fold.h"
 
@@ -13,7 +14,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1020,15 +1020,5 @@ void lib_now(char out[24])
 
 int lib_random(void *p, size_t n)
 {
-    unsigned char *b = p;
-    while (n) {
-        ssize_t r = getrandom(b, n, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        b += r;
-        n -= (size_t)r;
-    }
-    return 0;
+    return app_random_bytes(p, n);
 }

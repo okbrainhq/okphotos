@@ -19,7 +19,7 @@ MAKE=${MAKE:-make}
 B=${SWITCH_BUILD:-build/backend-switch}
 SDK=${OKCORE_SDK:-$PWD/build/okcore-0.4.2}
 export GOPROXY=off GOTOOLCHAIN=local
-[ "$(uname -s)" = Linux ] || { echo "switch: SKIPPED: Linux only"; exit 0; }
+case "$(uname -s)" in Linux|Darwin) ;; *) echo "switch: SKIPPED: Linux/macOS only"; exit 0;; esac
 [ -f "$SDK/VERSION" ] || { echo "switch: no OkCore SDK at $SDK (OKCORE_SDK=...); fetch it offline:" >&2
   echo "  make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2" >&2; exit 2; }
 
@@ -35,7 +35,13 @@ chmod +x "$work/shim/go"
 fails=0
 ok()   { echo "  ok   $*"; }
 bad()  { echo "  FAIL $*"; fails=$((fails + 1)); }
-sig()  { [ -e "$1" ] && { sha256sum < "$1" | cut -c1-16; stat -c %Y "$1"; } | tr '\n' ' '; }
+if [ "$(uname -s)" = Darwin ]; then
+  sig() { [ -e "$1" ] && { sha256sum < "$1" | cut -c1-16; stat -f %m "$1"; } | tr '\n' ' '; }
+  lsig() { stat -f '%i %m %Y' "$1"; }
+else
+  sig() { [ -e "$1" ] && { sha256sum < "$1" | cut -c1-16; stat -c %Y "$1"; } | tr '\n' ' '; }
+  lsig() { ls -l --time-style=+%s.%N "$1"; }
+fi
 run()  { log=$work/$1.log; shift; "$@" > "$log" 2>&1; }
 expect_link() { # $1 = expected link text
   t=$(readlink "$L" 2>/dev/null); [ -L "$L" ] || { bad "no link at $L, want $1"; return; }
@@ -76,7 +82,7 @@ expect_link ../okphotosd
 [ "$(sig "$B/okphotosd")" = "$go_sig" ] && ok "plain make: up-to-date Go daemon not rebuilt" || ok "plain make relinked okphotosd (version changed)"
 
 # 5. empty and invalid values fail before building (the shim traps any Go call; link unchanged)
-before=$(ls -l --time-style=+%s.%N "$L")
+before=$(lsig "$L")
 n=0
 for v in "" rust C "go " GO native c,go; do n=$((n + 1))
   if run "5-bad$n" env PATH="$PWD/$work/shim:$PATH" "$MAKE" build BUILD="$B" BACKEND="$v" GO="$PWD/$work/shim/go"; then
@@ -86,7 +92,7 @@ done
 if run 5-envempty env BACKEND= PATH="$PWD/$work/shim:$PATH" "$MAKE" build BUILD="$B" GO="$PWD/$work/shim/go"; then bad "empty BACKEND in env accepted"; else ok "empty BACKEND in environment refused"; fi
 # (make run BACKEND=c is the C launch: tests/backend/launch.sh; other goals stay refused)
 if run 5-run env PATH="$PWD/$work/shim:$PATH" "$MAKE" test BUILD="$B" BACKEND=c GO="$PWD/$work/shim/go"; then bad "make test BACKEND=c accepted"; else ok "make test BACKEND=c refused (build and run only)"; fi
-[ "$(ls -l --time-style=+%s.%N "$L")" = "$before" ] && ok "refused values left the link as it was" || bad "a refused value changed the link"
+[ "$(lsig "$L")" = "$before" ] && ok "refused values left the link as it was" || bad "a refused value changed the link"
 [ -s "$work/go-calls.log" ] && bad "Go ran: $(cat "$work/go-calls.log")" || ok "0 Go calls overall from shimmed runs"
 
 # 6. make -j4 build BACKEND=c, and refusals to write through a symlinked selected/ or over a

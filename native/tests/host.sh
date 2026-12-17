@@ -8,6 +8,7 @@
 # leaves 127.0.0.1. Needs curl, jq, sqlite3 (CLI), sha256sum and POSIX sh tools.
 # Only the real binary on the real OkCore 0.3 host is tested: there is no stand-in mode.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "host.sh: $BIN is not executable" >&2; exit 1; }
@@ -113,9 +114,9 @@ check "init prints the root" [ "$out" = "$(cd "$S" && pwd -P)/root" ]
 check "init leaves no partial" [ -z "$(ls -d "$S"/*.partial.* 2>/dev/null)" ]
 for d in state state/catalog cache temp originals export inbox backup; do
   check "root has $d/" [ -d "$R/$d" -a ! -L "$R/$d" ]
-  check "$d/ is 0700" [ "$(stat -c %a "$R/$d" 2>/dev/null)" = 700 ]
+  check "$d/ is 0700" [ "$(st_mode "$R/$d" 2>/dev/null)" = 700 ]
 done
-check "root is 0700" [ "$(stat -c %a "$R")" = 700 ]
+check "root is 0700" [ "$(st_mode "$R")" = 700 ]
 check "marker first line" [ "$(head -n 1 "$R/OKPHOTOS-NATIVE-v1")" = "okphotos-native-root v1" ]
 LIB=$(sed -n 's/^library_id //p' "$R/OKPHOTOS-NATIVE-v1")
 check "marker library_id is 32 hex" sh -c "printf %s '$LIB' | grep -Eq '^[0-9a-f]{32}$'"
@@ -240,7 +241,12 @@ check "hello data" jq -e --argjson port "$PORT" '.api == 1 and .status.port == $
     curl -s -N --max-time 20 "http://127.0.0.1:$PORT/api/events" > "$S/sse.$i" 2>/dev/null &
     pids="$pids $!"; i=$((i + 1))
   done
-  sleep 1
+  w=0
+  while [ $w -lt 50 ]; do
+    nhello=$(grep -l '^event: hello' "$S"/sse.* 2>/dev/null | wc -l)
+    [ "$nhello" = 16 ] && break
+    sleep 0.1; w=$((w + 1))
+  done
   req GET /api/events; expect "17th stream" 503 unavailable
   stop TERM
   for p in $pids; do
@@ -261,11 +267,11 @@ done
 for p in $pids; do wait "$p"; done
 check "24 concurrent status requests" [ "$(cat "$S"/c.* | sort -u)" = 200 ]
 stop INT
-check "lock released after stop" sh -c "flock -n '$R/state/lock' true"
+check "lock released after stop" flock_run -n "$R/state/lock" true
 
 # The daemon writes only below its root, and only the lock and the catalog's WAL files.
 find "$R" -type f | sed "s|^$R/||" | sort > "$S/files"
-check "root files after runs" sh -c "grep -Ev '^(OKPHOTOS-NATIVE-v1|state/lock|state/catalog/okphotos\.db(-wal|-shm)?)$' '$S/files' | wc -l | grep -qx 0"
+check "root files after runs" sh -c "grep -Ev '^(OKPHOTOS-NATIVE-v1|state/lock|state/catalog/okphotos\.db(-wal|-shm)?)$' '$S/files' | wc -l | tr -d ' ' | grep -qx 0"
 
 # ---- refusals of damaged or foreign roots (copies) ------------------------------------------
 mk() { rm -rf "$S/$1"; cp -a "$R" "$S/$1"; rm -f "$S/$1/state/lock"; echo "$S/$1"; }
@@ -279,9 +285,9 @@ c=$(mk s); rm -rf "$c/cache"; mkdir -m 700 "$S/elsewhere"; ln -s "$S/elsewhere" 
 refused "symlinked cache/" "$c"
 c=$(mk m); rm -rf "$c/export"; refused "missing export/" "$c"
 c=$(mk l); ln -s "$c" "$S/link"; refused "root given as a symlink" "$S/link"
-c=$(mk f); sed -i 's/^library_id .*/library_id 00000000000000000000000000000000/' "$c/OKPHOTOS-NATIVE-v1"
+c=$(mk f); sed_i 's/^library_id .*/library_id 00000000000000000000000000000000/' "$c/OKPHOTOS-NATIVE-v1"
 refused "marker of another library" "$c"
-c=$(mk v); sed -i '1s/.*/okphotos-native-root v2/' "$c/OKPHOTOS-NATIVE-v1"; refused "marker v2" "$c"
+c=$(mk v); sed_i '1s/.*/okphotos-native-root v2/' "$c/OKPHOTOS-NATIVE-v1"; refused "marker v2" "$c"
 c=$(mk e); sqlite3 "$c/state/catalog/okphotos.db" "UPDATE schema_migrations SET sha256 = 'x' WHERE version = 1"
 refused "edited migration" "$c"
 c=$(mk n); sqlite3 "$c/state/catalog/okphotos.db" "INSERT INTO schema_migrations VALUES(999, '0999_x.sql', 'x', '')"

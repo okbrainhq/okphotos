@@ -21,6 +21,7 @@
 # Everything below a scratch directory in TMPDIR with HOME inside it; only 127.0.0.1. Needs curl,
 # jq, sqlite3, sha256sum, cc and okphotoctl (OKPHOTOCTL, default build/okphotoctl, built when missing).
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "state_develop.sh: $BIN is not executable" >&2; exit 1; }
@@ -195,7 +196,27 @@ render_ok() { # NAME SID
 }
 RSEQ=0
 crel() { echo "$1/${2:0:2}/${2:2:2}/$2-$3.jpg"; }
-mode() { stat -c %a "$1" 2>/dev/null; }
+mode() { st_mode "$1" 2>/dev/null; }
+state_snap() {
+  python3 -I -c '
+import os, stat, sys
+root = sys.argv[1]
+out = []
+for dp, dns, fns in os.walk(root):
+    if dp == root:
+        dns[:] = [d for d in dns if d not in ("catalog", "jobs")]
+        fns = [f for f in fns if f != "lock"]
+    dns.sort(); fns.sort()
+    rel = os.path.relpath(dp, root)
+    items = ([""] if rel == "." else []) + sorted(dns + fns)
+    for nm in items:
+        full = dp if nm == "" else os.path.join(dp, nm)
+        r = "." if nm == "" else ("./" + (nm if rel == "." else rel + "/" + nm))
+        st = os.lstat(full)
+        out.append(f"{r} {stat.S_IMODE(st.st_mode):o} {st.st_size} {int(st.st_mtime)}")
+print("\n".join(sorted(out)))
+' "$1"
+}
 
 # ---- 1. import (stored on the working root), develop from the root --------------------------
 start --state "$T/state" --cache "$T/cache"
@@ -207,7 +228,7 @@ SHA_A=$(q "SELECT lower(hex(sha256)) FROM assets WHERE id = $A")
 for _ in $(seq 300); do [ -s "$T/pv/thumbnails/${SHA_A:0:2}/$SHA_A.jpg" ] && break; sleep 0.1; done
 ok "the import published A's shared thumbnail" "[ -s '$T/pv/thumbnails/${SHA_A:0:2}/$SHA_A.jpg' ]"
 PV0=$(sha256sum "$T/pv/thumbnails/${SHA_A:0:2}/$SHA_A.jpg" | cut -c1-64)
-STATE0=$(cd "$T/state" && find . -path ./catalog -prune -o -path ./jobs -prune -o -path ./lock -prune -o -print | LC_ALL=C sort | xargs -r ls -ld --time-style=+%s 2>/dev/null)
+STATE0=$(state_snap "$T/state")
 
 req GET "/api/assets/$A/edit"
 eq "get edit (none)" "$ST/$(j .edit_rev)/$(j .params)" 200/0/null
@@ -354,7 +375,7 @@ open_ready "$A"
 eq "open A (root back)" "$ST/$OPENST/$(j .edit_rev)" 200/ready/2
 stop
 sound "develop"
-STATE1=$(cd "$T/state" && find . -path ./catalog -prune -o -path ./jobs -prune -o -path ./lock -prune -o -print | LC_ALL=C sort | xargs -r ls -ld --time-style=+%s 2>/dev/null)
+STATE1=$(state_snap "$T/state")
 eq "STATE: only the catalog, jobs and the inbox import changed" \
   "$(diff <(echo "$STATE0") <(echo "$STATE1") | grep '^[<>]' | grep -v ' \./inbox' | grep -cv ' \.$')" 0
 

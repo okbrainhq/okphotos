@@ -49,8 +49,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "plat.h"
 #include <sys/mman.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -657,7 +657,7 @@ static int publish(app *a, const char *kind, const char *hex, const char *name, 
     int fd = -1;
     for (int tries = 0; fd < 0 && tries < 16; tries++) {
         unsigned char r[8];
-        if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) break;
+        if (app_random_bytes(r, sizeof r) != 0) break;
         snprintf(tmp, sizeof tmp, RN_TMP_PREFIX "%02x%02x%02x%02x%02x%02x%02x%02x.tmp", r[0], r[1], r[2], r[3], r[4], r[5],
                  r[6], r[7]);
         fd = openat(dfd, tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);

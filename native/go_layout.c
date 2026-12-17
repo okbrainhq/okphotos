@@ -5,6 +5,7 @@
  */
 #include "go_layout.h"
 #include "od_client.h"
+#include "plat.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -14,7 +15,12 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <ctype.h>
+#include <sys/mount.h>
+#else
 #include <sys/vfs.h>
+#endif
 #include <unistd.h>
 
 const char *const go_role_names[GO_ROLES] = {"working", "picked", "backup", "previews"};
@@ -37,6 +43,7 @@ static int cpy(char *out, size_t cap, const char *a, const char *b)
     return 0;
 }
 
+#ifndef __APPLE__
 static int from_env_home(const char *xdg, const char *home_rel, char *out, size_t cap)
 {
     const char *x = getenv(xdg);
@@ -50,6 +57,19 @@ static int from_env_home(const char *xdg, const char *home_rel, char *out, size_
 
 int go_default_state(char *out, size_t cap) { return from_env_home("XDG_DATA_HOME", ".local/share", out, cap); }
 int go_default_cache(char *out, size_t cap) { return from_env_home("XDG_CACHE_HOME", ".cache", out, cap); }
+#else
+static int from_home_darwin(const char *home_rel, char *out, size_t cap)
+{
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return -1;
+    char tmp[PATH_MAX];
+    if (cpy(tmp, sizeof tmp, home, home_rel) != 0) return -1;
+    return cpy(out, cap, tmp, "OKPhotos");
+}
+
+int go_default_state(char *out, size_t cap) { return from_home_darwin("Library/Application Support", out, cap); }
+int go_default_cache(char *out, size_t cap) { return from_home_darwin("Library/Caches", out, cap); }
+#endif
 
 /* filepath.IsAbs(p) && filepath.Clean(p) == p, no NUL (C strings have none). */
 static int clean_abs(const char *p)
@@ -121,12 +141,27 @@ static int nested(const char *a, const char *b)
     char ca[PATH_MAX], cb[PATH_MAX];
     canonical(a, ca);
     canonical(b, cb);
+#ifdef __APPLE__
+    for (char *p = ca; *p; p++) *p = (char)tolower((unsigned char)*p);
+    for (char *p = cb; *p; p++) *p = (char)tolower((unsigned char)*p);
+#endif
     return within(ca, cb) || within(cb, ca);
 }
 
-/* local_linux.go remoteFS: network and user-space filesystems are refused for STATE/CACHE/temp. */
+/* local_linux.go / local_darwin.go remoteFS: network and user-space filesystems are refused for STATE/CACHE/temp. */
 static const char *remote_fs(const char *path)
 {
+#ifdef __APPLE__
+    static const char *const remote[] = {
+        "nfs", "smbfs", "afpfs", "webdav", "ftp", "macfuse", "osxfuse", "fusefs", "cifs",
+    };
+    struct statfs st;
+    if (statfs(path, &st) != 0) return "unreadable";
+    for (size_t i = 0; i < sizeof remote / sizeof remote[0]; i++)
+        if (strcmp(st.f_fstypename, remote[i]) == 0) return remote[i];
+    if (!(st.f_flags & MNT_LOCAL)) return "remote";
+    return NULL;
+#else
     static const struct {
         unsigned long magic;
         const char *name;
@@ -141,6 +176,7 @@ static const char *remote_fs(const char *path)
     for (size_t i = 0; i < sizeof fs / sizeof fs[0]; i++)
         if ((unsigned long)(unsigned int)st.f_type == fs[i].magic) return fs[i].name;
     return NULL;
+#endif
 }
 
 /* An existing directory owned by us that others cannot write (okphotosd makes them 0700). */
@@ -803,6 +839,7 @@ sqlite3 *go_catalog_open(go_layout *L, int count, const char *(*sha_of)(int vers
         snprintf(err, errcap, "cannot open %s: %s", L->catalog, db ? sqlite3_errmsg(db) : "out of memory");
         goto fail;
     }
+    APP_SQLITE_NO_PERSIST_WAL(db);
     sqlite3_extended_result_codes(db, 1);
     sqlite3_busy_timeout(db, 5000);
     char v[256];
