@@ -1,4 +1,4 @@
-// Temporary okphotosd/okphotoctl stand-in binary for launcher-only tests; never built into real apps.
+// Temporary okphotos-native stand-in binary for launcher-only tests; never built into real apps.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <signal.h>
@@ -17,7 +17,8 @@ int main(int argc, char **argv) {
     const char *state_dir = NULL;
     const char *base = strrchr(argv[0], '/');
     base = base ? base + 1 : argv[0];
-    int is_c = strcmp(base, "okphotos-native") == 0;
+    if (strcmp(base, "okphotos-native") != 0) return 2;
+    int has_mac_app = 0;
     int cap_fd = -1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) {
@@ -26,15 +27,16 @@ int main(int argc, char **argv) {
             state_dir = argv[++i];
         } else if (!strcmp(argv[i], "--cache") && i + 1 < argc) {
             i++;
-        } else if (is_c && !strcmp(argv[i], "--okdisk-mac-app")) {
-            continue;
-        } else if (is_c && !strcmp(argv[i], "--okdisk-roots-cap-fd") && i + 1 < argc) {
+        } else if (!strcmp(argv[i], "--okdisk-mac-app")) {
+            has_mac_app = 1;
+        } else if (!strcmp(argv[i], "--okdisk-roots-cap-fd") && i + 1 < argc) {
             cap_fd = atoi(argv[++i]);
         } else {
             return 2;
         }
     }
-    if (cap_fd >= 0) {
+    if (!has_mac_app || cap_fd < 0) return 2;
+    {
         char capbuf[80];
         ssize_t n = read(cap_fd, capbuf, sizeof(capbuf));
         close(cap_fd);

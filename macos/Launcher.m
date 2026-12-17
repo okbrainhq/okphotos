@@ -262,22 +262,6 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
 
 - (NSArray<NSString *> *)command { return _command; }
 
-- (BOOL)setCommand:(NSArray<NSString *> *)command {
-    if (_pid || _phase == OPStarting || _phase == OPReady || _phase == OPStopping) return NO;
-    _command = [command copy];
-    return YES;
-}
-
-- (BOOL)resetToStopped {
-    if (_pid || _phase == OPStarting || _phase == OPReady || _phase == OPStopping) return NO;
-    _stopError = nil;
-    _forced = NO;
-    _probing = NO;
-    _phase = OPStopped;
-    _detail = @"Stopped";
-    return YES;
-}
-
 - (NSURL *)logURL { return [_root URLByAppendingPathComponent:@"service.log"]; }
 
 - (void)setPhase:(OPPhase)phase detail:(NSString *)detail {
@@ -362,7 +346,7 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
     BOOL graceful = stopped && ((WIFEXITED(status) && WEXITSTATUS(status) == 0) ||
                                 (WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM));
     if (!error && !graceful) {
-        // okphotosd exits with 3 when another daemon holds its state folder (cmd/okphotosd).
+        // okphotos-native exits with 3 when another daemon holds its state folder (native/main.c).
         error = WIFEXITED(status) && WEXITSTATUS(status) == 3 ? @"Another OKPhotos is using the library; see log" :
             WIFEXITED(status) ? [NSString stringWithFormat:@"Service exited (%d); see log", WEXITSTATUS(status)] :
             [NSString stringWithFormat:@"Service stopped (signal %d); see log", WTERMSIG(status)];

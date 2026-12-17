@@ -1,21 +1,19 @@
 #!/bin/bash
 # Assemble the locally signed OKPhotos.app bundle (WP-E4; ported from OKDisk's macos/bundle.sh).
 #
-#   bundle.sh OUTPUT_DIR LAUNCHER OKPHOTOCTL OKPHOTOSD OKPHOTOS_NATIVE VERSION
+#   bundle.sh OUTPUT_DIR LAUNCHER OKPHOTOS_NATIVE VERSION
 #
 # OUTPUT_DIR/OKPhotos.app:
 #   Contents/MacOS/OKPhotos          the menu bar launcher (macos/*.m)
-#   Contents/Helpers/okphotosd       the Go daemon
 #   Contents/Helpers/okphotos-native the C daemon
-#   Contents/Helpers/okphotoctl      the Go daemon's decoder helper (OKPHOTOS_CTL points at it)
 #   Contents/Resources/OKPhotos.icns rendered here by assets/render-icon.m
 #   Contents/Info.plist
-# Every binary must link only system libraries (/usr/lib, /System/Library): the otool gate of
-# the root Makefile, applied here to all four. Signed ad hoc (no identity), helpers first.
+# Every binary must link only system libraries (/usr/lib, /System/Library).
+# Signed ad hoc (no identity), helper first.
 # The binaries are built for the host architecture only, as OKDisk does (no universal binary).
 set -euo pipefail
-if [[ $# != 6 ]]; then
-    echo 'usage: bundle.sh OUTPUT_DIR LAUNCHER OKPHOTOCTL OKPHOTOSD OKPHOTOS_NATIVE VERSION' >&2
+if [[ $# != 4 ]]; then
+    echo 'usage: bundle.sh OUTPUT_DIR LAUNCHER OKPHOTOS_NATIVE VERSION' >&2
     exit 2
 fi
 if [[ $(uname -s) != Darwin ]]; then
@@ -24,10 +22,8 @@ if [[ $(uname -s) != Darwin ]]; then
 fi
 out=$1
 launcher=$2
-helper=$3
-daemon_bin=$4
-native_bin=$5
-version=$6
+native_bin=$3
+version=$4
 name=OKPhotos
 executable=OKPhotos
 icon="$executable.icns"
@@ -51,11 +47,9 @@ xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0 \
 "$staging/render-icon" OKPhotos "$iconset"
 /usr/bin/iconutil -c icns -o "$contents/Resources/$icon" "$iconset"
 install -m 755 "$launcher" "$contents/MacOS/$executable"
-install -m 755 "$helper" "$contents/Helpers/okphotoctl"
-install -m 755 "$daemon_bin" "$contents/Helpers/okphotosd"
 install -m 755 "$native_bin" "$contents/Helpers/okphotos-native"
 # System dylibs only, on every binary in the bundle (PLAN 2.1 and 4).
-for bin in "$contents/MacOS/$executable" "$contents/Helpers/okphotoctl" "$contents/Helpers/okphotosd" "$contents/Helpers/okphotos-native"; do
+for bin in "$contents/MacOS/$executable" "$contents/Helpers/okphotos-native"; do
     otool -L "$bin" | awk -v bin="$bin" 'NR > 1 && $1 !~ /^\/usr\/lib\// && $1 !~ /^\/System\/Library\// { print "Non-system dylib in " bin ": " $1 > "/dev/stderr"; bad = 1 } END { exit bad }'
     /usr/bin/file "$bin"
 done
@@ -79,8 +73,6 @@ cat > "$contents/Info.plist" <<PLIST
     <key>NSLocalNetworkUsageDescription</key><string>OKPhotos connects to owner-configured OKDisk shares on your local network.</string>
 </dict></plist>
 PLIST
-/usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/okphotoctl"
-/usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/okphotosd"
 /usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/okphotos-native"
 /usr/bin/codesign --force --sign - --timestamp=none "$tmp"
 /usr/bin/plutil -lint "$contents/Info.plist"
