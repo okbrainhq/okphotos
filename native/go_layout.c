@@ -302,6 +302,16 @@ static int read_small(const char *path, size_t max, char **out, char *err, size_
 {
     *out = NULL;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        snprintf(err, errcap, "%s: %s", path, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022)) {
+        close(fd);
+        snprintf(err, errcap, "%s is not a regular file of this user (or is writable by others)", path);
+        return -1;
+    }
     return read_fd(fd, path, max, out, err, errcap);
 }
 

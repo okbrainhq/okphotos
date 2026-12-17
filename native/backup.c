@@ -3798,7 +3798,7 @@ static int bk_fresh_root(app *a, const char *path, bk_rsrc *r, int *status, cons
             return -1;
         }
         od_config cfg = {.uri = path, .library_id = mk.library_id, .role = "backup", .stall_ms = 10000, .connect_ms = 3000,
-                         .numeric_host_only = 1};
+                         .numeric_host_only = !go_store_okdisk_allow_hostnames(a->go)};
         od_client *c = NULL;
         if (od_open(&cfg, &c) != OD_OK || !c) {
             *status = 503, *code = "root_offline";

@@ -11,6 +11,26 @@
 // nothing else in the UI knows which one it is talking to.
 
 export const HEADER = "X-OKPhotos";
+export const ROOTS_CAP_HEADER = "X-OKPhotos-Roots-Cap";
+
+// Private per-launch capability passed from OKPhotos.app via the Open OKPhotos URL fragment.
+// Held only in module memory (never web storage, cookies, DOM, or globalThis) and attached ONLY
+// to same-origin PUT /api/storage/roots requests explicitly marked {rootsCap: true}.
+let rootsCapToken = null;
+
+export function consumeRootsCap(loc = globalThis.location, hist = globalThis.history) {
+  const m = /^#okphotos-cap=([0-9a-f]{64})$/.exec(String(loc?.hash || ""));
+  if (!m) return false;
+  rootsCapToken = m[1];
+  try {
+    hist?.replaceState?.(null, "", `${loc.pathname || "/"}${loc.search || ""}`);
+  } catch { /* ignore history restrictions in non-browser environments */ }
+  return true;
+}
+
+export function clearRootsCap() {
+  rootsCapToken = null;
+}
 
 export class ApiError extends Error {
   constructor(message, {status = 0, code = "network", data = null} = {}) {
@@ -42,8 +62,13 @@ export function onApiError(fn) { errorHook = fn; }
 // Codes that are part of normal control flow and never reported by default.
 const SILENT = new Set(["superseded"]);
 
-async function send(method, path, body, {signal, quiet = false, expect = [], real = false} = {}) {
+async function send(method, path, body, {signal, quiet = false, expect = [], real = false, rootsCap = false} = {}) {
   const init = {method, headers: {[HEADER]: "1"}, credentials: "omit", cache: "no-store", signal};
+  if (rootsCap && rootsCapToken && method === "PUT" && path === "/api/storage/roots" && (real || backend.mode === "real")) {
+    init.headers[ROOTS_CAP_HEADER] = rootsCapToken;
+    init.mode = "same-origin";
+    init.redirect = "error";
+  }
   if (body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);

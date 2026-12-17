@@ -553,6 +553,9 @@ od_err od_request(od_req *r, const char *rel, const char *to, const void *body, 
         int wait_ms = (int)(wait / 1000000LL) + 1;
         curl_multi_poll(c->multi, NULL, 0, wait_ms > 250 ? 250 : wait_ms, NULL);
     }
+    long os_err = 0;
+    if (!err && res != CURLE_OK)
+        curl_easy_getinfo(e, CURLINFO_OS_ERRNO, &os_err);
     curl_multi_remove_handle(c->multi, e); /* closes the connection of an unfinished transfer */
     curl_slist_free_all(h);
     od_buf_free(&url);
@@ -571,8 +574,18 @@ od_err od_request(od_req *r, const char *rel, const char *to, const void *body, 
                 err = OD_EPROTO;
             else
                 err = OD_EOFFLINE;
-            if (!c->detail[0])
+            if (!c->detail[0]) {
+#ifdef __APPLE__
+                if (res == CURLE_COULDNT_CONNECT && (os_err == EHOSTUNREACH || os_err == EPERM || os_err == ENETUNREACH))
+                    od_detail(c, "OKDisk %s: %s (%s; check macOS Privacy & Security -> Local Network for OKPhotos)",
+                              r->op, curl_easy_strerror(res), strerror((int)os_err));
+                else if (res == CURLE_COULDNT_RESOLVE_HOST)
+                    od_detail(c, "OKDisk %s: %s (check host name and macOS Privacy & Security -> Local Network for OKPhotos)",
+                              r->op, curl_easy_strerror(res));
+                else
+#endif
                 od_detail(c, "OKDisk %s: %s", r->op, curl_easy_strerror(res));
+            }
         } else if (r->err) {
             err = r->err;
         } else if (!r->hdr_done) {

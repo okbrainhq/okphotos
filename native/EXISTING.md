@@ -2,7 +2,7 @@
 
 ```
 okphotos-native --state DIR [--cache DIR] [--temp DIR] [--okdisk URI]... [--okdisk-from-config]
-                [--port N] [--log-requests]
+                [--okdisk-mac-app [--okdisk-roots-cap-fd N]] [--port N] [--log-requests]
 ```
 
 (okphotosd's spellings work too: `-state DIR`, `--state=DIR`, `--log-requests=true`; the one
@@ -109,14 +109,29 @@ in the catalog.
 `--okdisk okdisk://IP[:PORT]/Share[/dir]` (repeatable, at most 8, numeric IPv4/IPv6 host: no DNS)
 authorizes that endpoint: a configured root at or below it is used through the OKDisk v1 client
 (`native/od_client.h`, libcurl, no proxy, no redirect, the server's identity guard on every call).
-`--okdisk-from-config` grants, in addition, exactly the okdisk:// roots that `config.json` holds
-when the daemon starts (folders the user already saved, e.g. with okphotosd; read under the lock;
-a root without a numeric host stays ungranted and offline, logged). `make run BACKEND=c
-OKDISK='URI ... | config'` passes these grants.
-Any other okdisk root is reported offline (`okdisk endpoint not authorized ...`) and never
-contacted; a PUT naming one is refused (`400 root_invalid` `not_authorized`), so a request can
-never point the daemon at a new network destination. Without a grant the daemon opens no
-network connection at all.
+`--okdisk-from-config` grants, in addition, exactly the numeric-IP `okdisk://` roots that
+`config.json` holds when the daemon starts (folders the user already saved, e.g. with okphotosd;
+read under the lock after strict ownership/mode checks; a root whose host is not numeric stays
+ungranted and offline, logged). `make run BACKEND=c OKDISK='URI ... | config'` passes these
+grants.
+
+On macOS only, `OKPhotos.app` launches `okphotos-native` in its Mac-specific launch mode
+(`--okdisk-mac-app`) together with a random 256-bit per-launch capability passed privately over an
+inherited pipe (`--okdisk-roots-cap-fd N`, never in argv, environment, disk, or logs):
+
+- Saved `okdisk://` roots in owner-owned, non-group/other-writable `STATE/config.json` are
+  authorized automatically at startup (including numeric IPv4/IPv6 literals and well-validated
+  DNS/mDNS hostnames such as `azero2.local` or `nas.home.arpa`; malformed/octal/hex shorthand IP
+  forms like `0177.0.0.1`, `127.1`, `0x7f000001` are refused). CLI `--okdisk` and
+  `--okdisk-from-config` policies remain numeric-IP-only.
+- Plain HTTP `PUT /api/storage/roots` requests without the per-launch capability are still refused
+  (`400 root_invalid` `not_authorized`) with zero outbound connections.
+- When the local UI opened from **Open OKPhotos** submits `PUT /api/storage/roots` with the
+  per-launch capability header (`X-OKPhotos-Roots-Cap`), only the requested roots that pass full
+  validation and succeed in saving `config.json` become the daemon's active config-derived grants
+  (failed saves leave grants unchanged; removed roots are revoked immediately).
+
+Without a grant the daemon opens no network connection at all.
 
 ## Refused before any write (exit 1; 3 when locked; 2 usage)
 
@@ -156,8 +171,10 @@ network connection at all.
   accumulates stray files.
 - `STATE/lock` held (okphotosd or another native daemon): the same `flock(LOCK_EX|LOCK_NB)` as
   `config.Lock`, so Go and C never write one library at once; the pid line is written like Go's.
-- `--okdisk` with a DNS name or a malformed URI (checked before touching STATE or the catalog);
-  `--okdisk` without `--state` (usage).
+- `--okdisk` with a non-numeric host (DNS/mDNS name) or a malformed URI (checked before touching
+  STATE or the catalog); `--okdisk`, `--okdisk-from-config`, or macOS `--okdisk-mac-app` /
+  `--okdisk-roots-cap-fd` without `--state` (usage); `--okdisk-roots-cap-fd` without
+  `--okdisk-mac-app` (usage) or carrying an invalid capability (exit 1).
 
 All checks are repeated under the lock. Writes after that: the catalog (WAL, `foreign_keys`,
 `synchronous=FULL`, as `internal/sqlite`) by modules that serve the layout, `config.json` by the

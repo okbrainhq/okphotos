@@ -734,41 +734,51 @@ static int h_roots_put(app *a, const ok_request *req, ok_response *res)
         rc = app_error(res, 409, "library_exists", "a library already exists; save folders without config_only to update its roots");
         goto out;
     }
-    /* Shapes, authorization, then the folders of the changed paths (fsx.CheckRootDir). */
+    /* Shapes, authorization, local folders, overlaps, then remote folders (fsx.CheckRootDir). */
+    char cap_hdr[96];
+    int cap_ok = ok_req_header(req, "X-OKPhotos-Roots-Cap", cap_hdr, sizeof cap_hdr) == OK_PARAM_OK &&
+                 go_store_check_roots_cap(a->go, cap_hdr);
+    {
+        volatile char *p = cap_hdr;
+        for (size_t i = 0; i < sizeof cap_hdr; i++) p[i] = 0;
+    }
     for (int r = 0; r < GO_ROLES; r++) {
         const char *p = want[r];
         changed[r] = strcmp(p, cur->root_set[r] ? cur->root[r] : "") != 0 || (nolib && p[0]);
         if (!p[0]) continue;
         int okd = strncmp(p, "okdisk://", 9) == 0;
-        char msg[200];
+        char msg[256];
         snprintf(msg, sizeof msg, "the %s path must be a clean absolute path or an okdisk://host/Share URI", go_role_names[r]);
-        if (okd ? od_uri_parse(p, NULL) != 0 : !clean_abs(p)) {
+        od_uri u;
+        if (okd ? od_uri_parse(p, &u) != 0 : !clean_abs(p)) {
             rc = root_invalid(res, go_role_names[r], "not_absolute", msg);
             goto out;
         }
-        if (okd && !go_store_okdisk_allowed(a->go, p)) {
-            snprintf(msg, sizeof msg, "the %s okdisk endpoint is not authorized for this daemon (start it with --okdisk)", go_role_names[r]);
-            rc = root_invalid(res, go_role_names[r], "not_authorized", msg);
-            goto out;
+        if (okd) {
+            int allow_hosts = go_store_okdisk_allow_hostnames(a->go);
+            int allowed = go_store_okdisk_allowed(a->go, p) || (cap_ok && go_okdisk_host_allowed(&u, allow_hosts));
+            if (!allowed) {
+                if (allow_hosts) {
+                    if (!go_okdisk_host_allowed(&u, 1))
+                        snprintf(msg, sizeof msg, "the %s okdisk host is not a valid IP address or DNS/mDNS hostname",
+                                 go_role_names[r]);
+                    else
+                        snprintf(msg, sizeof msg,
+                                 "the %s okdisk endpoint is not authorized for this daemon (open OKPhotos from the menu bar to save new okdisk:// folders in Settings, or pass --okdisk via CLI)",
+                                 go_role_names[r]);
+                } else {
+                    snprintf(msg, sizeof msg, "the %s okdisk endpoint is not authorized for this daemon (start it with --okdisk)",
+                             go_role_names[r]);
+                }
+                rc = root_invalid(res, go_role_names[r], "not_authorized", msg);
+                goto out;
+            }
         }
     }
     for (int r = 0; r < GO_ROLES; r++) {
-        if (!want[r][0] || !changed[r]) continue;
+        if (!want[r][0] || !changed[r] || strncmp(want[r], "okdisk://", 9) == 0) continue;
         const char *p = want[r];
-        char msg[200];
-        if (strncmp(p, "okdisk://", 9) == 0) {
-            char err[160];
-            od_client *c = go_store_okdisk(a->go, p, -1, err, sizeof err);
-            od_err e = c ? od_check_dir(c) : OD_EINVAL;
-            if (c) od_close(c);
-            if (e != OD_OK) {
-                snprintf(msg, sizeof msg, "the %s path: %s", go_role_names[r], e == OD_ENOTDIR ? "not_dir" : "not_found");
-                rc = root_invalid(res, go_role_names[r], e == OD_ENOTDIR ? "not_dir" : "not_found", msg);
-                goto out;
-            }
-            continue;
-        }
-        char real[PATH_MAX];
+        char msg[200], real[PATH_MAX];
         struct stat st;
         const char *reason = !realpath(p, real) || stat(real, &st) != 0 ? "not_found"
                              : !S_ISDIR(st.st_mode)                     ? "not_dir"
@@ -780,7 +790,8 @@ static int h_roots_put(app *a, const ok_request *req, ok_response *res)
             goto out;
         }
     }
-    /* The whole new file (overlaps among the roots, STATE, CACHE and temp; config.Validate). */
+    /* The whole new file (overlaps among the roots, STATE, CACHE and temp; config.Validate)
+     * BEFORE any remote OKDisk check so invalid/overlapping configs open zero connections. */
     {
         go_file *next = malloc(sizeof *next);
         char param[64], err[600];
@@ -800,6 +811,25 @@ static int h_roots_put(app *a, const ok_request *req, ok_response *res)
             goto out;
         }
     }
+    for (int r = 0; r < GO_ROLES; r++) {
+        if (!want[r][0] || !changed[r] || strncmp(want[r], "okdisk://", 9) != 0) continue;
+        const char *p = want[r];
+        char msg[320], err[160], detail[256] = "";
+        od_client *c = go_store_okdisk_for_save(a->go, p, -1, cap_ok, err, sizeof err);
+        od_err e = c ? od_check_dir(c) : OD_EINVAL;
+        if (c && e != OD_OK) snprintf(detail, sizeof detail, "%s", od_last_detail(c));
+        if (c) od_close(c);
+        if (e != OD_OK) {
+            if (e == OD_ENOTDIR)
+                snprintf(msg, sizeof msg, "the %s path: not_dir", go_role_names[r]);
+            else if (detail[0])
+                snprintf(msg, sizeof msg, "the %s path: not_found (%s)", go_role_names[r], detail);
+            else
+                snprintf(msg, sizeof msg, "the %s path: not_found", go_role_names[r]);
+            rc = root_invalid(res, go_role_names[r], e == OD_ENOTDIR ? "not_dir" : "not_found", msg);
+            goto out;
+        }
+    }
     /* Markers of the changed paths: foreign, in use, missing (409s in that order). */
     long long cnt[2], bytes[2];
     tier_counts(a, cnt, bytes);
@@ -812,7 +842,7 @@ static int h_roots_put(app *a, const ok_request *req, ok_response *res)
         const char *first_id = NULL;
         for (int r = 0; r < GO_ROLES; r++) {
             if (!want[r][0]) continue;
-            go_root_check(a->go, r, want[r], &view[r]);
+            go_root_check_ex(a->go, r, want[r], cap_ok, &view[r]);
             if (view[r].marker.valid && strcmp(view[r].marker.role, go_role_names[r]) == 0) {
                 marked[r] = 1, nmarked++;
                 if (first_id && strcmp(first_id, view[r].marker.library_id) != 0) ids_differ = 1;
@@ -849,7 +879,7 @@ static int h_roots_put(app *a, const ok_request *req, ok_response *res)
     }
     for (int r = 0; !nolib && r < GO_ROLES; r++) {
         if (!want[r][0] || !changed[r]) continue;
-        go_root_check(a->go, r, want[r], &view[r]);
+        go_root_check_ex(a->go, r, want[r], cap_ok, &view[r]);
         if (view[r].state == GO_RV_ONLINE) continue;
         if (view[r].state == GO_RV_FOREIGN) {
             foreign[r] = 1, nf++;
@@ -883,7 +913,7 @@ static int h_roots_put(app *a, const ok_request *req, ok_response *res)
         /* config.json only: no catalog, no marker (storageapi saveOnly). */
         char param[64], err[600];
         roots_arg ra = {want, 0};
-        int u = go_store_update(a->go, apply_roots, &ra, NULL, NULL, param, sizeof param, err, sizeof err);
+        int u = go_store_update_ex(a->go, apply_roots, &ra, NULL, NULL, cap_ok, param, sizeof param, err, sizeof err);
         if (u == 1) {
             rc = root_invalid(res, "working", "overlap", err);
             goto out;
@@ -917,7 +947,7 @@ static int h_roots_put(app *a, const ok_request *req, ok_response *res)
             char why[200] = "";
             if (view[r].okdisk) {
                 char err[160];
-                od_client *c = go_store_okdisk(a->go, want[r], r, err, sizeof err);
+                od_client *c = go_store_okdisk_for_save(a->go, want[r], r, cap_ok, err, sizeof err);
                 od_marker mk;
                 od_err e = c ? od_init(c, &mk) : OD_EINVAL;
                 if (e != OD_OK) snprintf(why, sizeof why, "%s", c ? od_strerror(e) : err);
@@ -946,7 +976,7 @@ static int h_roots_put(app *a, const ok_request *req, ok_response *res)
         }
         char param[64], err[600];
         roots_arg ra = {want, nolib};
-        int u = go_store_update(a->go, apply_roots, &ra, a->db, &a->mu, param, sizeof param, err, sizeof err);
+        int u = go_store_update_ex(a->go, apply_roots, &ra, a->db, &a->mu, cap_ok, param, sizeof param, err, sizeof err);
         if (u == 1) {
             rc = root_invalid(res, "working", "overlap", err);
             goto out;

@@ -1690,6 +1690,9 @@ static int usage(void)
             "usage: okphotos-native --root DIR [--port N]   serve a native root on 127.0.0.1 (N 0..65535, 0 = any)\n"
             "       okphotos-native init --root DIR         create a new native root (DIR must not exist)\n"
             "       okphotos-native --state DIR [--cache DIR] [--temp DIR] [--okdisk URI]... [--okdisk-from-config]\n"
+#ifdef __APPLE__
+            "                       [--okdisk-mac-app [--okdisk-roots-cap-fd N]]\n"
+#endif
             "                       [--port N] [--log-requests]\n"
             "                                               serve an okphotosd (Go) library in place (upgrades\n"
             "                                               validated older catalogs under STATE/lock;\n"
@@ -1699,8 +1702,13 @@ static int usage(void)
             "                                               --okdisk okdisk://IP[:PORT]/Share authorizes that\n"
             "                                               endpoint for okdisk:// roots (numeric host only);\n"
             "                                               --okdisk-from-config authorizes the okdisk:// roots\n"
-            "                                               config.json holds at start. Go spellings (-state DIR,\n"
-            "                                               --state=DIR) are accepted\n"
+            "                                               config.json holds at start (numeric host only).\n"
+#ifdef __APPLE__
+            "                                               --okdisk-mac-app (macOS app launch mode) authorizes\n"
+            "                                               saved okdisk:// roots in config.json at start,\n"
+            "                                               allowing numeric IPs and validated DNS/mDNS hostnames.\n"
+#endif
+            "                                               Go spellings (-state DIR, --state=DIR) are accepted\n"
             "       okphotos-native --version\n");
     return EXIT_USAGE;
 }
@@ -1785,18 +1793,62 @@ static int go_check_pending_rebuild(const go_layout *L, char *err, size_t errcap
     return 0;
 }
 
+#ifdef __APPLE__
+static int read_roots_cap_fd(int fd, char out[65], char *err, size_t errcap)
+{
+    char buf[80];
+    size_t got = 0;
+    while (got < sizeof buf) {
+        ssize_t n = read(fd, buf + got, sizeof buf - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            close(fd);
+            snprintf(err, errcap, "--okdisk-roots-cap-fd: read failed: %s", strerror(errno));
+            return -1;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got == 65 && buf[64] == '\n') got = 64;
+    int ok = got == 64;
+    for (size_t i = 0; ok && i < 64; i++) {
+        char c = buf[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) ok = 0;
+    }
+    if (!ok) {
+        volatile char *p = buf;
+        for (size_t i = 0; i < sizeof buf; i++) p[i] = 0;
+        snprintf(err, errcap, "--okdisk-roots-cap-fd: invalid capability");
+        return -1;
+    }
+    memcpy(out, buf, 64);
+    out[64] = '\0';
+    volatile char *p = buf;
+    for (size_t i = 0; i < sizeof buf; i++) p[i] = 0;
+    return 0;
+}
+#endif
+
 static int go_prepare(app *a, const go_opts *o, int *lockfd, int *code)
 {
     char err[1024];
     int locked = 0;
     go_layout *L = &g_go;
+    char roots_cap[65] = "";
     *lockfd = -1;
     *code = EXIT_FAIL;
-    /* Validate operator-supplied --okdisk grants before touching any directory, lock or catalog. */
+#ifdef __APPLE__
+    if (o->okdisk_roots_cap_fd >= 0 && read_roots_cap_fd(o->okdisk_roots_cap_fd, roots_cap, err, sizeof err) != 0)
+        goto fail;
+#endif
+    /* Validate operator-supplied --okdisk CLI grants before touching any directory, lock or
+     * catalog. CLI --okdisk always requires numeric IPv4/IPv6 literals (never DNS). */
     for (int k = 0; k < o->nokdisk; k++) {
         od_uri u;
-        if (od_uri_parse(o->okdisk[k], &u) != 0 || !u.numeric) {
-            snprintf(err, sizeof err, "--okdisk %s: not an okdisk://IP[:PORT]/Share URI with a numeric host", o->okdisk[k]);
+        if (od_uri_parse(o->okdisk[k], &u) != 0 || !go_okdisk_host_allowed(&u, 0)) {
+            snprintf(err, sizeof err, "--okdisk %s: not an okdisk://IP[:PORT]/Share URI with a numeric host",
+                     o->okdisk[k]);
             goto fail;
         }
     }
@@ -1892,29 +1944,50 @@ static int go_prepare(app *a, const go_opts *o, int *lockfd, int *code)
     }
     if (go_check_pending(&again, err, sizeof err) != 0 || go_check_pending_rebuild(&again, err, sizeof err) != 0) goto fail;
     *L = again;
-    /* okdisk endpoints: the operator's --okdisk URIs, and with --okdisk-from-config the
-     * okdisk:// roots config.json holds now (folders the user already saved; numeric hosts only).
-     * Nothing a request names later is ever added. Validated and config.json opened BEFORE
-     * go_catalog_upgrade so an invalid config or grant never modifies the catalog. */
+    /* okdisk endpoints: the operator's --okdisk URIs (always numeric IP literals), and with
+     * --okdisk-from-config (numeric only) or --okdisk-mac-app (numeric IPs plus well-validated
+     * DNS/mDNS hostnames) the okdisk:// roots config.json holds now. Plain HTTP requests never
+     * authorize endpoints; in --okdisk-mac-app with a private per-launch capability, only owner
+     * PUT /api/storage/roots saves that succeed update the config-derived grants. Validated and
+     * config.json opened BEFORE go_catalog_upgrade so an invalid config or grant never modifies
+     * the catalog. */
+    int mac_app = 0;
+#ifdef __APPLE__
+    mac_app = o->okdisk_mac_app ? 1 : 0;
+#endif
+    int from_cfg = o->okdisk_from_config || mac_app;
+    const char *cfg_flag = mac_app ? "--okdisk-mac-app" : "--okdisk-from-config";
     static char cfg_uri[GO_ROLES][PATH_MAX];
-    const char *allow[GO_MAX_OKDISK + GO_ROLES];
-    int nallow = 0;
-    for (int k = 0; k < o->nokdisk; k++) allow[nallow++] = o->okdisk[k];
-    for (int r = 0; o->okdisk_from_config && r < GO_ROLES; r++) {
+    const char *cfg_allow[GO_ROLES];
+    int ncfg = 0;
+    for (int r = 0; from_cfg && r < GO_ROLES; r++) {
         const char *pth = L->roots[r].path;
         if (L->roots[r].state == GO_ROOT_UNSET || strncmp(pth, "okdisk://", 9) != 0) continue;
         od_uri u;
-        if (od_uri_parse(pth, &u) != 0 || !u.numeric) {
-            logf_("go layout: --okdisk-from-config: the %s root %s has no numeric host; not authorized (it stays offline)",
-                  go_role_names[r], pth);
+        if (od_uri_parse(pth, &u) != 0 || !go_okdisk_host_allowed(&u, mac_app)) {
+            logf_("go layout: %s: the %s root %s %s; not authorized (it stays offline)",
+                  cfg_flag, go_role_names[r], pth,
+                  mac_app ? "has no numeric IP or valid DNS/mDNS hostname" : "has no numeric host");
             continue;
         }
         snprintf(cfg_uri[r], sizeof cfg_uri[r], "%s", pth);
-        allow[nallow++] = cfg_uri[r];
+        cfg_allow[ncfg++] = cfg_uri[r];
     }
     /* config.json is the authority for roots and settings from now on (go_config.h). */
     err[0] = '\0';
-    a->go = go_store_open(L, allow, nallow, err, sizeof err);
+    go_store_opts sopts = {
+        .cli_allow = o->okdisk,
+        .ncli_allow = o->nokdisk,
+        .cfg_allow = cfg_allow,
+        .ncfg_allow = ncfg,
+        .allow_hostnames = mac_app,
+        .roots_cap = roots_cap[0] ? roots_cap : NULL,
+    };
+    a->go = go_store_open_ex(L, &sopts, err, sizeof err);
+    {
+        volatile char *p = roots_cap;
+        for (size_t i = 0; i < sizeof roots_cap; i++) p[i] = 0;
+    }
     if (!a->go) goto fail;
     if (L->no_library) {
         /* libraryapi.OpenLibrary without a catalog file: nothing is created until
@@ -1928,9 +2001,12 @@ static int go_prepare(app *a, const go_opts *o, int *lockfd, int *code)
         if (!a->db) goto fail;
     }
     go_check_roots(L);
-    for (int k = 0; k < nallow; k++)
-        logf_("go layout: okdisk endpoint authorized by the operator%s: %s", k < o->nokdisk ? "" : " (--okdisk-from-config)", allow[k]);
-    if (o->okdisk_from_config && nallow == o->nokdisk) logf_("go layout: --okdisk-from-config: config.json has no okdisk:// root");
+    for (int k = 0; k < o->nokdisk; k++)
+        logf_("go layout: okdisk endpoint authorized by the operator: %s", o->okdisk[k]);
+    for (int k = 0; k < ncfg; k++)
+        logf_("go layout: okdisk endpoint authorized by the operator (%s): %s", cfg_flag, cfg_allow[k]);
+    if (from_cfg && ncfg == 0) logf_("go layout: %s: config.json has no okdisk:// root", cfg_flag);
+    if (sopts.roots_cap) logf_("go layout: macOS app per-launch roots-save capability loaded");
     a->layout = APP_LAYOUT_GO;
     a->root = NULL;
     a->state_dir = L->state;
@@ -1961,6 +2037,10 @@ static int go_prepare(app *a, const go_opts *o, int *lockfd, int *code)
     *code = EXIT_OKAY;
     return 0;
 fail:
+    {
+        volatile char *p = roots_cap;
+        for (size_t i = 0; i < sizeof roots_cap; i++) p[i] = 0;
+    }
     logf_("%s", err);
     if (a->db) {
         sqlite3_close(a->db);
@@ -2439,8 +2519,16 @@ out:
  * so one launcher line serves either daemon. Returns a new argv (argc updated), NULL on usage. */
 static char **go_style_args(int *argc, char **argv)
 {
-    static const char *const valued[] = {"state", "cache", "temp", "port", "okdisk", "root"};
-    static const char *const bools[] = {"version", "log-requests", "okdisk-from-config"};
+    static const char *const valued[] = {"state", "cache", "temp", "port", "okdisk", "root"
+#ifdef __APPLE__
+                                         , "okdisk-roots-cap-fd"
+#endif
+    };
+    static const char *const bools[] = {"version", "log-requests", "okdisk-from-config"
+#ifdef __APPLE__
+                                        , "okdisk-mac-app"
+#endif
+    };
     char **out = calloc((size_t)*argc * 2 + 1, sizeof *out);
     int n = 0;
     if (!out) return NULL;
@@ -2488,6 +2576,9 @@ int main(int argc, char **argv)
     const char *root = NULL;
     go_opts go;
     memset(&go, 0, sizeof go);
+#ifdef __APPLE__
+    go.okdisk_roots_cap_fd = -1;
+#endif
     unsigned port = 0;
     int init = 0, version = 0;
     umask(077);
@@ -2523,6 +2614,17 @@ int main(int argc, char **argv)
             log_requests = 1; /* okphotosd's flag; this daemon logs changes and errors only */
         } else if (!init && strcmp(s, "--okdisk-from-config") == 0) {
             go.okdisk_from_config = 1;
+#ifdef __APPLE__
+        } else if (!init && strcmp(s, "--okdisk-mac-app") == 0) {
+            go.okdisk_mac_app = 1;
+        } else if (!init && strcmp(s, "--okdisk-roots-cap-fd") == 0 && i + 1 < argc) {
+            char *end;
+            const char *v = argv[++i];
+            errno = 0;
+            unsigned long x = strtoul(v, &end, 10);
+            if (v[0] < '0' || v[0] > '9' || *end || errno || x < 3 || x > 1024) return usage();
+            go.okdisk_roots_cap_fd = (int)x;
+#endif
         } else if ((strcmp(s, "--state") == 0 || strcmp(s, "--cache") == 0 || strcmp(s, "--temp") == 0) && init) {
             logf_("init %s is refused: init creates a native root; a Go library is created by okphotosd", s);
             return EXIT_USAGE;
@@ -2548,8 +2650,20 @@ int main(int argc, char **argv)
         return EXIT_OKAY;
     }
     int want_go = go.state || go.cache || go.temp;
-    if ((go.nokdisk || go.okdisk_from_config) && !want_go) {
-        logf_("--okdisk and --okdisk-from-config authorize okdisk:// roots of a Go library: they need --state");
+    int any_okdisk = go.nokdisk || go.okdisk_from_config;
+#ifdef __APPLE__
+    if (go.okdisk_roots_cap_fd >= 0 && !go.okdisk_mac_app) {
+        close(go.okdisk_roots_cap_fd);
+        logf_("--okdisk-roots-cap-fd requires --okdisk-mac-app");
+        return EXIT_USAGE;
+    }
+    any_okdisk = any_okdisk || go.okdisk_mac_app || go.okdisk_roots_cap_fd >= 0;
+#endif
+    if (any_okdisk && !want_go) {
+#ifdef __APPLE__
+        if (go.okdisk_roots_cap_fd >= 0) close(go.okdisk_roots_cap_fd);
+#endif
+        logf_("--okdisk flags authorize okdisk:// roots of a Go library: they need --state");
         return EXIT_USAGE;
     }
     if (log_requests) logf_("--log-requests: accepted for okphotosd compatibility; this daemon logs changes, errors and its jobs");

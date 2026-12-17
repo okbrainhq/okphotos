@@ -63,8 +63,16 @@ typedef struct go_opts {
     const char *state, *cache, *temp;
     const char *okdisk[GO_MAX_OKDISK];
     int nokdisk;
-    int okdisk_from_config; /* --okdisk-from-config: also authorize the okdisk:// roots config.json
-                               holds at start (numeric hosts only; never a later request's) */
+    int okdisk_from_config;  /* --okdisk-from-config: also authorize the okdisk:// roots
+                                config.json holds at start (numeric IPv4/IPv6 only) */
+#ifdef __APPLE__
+    int okdisk_mac_app;      /* --okdisk-mac-app: macOS app launch mode: authorize saved okdisk://
+                                roots in config.json at start, allowing numeric IPv4/IPv6 literals
+                                and well-validated DNS/mDNS hostnames (CLI --okdisk stays numeric) */
+    int okdisk_roots_cap_fd; /* --okdisk-roots-cap-fd N: private pipe FD with a 64-hex-char
+                                per-launch capability for owner PUT /api/storage/roots saves (-1
+                                when absent) */
+#endif
 } go_opts;
 
 /* config.DefaultStateDir / DefaultCacheDir on Linux: $XDG_DATA_HOME/okphotos (when absolute)

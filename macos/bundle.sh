@@ -76,6 +76,7 @@ cat > "$contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>LSUIElement</key><true/>
     <key>LSMultipleInstancesProhibited</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>OKPhotos connects to owner-configured OKDisk shares on your local network.</string>
 </dict></plist>
 PLIST
 /usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/okphotoctl"

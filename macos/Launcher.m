@@ -5,6 +5,8 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/file.h>
 #include <sys/proc_info.h>
 #include <sys/stat.h>
@@ -133,7 +135,62 @@ static int privateLog(NSURL *root, int *lock, NSString **error) {
     return fd;
 }
 
-static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int logFD) {
+static int makeRootsCapability(NSString **outToken, int *outReadFD) {
+    static const char hx[] = "0123456789abcdef";
+    uint8_t raw[32];
+    char hex[65];
+    arc4random_buf(raw, sizeof(raw));
+    for (size_t i = 0; i < sizeof(raw); i++) {
+        hex[2 * i] = hx[raw[i] >> 4];
+        hex[2 * i + 1] = hx[raw[i] & 15];
+    }
+    hex[64] = '\n';
+    int fds[2] = {-1, -1};
+    int rc = 0;
+    if (pipe(fds) != 0) {
+        rc = errno;
+        goto wipe;
+    }
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+        rc = errno;
+        close(fds[0]);
+        close(fds[1]);
+        goto wipe;
+    }
+    // Ensure the read FD is not already 3 so posix_spawn_file_actions_adddup2(..., 3)
+    // always clears FD_CLOEXEC cleanly on child FD 3.
+    if (fds[0] == 3) {
+        int moved = fcntl(fds[0], F_DUPFD_CLOEXEC, 4);
+        if (moved < 0) {
+            rc = errno;
+            close(fds[0]);
+            close(fds[1]);
+            goto wipe;
+        }
+        close(fds[0]);
+        fds[0] = moved;
+    }
+    for (size_t off = 0; off < sizeof(hex);) {
+        ssize_t w = write(fds[1], hex + off, sizeof(hex) - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            rc = w < 0 ? errno : EIO;
+            close(fds[0]);
+            close(fds[1]);
+            goto wipe;
+        }
+        off += (size_t)w;
+    }
+    close(fds[1]);
+    *outToken = [[NSString alloc] initWithBytes:hex length:64 encoding:NSASCIIStringEncoding];
+    *outReadFD = fds[0];
+wipe:
+    memset_s(raw, sizeof(raw), 0, sizeof(raw));
+    memset_s(hex, sizeof(hex), 0, sizeof(hex));
+    return rc;
+}
+
+static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int logFD, int capReadFD) {
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
     int rc = posix_spawn_file_actions_init(&actions);
@@ -152,6 +209,9 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
          posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) ?:
          posix_spawn_file_actions_adddup2(&actions, logFD, STDOUT_FILENO) ?:
          posix_spawn_file_actions_adddup2(&actions, logFD, STDERR_FILENO);
+    if (!rc && capReadFD >= 0) {
+        rc = posix_spawn_file_actions_adddup2(&actions, capReadFD, 3);
+    }
     if (!rc) {
 #if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
         if (@available(macOS 26.0, *)) rc = posix_spawn_file_actions_addchdir(&actions, root.fileSystemRepresentation);
@@ -164,9 +224,12 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
 #pragma clang diagnostic pop
         }
     }
-    char *argv[command.count + 1];
-    for (NSUInteger i = 0; i < command.count; i++) argv[i] = (char *)[command[i] fileSystemRepresentation];
-    argv[command.count] = NULL;
+    NSArray<NSString *> *effective = capReadFD >= 0
+        ? [command arrayByAddingObjectsFromArray:@[@"--okdisk-roots-cap-fd", @"3"]]
+        : command;
+    char *argv[effective.count + 1];
+    for (NSUInteger i = 0; i < effective.count; i++) argv[i] = (char *)[effective[i] fileSystemRepresentation];
+    argv[effective.count] = NULL;
     if (!rc) rc = posix_spawn(pid, argv[0], &actions, &attrs, argv, environ);
     posix_spawnattr_destroy(&attrs);
     posix_spawn_file_actions_destroy(&actions);
@@ -176,6 +239,7 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
 @implementation OPLauncher {
     NSURL *_root;
     NSArray<NSString *> *_command;
+    NSString *_rootsCap;
     NSTimer *_timer;
     uint16_t _port;
     int _lock;
@@ -229,22 +293,36 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
 
 - (void)start {
     if (_pid) return;
-    _stopError = nil; _forced = NO; _probing = NO; _generation++;
+    _stopError = nil; _forced = NO; _probing = NO; _rootsCap = nil; _generation++;
     int busy = portError(_port);
     if (busy) { [self setPhase:OPFailed detail:[self portFailure:busy]]; return; }
     NSString *error = nil;
     int fd = privateLog(_root, &_lock, &error);
     if (fd < 0) { [self setPhase:OPFailed detail:error]; return; }
+    NSString *cap = nil;
+    int capReadFD = -1;
+    if ([_command containsObject:@"--okdisk-mac-app"]) {
+        int crc = makeRootsCapability(&cap, &capReadFD);
+        if (crc) {
+            close(fd);
+            close(_lock);
+            _lock = -1;
+            [self setPhase:OPFailed detail:[NSString stringWithFormat:@"Could not create roots capability: %s", strerror(crc)]];
+            return;
+        }
+    }
     dprintf(fd, "\n--- OKPhotos start: %s on 127.0.0.1:%u ---\n", _command.firstObject.fileSystemRepresentation, _port);
     pid_t child = 0;
-    int rc = spawnChild(&child, _command, _root, fd);
+    int rc = spawnChild(&child, _command, _root, fd, capReadFD);
     close(fd);
+    if (capReadFD >= 0) close(capReadFD);
     if (rc) {
         close(_lock);
         _lock = -1;
         [self setPhase:OPFailed detail:[NSString stringWithFormat:@"Could not launch service: %s", strerror(rc)]];
         return;
     }
+    _rootsCap = cap;
     _pid = child;
     _deadline = now() + _startGrace;
     _timer = [NSTimer timerWithTimeInterval:0.15 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
@@ -269,6 +347,7 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
     BOOL waiting = _phase == OPStarting;
     BOOL stopped = _phase == OPStopping;
     _pid = 0;
+    _rootsCap = nil;
     close(_lock);
     _lock = -1;
     [_timer invalidate];
@@ -330,6 +409,9 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
 
 - (NSURL *)browserURL {
     if (_phase != OPReady || [self reapIfExited] || !ownsListener(_pid, _port)) return nil;
+    if (_rootsCap.length > 0) {
+        return [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/#okphotos-cap=%@", _port, _rootsCap]];
+    }
     return [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/", _port]];
 }
 @end

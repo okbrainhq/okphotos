@@ -363,7 +363,7 @@ static void activateAppForAlert(void) {
         alert.alertStyle = NSAlertStyleInformational;
         alert.messageText = [NSString stringWithFormat:@"Switch %@ backend to %@?", appName, OPBackendDisplayName(toBackend)];
         alert.informativeText = toBackend == OPBackendC
-            ? [NSString stringWithFormat:@"%@ will gracefully stop the running %@ daemon and restart using the C daemon on the same library. okdisk:// folders stay offline unless explicitly authorized via CLI.", appName, OPBackendDisplayName(fromBackend)]
+            ? [NSString stringWithFormat:@"%@ will gracefully stop the running %@ daemon and restart using the C daemon on the same library. Existing configured okdisk:// folders reconnect automatically; open OKPhotos from the menu bar to add or change okdisk:// folders in Settings.", appName, OPBackendDisplayName(fromBackend)]
             : [NSString stringWithFormat:@"%@ will gracefully stop the running %@ daemon and restart using the Go daemon on the same library.", appName, OPBackendDisplayName(fromBackend)];
         [alert addButtonWithTitle:@"Switch and Restart"];
         [alert addButtonWithTitle:@"Cancel"];

@@ -312,7 +312,7 @@ export function createRootsForm(ctx, {roots, keys = {}, onConfigSaved = null}) {
     saveBtn.disabled = true;
     saveOnlyBtn.disabled = true;
     try {
-      const r = await ctx.api.put("/api/storage/roots", body, {expect: ["root_invalid", "marker_missing", "root_foreign", "root_in_use", "library_exists", "bad_request"]});
+      const r = await ctx.api.put("/api/storage/roots", body, {expect: ["root_invalid", "marker_missing", "root_foreign", "root_in_use", "library_exists", "bad_request"], rootsCap: true});
       for (const x of rows.values()) { x.dirty = false; setText(x.precheck, ""); }
       setText(status, `Saved ${new Date().toLocaleTimeString()}.`);
       status.dataset.saved = String(Date.now());

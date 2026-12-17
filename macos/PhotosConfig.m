@@ -10,8 +10,14 @@
 // With --state-root DIR (scratch runs and tests): launcher DIR, STATE DIR/state, CACHE DIR/cache.
 //
 // Both daemons receive explicit --state, --cache, and --port on 127.0.0.1. The C daemon
-// (okphotos-native) is never given --okdisk-from-config or implicit --okdisk grants: any
-// okdisk:// roots stay safely offline unless explicitly authorized via CLI.
+// (okphotos-native) launched by the macOS app receives --okdisk-mac-app so existing
+// owner-configured okdisk:// roots (numeric IPv4/IPv6 or validated DNS/mDNS hostnames) in
+// STATE/config.json reconnect automatically on launch, restart, and Go/C switch without further
+// intervention. OPLauncher also supplies a random per-launch capability over a private inherited
+// pipe FD (--okdisk-roots-cap-fd, never in argv or logs) and passes it only to the local UI via
+// Open OKPhotos URL fragment so owner saves in Settings can authorize newly configured roots.
+// Standalone CLI launches preserve default-deny and numeric-only policies, and plain HTTP
+// requests without the capability are refused.
 OPConfig *OPPhotosConfig(NSBundle *bundle, NSArray<NSString *> *arguments, NSString **error) {
     OPConfig *config = [OPConfig parseArguments:arguments defaultPort:8780 error:error];
     if (!config) return nil;
@@ -53,6 +59,7 @@ OPConfig *OPPhotosConfig(NSBundle *bundle, NSArray<NSString *> *arguments, NSStr
     config.cacheURL = cache;
     config.initialBackend = persisted;
     config.goCommand = @[goDaemon, @"--state", state.path, @"--cache", cache.path, @"--port", portStr];
-    config.cCommand = @[cDaemon, @"--state", state.path, @"--cache", cache.path, @"--port", portStr];
+    config.cCommand = @[cDaemon, @"--state", state.path, @"--cache", cache.path, @"--port", portStr,
+                        @"--okdisk-mac-app"];
     return config;
 }

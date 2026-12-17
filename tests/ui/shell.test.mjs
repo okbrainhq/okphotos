@@ -13,7 +13,7 @@ const {createKeyboard, parseCombo, comboFromEvent, formatCombo, isTyping} = awai
 const {createStore, createEmitter} = await import(join(STATIC, "lib", "store.js"));
 const fmt = await import(join(STATIC, "lib", "format.js"));
 const {parseHash, formatHash} = await import(join(STATIC, "shell.js"));
-const {query} = await import(join(STATIC, "api.js"));
+const {query, put, get, setBackend, consumeRootsCap, clearRootsCap, ROOTS_CAP_HEADER} = await import(join(STATIC, "api.js"));
 const {MODULES} = await import(join(STATIC, "modules", "index.js"));
 const {RESERVED} = await import(join(STATIC, "keymap.js"));
 
@@ -224,6 +224,47 @@ test("api.query builds filter query strings with list escapes", () => {
   assert.equal(query({camera: ["A,B", "C\\D"]}), "?camera=A%5C%2CB%2CC%5C%5CD");
   assert.equal(query({recursive: true}), "?recursive=1");
   assert.equal(query({}), "");
+});
+
+test("api.js roots capability fragment is stripped immediately and scoped to PUT /api/storage/roots", async () => {
+  const tok = "a".repeat(64);
+  const replaced = [];
+  const hist = {replaceState: (_s, _t, url) => replaced.push(url)};
+  // Normal hash routes are untouched.
+  assert.equal(consumeRootsCap({hash: "#settings/activity", pathname: "/", search: ""}, hist), false);
+  assert.equal(replaced.length, 0);
+  // Malformed capability fragments are ignored.
+  assert.equal(consumeRootsCap({hash: "#okphotos-cap=not-hex", pathname: "/", search: ""}, hist), false);
+  assert.equal(replaced.length, 0);
+  // Valid 64-hex capability is captured and stripped immediately.
+  assert.equal(consumeRootsCap({hash: `#okphotos-cap=${tok}`, pathname: "/", search: "?mock=0"}, hist), true);
+  assert.deepEqual(replaced, ["/?mock=0"]);
+  const seen = [];
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    seen.push({url, method: init.method, mode: init.mode, redirect: init.redirect, headers: {...init.headers}});
+    return {ok: true, status: 200, json: async () => ({ok: true})};
+  };
+  setBackend({mode: "real", fetch: (...args) => globalThis.fetch(...args), EventSource: globalThis.EventSource, imageURL: (p) => p});
+  try {
+    // Not sent on GET or other endpoints, or off-origin URLs, or PUT without {rootsCap: true}.
+    await get("/api/storage/roots");
+    await put("/api/settings", {}, {rootsCap: true});
+    await put("https://example.org/api/storage/roots", {}, {rootsCap: true});
+    await put("/api/storage/roots", {});
+    // Sent ONLY on same-origin PUT /api/storage/roots with {rootsCap: true}, with same-origin mode and redirect error.
+    await put("/api/storage/roots", {working: "/a"}, {rootsCap: true});
+    assert.equal(seen[0].headers[ROOTS_CAP_HEADER], undefined);
+    assert.equal(seen[1].headers[ROOTS_CAP_HEADER], undefined);
+    assert.equal(seen[2].headers[ROOTS_CAP_HEADER], undefined);
+    assert.equal(seen[3].headers[ROOTS_CAP_HEADER], undefined);
+    assert.equal(seen[4].headers[ROOTS_CAP_HEADER], tok);
+    assert.equal(seen[4].mode, "same-origin");
+    assert.equal(seen[4].redirect, "error");
+  } finally {
+    clearRootsCap();
+    globalThis.fetch = prevFetch;
+  }
 });
 
 test("index.html stays CSP-clean and keeps the WP-00 hooks", () => {

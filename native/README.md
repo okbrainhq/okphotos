@@ -252,8 +252,10 @@ launches from `/` with an empty environment on port 0 (UI bytes, `/api/status`, 
 - Offline tarball packaging (`make native-dist`, `make native-dist-check`) is Linux x86_64 only
   (refused on macOS). On macOS, `build/OKPhotos.app` bundles both Go (`okphotosd`, default) and
   C (`okphotos-native`), switchable via the **Backend** menu bar submenu (`macos/README.md`);
-  `okphotos-native` launched by `OKPhotos.app` receives no implicit `--okdisk` grants, so
-  `okdisk://` roots stay offline until authorized via CLI or served by Go. No launchd/systemd
+  `OKPhotos.app` launches `okphotos-native` with `--okdisk-mac-app` and a private per-launch
+  capability pipe (`--okdisk-roots-cap-fd`), so owner-configured saved `okdisk://` roots work
+  automatically on launch/switch/offline recovery and new roots can be saved via **Open OKPhotos**
+  (standalone CLI keeps default-deny; see `native/EXISTING.md` and `macos/README.md`). No launchd/systemd
   auto-start integration, and no upgrade path between package versions other than serving the
   same root with a newer binary.
 - macOS platform notes: confined storage opens (`st_fs.c`) walk segment by segment below the open

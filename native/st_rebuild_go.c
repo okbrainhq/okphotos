@@ -156,7 +156,10 @@ void st_rbgo_open_root(st_state *st, const char *role, const char *path, const c
             snprintf(r->error, sizeof r->error, "the okdisk endpoint is not authorized for this daemon (--okdisk)");
             return;
         }
-        od_config cfg = {.uri = path, .stall_ms = 10000, .connect_ms = 3000, .numeric_host_only = 1};
+        od_config cfg = {.uri = path,
+                         .stall_ms = 10000,
+                         .connect_ms = 3000,
+                         .numeric_host_only = !go_store_okdisk_allow_hostnames(a->go)};
         od_client *c = NULL;
         od_err e = od_open(&cfg, &c);
         if (e != OD_OK) { snprintf(r->error, sizeof r->error, "okdisk: %s", od_strerror(e)); return; }

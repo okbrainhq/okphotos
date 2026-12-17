@@ -15,16 +15,30 @@ static void terminate(int signum) { (void)signum; stop = 1; }
 int main(int argc, char **argv) {
     const char *port_str = NULL;
     const char *state_dir = NULL;
-    for (int i = 1; i + 1 < argc; i++) {
-        if (!strcmp(argv[i], "--port")) {
+    const char *base = strrchr(argv[0], '/');
+    base = base ? base + 1 : argv[0];
+    int is_c = strcmp(base, "okphotos-native") == 0;
+    int cap_fd = -1;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--port") && i + 1 < argc) {
             port_str = argv[++i];
-        } else if (!strcmp(argv[i], "--state")) {
+        } else if (!strcmp(argv[i], "--state") && i + 1 < argc) {
             state_dir = argv[++i];
-        } else if (!strcmp(argv[i], "--cache")) {
+        } else if (!strcmp(argv[i], "--cache") && i + 1 < argc) {
             i++;
+        } else if (is_c && !strcmp(argv[i], "--okdisk-mac-app")) {
+            continue;
+        } else if (is_c && !strcmp(argv[i], "--okdisk-roots-cap-fd") && i + 1 < argc) {
+            cap_fd = atoi(argv[++i]);
         } else {
             return 2;
         }
+    }
+    if (cap_fd >= 0) {
+        char capbuf[80];
+        ssize_t n = read(cap_fd, capbuf, sizeof(capbuf));
+        close(cap_fd);
+        if (n < 64) return 2;
     }
     if (!port_str || !state_dir) return 2;
     if (mkdir(state_dir, 0700) && errno != EEXIST) return 2;
@@ -33,8 +47,6 @@ int main(int argc, char **argv) {
     sigemptyset(&act.sa_mask);
     sigaction(SIGTERM, &act, NULL);
     signal(SIGPIPE, SIG_IGN);
-    const char *base = strrchr(argv[0], '/');
-    base = base ? base + 1 : argv[0];
     int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
     struct sockaddr_in addr = { .sin_len = sizeof(addr), .sin_family = AF_INET,
         .sin_port = htons((unsigned short)atoi(port_str)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };

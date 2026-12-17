@@ -451,7 +451,9 @@ int od_uri_parse(const char *s, od_uri *out)
             return -1;
         strcpy(u.host, hp);
         struct in_addr a4;
-        u.numeric = inet_pton(AF_INET, hp, &a4) == 1;
+        char canon4[INET_ADDRSTRLEN];
+        u.numeric = inet_pton(AF_INET, hp, &a4) == 1 && inet_ntop(AF_INET, &a4, canon4, sizeof canon4) &&
+                    strcmp(hp, canon4) == 0;
     }
     unsigned long pn = 8773;
     if (port) {
