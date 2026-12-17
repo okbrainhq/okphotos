@@ -1,8 +1,10 @@
 # OKPhotos: root build, test and run entry points (PLAN.md sections 5 and 10).
 #
 #   make build             C core (build/libokphoto.a, build/okphotoctl), daemon (build/okphotosd),
-#                          tools (build/goldendiff), and on macOS the signed app (build/OKPhotos.app)
-#   make build BACKEND=go  the same (the default). build/selected/okphotosd -> ../okphotosd
+#                          tools (build/goldendiff), and on macOS the dual-backend signed app
+#                          (build/OKPhotos.app, bundling both okphotosd and okphotos-native)
+#   make build BACKEND=go  explicit single-backend Go build (no SDK; skips macOS dual-backend app).
+#                          build/selected/okphotosd -> ../okphotosd
 #   make build BACKEND=c   C core + `make native` (build/okphotos-native; OKCORE_SDK=DIR, no
 #                          Go), then build/selected/okphotosd -> ../okphotos-native (README.md)
 #   make test              QUICK BASELINE: C unit tests + `go vet` + `go test ./...` with scratch
@@ -37,7 +39,8 @@
 #   make dist              Linux: build/dist/okphotos-$(VERSION)-linux-<arch>.tar.gz     [WP-E4]
 #   make test-dist         Linux: tarball reproducible, install to a scratch prefix, run the
 #                          installed daemon as its systemd unit would, uninstall  (packaging/)
-#   make macos-app         macOS: build/OKPhotos.app (menu bar launcher, signed ad hoc; also in `make build`)
+#   make macos-app         macOS: build/OKPhotos.app (dual-backend Go + C menu bar app, signed ad hoc;
+#                          also in plain `make build`)
 #   make test-macos        macOS: bundle, icon, menu button and launcher lifecycle checks (macos/)
 #
 #   make okcore-pilot      opt-in: build/okphotos-grid, a read-only C thumbnail grid on the OkCore
@@ -92,23 +95,28 @@ $(error Unsupported OS: $(HOST_OS) (supported: Darwin, Linux))
 endif
 
 # ---- backend selection: make build BACKEND=go|c -------------------------------------------
-# Unset means go, the unchanged default. Anything other than exactly `go` or `c` (also empty) is
-# an error before anything is built. BACKEND=c applies to `make build` and `make run` only: it
-# builds the C core and the existing `native` target (NATIVE_SDK, or OKCORE_SDK=DIR given on the
-# command line or in the environment) and never runs Go. Every build then points
-# $(BUILD)/selected/okphotosd at the backend just built: a relative symlink, replaced atomically
-# (rename) and only after the whole backend built; a failed build exits non-zero and leaves the
-# previous selection as it was. Both backends keep their own outputs ($(BUILD)/okphotosd,
-# $(BUILD)/okphotos-native); on macOS plain `make build` / `BACKEND=go` still builds OKPhotos.app.
+# Unset means the default: Go CLI (build/selected/okphotosd -> ../okphotosd), and on macOS also
+# builds the dual-backend OKPhotos.app (bundling both okphotosd and okphotos-native). Anything
+# other than exactly `go` or `c` (also empty) is an error before anything is built. Explicit
+# BACKEND=go builds only the Go backend (no OkCore SDK needed, skips macOS dual-backend app).
+# Explicit BACKEND=c applies to `make build` and `make run` only: it builds the C core and the
+# existing `native` target (NATIVE_SDK, or OKCORE_SDK=DIR given on the command line or in the
+# environment) and never runs Go. Every build then points $(BUILD)/selected/okphotosd at the
+# backend just built: a relative symlink, replaced atomically (rename) and only after the whole
+# backend built; a failed build exits non-zero and leaves the previous selection as it was. Both
+# backends keep their own outputs ($(BUILD)/okphotosd, $(BUILD)/okphotos-native).
 # Nothing here runs a daemon or touches var/ or a native root.
 ifeq ($(origin BACKEND),undefined)
 BACKEND_SEL := go
+BACKEND_EXPLICIT := 0
 else ifeq ($(BACKEND),)
 $(error BACKEND is empty: use BACKEND=go (the default) or BACKEND=c, or leave it unset)
 else ifeq ($(BACKEND),go)
 BACKEND_SEL := go
+BACKEND_EXPLICIT := 1
 else ifeq ($(BACKEND),c)
 BACKEND_SEL := c
+BACKEND_EXPLICIT := 1
 else
 $(error BACKEND='$(BACKEND)' is not valid: use BACKEND=go (the default) or BACKEND=c)
 endif
@@ -116,15 +124,17 @@ ifeq ($(BACKEND_SEL),c)
 ifneq ($(filter-out build all run,$(or $(MAKECMDGOALS),build)),)
 $(error BACKEND=c applies to `make build` and `make run` only, not to: $(filter-out build all run,$(MAKECMDGOALS)) (native targets: native/README.md))
 endif
-# OKCORE_SDK given by the user picks the SDK of the native build (NATIVE_SDK, native/native.mk).
+endif
+# OKCORE_SDK given by the user (command line or environment, before pilot/pilot.mk's default)
+# selects the SDK of the native build (NATIVE_SDK, native/native.mk) for BACKEND=c, macos-app,
+# and default macOS builds.
 ifneq ($(filter-out undefined default file override automatic,$(origin OKCORE_SDK)),)
 ifneq ($(filter-out undefined default file override automatic,$(origin NATIVE_SDK)),)
 ifneq ($(abspath $(NATIVE_SDK)),$(abspath $(OKCORE_SDK)))
-$(error BACKEND=c: OKCORE_SDK=$(OKCORE_SDK) and NATIVE_SDK=$(NATIVE_SDK) differ; give one of them)
+$(error OKCORE_SDK=$(OKCORE_SDK) and NATIVE_SDK=$(NATIVE_SDK) differ; give one of them)
 endif
 endif
 NATIVE_SDK := $(abspath $(OKCORE_SDK))
-endif
 endif
 SELECTED_LINK := $(BUILD)/selected/okphotosd
 SELECTED_BIN  := $(if $(filter c,$(BACKEND_SEL)),okphotos-native,okphotosd)
@@ -155,7 +165,7 @@ BACKEND_PARTS := core daemon tools
 endif
 build: $(BACKEND_PARTS) build-selected
 ifeq ($(HOST_OS),Darwin)
-ifeq ($(BACKEND_SEL),go)
+ifeq ($(BACKEND_EXPLICIT),0)
 build: macos-app
 endif
 endif
@@ -232,7 +242,7 @@ test-go: $(CORE_LIB) $(CORE_CLI) $(BUILD)/goldendiff
 OKDISK ?=
 RUN_BIN := $(SELECTED_LINK)
 RUN_OKDISK := $(if $(filter c,$(BACKEND_SEL)),$(foreach g,$(OKDISK),$(if $(filter config,$(g)),--okdisk-from-config,--okdisk '$(g)')))
-run: build
+run: $(BACKEND_PARTS) build-selected
 	@case '$(STATE)' in '') echo "run: STATE is empty" >&2; exit 2;; esac; case '$(CACHE)' in '') echo "run: CACHE is empty" >&2; exit 2;; esac
 	$(if $(and $(filter go,$(BACKEND_SEL)),$(strip $(OKDISK))),@echo "run: OKDISK is for BACKEND=c; okphotosd uses the okdisk roots of config.json itself" >&2)
 	exec "$(RUN_BIN)" --state "$(STATE)" --cache "$(CACHE)" --port "$(PORT)" $(RUN_OKDISK)

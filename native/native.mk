@@ -23,17 +23,31 @@
 # The SDK is a verified local copy, for example
 #   make -C /path/to/okcore/build/sdk fetch DEST=$(abspath build/okcore-0.4.2)
 
+NATIVE_UNAME_S := $(shell uname -s)
+NATIVE_UNAME_M := $(shell uname -m)
+ifeq ($(NATIVE_UNAME_S),Darwin)
+# On macOS, default to a verified sibling ../okcore/build/sdk when present, else build/okcore-0.4.2.
+NATIVE_SDK    ?= $(if $(wildcard ../okcore/build/sdk/VERSION),$(abspath ../okcore/build/sdk),$(abspath build/okcore-0.4.2))
+# sha256 of the SDK's SHA256SUMS (its manifest, which lists the hash of every SDK file): pinned
+# for the macOS arm64 OkCore 0.4.2 SDK. Other Darwin architectures require an explicit reviewed
+# NATIVE_SDK_SHA256=<64-hex> pin (never empty).
+ifeq ($(NATIVE_UNAME_M),arm64)
+NATIVE_SDK_SHA256 ?= cac1b725e3429540329bbb34a8c0b24b349d2217882e51c2c1ee3e63c21c8160
+else
+NATIVE_SDK_SHA256 ?=
+endif
+else
 NATIVE_SDK    ?= $(abspath build/okcore-0.4.2)
 # sha256 of the SDK's SHA256SUMS (its manifest, which lists the hash of every SDK file): the
-# OkCore 0.4.2 release this daemon was verified against. Another SDK needs a new pin here
+# Linux OkCore 0.4.2 release this daemon was verified against. Another SDK needs a new pin here
 # (or NATIVE_SDK_SHA256=<its manifest sha256> on the command line, never empty).
 NATIVE_SDK_SHA256 ?= ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9
+endif
 # libcurl of the OKDisk client: pkg-config on Linux; on macOS pkg-config if present, else system
 # curl-config (never a vendored copy), C build only.
 NATIVE_CURL_MIN := 7.85
 NATIVE_PKG_CONFIG ?= pkg-config
 NATIVE_CURL_CONFIG ?= curl-config
-NATIVE_UNAME_S := $(shell uname -s)
 ifeq ($(NATIVE_UNAME_S),Darwin)
 NATIVE_CURL_USE_PC := $(shell $(NATIVE_PKG_CONFIG) --exists libcurl 2>/dev/null && echo 1)
 ifeq ($(NATIVE_CURL_USE_PC),1)
@@ -114,7 +128,7 @@ $(NATIVE_OUT)/sdk.stamp: FORCE
 	    echo "native: libcurl >= $(NATIVE_CURL_MIN) development files not found by $(NATIVE_PKG_CONFIG) (okdisk:// client)" >&2; exit 1; }; \
 	fi
 	@test -f $(call native_sq,$(NATIVE_SDK)/VERSION) || { \
-	  echo "native: no OkCore SDK at $(NATIVE_SDK) (NATIVE_SDK=...). Fetch a local copy, offline:" >&2; \
+	  echo "native: no OkCore SDK at $(NATIVE_SDK) (NATIVE_SDK=... or OKCORE_SDK=...). Fetch a local copy, offline:" >&2; \
 	  echo "  make -C /path/to/okcore/build/sdk fetch DEST=$(NATIVE_SDK)" >&2; exit 1; }
 	@v=$$(cat $(call native_sq,$(NATIVE_SDK)/VERSION)); case "$$v" in 0.0.*|0.1.*|0.2.*|0.3.*) \
 	  echo "native: $(NATIVE_SDK) is OkCore SDK $$v; okphotos-native needs 0.4.0+" >&2; exit 1;; esac

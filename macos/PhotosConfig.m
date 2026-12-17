@@ -1,22 +1,30 @@
 #import "AppConfigInternal.h"
 #include <stdlib.h>
 
-// The OKPhotos launch configuration (WP-E4; OKDisk's ServerConfig.m adapted).
+// The OKPhotos launch configuration (WP-E4; OKDisk's ServerConfig.m adapted, extended for Go/C).
 //
-// Default layout, the same folders a plain `okphotosd` uses (internal/server/config/paths.go):
+// Default layout, the same folders both okphotosd and okphotos-native (--state/--cache) use:
 //   STATE    ~/Library/Application Support/OKPhotos
 //   CACHE    ~/Library/Caches/OKPhotos
-//   launcher ~/Library/Logs/OKPhotos (lock and service.log)
+//   launcher ~/Library/Logs/OKPhotos (lock, service.log, and backend preference)
 // With --state-root DIR (scratch runs and tests): launcher DIR, STATE DIR/state, CACHE DIR/cache.
+//
+// Both daemons receive explicit --state, --cache, and --port on 127.0.0.1. The C daemon
+// (okphotos-native) is never given --okdisk-from-config or implicit --okdisk grants: any
+// okdisk:// roots stay safely offline unless explicitly authorized via CLI.
 OPConfig *OPPhotosConfig(NSBundle *bundle, NSArray<NSString *> *arguments, NSString **error) {
     OPConfig *config = [OPConfig parseArguments:arguments defaultPort:8780 error:error];
     if (!config) return nil;
     NSURL *helpers = OPHelpersURL(bundle);
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *daemon = [helpers URLByAppendingPathComponent:@"okphotosd"].path;
+    NSString *goDaemon = [helpers URLByAppendingPathComponent:@"okphotosd"].path;
+    NSString *cDaemon = [helpers URLByAppendingPathComponent:@"okphotos-native"].path;
     NSString *ctl = [helpers URLByAppendingPathComponent:@"okphotoctl"].path;
-    if (![fm isExecutableFileAtPath:daemon] || ![fm isExecutableFileAtPath:ctl]) {
-        *error = @"Incomplete OKPhotos bundle (okphotosd or okphotoctl missing)"; return nil;
+    if (![fm isExecutableFileAtPath:goDaemon] ||
+        ![fm isExecutableFileAtPath:cDaemon] ||
+        ![fm isExecutableFileAtPath:ctl]) {
+        if (error) *error = @"Incomplete OKPhotos bundle (okphotosd, okphotos-native, or okphotoctl missing)";
+        return nil;
     }
     NSURL *state = nil, *cache = nil;
     if (config.root) {
@@ -26,16 +34,25 @@ OPConfig *OPPhotosConfig(NSBundle *bundle, NSArray<NSString *> *arguments, NSStr
         NSURL *support = [fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
         NSURL *caches = [fm URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
         NSURL *library = [fm URLsForDirectory:NSLibraryDirectory inDomains:NSUserDomainMask].firstObject;
-        if (!support || !caches || !library) { *error = @"Cannot find the Library folders"; return nil; }
+        if (!support || !caches || !library) {
+            if (error) *error = @"Cannot find the Library folders";
+            return nil;
+        }
         state = [support URLByAppendingPathComponent:@"OKPhotos" isDirectory:YES];
         cache = [caches URLByAppendingPathComponent:@"OKPhotos" isDirectory:YES];
         config.root = [[library URLByAppendingPathComponent:@"Logs" isDirectory:YES]
             URLByAppendingPathComponent:@"OKPhotos" isDirectory:YES];
     }
-    // The daemon would also find okphotoctl beside itself; naming it keeps that explicit.
-    // The child inherits this process's environment (Launcher.m spawns with environ).
+    OPBackend persisted = OPBackendGo;
+    if (![config loadPersistedBackend:&persisted error:error]) return nil;
+    // The Go daemon would also find okphotoctl beside itself; naming it keeps that explicit.
+    // The C daemon links libokphoto directly and ignores OKPHOTOS_CTL.
     setenv("OKPHOTOS_CTL", ctl.fileSystemRepresentation, 1);
-    config.command = @[daemon, @"--state", state.path, @"--cache", cache.path,
-                       @"--port", [@(config.port) stringValue]];
+    NSString *portStr = [@(config.port) stringValue];
+    config.stateURL = state;
+    config.cacheURL = cache;
+    config.initialBackend = persisted;
+    config.goCommand = @[goDaemon, @"--state", state.path, @"--cache", cache.path, @"--port", portStr];
+    config.cCommand = @[cDaemon, @"--state", state.path, @"--cache", cache.path, @"--port", portStr];
     return config;
 }

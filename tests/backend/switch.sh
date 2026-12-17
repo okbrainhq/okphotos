@@ -17,7 +17,13 @@ cd "$(dirname "$0")/../.." || exit 2
 unset MAKEFLAGS MFLAGS MAKELEVEL BACKEND NATIVE_SDK
 MAKE=${MAKE:-make}
 B=${SWITCH_BUILD:-build/backend-switch}
-SDK=${OKCORE_SDK:-$PWD/build/okcore-0.4.2}
+if [ -n "${OKCORE_SDK:-}" ]; then
+  SDK=$OKCORE_SDK
+elif [ "$(uname -s)" = Darwin ] && [ -f "$PWD/../okcore/build/sdk/VERSION" ]; then
+  SDK=$(cd "$PWD/../okcore/build/sdk" && pwd)
+else
+  SDK=$PWD/build/okcore-0.4.2
+fi
 export GOPROXY=off GOTOOLCHAIN=local
 case "$(uname -s)" in Linux|Darwin) ;; *) echo "switch: SKIPPED: Linux/macOS only"; exit 0;; esac
 [ -f "$SDK/VERSION" ] || { echo "switch: no OkCore SDK at $SDK (OKCORE_SDK=...); fetch it offline:" >&2
@@ -77,7 +83,13 @@ expect_link ../okphotosd
 run 4-c env PATH="$PWD/$work/shim:$PATH" "$MAKE" build BUILD="$B" BACKEND=c OKCORE_SDK="$SDK" GO="$PWD/$work/shim/go" || bad "BACKEND=c again"
 expect_link ../okphotos-native
 [ -s "$work/go-calls.log" ] && bad "C builds ran Go" || ok "still 0 Go calls"
-run 4-default "$MAKE" BUILD="$B" OKCORE_SDK=/nonexistent || bad "plain make (see $work/4-default.log)"
+if [ "$(uname -s)" = Darwin ]; then
+  run 4-default "$MAKE" BUILD="$B" OKCORE_SDK="$SDK" || bad "plain make (see $work/4-default.log)"
+  [ -x "$B/OKPhotos.app/Contents/Helpers/okphotosd" ] && [ -x "$B/OKPhotos.app/Contents/Helpers/okphotos-native" ] &&
+    ok "plain make on macOS bundled both Go and C helpers in OKPhotos.app" || bad "plain make on macOS missing dual-backend helpers"
+else
+  run 4-default "$MAKE" BUILD="$B" OKCORE_SDK=/nonexistent || bad "plain make (see $work/4-default.log)"
+fi
 expect_link ../okphotosd
 [ "$(sig "$B/okphotosd")" = "$go_sig" ] && ok "plain make: up-to-date Go daemon not rebuilt" || ok "plain make relinked okphotosd (version changed)"
 
@@ -109,7 +121,11 @@ if run 6-symdir $C; then bad "symlinked selected/ written through"; else
 rm -f "$B/selected"
 run 6-recover $C && ok "recovers after removal" || bad "recover (see $work/6-recover.log)"
 expect_link ../okphotos-native
-run 6-default "$MAKE" -j4 BUILD="$B" OKCORE_SDK=/nonexistent || bad "plain make -j4 (see $work/6-default.log)"
+if [ "$(uname -s)" = Darwin ]; then
+  run 6-default "$MAKE" -j4 BUILD="$B" OKCORE_SDK="$SDK" || bad "plain make -j4 (see $work/6-default.log)"
+else
+  run 6-default "$MAKE" -j4 BUILD="$B" OKCORE_SDK=/nonexistent || bad "plain make -j4 (see $work/6-default.log)"
+fi
 expect_link ../okphotosd
 [ -s "$work/go-calls.log" ] && bad "C builds ran Go" || ok "0 Go calls after -j4 C builds"
 
