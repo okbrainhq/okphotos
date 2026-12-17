@@ -1,7 +1,7 @@
 #!/bin/bash
 # Launcher lifecycle against a relocated copy of the bundle (ported from OKDisk, WP-E4).
-#   scratch.sh integrated [BUILD_DIR [MACOS_DIR]]   the real bundle (real okphotosd and okphotoctl)
-#   scratch.sh stand-ins  [BUILD_DIR [MACOS_DIR]]   a bundle whose helpers are tests/standin.c
+#   scratch.sh integrated [BUILD_DIR [MACOS_DIR]]   the real bundle (real okphotos-native)
+#   scratch.sh stand-ins  [BUILD_DIR [MACOS_DIR]]   a bundle whose helper is tests/standin.c
 set -euo pipefail
 mode=${1:?Select integrated or stand-ins}
 repo=$PWD
@@ -14,14 +14,17 @@ trap 'rm -rf "$scratch"' EXIT
 case "$mode" in
     stand-ins)
         xcrun clang -Wall -Wextra -Werror macos/tests/standin.c -o "$scratch/standin"
-        /bin/bash macos/bundle.sh "$scratch/out" "$macos_dir/OKPhotos" "$scratch/standin" "$scratch/standin" "$scratch/standin" 0.0.0-test
+        /bin/bash macos/bundle.sh "$scratch/out" "$macos_dir/OKPhotos" "$scratch/standin" 0.0.0-test
         source="$scratch/out"
         ;;
     integrated)
         source="$build"
-        for helper in okphotosd okphotos-native okphotoctl; do
-            bin="$source/OKPhotos.app/Contents/Helpers/$helper"
-            [[ -x "$bin" ]] || { echo "Missing helper: $bin" >&2; exit 1; }
+        bin="$source/OKPhotos.app/Contents/Helpers/okphotos-native"
+        [[ -x "$bin" ]] || { echo "Missing helper: $bin" >&2; exit 1; }
+        for stale in okphotosd okphotoctl; do
+            [[ ! -e "$source/OKPhotos.app/Contents/Helpers/$stale" ]] || {
+                echo "Unexpected legacy helper in bundle: $stale" >&2; exit 1;
+            }
         done
         ;;
     *) exit 2 ;;

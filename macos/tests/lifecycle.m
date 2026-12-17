@@ -401,7 +401,7 @@ static void assertMode(NSURL *url, mode_t mode) {
 }
 
 // Ported from OKDisk's macos/tests/lifecycle.m (WP-E4). Exercises the launcher with the real
-// relocated bundle (integrated: okphotosd, okphotos-native, okphotoctl) or with stand-ins.
+// relocated bundle (integrated: okphotos-native) or with a stand-in helper.
 static void testBundle(NSURL *scratch, OPConfigFactory makeConfig, uint16_t defaultPort, BOOL integrated) {
     NSURL *app = [scratch URLByAppendingPathComponent:@"Relocated Apps/OKPhotos.app"];
     NSURL *root = [scratch URLByAppendingPathComponent:@"OKPhotos State"];
@@ -409,27 +409,20 @@ static void testBundle(NSURL *scratch, OPConfigFactory makeConfig, uint16_t defa
     NSString *error = nil;
     OPConfig *defaults = makeConfig(bundle, @[], &error);
     CHECK(defaults != nil && defaults.port == defaultPort, error ?: @"Default port");
-    if (![NSFileManager.defaultManager fileExistsAtPath:defaults.backendPreferenceURL.path]) {
-        CHECK(defaults.initialBackend == OPBackendGo, @"Default backend must be Go when no preference exists");
-    }
     CHECK([defaults.root.lastPathComponent isEqualToString:@"OKPhotos"] &&
-          [defaults.root.URLByDeletingLastPathComponent.lastPathComponent isEqualToString:@"Logs"], @"Private default root in ~/Library/Logs");
-    NSArray<NSString *> *goDefaults = [defaults commandForBackend:OPBackendGo];
-    CHECK([goDefaults containsObject:@"--state"] && [goDefaults containsObject:@"--cache"], @"STATE and CACHE are passed explicitly");
-    NSArray<NSString *> *cDefaults = [defaults commandForBackend:OPBackendC];
-    CHECK([cDefaults.firstObject hasSuffix:@"/Contents/Helpers/okphotos-native"] &&
-          [cDefaults containsObject:@"--state"] && [cDefaults containsObject:@"--cache"] &&
-          [cDefaults containsObject:@"--okdisk-mac-app"] &&
-          ![cDefaults containsObject:@"--root"] && ![cDefaults containsObject:@"--okdisk"] &&
-          ![cDefaults containsObject:@"--okdisk-from-config"],
-          @"C backend command must use shared state/cache with --okdisk-mac-app only");
-    CHECK(![goDefaults containsObject:@"--okdisk-mac-app"] &&
-          ![goDefaults containsObject:@"--okdisk-from-config"],
-          @"Go backend command must not receive C-only OkDisk flags");
+          [defaults.root.URLByDeletingLastPathComponent.lastPathComponent isEqualToString:@"Logs"],
+          @"Private default root in ~/Library/Logs");
+    CHECK([defaults.command.firstObject hasSuffix:@"/Contents/Helpers/okphotos-native"] &&
+          [defaults.command containsObject:@"--state"] && [defaults.command containsObject:@"--cache"] &&
+          [defaults.command containsObject:@"--port"] &&
+          [defaults.command containsObject:@"--okdisk-mac-app"] &&
+          ![defaults.command containsObject:@"--root"] && ![defaults.command containsObject:@"--okdisk"] &&
+          ![defaults.command containsObject:@"--okdisk-from-config"],
+          @"Command must run bundled okphotos-native with shared state/cache and --okdisk-mac-app only");
     NSBundle *emptyBundle = [NSBundle bundleWithURL:scratch];
     CHECK(makeConfig(emptyBundle, @[], &error) == nil && [error hasPrefix:@"Incomplete "],
           @"Missing packaged dependencies must fail cleanly");
-    for (NSString *flag in @[@"--role", @"--dev", @"--python"]) {
+    for (NSString *flag in @[@"--role", @"--dev", @"--python", @"--backend"]) {
         CHECK(makeConfig(bundle, @[flag], &error) == nil && [error containsString:flag], @"Reject unknown switches");
     }
     error = nil;
@@ -457,19 +450,21 @@ static void testBundle(NSURL *scratch, OPConfigFactory makeConfig, uint16_t defa
         [l start];
         CHECK(l.phase == OPStarting && l.browserURL == nil, @"Not browsable before ownership and HTTP readiness");
         phase(l, OPReady, 31);
-        CHECK(l.browserURL.port.unsignedIntegerValue == c.port && [l.browserURL.host isEqualToString:@"127.0.0.1"], @"Browser URL is the owned loopback UI");
+        CHECK([pidExecutablePath(l.pid) hasSuffix:@"/Contents/Helpers/okphotos-native"],
+              @"Running process must be bundled okphotos-native");
+        CHECK(l.browserURL.port.unsignedIntegerValue == c.port && [l.browserURL.host isEqualToString:@"127.0.0.1"],
+              @"Browser URL is the owned loopback UI");
+        CHECK(extractRootsCap(l.browserURL) != nil, @"Browser URL must carry a valid 64-hex #okphotos-cap fragment");
         assertMode(c.root, 0700);
         assertMode(l.logURL, 0600);
         if (integrated) {
             NSDictionary *status = fetchStatus(c.port);
             CHECK([status[@"app"] isEqualToString:@"okphotos"], @"GET /api/status must identify okphotos");
+            CHECK([status[@"pid"] integerValue] == l.pid, @"GET /api/status must report the managed pid");
             CHECK([status[@"port"] unsignedIntegerValue] == c.port, @"GET /api/status must report the managed port");
             CHECK([status[@"state_dir"] hasSuffix:@"/OKPhotos State/state"] &&
                   [status[@"cache_dir"] hasSuffix:@"/OKPhotos State/cache"], @"GET /api/status must report scratch STATE and CACHE");
             CHECK([status[@"core"][@"stub"] isEqual:@NO], @"Bundled daemon must include the real imaging core");
-            NSString *log = [NSString stringWithContentsOfURL:l.logURL encoding:NSUTF8StringEncoding error:NULL];
-            CHECK([log containsString:@"okphotosd listening on"] && ![log containsString:@"okphotoctl not found"],
-                  @"Bundled daemon must find its relocated okphotoctl helper");
         }
         if (!round) {
             OPLauncher *duplicate = launcher(c.root, scratchPort(), c.command, 2, 1);
@@ -492,16 +487,17 @@ static void testBundle(NSURL *scratch, OPConfigFactory makeConfig, uint16_t defa
     printf("OKPhotos relocated bundle: busy port, readiness, stop/restart and private state passed\n");
 }
 
-// Exercises real menu-driven Go -> C -> Go switching, confirmation cancel/accept, race guards,
-// shared library state/settings, no implicit OkDisk grants, and persisted relaunch on C.
-static void testDualBackendSwitching(NSURL *scratch, OPConfigFactory makeConfig, BOOL integrated) {
+// Exercises menu-driven C daemon lifecycle, state/settings persistence across restarts,
+// OkDisk capability boundary, auto-authorized saved roots (IP/DNS/.local), CLI default-deny,
+// offline recovery, and graceful quit.
+static void testMenuLifecycleAndOkDisk(NSURL *scratch, OPConfigFactory makeConfig, BOOL integrated) {
     NSURL *app = [scratch URLByAppendingPathComponent:@"Relocated Apps/OKPhotos.app"];
-    NSURL *root = [scratch URLByAppendingPathComponent:@"Dual Switch State"];
+    NSURL *root = [scratch URLByAppendingPathComponent:@"Menu Lifecycle State"];
     NSBundle *bundle = [NSBundle bundleWithURL:app];
     uint16_t port = scratchPort();
     NSString *error = nil;
     OPConfig *cfg = makeConfig(bundle, @[@"--state-root", root.path, @"--port", [@(port) stringValue]], &error);
-    CHECK(cfg != nil && cfg.initialBackend == OPBackendGo, error ?: @"Fresh dual config defaults to Go");
+    CHECK(cfg != nil, error ?: @"Create menu lifecycle config");
 
     NSButton *button = [[NSButton alloc] initWithFrame:NSZeroRect];
     OPConfigureStatusButton(button, @"OKPhotos", OPStatusGlyphCamera);
@@ -514,43 +510,28 @@ static void testDualBackendSwitching(NSURL *scratch, OPConfigFactory makeConfig,
                                                              button:button];
     [launchers addObject:ctrl.launcher];
 
-    __block BOOL nextConfirmResult = NO;
-    __block int confirmCount = 0;
-    __block OPBackend lastFrom = OPBackendGo, lastTo = OPBackendGo;
-    __block int errorCount = 0;
-    __block NSString *lastError = nil;
-    __weak OPMenuController *weakCtrl = ctrl;
-    ctrl.confirmSwitch = ^BOOL(OPBackend fromBackend, OPBackend toBackend) {
-        OPMenuController *c = weakCtrl;
-        confirmCount++;
-        lastFrom = fromBackend;
-        lastTo = toBackend;
-        CHECK(!c.startItem.enabled && !c.stopItem.enabled && !c.openItem.enabled &&
-              !c.backendMenuItem.enabled && !c.goBackendItem.enabled && !c.cBackendItem.enabled,
-              @"Menu controls must be disabled while confirmation dialog is open");
-        return nextConfirmResult;
-    };
-    ctrl.presentError = ^(NSString *title, NSString *detail) {
-        (void)title;
-        errorCount++;
-        lastError = detail;
-    };
+    for (NSMenuItem *item in ctrl.menu.itemArray) {
+        CHECK(![item.title isEqualToString:@"Backend"] && item.submenu == nil,
+              @"Menu must not expose any Backend submenu");
+    }
 
     [ctrl startInitial];
     phase(ctrl.launcher, OPReady, 31);
-    pid_t goPid1 = ctrl.launcher.pid;
-    CHECK(goPid1 > 0 && [pidExecutablePath(goPid1) hasSuffix:@"/Contents/Helpers/okphotosd"],
-          @"Initial running process must be bundled okphotosd");
-    CHECK(ctrl.backend == OPBackendGo && ctrl.goBackendItem.state == NSControlStateValueOn &&
-          ctrl.cBackendItem.state == NSControlStateValueOff, @"Go must be checkmarked");
-    CHECK([ctrl.statusItem.title containsString:@"(Go)"] && [button.toolTip containsString:@"(Go)"],
-          @"Status and tooltip must show Go");
+    pid_t pid1 = ctrl.launcher.pid;
+    CHECK(pid1 > 0 && [pidExecutablePath(pid1) hasSuffix:@"/Contents/Helpers/okphotos-native"],
+          @"Initial running process must be bundled okphotos-native");
+    CHECK(!ctrl.startItem.enabled && ctrl.stopItem.enabled && ctrl.openItem.enabled && ctrl.logItem.enabled,
+          @"Ready menu item enablement");
+    NSString *expectedStatus = [NSString stringWithFormat:@"Running on port %u", port];
+    CHECK([ctrl.statusItem.title isEqualToString:expectedStatus], @"Status line must show plain running status");
+    CHECK([button.toolTip isEqualToString:[@"OKPhotos: " stringByAppendingString:expectedStatus]],
+          @"Tooltip must show plain running status");
 
-    NSString *libraryID = nil;
     NSURL *tierBase = [scratch URLByAppendingPathComponent:@"Shared Library Roots" isDirectory:YES];
     NSURL *workingDir = [tierBase URLByAppendingPathComponent:@"working" isDirectory:YES];
     NSURL *pickedDir = [tierBase URLByAppendingPathComponent:@"picked" isDirectory:YES];
     NSURL *backupDir = [tierBase URLByAppendingPathComponent:@"backup" isDirectory:YES];
+    NSString *libraryID = nil;
     if (integrated) {
         NSFileManager *fm = NSFileManager.defaultManager;
         CHECK([fm createDirectoryAtURL:workingDir withIntermediateDirectories:YES attributes:nil error:nil] &&
@@ -564,143 +545,149 @@ static void testDualBackendSwitching(NSURL *scratch, OPConfigFactory makeConfig,
             pickedDir.path.stringByStandardizingPath,
             backupDir.path.stringByStandardizingPath];
         CHECK(httpJSON(port, @"PUT", @"/api/storage/roots", rootsJSON, &code) != nil && code == 200,
-              @"Go must create the scratch library");
+              @"C daemon must create the scratch library");
         NSDictionary *st = fetchStatus(port);
         libraryID = st[@"library"][@"library_id"];
         CHECK([libraryID isKindOfClass:NSString.class] && libraryID.length > 0 &&
-              [st[@"pid"] integerValue] == goPid1, @"Go must serve the created library");
+              [st[@"pid"] integerValue] == pid1 && [st[@"core"][@"stub"] isEqual:@NO],
+              @"C daemon must serve the created library with real core");
         CHECK(httpJSON(port, @"PUT", @"/api/settings", @"{\"apply\":{\"idle_minutes\":37}}", &code) != nil && code == 200,
-              @"Go must save settings");
+              @"C daemon must save settings");
     }
 
-    // 1. Running Go -> C cancelled: daemon stays untouched.
-    nextConfirmResult = NO;
-    [ctrl selectCBackend:nil];
-    CHECK(confirmCount == 1 && lastFrom == OPBackendGo && lastTo == OPBackendC, @"Cancel confirmation recorded");
-    CHECK(errorCount == 0 && !ctrl.switching && ctrl.backend == OPBackendGo &&
-          ctrl.launcher.phase == OPReady && ctrl.launcher.pid == goPid1,
-          @"Cancelling restart must leave running Go daemon untouched");
-    CHECK(ctrl.goBackendItem.state == NSControlStateValueOn && ctrl.cBackendItem.state == NSControlStateValueOff,
-          @"Checkmark must remain on Go after cancel");
-
-    // 2. Running Go -> C confirmed: graceful stop, race guards, then start C on shared state.
-    nextConfirmResult = YES;
-    [ctrl selectCBackend:nil];
-    CHECK(confirmCount == 2 && lastFrom == OPBackendGo && lastTo == OPBackendC, @"Switch confirmation recorded");
-    CHECK(ctrl.switching && ctrl.launcher.phase == OPStopping, @"Must enter switching/stopping state");
-    CHECK(!ctrl.startItem.enabled && !ctrl.stopItem.enabled && !ctrl.openItem.enabled &&
-          !ctrl.backendMenuItem.enabled && !ctrl.goBackendItem.enabled && !ctrl.cBackendItem.enabled,
-          @"All controls must be disabled during backend switch");
-    // Attempt racing calls while switching: all must be safely ignored.
-    [ctrl start:nil];
-    [ctrl selectGoBackend:nil];
-    [ctrl selectCBackend:nil];
-    CHECK(ctrl.switching && confirmCount == 2, @"Racing calls during switch must be ignored");
-
-    CHECK(waitFor(35, ^BOOL{ return !ctrl.switching && ctrl.launcher.phase == OPReady; }),
-          @"Go -> C switch must gracefully stop Go and start C");
-    CHECK(errorCount == 0, lastError ?: @"Go -> C switch must produce no errors");
-    pid_t cPid = ctrl.launcher.pid;
-    CHECK(cPid > 0 && cPid != goPid1 && (kill(goPid1, 0) != 0 && errno == ESRCH),
-          @"Old Go daemon must be reaped before C starts");
-    CHECK([pidExecutablePath(cPid) hasSuffix:@"/Contents/Helpers/okphotos-native"],
-          @"Running process after switch must be bundled okphotos-native");
-    CHECK(ctrl.backend == OPBackendC && ctrl.cBackendItem.state == NSControlStateValueOn &&
-          ctrl.goBackendItem.state == NSControlStateValueOff, @"C must be checkmarked after switch");
-    assertMode(cfg.backendPreferenceURL, 0600);
-    CHECK([[NSString stringWithContentsOfURL:cfg.backendPreferenceURL encoding:NSUTF8StringEncoding error:nil]
-           isEqualToString:@"c\n"], @"Persisted backend must be c");
-
-    if (integrated) {
-        NSDictionary *st = fetchStatus(port);
-        CHECK([st[@"app"] isEqualToString:@"okphotos"] && [st[@"pid"] integerValue] == cPid &&
-              [st[@"core"][@"stub"] isEqual:@NO], @"C must serve /api/status with real core");
-        CHECK([st[@"library"][@"library_id"] isEqualToString:libraryID],
-              @"C must serve the exact same library_id created by Go without destructive migration");
-        NSDictionary *settings = httpJSON(port, @"GET", @"/api/settings", nil, NULL);
-        CHECK([settings[@"apply"][@"idle_minutes"] integerValue] == 37,
-              @"C must see settings written by Go");
-        int code = 0;
-        CHECK(httpJSON(port, @"PUT", @"/api/settings", @"{\"apply\":{\"idle_minutes\":42}}", &code) != nil && code == 200,
-              @"C must persist updated settings");
-    }
-
-    // 3. Running C -> Go confirmed: graceful stop C, restart Go, verify C settings visible in Go.
-    nextConfirmResult = YES;
-    [ctrl selectGoBackend:nil];
-    CHECK(confirmCount == 3 && lastFrom == OPBackendC && lastTo == OPBackendGo, @"C -> Go confirmation recorded");
-    CHECK(waitFor(35, ^BOOL{ return !ctrl.switching && ctrl.launcher.phase == OPReady; }),
-          @"C -> Go switch must gracefully stop C and start Go");
-    CHECK(errorCount == 0, lastError ?: @"C -> Go switch must produce no errors");
-    pid_t goPid2 = ctrl.launcher.pid;
-    CHECK(goPid2 > 0 && goPid2 != cPid && (kill(cPid, 0) != 0 && errno == ESRCH),
-          @"Old C daemon must be reaped before Go restarts");
-    CHECK([pidExecutablePath(goPid2) hasSuffix:@"/Contents/Helpers/okphotosd"],
-          @"Running process after C -> Go must be bundled okphotosd");
-    CHECK(ctrl.backend == OPBackendGo && ctrl.goBackendItem.state == NSControlStateValueOn &&
-          ctrl.cBackendItem.state == NSControlStateValueOff, @"Go must be checkmarked again");
-    CHECK([[NSString stringWithContentsOfURL:cfg.backendPreferenceURL encoding:NSUTF8StringEncoding error:nil]
-           isEqualToString:@"go\n"], @"Persisted backend must be go");
-
-    if (integrated) {
-        NSDictionary *st = fetchStatus(port);
-        CHECK([st[@"pid"] integerValue] == goPid2 && [st[@"library"][@"library_id"] isEqualToString:libraryID],
-              @"Go must continue serving the same library after C");
-        NSDictionary *settings = httpJSON(port, @"GET", @"/api/settings", nil, NULL);
-        CHECK([settings[@"apply"][@"idle_minutes"] integerValue] == 42,
-              @"Go must see settings written by C");
-    }
-
-    // In integrated mode, verify:
-    //  a) Normal Go UI setup of an okdisk:// backup root -> Go->C switch / relaunch brings it
-    //     online automatically without further intervention.
-    //  b) Standalone CLI default deny: running okphotos-native directly without --okdisk /
-    //     --okdisk-from-config keeps configured okdisk:// roots offline with ZERO connections.
-    //  c) Per-launch capability privacy & boundary: C browserURL carries #okphotos-cap=<64-hex>
-    //     (Go has no fragment); token is NOT in argv or service.log; plain HTTP PUT (no cap or
-    //     wrong cap) is refused (400) with ZERO outbound connections.
-    //  d) Owner Settings save WITH capability: adding a brand-new okdisk://localhost:... root
-    //     (real DNS hostname resolution) initializes marker, authorizes ONLY the saved root
-    //     immediately, failed saves authorize nothing, and removing the root revokes its grant.
-    //  e) Saved .local mDNS & DNS hostnames authorized in Mac C mode, malformed/octal IPs refused.
-    //  f) Offline recovery: stopping the okdisk server causes live checks to report offline
-    //     (not not_authorized), and launching C while offline does not block startup.
-    OPMockOKDiskServer *mockOKD = nil;
-    int trapFD = -1;
-    uint16_t trapPort = 0;
-    NSString *backupOKD = nil;
-    if (integrated) {
-        mockOKD = [[OPMockOKDiskServer alloc] initWithShares:@[@"BackupShare", @"PreviewsShare", @"UnusedShare"]];
-        backupOKD = [NSString stringWithFormat:@"okdisk://127.0.0.1:%u/BackupShare", mockOKD.port];
-        // Configure okdisk:// backup root via Go UI API while Go is running (before stopping Go).
-        int code = 0;
-        NSString *setBackupJSON = [NSString stringWithFormat:
-            @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"create_markers\":true}",
-            workingDir.path.stringByStandardizingPath,
-            pickedDir.path.stringByStandardizingPath,
-            backupOKD];
-        NSDictionary *goRoots = httpJSON(port, @"PUT", @"/api/storage/roots", setBackupJSON, &code);
-        CHECK(goRoots != nil && code == 200, @"Go must configure and initialize okdisk:// backup root");
-        CHECK(ctrl.launcher.browserURL.fragment == nil, @"Go browserURL must not carry a capability fragment");
-    }
-
-    // 4. Stop Go, switch to C while stopped (no confirm, keeps stopped), then simulate relaunch.
+    // Stop and restart through OPMenuController; verify clean reap and state persistence.
     [ctrl stop:nil];
     phase(ctrl.launcher, OPStopped, 21);
-    CHECK(ctrl.launcher.pid == 0 && portFree(port), @"Go stopped cleanly");
-    [ctrl selectCBackend:nil];
-    CHECK(confirmCount == 3, @"Switching while stopped must not ask for restart confirmation");
-    CHECK(ctrl.backend == OPBackendC && ctrl.launcher.phase == OPStopped && ctrl.launcher.pid == 0,
-          @"Switching while stopped must keep daemon stopped");
+    CHECK(ctrl.launcher.pid == 0 && (kill(pid1, 0) != 0 && errno == ESRCH) && portFree(port),
+          @"Menu stop must reap okphotos-native and free port");
+    CHECK(ctrl.startItem.enabled && !ctrl.stopItem.enabled && !ctrl.openItem.enabled,
+          @"Stopped menu item enablement");
+    CHECK([ctrl.statusItem.title isEqualToString:@"Stopped"], @"Stopped status line");
 
-    if (integrated) {
-        trapPort = reservePort(&trapFD);
+    [ctrl start:nil];
+    phase(ctrl.launcher, OPReady, 31);
+    pid_t pid2 = ctrl.launcher.pid;
+    CHECK(pid2 > 0 && pid2 != pid1 && [pidExecutablePath(pid2) hasSuffix:@"/Contents/Helpers/okphotos-native"],
+          @"Menu start must launch a fresh okphotos-native process");
+
+    if (!integrated) {
+        __block BOOL finishedQuit = NO;
+        ctrl.didFinishQuit = ^{ finishedQuit = YES; };
+        CHECK(![ctrl beginQuit], @"Quit while running must wait for graceful shutdown");
+        CHECK(waitFor(21, ^BOOL{ return finishedQuit && ctrl.launcher.pid == 0; }),
+              @"Graceful quit must finish after stand-in stops");
+        CHECK(portFree(port), @"Port must be free after quit");
+        printf("OKPhotos menu lifecycle (stand-ins): start, stop, restart, and quit passed\n");
+        return;
+    }
+
+    // Verify library & settings persisted across restart.
+    {
+        NSDictionary *st = fetchStatus(port);
+        CHECK([st[@"pid"] integerValue] == pid2 && [st[@"library"][@"library_id"] isEqualToString:libraryID],
+              @"Restarted C daemon must keep the exact same library_id");
+        NSDictionary *settings = httpJSON(port, @"GET", @"/api/settings", nil, NULL);
+        CHECK([settings[@"apply"][@"idle_minutes"] integerValue] == 37,
+              @"Restarted C daemon must keep saved settings");
+    }
+
+    // Integrated OkDisk network grant checks:
+    //  a) Per-launch capability privacy & boundary: browserURL carries #okphotos-cap=<64-hex>;
+    //     token is NOT in argv or service.log; plain HTTP PUT (no cap or wrong cap) is refused
+    //     (400) with ZERO outbound connections.
+    //  b) Owner Settings save WITH capability: configuring okdisk://127.0.0.1:<port>/BackupShare
+    //     and DNS okdisk://localhost:<port>/PreviewsShare authorizes ONLY saved roots immediately;
+    //     failed saves authorize nothing; removing a root revokes its grant immediately.
+    //  c) Standalone CLI default deny: running okphotos-native directly without --okdisk /
+    //     --okdisk-from-config / --okdisk-mac-app keeps configured okdisk:// roots offline with
+    //     ZERO outbound connections.
+    //  d) Relaunching via OPPhotosConfig + OPMenuController automatically brings saved
+    //     owner-configured okdisk:// roots online without further intervention.
+    //  e) Saved .local mDNS hostname authorized in --okdisk-mac-app mode.
+    //  f) Offline recovery: stopping the okdisk server causes live checks to report offline
+    //     (not not_authorized), and launching while offline does not block startup.
+    OPMockOKDiskServer *mockOKD = [[OPMockOKDiskServer alloc] initWithShares:@[@"BackupShare", @"PreviewsShare", @"UnusedShare"]];
+    int trapFD = -1;
+    uint16_t trapPort = reservePort(&trapFD);
+    NSString *backupOKD = [NSString stringWithFormat:@"okdisk://127.0.0.1:%u/BackupShare", mockOKD.port];
+
+    // (a) Capability token privacy + plain HTTP refusal with ZERO connections.
+    NSString *cap = extractRootsCap(ctrl.launcher.browserURL);
+    CHECK(cap != nil, @"Mac app C browserURL must carry a valid 64-hex #okphotos-cap fragment");
+    NSString *cLog = [NSString stringWithContentsOfURL:ctrl.launcher.logURL encoding:NSUTF8StringEncoding error:nil];
+    CHECK(cLog != nil && ![cLog containsString:cap], @"Per-launch capability must never appear in service.log");
+    NSString *cArgv = processCommandLine(ctrl.launcher.pid);
+    CHECK(cArgv != nil && ![cArgv containsString:cap], @"Per-launch capability must never appear in daemon argv");
+
+    int code = 0;
+    NSString *rogueBody = [NSString stringWithFormat:
+        @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":\"okdisk://127.0.0.1:%u/RogueShare\"}",
+        workingDir.path.stringByStandardizingPath,
+        pickedDir.path.stringByStandardizingPath,
+        backupDir.path.stringByStandardizingPath, trapPort];
+    CHECK(httpJSON(port, @"PUT", @"/api/storage/roots", rogueBody, &code) == nil && code == 400,
+          @"Plain HTTP PUT without capability must be refused (400)");
+    CHECK(httpJSONHeaders(port, @"PUT", @"/api/storage/roots", rogueBody,
+                          @{@"X-OKPhotos-Roots-Cap": @"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}, &code) == nil && code == 400,
+          @"PUT with wrong capability must be refused (400)");
+    struct pollfd tp = { .fd = trapFD, .events = POLLIN };
+    CHECK(poll(&tp, 1, 150) == 0, @"Refused PUTs must make ZERO outbound connections");
+
+    // (b) Owner save WITH capability: configure okdisk:// backup share.
+    NSString *setBackupJSON = [NSString stringWithFormat:
+        @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"create_markers\":true}",
+        workingDir.path.stringByStandardizingPath,
+        pickedDir.path.stringByStandardizingPath,
+        backupOKD];
+    CHECK(httpJSONHeaders(port, @"PUT", @"/api/storage/roots", setBackupJSON, @{@"X-OKPhotos-Roots-Cap": cap}, &code) != nil && code == 200,
+          @"Cap-authorized owner PUT must configure and initialize okdisk:// backup root");
+
+    // Failed save (missing marker without create_markers -> 409) must NOT persistently authorize UnusedShare.
+    NSString *unusedOKD = [NSString stringWithFormat:@"okdisk://localhost:%u/UnusedShare", mockOKD.port];
+    NSString *unusedBody = [NSString stringWithFormat:
+        @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":\"%@\"}",
+        workingDir.path.stringByStandardizingPath, pickedDir.path.stringByStandardizingPath, backupOKD, unusedOKD];
+    CHECK(httpJSONHeaders(port, @"PUT", @"/api/storage/roots", unusedBody, @{@"X-OKPhotos-Roots-Cap": cap}, &code) == nil && code == 409,
+          @"Cap-authorized PUT without create_markers on unmarked share must return 409 marker_missing");
+    CHECK(httpJSON(port, @"PUT", @"/api/storage/roots", unusedBody, &code) == nil && code == 400,
+          @"Failed cap-authorized PUT must NOT persistently grant UnusedShare");
+
+    // Successful save of a brand-new DNS okdisk://localhost:<port>/PreviewsShare comes online immediately.
+    NSString *previewsOKD = [NSString stringWithFormat:@"okdisk://localhost:%u/PreviewsShare", mockOKD.port];
+    NSString *addPreviewsBody = [NSString stringWithFormat:
+        @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":\"%@\",\"create_markers\":true}",
+        workingDir.path.stringByStandardizingPath, pickedDir.path.stringByStandardizingPath, backupOKD, previewsOKD];
+    NSDictionary *addedResp = httpJSONHeaders(port, @"PUT", @"/api/storage/roots", addPreviewsBody, @{@"X-OKPhotos-Roots-Cap": cap}, &code);
+    CHECK(addedResp != nil && code == 200, @"Cap-authorized owner PUT must add brand-new DNS okdisk://localhost previews share");
+    NSDictionary *afterAdd = httpJSON(port, @"GET", @"/api/storage/roots", nil, NULL);
+    BOOL sawOnlinePreviews = NO;
+    for (NSDictionary *entry in afterAdd[@"roots"]) {
+        if ([entry[@"role"] isEqualToString:@"previews"] && [entry[@"state"] isEqualToString:@"online"]) {
+            sawOnlinePreviews = YES;
+        }
+    }
+    CHECK(sawOnlinePreviews, @"Newly saved DNS okdisk://localhost previews root must be online immediately");
+
+    // Removing previews with capability must immediately revoke its grant.
+    NSString *clearPreviewsBody = [NSString stringWithFormat:
+        @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":null}",
+        workingDir.path.stringByStandardizingPath, pickedDir.path.stringByStandardizingPath, backupOKD];
+    CHECK(httpJSONHeaders(port, @"PUT", @"/api/storage/roots", clearPreviewsBody, @{@"X-OKPhotos-Roots-Cap": cap}, &code) != nil && code == 200,
+          @"Cap-authorized PUT must clear previews root");
+    CHECK(httpJSON(port, @"PUT", @"/api/storage/roots", addPreviewsBody, &code) == nil && code == 400,
+          @"Clearing previews root with capability must immediately revoke its okdisk grant");
+
+    // Stop before CLI default-deny and relaunch tests.
+    [ctrl stop:nil];
+    phase(ctrl.launcher, OPStopped, 21);
+    CHECK(ctrl.launcher.pid == 0 && portFree(port), @"Daemon stopped cleanly before CLI deny check");
+
+    // (c) Standalone CLI default deny against trapPort.
+    {
         NSURL *cfgPath = [cfg.stateURL URLByAppendingPathComponent:@"config.json"];
         NSData *savedCfg = [NSData dataWithContentsOfURL:cfgPath];
         NSMutableDictionary *parsed = [[NSJSONSerialization JSONObjectWithData:savedCfg options:NSJSONReadingMutableContainers error:nil] mutableCopy];
-        CHECK(parsed != nil && [parsed[@"roots"] isKindOfClass:NSMutableDictionary.class], @"Load Go config.json");
-
-        // (b) Standalone CLI default deny against trapPort.
+        CHECK(parsed != nil && [parsed[@"roots"] isKindOfClass:NSMutableDictionary.class], @"Load config.json");
         parsed[@"roots"][@"previews"] = [NSString stringWithFormat:@"okdisk://127.0.0.1:%u/TrapShare", trapPort];
         NSData *trapCfg = [NSJSONSerialization dataWithJSONObject:parsed options:NSJSONWritingPrettyPrinted error:nil];
         CHECK([trapCfg writeToURL:cfgPath atomically:YES], @"Write trap okdisk:// previews root into config.json");
@@ -720,20 +707,19 @@ static void testDualBackendSwitching(NSURL *scratch, OPConfigFactory makeConfig,
             }
         }
         CHECK(sawOfflineTrap, @"Standalone CLI C daemon must keep ungranted okdisk:// root offline");
-        struct pollfd tp = { .fd = trapFD, .events = POLLIN };
-        CHECK(poll(&tp, 1, 150) == 0, @"Standalone CLI C daemon must make ZERO connections to ungranted okdisk:// roots");
+        struct pollfd cliTP = { .fd = trapFD, .events = POLLIN };
+        CHECK(poll(&cliTP, 1, 150) == 0, @"Standalone CLI C daemon must make ZERO connections to ungranted okdisk:// roots");
         [cliL stop];
         phase(cliL, OPStopped, 21);
-
-        // Restore Go-saved config.json (with owner-configured backupOKD, no trap previews).
         CHECK([savedCfg writeToURL:cfgPath atomically:YES], @"Restore saved config.json");
+        close(trapFD);
+        trapFD = -1;
     }
 
-    // Simulate relaunch: fresh OPPhotosConfig + OPMenuController picks up persisted C backend.
+    // (d) Simulate relaunch: fresh OPPhotosConfig + OPMenuController auto-authorizes saved backupOKD.
     error = nil;
     OPConfig *relaunchCfg = makeConfig(bundle, @[@"--state-root", root.path, @"--port", [@(port) stringValue]], &error);
-    CHECK(relaunchCfg != nil && relaunchCfg.initialBackend == OPBackendC,
-          error ?: @"Relaunch must pick up persisted C backend");
+    CHECK(relaunchCfg != nil, error ?: @"Relaunch config");
     OPMenuController *relaunchCtrl = [[OPMenuController alloc] initWithName:@"OKPhotos"
                                                                   openTitle:@"Open OKPhotos"
                                                                      config:relaunchCfg
@@ -747,271 +733,129 @@ static void testDualBackendSwitching(NSURL *scratch, OPConfigFactory makeConfig,
     [relaunchCtrl startInitial];
     phase(relaunchCtrl.launcher, OPReady, 31);
     CHECK([pidExecutablePath(relaunchCtrl.launcher.pid) hasSuffix:@"/Contents/Helpers/okphotos-native"],
-          @"Relaunched app must launch persisted C backend");
-    if (integrated) {
-        // (a) Saved owner-configured okdisk:// backup root must be online automatically.
-        NSDictionary *rootsResp = httpJSON(port, @"GET", @"/api/storage/roots", nil, NULL);
-        BOOL sawOnlineBackup = NO;
-        for (NSDictionary *entry in rootsResp[@"roots"]) {
-            if ([entry[@"role"] isEqualToString:@"backup"] && [entry[@"state"] isEqualToString:@"online"]) {
-                sawOnlineBackup = YES;
-            }
+          @"Relaunched app must run bundled okphotos-native");
+    NSDictionary *rootsResp = httpJSON(port, @"GET", @"/api/storage/roots", nil, NULL);
+    BOOL sawOnlineBackup = NO;
+    for (NSDictionary *entry in rootsResp[@"roots"]) {
+        if ([entry[@"role"] isEqualToString:@"backup"] && [entry[@"state"] isEqualToString:@"online"]) {
+            sawOnlineBackup = YES;
         }
-        CHECK(sawOnlineBackup, @"Mac app C backend must auto-authorize existing owner-configured okdisk:// root on launch");
-
-        // (c) Capability token privacy + plain HTTP refusal with ZERO connections.
-        NSString *cap = extractRootsCap(relaunchCtrl.launcher.browserURL);
-        CHECK(cap != nil, @"Mac app C browserURL must carry a valid 64-hex #okphotos-cap fragment");
-        NSString *cLog = [NSString stringWithContentsOfURL:relaunchCtrl.launcher.logURL encoding:NSUTF8StringEncoding error:nil];
-        CHECK(cLog != nil && ![cLog containsString:cap], @"Per-launch capability must never appear in service.log");
-        NSString *cArgv = processCommandLine(relaunchCtrl.launcher.pid);
-        CHECK(cArgv != nil && ![cArgv containsString:cap], @"Per-launch capability must never appear in daemon argv");
-
-        int code = 0;
-        NSString *rogueBody = [NSString stringWithFormat:
-            @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":\"okdisk://127.0.0.1:%u/RogueShare\"}",
-            workingDir.path.stringByStandardizingPath,
-            pickedDir.path.stringByStandardizingPath,
-            backupOKD, trapPort];
-        CHECK(httpJSON(port, @"PUT", @"/api/storage/roots", rogueBody, &code) == nil && code == 400,
-              @"Plain HTTP PUT without capability must be refused (400)");
-        CHECK(httpJSONHeaders(port, @"PUT", @"/api/storage/roots", rogueBody,
-                              @{@"X-OKPhotos-Roots-Cap": @"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}, &code) == nil && code == 400,
-              @"PUT with wrong capability must be refused (400)");
-        struct pollfd tp = { .fd = trapFD, .events = POLLIN };
-        CHECK(poll(&tp, 1, 150) == 0, @"Refused PUTs must make ZERO outbound connections");
-        close(trapFD);
-        trapFD = -1;
-
-        // (d) Owner save WITH capability: failed save (missing marker without create_markers -> 409)
-        //     must NOT persistently authorize UnusedShare; successful save of a brand-new DNS
-        //     okdisk://localhost:<port>/PreviewsShare initializes marker and comes online immediately;
-        //     removing previews revokes its grant immediately.
-        NSString *unusedOKD = [NSString stringWithFormat:@"okdisk://localhost:%u/UnusedShare", mockOKD.port];
-        NSString *unusedBody = [NSString stringWithFormat:
-            @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":\"%@\"}",
-            workingDir.path.stringByStandardizingPath, pickedDir.path.stringByStandardizingPath, backupOKD, unusedOKD];
-        CHECK(httpJSONHeaders(port, @"PUT", @"/api/storage/roots", unusedBody, @{@"X-OKPhotos-Roots-Cap": cap}, &code) == nil && code == 409,
-              @"Cap-authorized PUT without create_markers on unmarked share must return 409 marker_missing");
-        CHECK(httpJSON(port, @"PUT", @"/api/storage/roots", unusedBody, &code) == nil && code == 400,
-              @"Failed cap-authorized PUT must NOT persistently grant UnusedShare");
-
-        NSString *previewsOKD = [NSString stringWithFormat:@"okdisk://localhost:%u/PreviewsShare", mockOKD.port];
-        NSString *addPreviewsBody = [NSString stringWithFormat:
-            @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":\"%@\",\"create_markers\":true}",
-            workingDir.path.stringByStandardizingPath, pickedDir.path.stringByStandardizingPath, backupOKD, previewsOKD];
-        NSDictionary *addedResp = httpJSONHeaders(port, @"PUT", @"/api/storage/roots", addPreviewsBody, @{@"X-OKPhotos-Roots-Cap": cap}, &code);
-        CHECK(addedResp != nil && code == 200, @"Cap-authorized owner PUT must add brand-new DNS okdisk://localhost previews share");
-        NSDictionary *afterAdd = httpJSON(port, @"GET", @"/api/storage/roots", nil, NULL);
-        BOOL sawOnlinePreviews = NO;
-        for (NSDictionary *entry in afterAdd[@"roots"]) {
-            if ([entry[@"role"] isEqualToString:@"previews"] && [entry[@"state"] isEqualToString:@"online"]) {
-                sawOnlinePreviews = YES;
-            }
-        }
-        CHECK(sawOnlinePreviews, @"Newly saved DNS okdisk://localhost previews root must be online immediately");
-
-        // Removing previews with capability must immediately revoke its grant.
-        NSString *clearPreviewsBody = [NSString stringWithFormat:
-            @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":null}",
-            workingDir.path.stringByStandardizingPath, pickedDir.path.stringByStandardizingPath, backupOKD];
-        CHECK(httpJSONHeaders(port, @"PUT", @"/api/storage/roots", clearPreviewsBody, @{@"X-OKPhotos-Roots-Cap": cap}, &code) != nil && code == 200,
-              @"Cap-authorized PUT must clear previews root");
-        CHECK(httpJSON(port, @"PUT", @"/api/storage/roots", addPreviewsBody, &code) == nil && code == 400,
-              @"Clearing previews root with capability must immediately revoke its okdisk grant");
     }
-
+    CHECK(sawOnlineBackup, @"Mac app must auto-authorize existing owner-configured okdisk:// root on launch");
     CHECK(![relaunchCtrl beginQuit], @"Quit while running must wait for graceful shutdown");
     CHECK(waitFor(21, ^BOOL{ return finishedQuit && relaunchCtrl.launcher.pid == 0; }),
           @"Graceful quit must finish after C daemon stops");
     CHECK(portFree(port), @"Port must be free after quit");
 
-    if (integrated) {
-        // (e) Saved .local mDNS hostname authorized in Mac C mode, while octal IP lookalike stays refused.
-        NSURL *cfgPath = [relaunchCfg.stateURL URLByAppendingPathComponent:@"config.json"];
-        NSData *rawCfg = [NSData dataWithContentsOfURL:cfgPath];
-        NSMutableDictionary *parsed = [[NSJSONSerialization JSONObjectWithData:rawCfg options:NSJSONReadingMutableContainers error:nil] mutableCopy];
-        parsed[@"roots"][@"previews"] = @"okdisk://azero2.local:18973/PrevShare";
-        NSData *localCfg = [NSJSONSerialization dataWithJSONObject:parsed options:NSJSONWritingPrettyPrinted error:nil];
-        CHECK([localCfg writeToURL:cfgPath atomically:YES], @"Write saved .local previews root into config.json");
+    // (e) Saved .local mDNS hostname authorized in --okdisk-mac-app mode, and
+    // (f) Offline recovery: stopping mockOKD before restart still starts cleanly and reports offline.
+    NSURL *cfgPath = [relaunchCfg.stateURL URLByAppendingPathComponent:@"config.json"];
+    NSData *rawCfg = [NSData dataWithContentsOfURL:cfgPath];
+    NSMutableDictionary *parsed = [[NSJSONSerialization JSONObjectWithData:rawCfg options:NSJSONReadingMutableContainers error:nil] mutableCopy];
+    parsed[@"roots"][@"previews"] = @"okdisk://azero2.local:18973/PrevShare";
+    NSData *localCfg = [NSJSONSerialization dataWithJSONObject:parsed options:NSJSONWritingPrettyPrinted error:nil];
+    CHECK([localCfg writeToURL:cfgPath atomically:YES], @"Write saved .local previews root into config.json");
 
-        // (f) Offline recovery: stop mockOKD before restart; daemon must still start cleanly and report offline.
-        [mockOKD stop];
-        error = nil;
-        OPConfig *restartCfg = makeConfig(bundle, @[@"--state-root", root.path, @"--port", [@(port) stringValue]], &error);
-        CHECK(restartCfg != nil && restartCfg.initialBackend == OPBackendC, @"Restart keeps persisted C backend");
-        OPMenuController *restartCtrl = [[OPMenuController alloc] initWithName:@"OKPhotos"
-                                                                     openTitle:@"Open OKPhotos"
-                                                                        config:restartCfg
-                                                                   configError:nil
-                                                                    startGrace:30
-                                                                     stopGrace:20
-                                                                        button:button];
-        [launchers addObject:restartCtrl.launcher];
-        __block BOOL restartQuit = NO;
-        restartCtrl.didFinishQuit = ^{ restartQuit = YES; };
-        [restartCtrl startInitial];
-        phase(restartCtrl.launcher, OPReady, 31);
-        NSString *logText = [NSString stringWithContentsOfURL:restartCtrl.launcher.logURL encoding:NSUTF8StringEncoding error:nil];
-        CHECK([logText containsString:@"okdisk endpoint authorized by the operator (--okdisk-mac-app): okdisk://azero2.local:18973/PrevShare"],
-              @"Mac app C backend must authorize saved mDNS .local hostname");
-        NSDictionary *offlineResp = httpJSON(port, @"GET", @"/api/storage/roots", nil, NULL);
-        BOOL backupOfflineNotUnauth = NO;
-        for (NSDictionary *entry in offlineResp[@"roots"]) {
-            if ([entry[@"role"] isEqualToString:@"backup"] && [entry[@"state"] isEqualToString:@"offline"] &&
-                ![entry[@"error"] containsString:@"not authorized"]) {
-                backupOfflineNotUnauth = YES;
-            }
+    [mockOKD stop];
+    error = nil;
+    OPConfig *restartCfg = makeConfig(bundle, @[@"--state-root", root.path, @"--port", [@(port) stringValue]], &error);
+    CHECK(restartCfg != nil, error ?: @"Restart config");
+    OPMenuController *restartCtrl = [[OPMenuController alloc] initWithName:@"OKPhotos"
+                                                                 openTitle:@"Open OKPhotos"
+                                                                    config:restartCfg
+                                                               configError:nil
+                                                                startGrace:30
+                                                                 stopGrace:20
+                                                                    button:button];
+    [launchers addObject:restartCtrl.launcher];
+    __block BOOL restartQuit = NO;
+    restartCtrl.didFinishQuit = ^{ restartQuit = YES; };
+    [restartCtrl startInitial];
+    phase(restartCtrl.launcher, OPReady, 31);
+    NSString *logText = [NSString stringWithContentsOfURL:restartCtrl.launcher.logURL encoding:NSUTF8StringEncoding error:nil];
+    CHECK([logText containsString:@"okdisk endpoint authorized by the operator (--okdisk-mac-app): okdisk://azero2.local:18973/PrevShare"],
+          @"Mac app must authorize saved mDNS .local hostname");
+    NSDictionary *offlineResp = httpJSON(port, @"GET", @"/api/storage/roots", nil, NULL);
+    BOOL backupOfflineNotUnauth = NO;
+    for (NSDictionary *entry in offlineResp[@"roots"]) {
+        if ([entry[@"role"] isEqualToString:@"backup"] && [entry[@"state"] isEqualToString:@"offline"] &&
+            ![entry[@"error"] containsString:@"not authorized"]) {
+            backupOfflineNotUnauth = YES;
         }
-        CHECK(backupOfflineNotUnauth, @"Offline authorized okdisk:// root must report offline (not not_authorized)");
-        CHECK(![restartCtrl beginQuit], @"Quit after offline restart test");
-        CHECK(waitFor(21, ^BOOL{ return restartQuit && restartCtrl.launcher.pid == 0; }), @"Clean quit after offline restart test");
-        CHECK(portFree(port), @"Port free after offline restart test");
     }
-    printf("OKPhotos dual-backend switching (%s): Go -> C -> Go, persistence, OkDisk auto/DNS/cap/CLI-deny and quit passed\n",
-           integrated ? "integrated" : "stand-ins");
+    CHECK(backupOfflineNotUnauth, @"Offline authorized okdisk:// root must report offline (not not_authorized)");
+    CHECK(![restartCtrl beginQuit], @"Quit after offline restart test");
+    CHECK(waitFor(21, ^BOOL{ return restartQuit && restartCtrl.launcher.pid == 0; }), @"Clean quit after offline restart test");
+    CHECK(portFree(port), @"Port free after offline restart test");
+
+    printf("OKPhotos menu lifecycle (integrated): start/stop/restart, OkDisk auto/DNS/cap/CLI-deny, offline recovery, and quit passed\n");
 }
 
-static OPConfig *makeFixtureConfig(NSURL *root, uint16_t port, NSArray<NSString *> *goCmd, NSArray<NSString *> *cCmd) {
+static OPConfig *makeFixtureConfig(NSURL *root, uint16_t port, NSArray<NSString *> *cmd) {
     OPConfig *cfg = [[OPConfig alloc] init];
     [cfg setValue:@(port) forKey:@"port"];
     cfg.root = root;
     cfg.stateURL = [root URLByAppendingPathComponent:@"state" isDirectory:YES];
     cfg.cacheURL = [root URLByAppendingPathComponent:@"cache" isDirectory:YES];
-    cfg.initialBackend = OPBackendGo;
-    cfg.goCommand = goCmd;
-    cfg.cCommand = cCmd;
+    cfg.command = cmd;
     return cfg;
 }
 
-static void testSwitchFailures(NSURL *scratch, NSString *fixture) {
+static void testMenuFailures(NSURL *scratch, NSString *fixture) {
     NSButton *button = [[NSButton alloc] initWithFrame:NSZeroRect];
     OPConfigureStatusButton(button, @"OKPhotos", OPStatusGlyphCamera);
 
-    // 1. Stop failure during switch (ignore SIGTERM -> force killed): switch aborts, stays Go, C never starts.
+    // 1. Startup crash (exit 23) surfaces in status item and tooltip and re-enables Start.
     {
         uint16_t port = scratchPort();
-        NSURL *root = [scratch URLByAppendingPathComponent:@"fail-stop"];
-        OPConfig *cfg = makeFixtureConfig(root, port,
-                                          @[fixture, @"ignore", [@(port) stringValue]],
-                                          @[fixture, @"slow", [@(port) stringValue]]);
+        NSURL *root = [scratch URLByAppendingPathComponent:@"menu-fail-crash"];
+        OPConfig *cfg = makeFixtureConfig(root, port, @[fixture, @"crash", [@(port) stringValue]]);
+        OPMenuController *ctrl = [[OPMenuController alloc] initWithName:@"OKPhotos" openTitle:@"Open OKPhotos"
+                                                                 config:cfg configError:nil startGrace:5 stopGrace:1 button:button];
+        [launchers addObject:ctrl.launcher];
+        [ctrl startInitial];
+        phase(ctrl.launcher, OPFailed, 3);
+        CHECK([ctrl.statusItem.title containsString:@"23"] && [button.toolTip containsString:@"23"],
+              @"Crash status must appear in status line and tooltip");
+        CHECK(ctrl.startItem.enabled && !ctrl.stopItem.enabled && !ctrl.openItem.enabled,
+              @"Crash must leave Start enabled and Stop/Open disabled");
+    }
+
+    // 2. Library-locked exit 3 surfaces dedicated message.
+    {
+        uint16_t port = scratchPort();
+        NSURL *root = [scratch URLByAppendingPathComponent:@"menu-fail-locked"];
+        OPConfig *cfg = makeFixtureConfig(root, port, @[fixture, @"locked", [@(port) stringValue]]);
+        OPMenuController *ctrl = [[OPMenuController alloc] initWithName:@"OKPhotos" openTitle:@"Open OKPhotos"
+                                                                 config:cfg configError:nil startGrace:5 stopGrace:1 button:button];
+        [launchers addObject:ctrl.launcher];
+        [ctrl startInitial];
+        phase(ctrl.launcher, OPFailed, 3);
+        CHECK([ctrl.statusItem.title containsString:@"Another OKPhotos"],
+              @"Exit 3 must report dedicated library-locked message");
+    }
+
+    // 3. Quit while child ignores SIGTERM escalates to SIGKILL and still completes didFinishQuit.
+    {
+        uint16_t port = scratchPort();
+        NSURL *root = [scratch URLByAppendingPathComponent:@"menu-fail-quit-ignore"];
+        OPConfig *cfg = makeFixtureConfig(root, port, @[fixture, @"ignore", [@(port) stringValue]]);
         OPMenuController *ctrl = [[OPMenuController alloc] initWithName:@"OKPhotos" openTitle:@"Open OKPhotos"
                                                                  config:cfg configError:nil startGrace:5 stopGrace:0.75 button:button];
         [launchers addObject:ctrl.launcher];
-        __block int errors = 0;
-        __block NSString *errDetail = nil;
-        ctrl.confirmSwitch = ^BOOL(OPBackend f, OPBackend t) { (void)f; (void)t; return YES; };
-        ctrl.presentError = ^(NSString *title, NSString *detail) { (void)title; errors++; errDetail = detail; };
-        [ctrl startInitial];
-        phase(ctrl.launcher, OPReady, 5);
-        [ctrl selectCBackend:nil];
-        CHECK(waitFor(4, ^BOOL{ return !ctrl.switching && ctrl.launcher.pid == 0; }), @"Wait for failed stop");
-        CHECK(ctrl.backend == OPBackendGo && ctrl.goBackendItem.state == NSControlStateValueOn,
-              @"Failed graceful stop must abort switch and keep Go selected");
-        CHECK(![NSFileManager.defaultManager fileExistsAtPath:cfg.backendPreferenceURL.path],
-              @"Failed graceful stop must not persist C backend");
-        CHECK(ctrl.launcher.phase == OPFailed && errors == 1 && [errDetail containsString:@"did not stop"],
-              @"Failed graceful stop must surface visible error");
-    }
-
-    // 2. Post-switch C startup crash (exit 23): Go stops cleanly, C fails visibly.
-    {
-        uint16_t port = scratchPort();
-        NSURL *root = [scratch URLByAppendingPathComponent:@"fail-crash"];
-        OPConfig *cfg = makeFixtureConfig(root, port,
-                                          @[fixture, @"slow", [@(port) stringValue]],
-                                          @[fixture, @"crash", [@(port) stringValue]]);
-        OPMenuController *ctrl = [[OPMenuController alloc] initWithName:@"OKPhotos" openTitle:@"Open OKPhotos"
-                                                                 config:cfg configError:nil startGrace:5 stopGrace:1 button:button];
-        [launchers addObject:ctrl.launcher];
-        __block int errors = 0;
-        __block NSString *errDetail = nil;
-        ctrl.confirmSwitch = ^BOOL(OPBackend f, OPBackend t) { (void)f; (void)t; return YES; };
-        ctrl.presentError = ^(NSString *title, NSString *detail) { (void)title; errors++; errDetail = detail; };
-        [ctrl startInitial];
-        phase(ctrl.launcher, OPReady, 5);
-        [ctrl selectCBackend:nil];
-        CHECK(waitFor(5, ^BOOL{ return !ctrl.switching && ctrl.launcher.phase == OPFailed && ctrl.launcher.pid == 0; }),
-              @"Post-switch C crash must reach OPFailed");
-        CHECK(ctrl.backend == OPBackendC && errors == 1 && [errDetail containsString:@"23"] &&
-              [ctrl.statusItem.title containsString:@"23"], @"Post-switch C crash must report visible error");
-    }
-
-    // 3. Post-switch C library-locked exit 3: visible error mentioning another OKPhotos.
-    {
-        uint16_t port = scratchPort();
-        NSURL *root = [scratch URLByAppendingPathComponent:@"fail-locked"];
-        OPConfig *cfg = makeFixtureConfig(root, port,
-                                          @[fixture, @"slow", [@(port) stringValue]],
-                                          @[fixture, @"locked", [@(port) stringValue]]);
-        OPMenuController *ctrl = [[OPMenuController alloc] initWithName:@"OKPhotos" openTitle:@"Open OKPhotos"
-                                                                 config:cfg configError:nil startGrace:5 stopGrace:1 button:button];
-        [launchers addObject:ctrl.launcher];
-        __block int errors = 0;
-        __block NSString *errDetail = nil;
-        ctrl.confirmSwitch = ^BOOL(OPBackend f, OPBackend t) { (void)f; (void)t; return YES; };
-        ctrl.presentError = ^(NSString *title, NSString *detail) { (void)title; errors++; errDetail = detail; };
-        [ctrl startInitial];
-        phase(ctrl.launcher, OPReady, 5);
-        [ctrl selectCBackend:nil];
-        CHECK(waitFor(5, ^BOOL{ return !ctrl.switching && ctrl.launcher.phase == OPFailed && ctrl.launcher.pid == 0; }),
-              @"Post-switch C exit 3 must reach OPFailed");
-        CHECK(errors == 1 && [errDetail containsString:@"Another OKPhotos"],
-              @"Post-switch C exit 3 must report visible library-locked error");
-    }
-
-    // 4. Quit during active switch cancels switch and never starts C or persists C.
-    {
-        uint16_t port = scratchPort();
-        NSURL *root = [scratch URLByAppendingPathComponent:@"fail-quit-mid-switch"];
-        OPConfig *cfg = makeFixtureConfig(root, port,
-                                          @[fixture, @"slow", [@(port) stringValue]],
-                                          @[fixture, @"slow", [@(port) stringValue]]);
-        OPMenuController *ctrl = [[OPMenuController alloc] initWithName:@"OKPhotos" openTitle:@"Open OKPhotos"
-                                                                 config:cfg configError:nil startGrace:5 stopGrace:2 button:button];
-        [launchers addObject:ctrl.launcher];
         __block BOOL didQuit = NO;
-        ctrl.confirmSwitch = ^BOOL(OPBackend f, OPBackend t) { (void)f; (void)t; return YES; };
         ctrl.didFinishQuit = ^{ didQuit = YES; };
         [ctrl startInitial];
         phase(ctrl.launcher, OPReady, 5);
-        [ctrl selectCBackend:nil];
-        CHECK(ctrl.switching, @"Switch started");
-        CHECK(![ctrl beginQuit], @"Quit waits for stopping daemon");
-        CHECK(waitFor(5, ^BOOL{ return didQuit && ctrl.launcher.pid == 0; }), @"Quit completes");
-        CHECK(ctrl.backend == OPBackendGo && ![NSFileManager.defaultManager fileExistsAtPath:cfg.backendPreferenceURL.path],
-              @"Quit during switch must not persist or start C");
+        CHECK(![ctrl beginQuit], @"Quit waits for child exit");
+        CHECK(!ctrl.startItem.enabled && !ctrl.stopItem.enabled && !ctrl.openItem.enabled,
+              @"Controls disabled while quitting");
+        CHECK(waitFor(4, ^BOOL{ return didQuit && ctrl.launcher.pid == 0; }),
+              @"Quit must still finish after forced SIGKILL");
+        CHECK(portFree(port), @"Port free after forced-kill quit");
     }
 
-    // 5. Persistence failure while running (symlinked backend pref) leaves running Go untouched.
-    {
-        uint16_t port = scratchPort();
-        NSURL *root = [scratch URLByAppendingPathComponent:@"fail-persist-running"];
-        OPConfig *cfg = makeFixtureConfig(root, port,
-                                          @[fixture, @"slow", [@(port) stringValue]],
-                                          @[fixture, @"slow", [@(port) stringValue]]);
-        OPMenuController *ctrl = [[OPMenuController alloc] initWithName:@"OKPhotos" openTitle:@"Open OKPhotos"
-                                                                 config:cfg configError:nil startGrace:5 stopGrace:1 button:button];
-        [launchers addObject:ctrl.launcher];
-        __block int confirms = 0, errors = 0;
-        __block NSString *errDetail = nil;
-        ctrl.confirmSwitch = ^BOOL(OPBackend f, OPBackend t) { (void)f; (void)t; confirms++; return YES; };
-        ctrl.presentError = ^(NSString *title, NSString *detail) { (void)title; errors++; errDetail = detail; };
-        [ctrl startInitial];
-        phase(ctrl.launcher, OPReady, 5);
-        pid_t runningPid = ctrl.launcher.pid;
-        CHECK(symlink("/tmp/nonexistent-target", cfg.backendPreferenceURL.fileSystemRepresentation) == 0,
-              @"Plant symlinked backend pref");
-        [ctrl selectCBackend:nil];
-        CHECK(confirms == 0 && errors == 1 && [errDetail containsString:@"regular file"],
-              @"Broken persistence must fail visibly before stopping running daemon");
-        CHECK(ctrl.backend == OPBackendGo && ctrl.launcher.phase == OPReady && ctrl.launcher.pid == runningPid,
-              @"Running Go daemon must stay untouched on persistence error");
-        [ctrl stop:nil];
-        phase(ctrl.launcher, OPStopped, 3);
-    }
-
-    printf("OKPhotos switch failure cases: forced-stop abort, crash, locked, mid-switch quit, and persistence error passed\n");
+    printf("OKPhotos menu failure cases: crash, library-locked, and forced-kill quit passed\n");
 }
 
 static void testFixture(NSURL *scratch, NSString *fixture, NSString *mode) {
@@ -1057,8 +901,8 @@ int main(int argc, const char **argv) {
         BOOL integrated = argc == 4 && strcmp(argv[3], "integrated") == 0;
         @try {
             testBundle(scratch, OPPhotosConfig, 8780, integrated);
-            testDualBackendSwitching(scratch, OPPhotosConfig, integrated);
-            testSwitchFailures(scratch, fixture);
+            testMenuLifecycleAndOkDisk(scratch, OPPhotosConfig, integrated);
+            testMenuFailures(scratch, fixture);
             for (NSString *mode in @[@"slow", @"stall", @"ignore", @"crash", @"locked"]) testFixture(scratch, fixture, mode);
         } @catch (NSException *failure) {
             fprintf(stderr, "%s\n", failure.reason.UTF8String);

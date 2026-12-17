@@ -4,32 +4,15 @@
 #include <signal.h>
 #include <sys/stat.h>
 
-// okphotosd opens (and may migrate or recover) its catalog before it listens, and its graceful
-// shutdown takes up to 30 s (jobs cancelled, requests finished) plus closing the catalog. These
-// match the systemd unit (packaging/linux/okphotos.service: TimeoutStartSec, TimeoutStopSec).
+// okphotos-native opens (and may migrate or recover) its catalog before it listens, and its
+// graceful shutdown takes up to 30 s (jobs cancelled, requests finished) plus closing the catalog.
 static const NSTimeInterval OPStartGrace = 120, OPStopGrace = 45;
-
-static void activateAppForAlert(void) {
-#if defined(__MAC_14_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
-    if (@available(macOS 14.0, *)) {
-        [NSApp activate];
-        return;
-    }
-#endif
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [NSApp activateIgnoringOtherApps:YES];
-#pragma clang diagnostic pop
-}
 
 @implementation OPMenuController {
     NSString *_name;
     NSString *_configError;
     OPConfig *_config;
     NSButton *_button;
-    OPBackend _pendingBackend;
-    BOOL _confirmingSwitch;
-    BOOL _startingAfterSwitch;
     BOOL _quitting;
     BOOL _notifiedQuit;
 }
@@ -53,7 +36,6 @@ static void activateAppForAlert(void) {
     _config = config;
     _configError = [configError copy];
     _button = button;
-    _backend = config ? config.initialBackend : OPBackendGo;
 
     _menu = [[NSMenu alloc] initWithTitle:_name];
     _menu.autoenablesItems = NO;
@@ -63,21 +45,12 @@ static void activateAppForAlert(void) {
     _startItem = [self addItem:@"Start" action:@selector(start:) to:_menu];
     _stopItem = [self addItem:@"Stop" action:@selector(stop:) to:_menu];
     _openItem = [self addItem:openTitle action:@selector(openUI:) to:_menu];
-
-    _backendMenuItem = [[NSMenuItem alloc] initWithTitle:@"Backend" action:NULL keyEquivalent:@""];
-    NSMenu *backendMenu = [[NSMenu alloc] initWithTitle:@"Backend"];
-    backendMenu.autoenablesItems = NO;
-    _goBackendItem = [self addItem:OPBackendDisplayName(OPBackendGo) action:@selector(selectGoBackend:) to:backendMenu];
-    _cBackendItem = [self addItem:OPBackendDisplayName(OPBackendC) action:@selector(selectCBackend:) to:backendMenu];
-    _backendMenuItem.submenu = backendMenu;
-    [_menu addItem:_backendMenuItem];
-
     _logItem = [self addItem:@"Show Service Log" action:@selector(showLog:) to:_menu];
 
     if (_config) {
         _launcher = [[OPLauncher alloc] initWithRoot:_config.root
                                                 port:_config.port
-                                             command:[_config commandForBackend:_backend]
+                                             command:_config.command
                                           startGrace:startGrace
                                            stopGrace:stopGrace];
         __weak OPMenuController *weakSelf = self;
@@ -91,31 +64,15 @@ static void activateAppForAlert(void) {
     if (_launcher && !_quitting) [_launcher start];
 }
 
-- (void)reportErrorWithTitle:(NSString *)title detail:(NSString *)detail {
-    _errorMessage = [detail copy];
-    [self refresh];
-    if (self.presentError) self.presentError(title, detail);
-}
-
 - (NSString *)formattedStatusTitle {
     if (!_config || !_launcher) return _configError ?: @"Configuration error";
-    if (_switching) {
-        return [NSString stringWithFormat:@"Switching to %@…", OPBackendDisplayName(_pendingBackend)];
-    }
-    NSString *backendName = OPBackendDisplayName(_backend);
-    if (_errorMessage.length > 0) {
-        if (_launcher.phase == OPReady) {
-            return [NSString stringWithFormat:@"%@ (%@) — %@", _launcher.detail, backendName, _errorMessage];
-        }
-        return [NSString stringWithFormat:@"%@ (%@)", _errorMessage, backendName];
-    }
-    return [NSString stringWithFormat:@"%@ (%@)", _launcher.detail, backendName];
+    return _launcher.detail;
 }
 
 - (void)refresh {
     BOOL hasConfig = (_config != nil && _launcher != nil);
     OPPhase phase = hasConfig ? _launcher.phase : OPFailed;
-    BOOL busy = _quitting || _switching || _confirmingSwitch || phase == OPStopping;
+    BOOL busy = _quitting || phase == OPStopping;
 
     NSString *statusTitle = [self formattedStatusTitle];
     _statusItem.title = statusTitle;
@@ -125,87 +82,31 @@ static void activateAppForAlert(void) {
     _stopItem.enabled = hasConfig && !busy && (phase == OPReady || phase == OPStarting);
     _openItem.enabled = hasConfig && !busy && phase == OPReady;
     _logItem.enabled = hasConfig && [NSFileManager.defaultManager fileExistsAtPath:_launcher.logURL.path];
-
-    _backendMenuItem.enabled = hasConfig && !busy;
-    _goBackendItem.enabled = hasConfig && !busy;
-    _cBackendItem.enabled = hasConfig && !busy;
-    _goBackendItem.state = (_backend == OPBackendGo) ? NSControlStateValueOn : NSControlStateValueOff;
-    _cBackendItem.state = (_backend == OPBackendC) ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (void)handleLauncherChange {
-    if (_quitting) {
-        _switching = NO;
-        _startingAfterSwitch = NO;
-        [self refresh];
-        if (_launcher.pid == 0 && !_notifiedQuit) {
-            _notifiedQuit = YES;
-            if (self.didFinishQuit) self.didFinishQuit();
-        }
-        return;
-    }
-
-    if (_switching && _launcher.pid == 0) {
-        OPBackend target = _pendingBackend;
-        _switching = NO;
-        if (_launcher.phase != OPStopped) {
-            NSString *reason = _launcher.detail ?: @"Previous service did not stop cleanly";
-            [self reportErrorWithTitle:[NSString stringWithFormat:@"Could not switch to %@ backend", OPBackendDisplayName(target)]
-                                detail:reason];
-            return;
-        }
-        NSString *saveError = nil;
-        if (![_config savePersistedBackend:target error:&saveError]) {
-            [self reportErrorWithTitle:@"Cannot save backend preference"
-                                detail:saveError ?: @"Cannot save backend preference"];
-            return;
-        }
-        if (![_launcher setCommand:[_config commandForBackend:target]]) {
-            [self reportErrorWithTitle:@"Cannot switch backend" detail:@"Service is busy; try again once stopped"];
-            return;
-        }
-        _backend = target;
-        _startingAfterSwitch = YES;
-        [self refresh];
-        [_launcher start];
-        return;
-    }
-
-    if (_launcher.phase == OPReady) {
-        _startingAfterSwitch = NO;
-        _errorMessage = nil;
-    } else if (_launcher.phase == OPFailed && _startingAfterSwitch) {
-        _startingAfterSwitch = NO;
-        NSString *detail = _launcher.detail ?: @"See service log";
-        [self reportErrorWithTitle:[NSString stringWithFormat:@"%@ backend failed to start", OPBackendDisplayName(_backend)]
-                            detail:detail];
-        return;
-    } else if (_launcher.phase == OPStopped) {
-        _startingAfterSwitch = NO;
-    }
-
     [self refresh];
+    if (_quitting && _launcher.pid == 0 && !_notifiedQuit) {
+        _notifiedQuit = YES;
+        if (self.didFinishQuit) self.didFinishQuit();
+    }
 }
 
 - (void)start:(id)sender {
     (void)sender;
-    if (!_launcher || _quitting || _switching || _confirmingSwitch || _launcher.phase == OPStopping) return;
-    _errorMessage = nil;
-    _startingAfterSwitch = NO;
+    if (!_launcher || _quitting || _launcher.phase == OPStopping) return;
     [_launcher start];
 }
 
 - (void)stop:(id)sender {
     (void)sender;
-    if (!_launcher || _quitting || _switching || _confirmingSwitch) return;
-    _errorMessage = nil;
-    _startingAfterSwitch = NO;
+    if (!_launcher || _quitting) return;
     [_launcher stop];
 }
 
 - (void)openUI:(id)sender {
     (void)sender;
-    if (!_launcher || _quitting || _switching || _confirmingSwitch) return;
+    if (!_launcher || _quitting) return;
     NSURL *url = [_launcher browserURL];
     if (url && ![NSWorkspace.sharedWorkspace openURL:url]) NSBeep();
 }
@@ -216,98 +117,9 @@ static void activateAppForAlert(void) {
     [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[_launcher.logURL]];
 }
 
-- (void)selectGoBackend:(id)sender {
-    (void)sender;
-    [self selectBackend:OPBackendGo];
-}
-
-- (void)selectCBackend:(id)sender {
-    (void)sender;
-    [self selectBackend:OPBackendC];
-}
-
-- (void)selectBackend:(OPBackend)target {
-    if (!_config || !_launcher || _quitting || _switching || _confirmingSwitch || _launcher.phase == OPStopping) return;
-    if (target == _backend) return;
-
-    _errorMessage = nil;
-    NSString *prefError = nil;
-    if (![_config validateBackendPersistence:&prefError]) {
-        [self reportErrorWithTitle:@"Cannot save backend preference"
-                            detail:prefError ?: @"Cannot save backend preference"];
-        return;
-    }
-
-    if (_launcher.pid == 0) {
-        NSString *saveError = nil;
-        if (![_config savePersistedBackend:target error:&saveError]) {
-            [self reportErrorWithTitle:@"Cannot save backend preference"
-                                detail:saveError ?: @"Cannot save backend preference"];
-            return;
-        }
-        if (![_launcher setCommand:[_config commandForBackend:target]]) {
-            [self reportErrorWithTitle:@"Cannot switch backend" detail:@"Service is busy; try again once stopped"];
-            return;
-        }
-        [_launcher resetToStopped];
-        _backend = target;
-        _startingAfterSwitch = NO;
-        [self refresh];
-        return;
-    }
-
-    _confirmingSwitch = YES;
-    [self refresh];
-    BOOL confirmed = self.confirmSwitch ? self.confirmSwitch(_backend, target) : YES;
-    _confirmingSwitch = NO;
-
-    if (!confirmed || _quitting) {
-        [self refresh];
-        return;
-    }
-
-    if (_launcher.phase == OPStopping) {
-        [self refresh];
-        return;
-    }
-
-    if (_launcher.pid == 0) {
-        BOOL wasStopped = (_launcher.phase == OPStopped);
-        NSString *saveError = nil;
-        if (![_config savePersistedBackend:target error:&saveError]) {
-            [self reportErrorWithTitle:@"Cannot save backend preference"
-                                detail:saveError ?: @"Cannot save backend preference"];
-            return;
-        }
-        if (![_launcher setCommand:[_config commandForBackend:target]]) {
-            [self reportErrorWithTitle:@"Cannot switch backend" detail:@"Service is busy; try again once stopped"];
-            return;
-        }
-        _backend = target;
-        if (wasStopped) {
-            [_launcher resetToStopped];
-            _startingAfterSwitch = NO;
-            [self refresh];
-        } else {
-            _startingAfterSwitch = YES;
-            [self refresh];
-            [_launcher start];
-        }
-        return;
-    }
-
-    _switching = YES;
-    _pendingBackend = target;
-    _startingAfterSwitch = NO;
-    [self refresh];
-    [_launcher stop];
-}
-
 - (BOOL)beginQuit {
     if (!_launcher || !_launcher.pid) return YES;
     _quitting = YES;
-    _switching = NO;
-    _startingAfterSwitch = NO;
     [_launcher stop];
     [self refresh];
     return _launcher.pid == 0;
@@ -356,31 +168,6 @@ static void activateAppForAlert(void) {
                                                stopGrace:OPStopGrace
                                                   button:_item.button];
 
-    NSString *appName = _name;
-    _controller.confirmSwitch = ^BOOL(OPBackend fromBackend, OPBackend toBackend) {
-        activateAppForAlert();
-        NSAlert *alert = [[NSAlert alloc] init];
-        alert.alertStyle = NSAlertStyleInformational;
-        alert.messageText = [NSString stringWithFormat:@"Switch %@ backend to %@?", appName, OPBackendDisplayName(toBackend)];
-        alert.informativeText = toBackend == OPBackendC
-            ? [NSString stringWithFormat:@"%@ will gracefully stop the running %@ daemon and restart using the C daemon on the same library. Existing configured okdisk:// folders reconnect automatically; open OKPhotos from the menu bar to add or change okdisk:// folders in Settings.", appName, OPBackendDisplayName(fromBackend)]
-            : [NSString stringWithFormat:@"%@ will gracefully stop the running %@ daemon and restart using the Go daemon on the same library.", appName, OPBackendDisplayName(fromBackend)];
-        [alert addButtonWithTitle:@"Switch and Restart"];
-        [alert addButtonWithTitle:@"Cancel"];
-        return [alert runModal] == NSAlertFirstButtonReturn;
-    };
-    _controller.presentError = ^(NSString *title, NSString *detail) {
-        NSLog(@"%@: %@: %@", appName, title, detail);
-        [NSRunLoop.mainRunLoop performInModes:@[NSRunLoopCommonModes] block:^{
-            activateAppForAlert();
-            NSAlert *alert = [[NSAlert alloc] init];
-            alert.alertStyle = NSAlertStyleWarning;
-            alert.messageText = title;
-            alert.informativeText = detail;
-            [alert addButtonWithTitle:@"OK"];
-            [alert runModal];
-        }];
-    };
     _controller.didFinishQuit = ^{
         // Reply after AppKit has received NSTerminateLater, including if the child
         // exited while the menu was active. Schedule on the run loop rather than
