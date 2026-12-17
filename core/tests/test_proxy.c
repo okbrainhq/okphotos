@@ -94,6 +94,8 @@ static const char *PARAMS[] = {
     "{\"v\":1,\"profile\":\"leica_q2\",\"exposure\":0.7,\"contrast\":30,\"highlights\":-60,\"shadows\":40,"
     "\"wb\":{\"mode\":\"custom\",\"temp\":4300,\"tint\":12},\"vibrance\":25,\"crop\":{\"x\":0.1,\"y\":0.05,"
     "\"w\":0.8,\"h\":0.85,\"angle\":7.5},\"rotate\":90,\"flip_h\":true}",
+    ("{\"v\":1,\"profile\":\"leica-q2-color\",\"curve\":{\"rgb\":[[0,0],[0.2,0.3],[0.5,0.662],[1,1]]},"
+     "\"wb\":{\"mode\":\"custom\",\"temp\":3800,\"tint\":8}}"),
     "{\"v\":1,\"look\":\"linear\",\"wb\":{\"mode\":\"tungsten\"},\"saturation\":-40}",
 };
 

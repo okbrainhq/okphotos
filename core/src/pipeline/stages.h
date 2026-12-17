@@ -292,11 +292,27 @@ int okp__channel_curves_build_raw(okp__channel_curves *c, const okp_curve *cr, c
 #define OKP__COLOUR_HSL        0x1u
 #define OKP__COLOUR_VIBRANCE   0x2u
 #define OKP__COLOUR_SATURATION 0x4u
+#define OKP__COLOUR_Q2_LOOK    0x8u
 
 #define OKP__VIBRANCE_C0  0.10f /* chroma at which vibrance has half its effect      */
 #define OKP__HSL_L_C0     0.04f /* chroma at which HSL lightness has half its effect */
+#define OKP__Q2_LOOK_C0   0.14f /* chroma half-point for Q2 Color high-chroma red    */
+#define OKP__Q2_LOOK_LC0  0.05f /* chroma half-point for Q2 Color band lightness     */
 #define OKP__HSL_L_RANGE  0.40  /* l = +-100 scales Oklab L by 1 +- this             */
 #define OKP__HSL_H_RANGE  30.0  /* h = +-100 turns the hue by this many degrees      */
+
+/* Constant hue tables for profile "leica-q2-color" (built once, thread-safe): chroma-weighted
+ * red hue/chroma/lightness correction plus band chroma and lightness balance in Oklab. */
+typedef struct okp__q2_look_tables {
+    float t_lo[OKP__HUE_LUT_N + 2]; /* tan(theta_lo(h) / 2), gentle base hue trim              */
+    float t_hi[OKP__HUE_LUT_N + 2]; /* tan(theta_hi(h) / 2), multiplied by wc = C^2/(C^2+c0^2) */
+    float c_lo[OKP__HUE_LUT_N + 2]; /* base band chroma scale                                  */
+    float c_hi[OKP__HUE_LUT_N + 2]; /* high-chroma red chroma delta (* wc)                     */
+    float l_lo[OKP__HUE_LUT_N + 2]; /* band lightness delta (* C^2/(C^2+lc0^2))                */
+    float l_hi[OKP__HUE_LUT_N + 2]; /* high-chroma red lightness delta (* wc)                  */
+} okp__q2_look_tables;
+
+const okp__q2_look_tables *okp__q2_look(void);
 
 typedef struct okp__colour {
     uint32_t flags;                     /* OKP__COLOUR_*                                        */
@@ -309,6 +325,7 @@ typedef struct okp__colour {
 
 /* Returns 1 when stage 11 is the identity. */
 int okp__colour_build(okp__colour *c, const okp_params *params);
+int okp__colour_build_for_base(okp__colour *c, const okp_base *base, const okp_params *params);
 int okp__colour_build_raw(okp__colour *c, float vibrance, float saturation,
                           const float hsl_h[OKP_HSL_BANDS], const float hsl_s[OKP_HSL_BANDS],
                           const float hsl_l[OKP_HSL_BANDS]);

@@ -243,20 +243,33 @@ static void random_tables(tables *t, kid id)
     }
     okp__curve_build(&t->curve, &p);
     okp__channel_curves_build(&t->ch, &p);
-    /* Colour: each part on its own sometimes, all together sometimes. */
+    /* Colour: each part on its own sometimes, all together sometimes, including OKP__COLOUR_Q2_LOOK
+       alone and combined with user HSL / vibrance / saturation. */
     const double which = rnd();
-    if (which < 0.25 || which >= 0.75)
+    const int q2_look = rnd() < 0.45;
+    if (which < 0.20 || which >= 0.80)
         for (int k = 0; k < OKP_HSL_BANDS; k++) {
             if (rnd() < 0.6) p.hsl_h[k] = SL();
             if (rnd() < 0.6) p.hsl_s[k] = SL();
             if (rnd() < 0.6) p.hsl_l[k] = SL();
         }
-    if ((which >= 0.25 && which < 0.5) || which >= 0.75) p.vibrance = SL();
-    if ((which >= 0.5 && which < 0.75) || which >= 0.75 || p.vibrance == 0.0f) p.saturation = SL();
+    if ((which >= 0.20 && which < 0.40) || which >= 0.80) p.vibrance = SL();
+    if ((which >= 0.40 && which < 0.60) || which >= 0.80 || (!q2_look && which >= 0.60 && which < 0.80))
+        p.saturation = SL();
     if (okp__colour_build(&t->colour, &p)) {
         p.saturation = 25;
         okp__colour_build(&t->colour, &p);
+        if (q2_look) {
+            /* Test OKP__COLOUR_Q2_LOOK alone (zero user HSL/vibrance/saturation), with the
+               Oklab matrices already populated above. */
+            t->colour.flags = OKP__COLOUR_Q2_LOOK;
+            t->colour.saturation = 1.0f;
+            t->colour.vibrance = 0.0f;
+        }
+    } else if (q2_look) {
+        t->colour.flags |= OKP__COLOUR_Q2_LOOK;
     }
+    if (q2_look) (void)okp__q2_look();
     (void)id;
 #undef SL
 }
@@ -641,6 +654,7 @@ static void random_params(okp_params *p)
 {
 #define SL() (float)(rnd() < 0.2 ? (rnd() < 0.5 ? -100 : 100) : rnd() * 200 - 100)
     okp_params_init(p);
+    if (rnd() < 0.35) snprintf(p->profile, sizeof p->profile, "%s", "leica-q2-color");
     p->look = (uint32_t)(rnd() * 3);
     p->wb_mode = (uint32_t)(rnd() * 9);
     if (p->wb_mode == OKP_WB_CUSTOM) {

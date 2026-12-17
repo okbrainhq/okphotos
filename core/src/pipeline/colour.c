@@ -40,12 +40,68 @@
  * form (it is also three multiplications fewer per matrix).
  */
 #include "pipeline/stages.h"
+#include "profile/profile.h"
 
 #include <math.h>
+#include <pthread.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+/*
+ * Constant Oklab profile look for "leica-q2-color" (built once).
+ *
+ * Compensates for the high-chroma red-to-magenta shift introduced by Q2 DNG ColorMatrix2 +
+ * Rec.2020 min/max curve + hexcone sRGB gamut clipping without shifting muted reds, skin tones,
+ * magentas or neutrals, and balances per-band chroma/lightness against Leica Q2 embedded sRGB
+ * JPEGs. Hue rotation is strictly chroma-weighted (wc = C^2 / (C^2 + c0^2)) and uses the exact
+ * unit-norm tangent half-angle identity cos = (1 - u^2)/(1 + u^2), sin = 2u/(1 + u^2) so
+ * chroma is preserved during rotation and neutrals (A = B = 0) are untouched bit for bit.
+ */
+static okp__q2_look_tables q2_look_data;
+static pthread_once_t q2_look_once = PTHREAD_ONCE_INIT;
+
+static void q2_look_init(void)
+{
+    static const double sat_scale = 0.80; /* base -20% Rec.2020 curve chroma balance */
+    static const double h_lo[OKP_HSL_BANDS] = {0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    static const double s_lo[OKP_HSL_BANDS] = {0.00, 0.22, -0.15, -0.14, 0.20, -0.05, -0.09, -0.15};
+    static const double l_lo[OKP_HSL_BANDS] = {-0.025, 0.00, -0.015, -0.018, 0.004, 0.112, 0.080, 0.025};
+    static const double rg_deg = 20.5;    /* high-chroma red hue rotation (deg, toward warm red) */
+    static const double rg_center = 10.0; /* Oklch input hue of skewed vivid Q2 reds (deg)      */
+    static const double rg_width = 18.0;  /* Gaussian sigma (deg), fades out at skin & magenta  */
+    static const double rg_s = 0.05;      /* high-chroma red chroma support                     */
+    static const double rg_l = 0.055;     /* high-chroma red lightness lift                     */
+
+    for (int i = 0; i <= OKP__HUE_LUT_N + 1; i++) {
+        double hrad = okp__hue_of_index((double)(i % OKP__HUE_LUT_N));
+        double hdeg = hrad * (180.0 / M_PI);
+        double w[OKP_HSL_BANDS], hlo = 0.0, slo = 0.0, llo = 0.0;
+        okp__hsl_band_weights(hrad, w);
+        for (int k = 0; k < OKP_HSL_BANDS; k++) {
+            hlo += w[k] * h_lo[k];
+            slo += w[k] * s_lo[k];
+            llo += w[k] * l_lo[k];
+        }
+        double dh = hdeg - rg_center;
+        while (dh > 180.0) dh -= 360.0;
+        while (dh < -180.0) dh += 360.0;
+        double g = exp(-0.5 * (dh / rg_width) * (dh / rg_width));
+        q2_look_data.t_lo[i] = (float)tan(0.5 * hlo * (M_PI / 180.0));
+        q2_look_data.t_hi[i] = (float)tan(0.5 * (rg_deg * g) * (M_PI / 180.0));
+        q2_look_data.c_lo[i] = (float)((1.0 + slo) * sat_scale);
+        q2_look_data.c_hi[i] = (float)((rg_s * g) * sat_scale);
+        q2_look_data.l_lo[i] = (float)llo;
+        q2_look_data.l_hi[i] = (float)(rg_l * g);
+    }
+}
+
+const okp__q2_look_tables *okp__q2_look(void)
+{
+    pthread_once(&q2_look_once, q2_look_init);
+    return &q2_look_data;
+}
 
 void okp__hsl_band_weights(double hue, double w[OKP_HSL_BANDS])
 {
@@ -88,11 +144,11 @@ double okp__hue_of_index(double i)
     return h < 0.0 ? h + 2.0 * M_PI : h;
 }
 
-int okp__colour_build_raw(okp__colour *c, float vibrance, float saturation,
-                          const float hsl_h[OKP_HSL_BANDS], const float hsl_s[OKP_HSL_BANDS],
-                          const float hsl_l[OKP_HSL_BANDS])
+static int colour_build_impl(okp__colour *c, uint32_t extra_flags, float vibrance, float saturation,
+                             const float hsl_h[OKP_HSL_BANDS], const float hsl_s[OKP_HSL_BANDS],
+                             const float hsl_l[OKP_HSL_BANDS])
 {
-    c->flags = 0;
+    c->flags = extra_flags;
     for (int i = 0; i < OKP_HSL_BANDS; i++)
         if (hsl_h[i] != 0.0f || hsl_s[i] != 0.0f || hsl_l[i] != 0.0f) c->flags |= OKP__COLOUR_HSL;
     if (vibrance != 0.0f) c->flags |= OKP__COLOUR_VIBRANCE;
@@ -100,6 +156,7 @@ int okp__colour_build_raw(okp__colour *c, float vibrance, float saturation,
     if (!c->flags) return 1;
 
     const okp__cs_tables *t = okp__cs();
+    if (c->flags & OKP__COLOUR_Q2_LOOK) (void)okp__q2_look();
     for (int i = 0; i < 3; i++) {
         for (int j = 0; j < 3; j++) {
             c->to_lms[i][j] = (float)t->work_to_lms[i][j];
@@ -133,9 +190,24 @@ int okp__colour_build_raw(okp__colour *c, float vibrance, float saturation,
     return 0;
 }
 
+int okp__colour_build_raw(okp__colour *c, float vibrance, float saturation,
+                          const float hsl_h[OKP_HSL_BANDS], const float hsl_s[OKP_HSL_BANDS],
+                          const float hsl_l[OKP_HSL_BANDS])
+{
+    return colour_build_impl(c, 0u, vibrance, saturation, hsl_h, hsl_s, hsl_l);
+}
+
 int okp__colour_build(okp__colour *c, const okp_params *p)
 {
-    return okp__colour_build_raw(c, p->vibrance, p->saturation, p->hsl_h, p->hsl_s, p->hsl_l);
+    return colour_build_impl(c, 0u, p->vibrance, p->saturation, p->hsl_h, p->hsl_s, p->hsl_l);
+}
+
+int okp__colour_build_for_base(okp__colour *c, const okp_base *base, const okp_params *p)
+{
+    uint32_t extra = 0u;
+    if (base && base->lens != OKP_BASE_CAMERA_JPEG && okp__profile_is_leica_q2_color(base->img, p->profile))
+        extra = OKP__COLOUR_Q2_LOOK;
+    return colour_build_impl(c, extra, p->vibrance, p->saturation, p->hsl_h, p->hsl_s, p->hsl_l);
 }
 
 /* Cube root of a value in 0..1 (clamped; NaN gives 0) from the table over sqrt(x). */
@@ -153,10 +225,13 @@ void okp__k_colour(const okp__colour *c, float *restrict r, float *restrict g, f
     const float *cb = okp__cs()->cbrt;
     const float (*tl)[3] = c->to_lms, (*fl)[3] = c->from_lms;
     const float (*ta)[3] = c->to_lab, (*fa)[3] = c->from_lab;
+    const int q2_look = (c->flags & OKP__COLOUR_Q2_LOOK) != 0;
     const int hsl = (c->flags & OKP__COLOUR_HSL) != 0;
     const int chroma = (c->flags & (OKP__COLOUR_VIBRANCE | OKP__COLOUR_SATURATION)) != 0;
+    const okp__q2_look_tables *q2 = q2_look ? okp__q2_look() : NULL;
     const float vib = c->vibrance, sat = c->saturation;
     const float vc0 = OKP__VIBRANCE_C0 * OKP__VIBRANCE_C0, lc0 = OKP__HSL_L_C0 * OKP__HSL_L_C0;
+    const float q2_c0 = OKP__Q2_LOOK_C0 * OKP__Q2_LOOK_C0, q2_lc0 = OKP__Q2_LOOK_LC0 * OKP__Q2_LOOK_LC0;
 
     for (size_t i = 0; i < n; i++) {
         float x = r[i], y = g[i], z = b[i];
@@ -174,6 +249,30 @@ void okp__k_colour(const okp__colour *c, float *restrict r, float *restrict g, f
         float A = ta[1][1] * dm + ta[1][2] * ds;
         float B = ta[2][1] * dm + ta[2][2] * ds;
 
+        if (q2_look) {
+            float c2 = A * A + B * B;
+            float u = okp__hue_index(A, B);
+            int k = (int)u;
+            float f = u - (float)k;
+            float t_lo = q2->t_lo[k] + f * (q2->t_lo[k + 1] - q2->t_lo[k]);
+            float t_hi = q2->t_hi[k] + f * (q2->t_hi[k + 1] - q2->t_hi[k]);
+            float c_lo = q2->c_lo[k] + f * (q2->c_lo[k + 1] - q2->c_lo[k]);
+            float c_hi = q2->c_hi[k] + f * (q2->c_hi[k + 1] - q2->c_hi[k]);
+            float l_lo = q2->l_lo[k] + f * (q2->l_lo[k + 1] - q2->l_lo[k]);
+            float l_hi = q2->l_hi[k] + f * (q2->l_hi[k + 1] - q2->l_hi[k]);
+            float wc = c2 / (c2 + q2_c0);
+            float wlc = c2 / (c2 + q2_lc0);
+            float tu = t_lo + wc * t_hi;
+            float tu2 = tu * tu;
+            float inv = 1.0f / (1.0f + tu2);
+            float cs = (1.0f - tu2) * inv;
+            float sn = (2.0f * tu) * inv;
+            float sc = c_lo + wc * c_hi;
+            float na = (A * cs - B * sn) * sc;
+            B = (A * sn + B * cs) * sc;
+            A = na;
+            L *= (1.0f + l_lo * wlc) + l_hi * wc;
+        }
         if (hsl) {
             float c2 = A * A + B * B;
             float u = okp__hue_index(A, B);

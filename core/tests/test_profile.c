@@ -1208,6 +1208,113 @@ static void test_stage7(void)
     }
 }
 
+static void test_leica_q2_color(void)
+{
+    /* NULL image is never Leica Q2 Color. */
+    CHECK(!okp__profile_is_leica_q2_color(NULL, OKP__PROFILE_LEICA_Q2_COLOR));
+    CHECK(!okp__profile_is_leica_q2_color(NULL, NULL));
+
+    /* Synthetic Leica Q2 DNG: derives dual-illuminant ForwardMatrix from CM1/CM2, preserves
+       as-shot WB identically to leica_q2, and stays neutral over the full temp/tint range. */
+    uint8_t *buf;
+    size_t len;
+    okp_err err;
+    okp_image *img = open_fixture(0, &buf, &len);
+    if (img) {
+        CHECK(okp__profile_is_leica_q2_color(img, OKP__PROFILE_LEICA_Q2_COLOR));
+        CHECK(okp__profile_is_leica_q2_color(img, "leica-q2-color"));
+        CHECK(!okp__profile_is_leica_q2_color(img, NULL));
+        CHECK(!okp__profile_is_leica_q2_color(img, "auto"));
+        CHECK(!okp__profile_is_leica_q2_color(img, "leica_q2"));
+        CHECK(!okp__profile_is_leica_q2_color(img, "LEICA-Q2-COLOR"));
+
+        okp__img_color base, q2c;
+        CHECK_EQ_INT(okp__img_color_init(&base, img, NULL, &err), OKP_OK);
+        CHECK_EQ_INT(okp__img_color_init(&q2c, img, OKP__PROFILE_LEICA_Q2_COLOR, &err), OKP_OK);
+        CHECK_EQ_INT(q2c.generic, 0);
+        CHECK(q2c.profile == okp__profile_find_id("leica_q2"));
+        CHECK_EQ_INT(q2c.cam.n, 2);
+        CHECK_EQ_INT(q2c.cam.has_fm, 1);
+        CHECK_EQ_INT(base.cam.has_fm, 0);
+        /* As-shot white balance and camera multipliers match leica_q2 identically. */
+        CHECK_NEAR(q2c.temp, base.temp, 0);
+        CHECK_NEAR(q2c.tint, base.tint, 0);
+        for (int c = 0; c < 3; c++) CHECK_NEAR(q2c.wb_mul[c], base.wb_mul[c], 0);
+        /* Stage 7 neutrality, monotonicity, continuity over 2000..50000 K and -150..+150 tint. */
+        stage7_checks(&q2c, "leica-q2-color");
+        /* Stage 7 on a base built with auto: maps as-shot white to (1,1,1) and neutralizes any
+           custom-WB grey across the full illuminant range. */
+        double m[9], one[3] = {1, 1, 1}, out[3];
+        CHECK_EQ_INT(okp__image_stage7(img, OKP__PROFILE_LEICA_Q2_COLOR, 1, 0, 0, m), 0);
+        okp__m3_vec(m, one, out);
+        for (int c = 0; c < 3; c++) CHECK_NEAR(out[c], 1.0, 1e-12);
+        for (double temp = 2500.0; temp <= 12000.0; temp *= 1.35) {
+            for (double tint = -40.0; tint <= 40.0; tint += 40.0) {
+                double xy[2], n[3], bal[3], b[3];
+                CHECK_EQ_INT(okp__image_stage7(img, OKP__PROFILE_LEICA_Q2_COLOR, 0, temp, tint, m), 0);
+                CHECK_EQ_INT(okp__cam_white(&q2c.cam, temp, tint, xy, n, NULL), 0);
+                for (int c = 0; c < 3; c++) bal[c] = n[c] * base.wb_mul[c];
+                okp__m3_vec(base.cam_to_work, bal, b);
+                okp__m3_vec(m, b, out);
+                CHECK_NEAR(out[0], out[1], 1e-11);
+                CHECK_NEAR(out[2], out[1], 1e-11);
+                CHECK_NEAR(out[1], 1.0, 1e-11);
+            }
+        }
+        /* With Leica Q2's real profile matrices under warm tungsten light (3000 K), damping
+           the Illum A matrix reduces Rec.2020 blue contamination on a pure camera red. */
+        okp__container q2ct = *okp__image_container(img);
+        q2ct.color.has_cm[0] = 0;
+        q2ct.color.has_cm[1] = 0;
+        q2ct.color.has_fm[0] = 0;
+        q2ct.color.has_fm[1] = 0;
+        okp__img_color ic_std, ic_col;
+        CHECK_EQ_INT(okp__ct_color_init(&ic_std, &q2ct, NULL, &err), OKP_OK);
+        CHECK_EQ_INT(okp__ct_color_init(&ic_col, &q2ct, OKP__PROFILE_LEICA_Q2_COLOR, &err), OKP_OK);
+        double xy[2], n[3], m_std[9], m_col[9], red_cam[3] = {1.0, 0.1, 0.05}, o_std[3], o_col[3];
+        CHECK_EQ_INT(okp__cam_white(&ic_std.cam, 3000.0, 0.0, xy, n, NULL), 0);
+        CHECK_EQ_INT(okp__cam_to_work(&ic_std.cam, n, xy, m_std), 0);
+        CHECK_EQ_INT(okp__cam_to_work(&ic_col.cam, n, xy, m_col), 0);
+        okp__m3_vec(m_std, red_cam, o_std);
+        okp__m3_vec(m_col, red_cam, o_col);
+        CHECK(o_std[0] > 0.5 && o_col[0] > 0.5);
+        CHECK(o_col[2] / o_col[0] < o_std[2] / o_std[0] - 0.05);
+        okp_close(img);
+        free(buf);
+    }
+
+    /* Non-Q2 camera (Sony ARW): leica-q2-color is not applicable (OKP_E_NOT_FOUND from
+       img_color_init, and stage 7 safely falls back to auto with zero effect). */
+    img = open_fixture(1, &buf, &len);
+    if (img) {
+        CHECK(!okp__profile_is_leica_q2_color(img, OKP__PROFILE_LEICA_Q2_COLOR));
+        okp__img_color ic_q2c;
+        CHECK_EQ_INT(okp__img_color_init(&ic_q2c, img, OKP__PROFILE_LEICA_Q2_COLOR, &err), OKP_E_NOT_FOUND);
+        double m[9], m_auto[9];
+        CHECK_EQ_INT(okp__image_stage7(img, OKP__PROFILE_LEICA_Q2_COLOR, 1, 0, 0, m), 1);
+        check_identity(m, 0);
+        CHECK_EQ_INT(okp__image_stage7(img, OKP__PROFILE_LEICA_Q2_COLOR, 0, 4000.0, 10.0, m), 0);
+        CHECK_EQ_INT(okp__image_stage7(img, "auto", 0, 4000.0, 10.0, m_auto), 0);
+        for (int i = 0; i < 9; i++) CHECK_NEAR(m[i], m_auto[i], 0);
+        okp_close(img);
+        free(buf);
+    }
+
+    /* Synthetic chart (no camera): stays generic. */
+    img = NULL;
+    CHECK_EQ_INT(okp_open_synthetic(ctx, 64, 48, &img, &err), OKP_OK);
+    if (img) {
+        CHECK(!okp__profile_is_leica_q2_color(img, OKP__PROFILE_LEICA_Q2_COLOR));
+        okp__img_color ic;
+        CHECK_EQ_INT(okp__img_color_init(&ic, img, OKP__PROFILE_LEICA_Q2_COLOR, &err), OKP_OK);
+        CHECK_EQ_INT(ic.generic, 1);
+        double m[9];
+        CHECK_EQ_INT(okp__image_stage7(img, OKP__PROFILE_LEICA_Q2_COLOR, 1, 0, 0, m), 1);
+        check_identity(m, 0);
+        okp_close(img);
+    }
+}
+
 int main(void)
 {
     ctx = okp_ctx_new(NULL);
@@ -1223,6 +1330,7 @@ int main(void)
     RUN(test_image_arw_and_levels);
     RUN(test_unsupported_camera);
     RUN(test_stage7);
+    RUN(test_leica_q2_color);
     okp_ctx_free(ctx);
     return okp_test_finish();
 }

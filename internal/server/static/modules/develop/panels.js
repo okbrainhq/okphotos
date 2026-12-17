@@ -192,7 +192,7 @@ export function buildPanels(h) {
       }
       const colour = rawButton("RAW colour", GENERIC_DEFAULTS, "Return to the standard RAW colour treatment");
       const cameraBW = rawButton("Camera B&W", CAMERA_BW, "Match the monochrome preview using Saturation and the RGB curve");
-      const cameraColor = rawButton("Camera Color", CAMERA_COLOR, "Approximate Leica Q2 JPEG colours on RAW with an editable RGB curve, Saturation and HSL");
+      const cameraColor = rawButton("Camera Color", CAMERA_COLOR, "Match Leica Q2 JPEG colours on RAW using the Leica Q2 Color profile and editable RGB curve");
       const treatments = el("div.dev-sources", {hidden: true},
         el("div.dev-row", original, colour), el("div.dev-row", cameraBW, cameraColor));
       const profPill = el("span.global-pill", {hidden: true}, "Global");

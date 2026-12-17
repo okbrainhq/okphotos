@@ -33,11 +33,15 @@ void okp__k_colour_neon(const okp__colour *c, float *restrict r, float *restrict
     const float *cb = okp__cs()->cbrt;
     const float (*tl)[3] = c->to_lms, (*fl)[3] = c->from_lms;
     const float (*ta)[3] = c->to_lab, (*fa)[3] = c->from_lab;
+    const int q2_look = (c->flags & OKP__COLOUR_Q2_LOOK) != 0;
     const int hsl = (c->flags & OKP__COLOUR_HSL) != 0;
     const int chroma = (c->flags & (OKP__COLOUR_VIBRANCE | OKP__COLOUR_SATURATION)) != 0;
+    const okp__q2_look_tables *q2 = q2_look ? okp__q2_look() : NULL;
     const float vc0f = OKP__VIBRANCE_C0 * OKP__VIBRANCE_C0, lc0f = OKP__HSL_L_C0 * OKP__HSL_L_C0;
+    const float q2_c0f = OKP__Q2_LOOK_C0 * OKP__Q2_LOOK_C0, q2_lc0f = OKP__Q2_LOOK_LC0 * OKP__Q2_LOOK_LC0;
     const float32x4_t vib = vdupq_n_f32(c->vibrance), sat = vdupq_n_f32(c->saturation);
     const float32x4_t vc0 = vdupq_n_f32(vc0f), lc0 = vdupq_n_f32(lc0f), one = vdupq_n_f32(1.0f);
+    const float32x4_t q2_c0 = vdupq_n_f32(q2_c0f), q2_lc0 = vdupq_n_f32(q2_lc0f), two = vdupq_n_f32(2.0f);
     const float32x4_t tl01 = vdupq_n_f32(tl[0][1]), tl02 = vdupq_n_f32(tl[0][2]);
     const float32x4_t tl11 = vdupq_n_f32(tl[1][1]), tl12 = vdupq_n_f32(tl[1][2]);
     const float32x4_t tl21 = vdupq_n_f32(tl[2][1]), tl22 = vdupq_n_f32(tl[2][2]);
@@ -67,6 +71,37 @@ void okp__k_colour_neon(const okp__colour *c, float *restrict r, float *restrict
         float32x4_t A = vaddq_f32(vmulq_f32(ta11, dm), vmulq_f32(ta12, ds));
         float32x4_t B = vaddq_f32(vmulq_f32(ta21, dm), vmulq_f32(ta22, ds));
 
+        if (q2_look) {
+            const float32x4_t c2 = vaddq_f32(vmulq_f32(A, A), vmulq_f32(B, B));
+            const float32x4_t u = hue_index(A, B);
+            const int32x4_t k = vcvtq_s32_f32(u);
+            const float32x4_t f = vsubq_f32(u, vcvtq_f32_s32(k));
+            float32x4_t a0, a1;
+            okp__n_gather2(q2->t_lo, k, &a0, &a1);
+            const float32x4_t t_lo = vaddq_f32(a0, vmulq_f32(f, vsubq_f32(a1, a0)));
+            okp__n_gather2(q2->t_hi, k, &a0, &a1);
+            const float32x4_t t_hi = vaddq_f32(a0, vmulq_f32(f, vsubq_f32(a1, a0)));
+            okp__n_gather2(q2->c_lo, k, &a0, &a1);
+            const float32x4_t c_lo = vaddq_f32(a0, vmulq_f32(f, vsubq_f32(a1, a0)));
+            okp__n_gather2(q2->c_hi, k, &a0, &a1);
+            const float32x4_t c_hi = vaddq_f32(a0, vmulq_f32(f, vsubq_f32(a1, a0)));
+            okp__n_gather2(q2->l_lo, k, &a0, &a1);
+            const float32x4_t l_lo = vaddq_f32(a0, vmulq_f32(f, vsubq_f32(a1, a0)));
+            okp__n_gather2(q2->l_hi, k, &a0, &a1);
+            const float32x4_t l_hi = vaddq_f32(a0, vmulq_f32(f, vsubq_f32(a1, a0)));
+            const float32x4_t wc = vdivq_f32(c2, vaddq_f32(c2, q2_c0));
+            const float32x4_t wlc = vdivq_f32(c2, vaddq_f32(c2, q2_lc0));
+            const float32x4_t tu = vaddq_f32(t_lo, vmulq_f32(wc, t_hi));
+            const float32x4_t tu2 = vmulq_f32(tu, tu);
+            const float32x4_t inv = vdivq_f32(one, vaddq_f32(one, tu2));
+            const float32x4_t cs = vmulq_f32(vsubq_f32(one, tu2), inv);
+            const float32x4_t sn = vmulq_f32(vmulq_f32(two, tu), inv);
+            const float32x4_t sc = vaddq_f32(c_lo, vmulq_f32(wc, c_hi));
+            const float32x4_t na = vmulq_f32(vsubq_f32(vmulq_f32(A, cs), vmulq_f32(B, sn)), sc);
+            B = vmulq_f32(vaddq_f32(vmulq_f32(A, sn), vmulq_f32(B, cs)), sc);
+            A = na;
+            L = vmulq_f32(L, vaddq_f32(vaddq_f32(one, vmulq_f32(l_lo, wlc)), vmulq_f32(l_hi, wc)));
+        }
         if (hsl) {
             const float32x4_t c2 = vaddq_f32(vmulq_f32(A, A), vmulq_f32(B, B));
             const float32x4_t u = hue_index(A, B);

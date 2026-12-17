@@ -275,9 +275,15 @@ typedef struct okp__profile {
 extern const okp__profile okp__profile_table[];
 extern const uint32_t     okp__profile_table_n;
 
+/* Built-in Leica Q2 Color profile id: DNG ForwardMatrix (damped tungsten excursion) + stage 11
+ * chroma-weighted Oklab colour look, active on Leica Q2 RAW images without rebuilding the base. */
+#define OKP__PROFILE_LEICA_Q2_COLOR "leica-q2-color"
+
 /* Exact match of the EXIF Model string; NULL when no profile lists it (or model is NULL). */
 const okp__profile *okp__profile_find_model(const char *model);
 const okp__profile *okp__profile_find_id(const char *id);
+/* 1 when profile_id is OKP__PROFILE_LEICA_Q2_COLOR and img is a Leica Q2 RAW (live or proxy). */
+int okp__profile_is_leica_q2_color(const okp_image *img, const char *profile_id);
 /* The camera model of a profile's own matrices (what a file without colour tags gets). */
 int okp__profile_cam_color(const okp__profile *p, okp__cam_color *c, okp_err *err);
 /* The profile `auto` selects for a parsed file: by model, and only for a file with raw data

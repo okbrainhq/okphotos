@@ -105,9 +105,11 @@ static void model_init(pick_model *pm, const okp_image *img, const char *profile
     if (!(clip > 0.0 && clip <= 1.0)) clip = 1.0;
     pm->limit = WB_PICK_KNEE * clip;
 
+    const int q2_color = okp__profile_is_leica_q2_color(img, profile_id);
     const okp__profile *named = NULL;
-    if (profile_id && *profile_id && strcmp(profile_id, "auto") != 0) named = okp__profile_find_id(profile_id);
-    if (named && named != base->profile && okp__img_color_init(other, img, profile_id, NULL) == OKP_OK
+    if (!q2_color && profile_id && *profile_id && strcmp(profile_id, "auto") != 0)
+        named = okp__profile_find_id(profile_id);
+    if ((q2_color || (named && named != base->profile)) && okp__img_color_init(other, img, profile_id, NULL) == OKP_OK
         && !other->generic) {
         /* stage 7: m = c2w_named(n) * diag(base neutral / n) * inverse(base stage 6) */
         memcpy(pm->neutral, pm->raw, sizeof pm->neutral);

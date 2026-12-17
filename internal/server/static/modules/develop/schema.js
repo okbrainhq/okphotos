@@ -374,24 +374,24 @@ function canonicalLayer(raw, index = 0) {
 export const CAMERA_BW = fullParams({saturation: -100, curve: {rgb:
   [[0, 0], [0.06, 0.087], [0.25, 0.39], [0.5, 0.65], [0.75, 0.84], [1, 1]],
 }});
-// Q2 Camera Color: fit the Standard RAW curve and mixer together against
-// embedded colour JPEGs. Strong red stage light skews magenta in Standard;
-// rotate that band towards red without reversing the red-to-orange gradient.
+// Q2 Camera Color: Leica Q2 Color profile (Stage 7 ForwardMatrix + chroma-weighted
+// Oklab colour look in the C core) paired with the editable Q2 RGB tone curve.
+const LEGACY_CAMERA_COLOR_HSL = {
+  h: [34, -5, -12, 34, 6, 3, -2, 76],
+  s: [6, 13, -4, 0, 0, -6, -8, -14],
+  l: [7, 0, -2, -3, 4, 16, 12, 9],
+};
 export const CAMERA_COLOR = fullParams({
+  profile: "leica-q2-color",
   curve: {rgb: [[0, 0], [0.04, 0.048], [0.1, 0.118], [0.2, 0.3], [0.35, 0.517], [0.5, 0.662], [0.75, 0.843], [1, 1]]},
-  saturation: -22,
-  hsl: {
-    h: [34, -5, -12, 34, 6, 3, -2, 76],
-    s: [6, 13, -4, 0, 0, -6, -8, -14],
-    l: [7, 0, -2, -3, 4, 16, 12, 9],
-  },
 });
 export const isOriginal = (p) => p.profile === "leica-original";
 
 // Swap the untouched camera mix in and out with the treatment. A customised
 // mixer (including a B&W mix) belongs to the user, just like the channel curves.
 function treatmentHSL(p, source) {
-  if (sameJSON(p.hsl, GENERIC_DEFAULTS.hsl) || sameJSON(p.hsl, CAMERA_COLOR.hsl)) return source.hsl;
+  if (sameJSON(p.hsl, GENERIC_DEFAULTS.hsl) || sameJSON(p.hsl, CAMERA_COLOR.hsl)
+      || sameJSON(p.hsl, LEGACY_CAMERA_COLOR_HSL)) return source.hsl;
   return p.hsl;
 }
 

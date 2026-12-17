@@ -4,6 +4,7 @@
  * The sliders are tested end to end in test_sliders.c, the public entry points in test_render.c.
  */
 #include "okp_test.h"
+#include "tiff_build.h"
 #include "pipeline/stages.h"
 
 #include <stdlib.h>
@@ -732,6 +733,153 @@ static void test_colour(void)
     free(c);
 }
 
+static void test_q2_look(void)
+{
+    okp_ctx *ctx = okp_ctx_new(NULL);
+    okp__colour *c = calloc(1, sizeof *c);
+    okp_params p;
+    okp_params_init(&p);
+    okp_err err;
+
+    /* Activation gating: OKP__COLOUR_Q2_LOOK activates ONLY for profile "leica-q2-color" on a
+       Leica Q2 RAW base, never on auto/leica_q2, camera-JPEG bases, Sony, or generic images. */
+    okp_image img_gen = {0};
+    okp_base base = {0};
+    base.img = &img_gen;
+    snprintf(p.profile, sizeof p.profile, "%s", "leica-q2-color");
+    /* Generic (no camera container): inactive. */
+    CHECK_EQ_INT(okp__colour_build_for_base(c, &base, &p), 1);
+    CHECK_EQ_INT(c->flags, 0);
+
+    /* Non-Q2 camera (Sony ARW) with leica-q2-color: inactive. */
+    tb_fixture *fx = calloc(1, sizeof *fx);
+    size_t arw_len = 0;
+    uint8_t *arw_buf = tb_make_arw(fx, 0, &arw_len);
+    (void)tb_make_tiff;
+    okp_image *arw_img = NULL;
+    CHECK_EQ_INT(okp_open_mem(ctx, arw_buf, arw_len, &arw_img, &err), OKP_OK);
+    base.img = arw_img;
+    CHECK_EQ_INT(okp__colour_build_for_base(c, &base, &p), 1);
+    CHECK_EQ_INT(c->flags, 0);
+    okp_close(arw_img);
+    free(arw_buf);
+
+    /* Leica Q2 RAW DNG: active ONLY for "leica-q2-color" on a RAW base. */
+    memset(fx, 0, sizeof *fx);
+    size_t dng_len = 0;
+    uint8_t *dng_buf = tb_make_dng(fx, 0, &dng_len);
+    free(fx);
+    okp_image *q2_img = NULL;
+    CHECK_EQ_INT(okp_open_mem(ctx, dng_buf, dng_len, &q2_img, &err), OKP_OK);
+    base.img = q2_img;
+    CHECK_EQ_INT(okp__colour_build_for_base(c, &base, &p), 0);
+    CHECK_EQ_INT(c->flags, OKP__COLOUR_Q2_LOOK);
+    /* Camera-JPEG base of a Q2 DNG (leica-original path): inactive. */
+    base.lens = OKP_BASE_CAMERA_JPEG;
+    CHECK_EQ_INT(okp__colour_build_for_base(c, &base, &p), 1);
+    CHECK_EQ_INT(c->flags, 0);
+    base.lens = 0;
+    /* Other profiles on a Q2 RAW base: inactive. */
+    snprintf(p.profile, sizeof p.profile, "%s", "auto");
+    CHECK_EQ_INT(okp__colour_build_for_base(c, &base, &p), 1);
+    snprintf(p.profile, sizeof p.profile, "%s", "leica_q2");
+    CHECK_EQ_INT(okp__colour_build_for_base(c, &base, &p), 1);
+    /* Switch back to Leica Q2 Color for maths checks. */
+    snprintf(p.profile, sizeof p.profile, "%s", "leica-q2-color");
+    CHECK_EQ_INT(okp__colour_build_for_base(c, &base, &p), 0);
+    CHECK_EQ_INT(c->flags, OKP__COLOUR_Q2_LOOK);
+
+    /* Exact bit-for-bit neutrality across the tone range. */
+    for (int i = 0; i <= 40; i++) {
+        float v = (float)i / 40.0f, r = v, g = v, b = v;
+        okp__k_colour(c, &r, &g, &b, 1);
+        CHECK(r == g && g == b);
+        CHECK_NEAR(r, v, 1e-6);
+    }
+
+    /* Hue monotonicity around the full 360-degree wheel at low, mid, and high chroma. */
+    static const double chromas[3] = {0.06, 0.14, 0.22};
+    for (int ci = 0; ci < 3; ci++) {
+        double prev_h = 0.0, min_slope = 1e9;
+        int have_prev = 0;
+        for (int deg_i = 0; deg_i <= 360; deg_i++) {
+            double h = deg_i * (M_PI / 180.0);
+            double lab[3] = {0.55, chromas[ci] * cos(h), chromas[ci] * sin(h)}, w[3];
+            okp__oklab_to_work(lab, w);
+            float r = (float)w[0], g = (float)w[1], b = (float)w[2];
+            if (r < 0 || g < 0 || b < 0 || r > 1 || g > 1 || b > 1) {
+                have_prev = 0;
+                continue;
+            }
+            okp__k_colour(c, &r, &g, &b, 1);
+            double olab[3];
+            to_lab(r, g, b, olab);
+            double oh = deg(atan2(olab[2], olab[1]));
+            if (oh < 0.0) oh += 360.0;
+            if (have_prev) {
+                double step = oh - prev_h;
+                if (step < -180.0) step += 360.0;
+                if (step > 180.0) step -= 360.0;
+                if (step < min_slope) min_slope = step;
+            }
+            prev_h = oh;
+            have_prev = 1;
+        }
+        CHECK(min_slope > 0.35);
+    }
+
+    /* Chroma-weighted red hue correction: muted reds and magenta stay close to input hue,
+       while vivid magenta-skewed reds (h ~ 10 deg, C ~ 0.22) rotate positively toward true red. */
+    {
+        double h_red = 10.0 * (M_PI / 180.0);
+        double lab_lo[3] = {0.55, 0.05 * cos(h_red), 0.05 * sin(h_red)}, w_lo[3];
+        double lab_hi[3] = {0.55, 0.22 * cos(h_red), 0.22 * sin(h_red)}, w_hi[3];
+        okp__oklab_to_work(lab_lo, w_lo);
+        okp__oklab_to_work(lab_hi, w_hi);
+        float rl = (float)w_lo[0], gl = (float)w_lo[1], bl = (float)w_lo[2];
+        float rh = (float)w_hi[0], gh = (float)w_hi[1], bh = (float)w_hi[2];
+        okp__k_colour(c, &rl, &gl, &bl, 1);
+        okp__k_colour(c, &rh, &gh, &bh, 1);
+        double ol[3], oh[3];
+        to_lab(rl, gl, bl, ol);
+        to_lab(rh, gh, bh, oh);
+        double dh_lo = deg(atan2(ol[2], ol[1])) - 10.0;
+        double dh_hi = deg(atan2(oh[2], oh[1])) - 10.0;
+        CHECK(fabs(dh_lo) < 3.0);
+        CHECK(dh_hi > 10.0 && dh_hi < 22.0);
+        /* Magenta (band 7, ~328 deg) is NOT rotated into red. */
+        float mag[3];
+        band_colour(7, 0.12, mag);
+        float rm = mag[0], gm = mag[1], bm = mag[2];
+        okp__k_colour(c, &rm, &gm, &bm, 1);
+        double om[3];
+        to_lab(rm, gm, bm, om);
+        double dhm = deg(atan2(om[2], om[1])) - deg(okp__cs()->band_hue[7]);
+        dhm -= 360.0 * floor((dhm + 180.0) / 360.0);
+        CHECK(fabs(dhm) < 5.0);
+    }
+
+    /* User saturation = -100 on top of OKP__COLOUR_Q2_LOOK still produces bit-exact neutral. */
+    p.saturation = -100.0f;
+    CHECK_EQ_INT(okp__colour_build_for_base(c, &base, &p), 0);
+    CHECK((c->flags & (OKP__COLOUR_Q2_LOOK | OKP__COLOUR_SATURATION)) ==
+          (OKP__COLOUR_Q2_LOOK | OKP__COLOUR_SATURATION));
+    float red[3];
+    band_colour(0, 0.15, red);
+    okp__k_colour(c, &red[0], &red[1], &red[2], 1);
+    CHECK(red[0] == red[1] && red[1] == red[2]);
+
+    /* Hostile inputs stay finite and do not trap. */
+    float xr[4] = {NAN, INFINITY, -0.5f, 2.0f}, xg[4] = {0.2f, 0.5f, -0.5f, 1.5f}, xb[4] = {0.3f, -INFINITY, 0.1f, 0.2f};
+    okp__k_colour(c, xr, xg, xb, 4);
+    CHECK(xr[2] == xr[2] && xr[3] == xr[3]);
+
+    okp_close(q2_img);
+    free(dng_buf);
+    free(c);
+    okp_ctx_free(ctx);
+}
+
 /* ---- stage 13 ---- */
 
 static void test_to_display(void)
@@ -1171,6 +1319,7 @@ int main(void)
     RUN(test_spline);
     RUN(test_curve_kernels);
     RUN(test_colour);
+    RUN(test_q2_look);
     RUN(test_to_display);
     RUN(test_encode);
     RUN(test_resample);
