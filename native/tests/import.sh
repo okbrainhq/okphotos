@@ -17,6 +17,7 @@
 # Needs: curl, jq, sqlite3 (CLI), sha256sum, file, and build/okphotoctl (made with `make core`
 # when missing). The server must print its URL as the first line of stdout and stop on SIGTERM.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 die() { echo "import.sh: $*" >&2; exit 2; }
 [ -n "${BIN:-}" ] || die "set BIN to the native daemon binary"

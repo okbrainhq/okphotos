@@ -22,6 +22,7 @@
  * /api/import/upload (native only) does not exist: 404 as for any unknown path.
  */
 #include "im.h"
+#include "plat.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -521,7 +522,7 @@ static int go_fs_list(app *a, const ok_request *req, ok_response *res) {
         if (!v[n].name) { oom = 1; break; }
         v[n].dir = isdir;
         v[n].size = st.st_size;
-        v[n].mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000;
+        v[n].mtime_ns = (int64_t)APP_STAT_MTIM(st).tv_sec * 1000000000;
         v[n].readable = faccessat(dirfd(dir), e->d_name, isdir ? R_OK | X_OK : R_OK, 0) == 0;
         n++;
     }
@@ -619,7 +620,7 @@ static int fs_list(app *a, const ok_request *req, ok_response *res) {
         if (!v[n].name) { oom = 1; break; }
         v[n].dir = isdir;
         v[n].size = st.st_size;
-        v[n].mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000;
+        v[n].mtime_ns = (int64_t)APP_STAT_MTIM(st).tv_sec * 1000000000;
         v[n].readable = faccessat(dirfd(dir), e->d_name, isdir ? R_OK | X_OK : R_OK, 0) == 0;
         n++;
     }

@@ -16,6 +16,7 @@
 # Needs curl, jq, sqlite3, sha256sum and build/okphotoctl (make core). Synthetic data only; no
 # network beyond the daemon's own 127.0.0.1 port. KEEP=1 keeps the scratch directory.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 here=$(cd "$(dirname "$0")/../.." && pwd) || exit 2
 cd "$here" || exit 2
@@ -494,7 +495,7 @@ send POST /api/storage/apply 'not json';                      expect "invalid js
 # regression: the executor once closed descriptor 0 (an st_root zeroed by memset) on every run,
 # and with it whatever had been opened as fd 0 since (a client socket: "Empty reply"). The
 # daemon's stdin (/dev/null for a background job) must be what it was after all the applies.
-check "fd 0 of the daemon is still its stdin after the applies" eq "$(readlink "/proc/$PID/fd/0")" /dev/null
+check "fd 0 of the daemon is still its stdin after the applies" eq "$(fd0_target "$PID")" /dev/null
 
 # ---- an offline root: blocked, nothing written; resumes when it is back -----------------------------
 stop

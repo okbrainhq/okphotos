@@ -17,6 +17,7 @@
 # Needs curl, jq, sqlite3, sha256sum, cc, build/okphotoctl (make core) and the SDK headers
 # (NATIVE_SDK, default build/okcore-0.4.2). No network beyond 127.0.0.1. KEEP=1 keeps the scratch.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 here=$(cd "$(dirname "$0")/../.." && pwd) || exit 2
 cd "$here" || exit 2
@@ -327,7 +328,7 @@ check "candidate: library id" eq "$(sqlite3 "$CAND" "SELECT value FROM settings 
 check "candidate: same schema as the catalog" eq "$(sqlite3 "$CAND" "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name" | sha256sum)" \
   "$(q "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name" | sha256sum)"
 check "candidate: migrations recorded" eq "$(sqlite3 "$CAND" "SELECT group_concat(sha256) FROM schema_migrations")" "$(q "SELECT group_concat(sha256) FROM schema_migrations")"
-check "candidate: integrity, private" eq "$(sqlite3 "$CAND" 'PRAGMA integrity_check')$(stat -c %a "$CAND")" ok600
+check "candidate: integrity, private" eq "$(sqlite3 "$CAND" 'PRAGMA integrity_check')$(st_mode "$CAND")" ok600
 check "candidate: the clash renamed in the catalog, the file kept" eq "$(sqlite3 "$CAND" "SELECT name, stored_path, want_path FROM assets WHERE tier = 'picked' AND stored_path = '2026/x.jpg'")" "x-2.jpg|2026/x.jpg|2026/x-2.jpg"
 check "candidate: RAW+JPEG stack" eq "$(sqlite3 "$CAND" "SELECT count(*) FROM assets WHERE stack_id IS NOT NULL")" 2
 check "rebuild wrote nothing on a root" eq "$(snapshot)" "$BEFORE"
@@ -378,7 +379,9 @@ int main(int argc, char **argv) {
     return storage_rebuild_recover(&a) ? 1 : 0;
 }
 EOF
-cc -std=c11 -D_GNU_SOURCE -I"$SDK/include" -Icore/include -Inative -o "$W/drv" "$W/drv.c" native/st_rebuild_install.c native/st_util.c \
+DRV_PLAT=-D_GNU_SOURCE
+[ "$(uname -s)" = Darwin ] && DRV_PLAT=-D_DARWIN_C_SOURCE
+cc -std=c11 "$DRV_PLAT" -I"$SDK/include" -Icore/include -Inative -o "$W/drv" "$W/drv.c" native/st_rebuild_install.c native/st_util.c \
   -lsqlite3 -pthread 2>> "$W/cc.log" || die "driver: $(tail -5 "$W/cc.log")"
 CSHA=$(jq -r .sha256 "$RB/rebuild.json") CSIZE=$(jq -r .size "$RB/rebuild.json") CASSETS=$(jq -r .assets "$RB/rebuild.json")
 check "rebuild.json complete" eq "$CSHA:$CSIZE:$CASSETS" "$(sha "$CAND"):$(wc -c < "$CAND" | tr -d ' '):$(jq -r .assets "$REP")"

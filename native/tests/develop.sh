@@ -16,6 +16,7 @@
 # synthetic chart. Nothing outside the scratch directory is read or written. Needs cc, curl, jq,
 # sqlite3, sha256sum, od.
 set -eu
+. "$(dirname "$0")/lib/compat.sh"
 
 die() { echo "develop.sh: $*" >&2; exit 2; }
 [ -n "${BIN:-}" ] || die "set BIN to the native host binary"

@@ -9,8 +9,8 @@
 #include "go_setup.h"
 #include "st_fs.h"
 
+#include "plat.h"
 #include <errno.h>
-#include <sys/random.h>
 #include <limits.h>
 #include <sys/stat.h>
 #include <stdarg.h>
@@ -843,7 +843,7 @@ static int h_roots_put(app *a, const ok_request *req, ok_response *res)
         }
         if (!save_only) {
             unsigned char rb[16];
-            if (getrandom(rb, sizeof rb, 0) != (ssize_t)sizeof rb) goto out;
+            if (app_random_bytes(rb, sizeof rb) != 0) goto out;
             for (int i = 0; i < 16; i++) snprintf(new_id + 2 * i, 3, "%02x", rb[i]);
         }
     }

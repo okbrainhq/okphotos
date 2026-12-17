@@ -389,9 +389,11 @@ static int go_temp_body(st_state *st, sb *b) {
               src, overridden ? "true" : "false", restart ? "true" : "false", writable ? "true" : "false");
     sb_jstr(b, fb[0] ? fb : NULL);
     struct statvfs v;
-    if (statvfs(eff, &v) == 0)
-        sb_printf(b, ",\"free_bytes\":%lld,\"total_bytes\":%lld", (long long)v.f_bavail * (long long)v.f_bsize,
-                  (long long)v.f_blocks * (long long)v.f_bsize);
+    if (statvfs(eff, &v) == 0) {
+        long long unit = (long long)(v.f_frsize ? v.f_frsize : v.f_bsize);
+        sb_printf(b, ",\"free_bytes\":%lld,\"total_bytes\":%lld", (long long)v.f_bavail * unit,
+                  (long long)v.f_blocks * unit);
+    }
     else sb_puts(b, ",\"free_bytes\":null,\"total_bytes\":null");
     sb_puts(b, ",\"scope\":");
     sb_jstr(b, go_scope);

@@ -29,6 +29,7 @@
 # before then, handles start failure cleanly, and synchronizes with shutdown.
 # Needs curl, jq, sqlite3, sha256sum, build/okphotoctl (make core).
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 HOOKS_BIN=${HOOKS_BIN:?set HOOKS_BIN to the absolute path of okphotos-native-hooks}
@@ -82,7 +83,7 @@ stays_eq() {
 }
 
 CLOCK="$S/clock"
-clock() { date -u -d "$1" +%s >"$CLOCK.tmp" && mv -f "$CLOCK.tmp" "$CLOCK"; } # ISO time
+clock() { iso_to_epoch "$1" >"$CLOCK.tmp" && mv -f "$CLOCK.tmp" "$CLOCK"; } # ISO time
 
 "$BIN" init --root "$S/tpl" >/dev/null || { echo "state_policy.sh: init failed" >&2; exit 1; }
 LIB=$(sed -n 's/^library_id //p' "$S/tpl/OKPHOTOS-NATIVE-v1")
@@ -162,7 +163,7 @@ start() { # [ENV=V...] -- ARGS...: serve with HOOKS_BIN (or DAEMON) on the fake 
   while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
   shift
   : >"$S/d.out"
-  env OKPHOTOS_TEST_CLOCK="$CLOCK" OKPHOTOS_TEST_POLICY_TICK_MS=100 "${envs[@]}" "${DAEMON:-$HOOKS_BIN}" "$@" --port 0 \
+  env OKPHOTOS_TEST_CLOCK="$CLOCK" OKPHOTOS_TEST_POLICY_TICK_MS=100 ${envs[@]+"${envs[@]}"} "${DAEMON:-$HOOKS_BIN}" "$@" --port 0 \
     >"$S/d.out" 2>>"$S/d.err" </dev/null &
   SERVER=$!
   URL=
@@ -357,8 +358,8 @@ clock 2027-03-11T03:52:00Z
 until_eq "offline: failed" failed bkstatus .state
 eq "offline: error" "$(bkstatus '.error.error + " " + (.error.message | startswith("skipped: the backup root is not online")|tostring)')" "root_offline true"
 eq "offline: no job" "$(bkjobs)" "3:3"
-NEXT=$(date -u -d "$(bkstatus .next_at)" +%s)
-BASE=$(date -u -d 2027-03-11T03:52:00Z +%s)
+NEXT=$(iso_to_epoch "$(bkstatus .next_at)")
+BASE=$(iso_to_epoch 2027-03-11T03:52:00Z)
 eq "offline: retry in 4..6 s" "$([ $((NEXT - BASE)) -ge 4 ] && [ $((NEXT - BASE)) -le 6 ] && echo ok || echo "$((NEXT - BASE))")" ok
 mv "$S/root.json.aside" "$T/backup/.okphotos/root.json"
 clock 2027-03-11T03:52:07Z
@@ -577,9 +578,9 @@ rm -f "$CLOCK"
 : >"$S/d.err"
 DAEMON=$BIN start -- --state "$T/state" --cache "$T/cache" || exit 1
 until_eq "real clock: empty catalog skipped at start" 1 grep -c 'catalog is empty' "$S/d.err"
-T0=$(date +%s%N)
+T0=$(now_ms)
 stop
-eq "stop with a 30 s tick is prompt" "$([ $((($(date +%s%N) - T0) / 1000000)) -lt 3000 ] && echo ok || echo slow)" ok
+eq "stop with a 30 s tick is prompt" "$([ $(($(now_ms) - T0)) -lt 3000 ] && echo ok || echo slow)" ok
 : >"$S/d.err"
 DAEMON=$BIN start -- --root "$S/tpl" || exit 1
 req GET /api/backup

@@ -18,6 +18,7 @@
 #    read (complete:false, unreadable:1, NOT reported sidecar_stale, catalog rev untouched);
 #  - after-restore reconcile taking over a newer valid sidecar from okdisk:// and clearing hold.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "state_verify_okdisk.sh: $BIN is not executable" >&2; exit 1; }

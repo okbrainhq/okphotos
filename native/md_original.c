@@ -43,6 +43,7 @@
 
 #include "go_config.h"
 #include "od_client.h"
+#include "plat.h"
 #include "st_internal.h"
 
 #include <dirent.h>
@@ -52,7 +53,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -222,22 +222,13 @@ static int bucket_open(app *a, const char *sha, int create)
  * renames it), else unlinked at once (O_TMPFILE where the filesystem has it). fd or -errno. */
 static int private_file(int dirfd, char name[48])
 {
-    if (!name) {
-        int fd = openat(dirfd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
-        if (fd >= 0) return fd;
-        if (errno != EOPNOTSUPP && errno != EISDIR && errno != EINVAL) return -errno;
-    }
-    char tmp[48];
-    char *nm = name ? name : tmp;
+    if (!name) return app_open_tmpfile_at(dirfd);
     for (int tries = 0; tries < 16; tries++) {
         unsigned char r[8];
-        if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) return -EIO;
-        snprintf(nm, 48, MD_TMP_PREFIX "%02x%02x%02x%02x%02x%02x%02x%02x.tmp", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
-        int fd = openat(dirfd, nm, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd >= 0) {
-            if (!name) unlinkat(dirfd, nm, 0);
-            return fd;
-        }
+        if (app_random_bytes(r, sizeof r) != 0) return -EIO;
+        snprintf(name, 48, MD_TMP_PREFIX "%02x%02x%02x%02x%02x%02x%02x%02x.tmp", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        int fd = openat(dirfd, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) return fd;
         if (errno != EEXIST) return -errno;
     }
     return -EEXIST;
@@ -389,8 +380,8 @@ static int publish(int bfd, const char *tmp, int tfd, const char *name, long lon
                 fprintf(stderr, "okphotos: original cache entry %s had the wrong size: replaced\n", name);
         }
     }
-    int r = renameat2(bfd, tmp, bfd, name, RENAME_NOREPLACE);
-    if (r != 0 && (errno == EINVAL || errno == ENOSYS)) {
+    int r = app_rename_noreplace(bfd, tmp, bfd, name);
+    if (r != 0 && app_rename_noreplace_unsupported(errno)) {
         /* no RENAME_NOREPLACE here: link (never replaces) then drop the temp name */
         r = linkat(bfd, tmp, bfd, name, 0);
         if (r == 0) unlinkat(bfd, tmp, 0);

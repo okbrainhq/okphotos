@@ -27,6 +27,7 @@
 #    temp file; with an originals cap the verified copy becomes the SSD copy (local_state cached);
 #    a missing folder is nothing to add; PRAGMA integrity_check and foreign_key_check.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "state_inplace_okdisk.sh: $BIN is not executable" >&2; exit 1; }
@@ -318,7 +319,7 @@ while IFS='|' read -r tier sp hex size; do
   src=
   case "$sp" in P/bad.jpg) src=l ;; P/z.jpg) src=k ;; P/q.jpg) src=m ;; Trip/IP/dup.jpg) src=q ;; Trip/IP/s.jpg) src=n ;; Trip/IP/x.jpg) src=p ;; esac
   f="$IMG/$src.jpg"; [ "$sp" = Trip/IP/s.dng ] && f="$IMG/r3.dng"
-  [ "$hex" = "$(sha "$f")" ] && [ "$size" = "$(stat -c %s "$f")" ] || { echo "  $tier:$sp: $hex $size" >&2; bad=1; }
+  [ "$hex" = "$(sha "$f")" ] && [ "$size" = "$(st_size "$f")" ] || { echo "  $tier:$sp: $hex $size" >&2; bad=1; }
 done < <(q "SELECT tier, stored_path, lower(hex(coalesce(file_sha256, sha256))), size FROM assets WHERE tier <> ''")
 eq "both: every asset's sha and size are its file's bytes" "$bad" 0
 eq "both: verified now, not cached (cap 0), no import" "$(q "SELECT count(*) FROM assets WHERE tier <> '' AND stored_verified_at IS NOT NULL AND local_state = 'none' AND import_id IS NULL AND source_path = ''")" 7

@@ -3,37 +3,42 @@
 Build, test and run entry points are in the root `Makefile` (its header lists every target);
 the plan is `PLAN.md`, the gates `docs/GATES.md`.
 
-## Backends: `make build BACKEND=go|c` (Linux)
+## Backends: `make build BACKEND=go|c` (Linux and macOS)
 
-OKPhotos keeps two daemons, both supported:
+OKPhotos keeps two daemons, both supported on Linux and macOS:
 
 | `BACKEND` | Builds | Own output | Needs |
 |---|---|---|---|
-| `go` (default, also when unset) | C core, Go daemon, tools - exactly as plain `make build` | `build/okphotosd` | Go 1.22+, no SDK |
+| `go` (default, also when unset) | C core, Go daemon, tools (and `build/OKPhotos.app` on macOS) - exactly as plain `make build` | `build/okphotosd` | Go 1.22+, no SDK |
 | `c` | C core + the existing `make native` target; never runs Go | `build/okphotos-native` | OkCore 0.4.2 SDK (pinned, `native/native.mk`) |
 
 ```
-make build                                  # = BACKEND=go
+make build                                  # = BACKEND=go (default; macOS also builds OKPhotos.app)
 make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2   # SDK, offline copy (once)
-make build BACKEND=c OKCORE_SDK=$PWD/build/okcore-0.4.2                 # (the default SDK path: OKCORE_SDK may be left out)
+make build BACKEND=c OKCORE_SDK=$PWD/build/okcore-0.4.2                # Linux (uses pinned 0.4.2 hash)
+# Trusted locally built SDK (e.g. macOS): verify and pass its SHA256SUMS digest explicitly:
+SHA=$(sha256sum < build/okcore-0.4.2/SHA256SUMS | cut -c1-64)
+make build BACKEND=c OKCORE_SDK=$PWD/build/okcore-0.4.2 NATIVE_SDK_SHA256="$SHA"
 ```
 
-- On Linux every successful build also points **`build/selected/okphotosd`** at the backend
+- Every successful build also points **`build/selected/okphotosd`** at the backend
   it just built (relative symlink, replaced atomically). Each backend's own output stays where
   it was; switching needs no `make clean`.
 - A failed build exits non-zero and leaves `build/selected/okphotosd` unchanged; nothing falls
   back to an older binary of the requested backend. If `build/selected` is a symlink or
   `build/selected/okphotosd` is a real file, the build refuses and changes neither.
 - Empty or unknown `BACKEND` (only `go` and `c`, case-sensitive) is an error before anything
-  builds. `BACKEND=c` is for `make build` only and Linux only; macOS is unchanged.
+  builds. `BACKEND=c` is for `make build` and `make run` only; plain `make build` on macOS still
+  builds `build/OKPhotos.app` with the Go daemon.
 - No build runs a daemon or touches `var/` or a native root. The C SDK is pinned and checked
-  as described in `native/README.md`.
+  as described in `native/README.md` (Linux packaging targets `make dist` and `make native-dist`
+  remain Linux-only).
 
 `make test-backend` (alias `make test-backend-switch`; opt-in, not in `make test`/`ci`) runs `tests/backend/switch.sh`:
 go -> c -> go -> plain `make` in `build/backend-switch` without cleaning, with a trapped `go`
 shim for the C builds, a failed C build, invalid values, `make -j4`, and the two refusals.
 
-## Running either backend (Linux): one command
+## Running either backend (Linux and macOS): one command
 
 ```
 make run                                             # okphotosd (Go, the default), var/state, var/cache, port 8780

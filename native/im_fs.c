@@ -1,5 +1,6 @@
 /* im_fs.c - paths inside ROOT (no symlink is ever followed), durable copies, hashing. */
 #include "im.h"
+#include "plat.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -161,7 +162,7 @@ int64_t im_free_bytes(const char *path) {
 }
 
 int64_t im_mtime_ns(const struct stat *st) {
-    return (int64_t)st->st_mtim.tv_sec * 1000000000 + st->st_mtim.tv_nsec;
+    return (int64_t)APP_STAT_MTIM(*st).tv_sec * 1000000000 + APP_STAT_MTIM(*st).tv_nsec;
 }
 
 #define IM_IOBUF (1u << 20)

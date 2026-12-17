@@ -32,7 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
+#include "plat.h"
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -126,11 +126,7 @@ int dv_core_init(app *a)
     pthread_mutex_lock(&M.mu);
     int rc = 0;
     if (!M.init) {
-        pthread_condattr_t ca;
-        pthread_condattr_init(&ca);
-        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-        pthread_cond_init(&M.cv, &ca);
-        pthread_condattr_destroy(&ca);
+        app_cond_init_mono(&M.cv);
         okp_ctx_opts o = {0};
         o.tile_cache_bytes = (uint64_t)TILE_CACHE;
         M.ctx = okp_ctx_new(&o);
@@ -139,8 +135,7 @@ int dv_core_init(app *a)
             M.ctx = NULL;
             rc    = -1;
         } else {
-            long long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGESIZE);
-            long long phys  = pages > 0 && psz > 0 ? pages * psz : 4LL << 30;
+            long long phys  = app_phys_mem_bytes(4LL << 30);
             M.cap           = phys / 8;
             if (M.cap < 512LL << 20) M.cap = 512LL << 20;
             if (M.cap > 4LL << 30) M.cap = 4LL << 30;
@@ -162,7 +157,7 @@ static void wait_slice(double slice)
     long ns = ts.tv_nsec + (long)(slice * 1e9);
     ts.tv_sec += ns / 1000000000L;
     ts.tv_nsec = ns % 1000000000L;
-    pthread_cond_timedwait(&M.cv, &M.mu, &ts);
+    app_cond_timedwait_mono(&M.cv, &M.mu, &ts);
 }
 
 static void set_fail(dv_fail *f, int status, const char *code, const char *msg)
@@ -372,7 +367,7 @@ static void src_key(const dv_asset *x, int *fd, char key[96], uint32_t *sw, uint
 static int open_fd_image(int fd, okp_image **img, okp_err *e)
 {
     char p[64];
-    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    snprintf(p, sizeof p, APP_FD_PATH_FMT, fd);
     return okp_open_path(M.ctx, p, img, e);
 }
 
@@ -922,7 +917,7 @@ static int spawn(void *(*fn)(void *), void *arg)
 static int new_id(char out[24])
 {
     unsigned char b[8];
-    if (getrandom(b, sizeof b, 0) != (ssize_t)sizeof b) return -1;
+    if (app_random_bytes(b, sizeof b) != 0) return -1;
     snprintf(out, 24, "s_%02x%02x%02x%02x%02x%02x%02x%02x", b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
     return 0;
 }
@@ -1337,11 +1332,11 @@ static int send_bytes(const ok_request *req, ok_response *res, const char *mime,
 {
     if (ok_res_bytes(res, 200, mime, data, n) == 0) return 0;
     if (!M.a || !M.a->temp_dir) return -1;
-    int fd = open(M.a->temp_dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    int fd = app_open_tmpfile_dir(M.a->temp_dir);
     /* Go layout: the temp directory may not exist yet (okphotosd makes CACHE/tmp on demand); an
      * unnamed file in CACHE itself leaves nothing behind either. */
     if (fd < 0 && M.a->layout == APP_LAYOUT_GO && M.a->cache_dir)
-        fd = open(M.a->cache_dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+        fd = app_open_tmpfile_dir(M.a->cache_dir);
     if (fd < 0) return -1;
     const uint8_t *p = data;
     size_t         left = n;

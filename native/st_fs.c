@@ -1,24 +1,28 @@
 /* st_fs.c - confined file operations (see st_fs.h). */
-#ifndef _GNU_SOURCE
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "plat.h"
 #include "st_fs.h"
 #include "st_util.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifndef __APPLE__
 #include <linux/openat2.h>
+#include <sys/syscall.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #define ST_BLOCK (1 << 20)
+#ifndef __APPLE__
 #define RESOLVE_FLAGS (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)
 
 static int xopenat2(int dirfd, const char *rel, int flags, mode_t mode) {
@@ -36,6 +40,58 @@ static int xopenat2(int dirfd, const char *rel, int flags, mode_t mode) {
         return -errno;
     }
 }
+#else
+/* macOS confined open: walk rel one segment at a time below dirfd with O_NOFOLLOW and check
+ * st_dev against dirfd at every step (enforces BENEATH, NO_SYMLINKS and NO_XDEV). */
+static int xopenat2(int dirfd, const char *rel, int flags, mode_t mode) {
+    if (!rel || !*rel || rel[0] == '/') return ST_E_BADPATH;
+    struct stat rst;
+    if (fstat(dirfd, &rst) < 0) return -errno;
+    dev_t root_dev = rst.st_dev;
+    int cur = dirfd, owned = 0;
+    const char *s = rel;
+    char seg[256];
+    for (;;) {
+        const char *e = strchr(s, '/');
+        size_t k = e ? (size_t)(e - s) : strlen(s);
+        if (k == 0 || k >= sizeof seg || (k == 1 && s[0] == '.') || (k == 2 && s[0] == '.' && s[1] == '.')) {
+            if (owned) close(cur);
+            return ST_E_BADPATH;
+        }
+        memcpy(seg, s, k);
+        seg[k] = 0;
+        int last = (e == NULL);
+        int fl = last ? (flags | O_NOFOLLOW | O_CLOEXEC) : (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        mode_t om = (last && (fl & O_CREAT)) ? mode : 0;
+        int nfd;
+        do {
+            nfd = openat(cur, seg, fl, om);
+        } while (nfd < 0 && errno == EINTR);
+        if (nfd < 0) {
+            int err = app_openat_dir_errno(cur, seg, errno);
+            if (owned) close(cur);
+            return err == ELOOP ? ST_E_TYPE : -err;
+        }
+        struct stat st;
+        if (fstat(nfd, &st) < 0) {
+            int err = errno;
+            close(nfd);
+            if (owned) close(cur);
+            return -err;
+        }
+        if (st.st_dev != root_dev) {
+            close(nfd);
+            if (owned) close(cur);
+            return ST_E_TYPE;
+        }
+        if (owned) close(cur);
+        cur = nfd;
+        owned = 1;
+        if (last) return cur;
+        s = e + 1;
+    }
+}
+#endif
 
 int st_rel_ok(const char *rel, int internal) {
     if (!rel || !*rel || rel[0] == '/') return 0;
@@ -73,7 +129,7 @@ int st_open_abs_dir(const char *abs) {
         memcpy(seg, s, k);
         seg[k] = 0;
         int nfd = openat(fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        int err = errno;
+        int err = nfd < 0 ? app_openat_dir_errno(fd, seg, errno) : 0;
         close(fd);
         if (nfd < 0) return err == ELOOP ? ST_E_TYPE : -err;
         fd = nfd;
@@ -160,7 +216,7 @@ int st_stat(int dirfd, const char *rel, int64_t *size, struct timespec *mtime) {
     if (r < 0) return -err;
     if (!S_ISREG(st.st_mode)) return ST_E_TYPE;
     if (size) *size = (int64_t)st.st_size;
-    if (mtime) *mtime = st.st_mtim;
+    if (mtime) *mtime = APP_STAT_MTIM(st);
     return 0;
 }
 
@@ -263,7 +319,11 @@ static int put_common(int dirfd, const char *rel, put_src *src, int64_t size, co
         r = has_name_fold(pfd, base);
         if (r) err = r > 0 ? -EEXIST : r;
     }
+#ifdef __APPLE__
+    if (!err && app_rename_noreplace(pfd, part, pfd, base) < 0) err = -errno;
+#else
     if (!err && syscall(SYS_renameat2, pfd, part, pfd, base, RENAME_NOREPLACE) < 0) err = -errno;
+#endif
     if (!err && fsync(pfd) < 0) err = -errno;
     if (err) unlinkat(pfd, part, 0);
     close(pfd);
@@ -348,7 +408,11 @@ int st_rename2(int fromfd, const char *from, int tofd, const char *to) {
         if (r > 0 && !(same_dir && !strcasecmp(fb, tb) && strcmp(fb, tb))) err = -EEXIST;
         else if (r < 0) err = r;
     }
+#ifdef __APPLE__
+    if (!err && app_rename_noreplace(fp, fb, tp, tb) < 0) err = -errno;
+#else
     if (!err && syscall(SYS_renameat2, fp, fb, tp, tb, RENAME_NOREPLACE) < 0) err = -errno;
+#endif
     if (!err && fsync(tp) < 0) err = -errno;
     if (!err && fsync(fp) < 0) err = -errno;
     close(fp);
@@ -454,9 +518,9 @@ static int walk_dir(int dfd, sb *path, int top, int skip_marker, st_walk_fn fn, 
                 err = bad(path->p, -1, 0, user);
             }
         } else if (S_ISREG(st.st_mode)) {
-            err = fn(path->p, (int64_t)st.st_size, st.st_mtim.tv_sec, user);
+            err = fn(path->p, (int64_t)st.st_size, APP_STAT_MTIM(st).tv_sec, user);
         } else if (bad) {
-            err = bad(path->p, (int64_t)st.st_size, st.st_mtim.tv_sec, user);
+            err = bad(path->p, (int64_t)st.st_size, APP_STAT_MTIM(st).tv_sec, user);
         }
     }
     path->n = keep;

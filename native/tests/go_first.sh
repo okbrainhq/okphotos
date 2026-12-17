@@ -14,6 +14,7 @@
 # older catalog, nested CACHE, no --cache, locked); Go-style flags; okdisk endpoints are opened
 # only when granted (--okdisk / --okdisk-from-config), never for a request's new URI.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "go_first.sh: $BIN is not executable" >&2; exit 1; }
@@ -42,7 +43,7 @@ fail() { FAILS=$((FAILS + 1)); echo "FAIL: $*" >&2; }
 eq() { if [ "$2" = "$3" ]; then pass; else fail "$1: got [$2] want [$3]"; fi; }
 has() { if grep -q -- "$2" "$3"; then pass; else fail "$1: $3 lacks [$2]: $(tail -n 3 "$3")"; fi; }
 
-manifest() { (cd "$1" 2>/dev/null && find . -printf '%p %y %m %s\n' | sort && find . -type f -exec sha256sum {} + | sort); }
+manifest() { tree_manifest "$1" plain; }
 
 URL=
 start() { # ARGS... (a --port is added unless one is given)
@@ -104,7 +105,7 @@ reserve_ok() { # VALUE STATE: within the formula for the free space around the s
   python3 -I - "$1" "$2" <<'EOF'
 import os, sys
 v, st = int(sys.argv[1]), os.statvfs(sys.argv[2])
-free = st.f_bavail * st.f_bsize
+free = st.f_bavail * (st.f_frsize or st.f_bsize)
 want = max(1 << 30, min(free // 4, 20 * 10**9))
 sys.exit(0 if abs(v - want) <= 64 << 20 else 1)
 EOF
@@ -117,10 +118,10 @@ mkdir -p "$T/w" "$T/p" "$T/b"
 start --state "$T/state" --cache "$T/cache" || exit 1
 has "first start logged" "first start: created okphotosd's layout" "$S/d.err"
 for d in state cache state/jobs state/snapshots cache/thumbs cache/previews cache/originals cache/proxies cache/embedded cache/tmp; do
-  eq "mode of $d" "$(stat -c '%F %a' "$T/$d")" "directory 700"
+  eq "mode of $d" "$(st_type_mode "$T/$d")" "directory 700"
 done
-eq "lock" "$(stat -c '%F %a' "$T/state/lock") $(cat "$T/state/lock")" "regular file 600 $SERVER"
-eq "config.json mode" "$(stat -c '%a' "$T/state/config.json")" "600"
+eq "lock" "$(st_type_mode "$T/state/lock") $(cat "$T/state/lock")" "regular file 600 $SERVER"
+eq "config.json mode" "$(st_mode "$T/state/config.json")" "600"
 [ ! -e "$T/state/catalog" ] && [ ! -e "$T/state/inbox" ] && pass || fail "a catalog or inbox was made before the library"
 R=$(jq -r '.settings.cache.inbox_min_free_bytes' "$T/state/config.json")
 reserve_ok "$R" "$T/state" && pass || fail "inbox reserve $R is not okphotosd's first-start value"
@@ -161,7 +162,7 @@ done
 eq "status library" "$(get /api/status) $(jq -c '[.library.library_id, .library.schema, .library.assets]' "$S/body")" "200 [\"$LIB\",$(ls internal/catalog/migrations/*.sql | wc -l),0]"
 eq "assets served" "$(get /api/assets)" "200"
 eq "config_only after the library" "$(send PUT /api/storage/roots "$(roots "$T/w" "$T/p" "$T/b" ',"config_only":true')") $(jq -r .error "$S/body")" "409 library_exists"
-eq "catalog files" "$(stat -c '%F %a' "$T/state/catalog" "$T/state/catalog/okphotos.db" "$T/state/inbox" | tr '\n' ' ')" "directory 700 regular file 600 directory 700 "
+eq "catalog files" "$(st_type_mode "$T/state/catalog" "$T/state/catalog/okphotos.db" "$T/state/inbox" | tr '\n' ' ')" "directory 700 regular file 600 directory 700 "
 [ -z "$(ls -A "$T/state/catalog" | grep -v '^okphotos\.db\(-wal\|-shm\)\?$')" ] && pass || fail "stray catalog files: $(ls -A "$T/state/catalog")"
 stop
 DB="$T/state/catalog/okphotos.db"

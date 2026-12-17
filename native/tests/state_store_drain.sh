@@ -33,6 +33,7 @@
 #      points, also after it gave its slot up; while a restore installs no runner starts.
 # Needs curl, jq, sqlite3, sha256sum.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 HOOKS_BIN=${HOOKS_BIN:?set HOOKS_BIN to the absolute path of okphotos-native-hooks}
@@ -117,7 +118,7 @@ start() { # start [ENV=VALUE...] -- ARGS...: serve with $DAEMON (default $BIN), 
   local envs=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
   shift
-  env "${envs[@]}" "${DAEMON:-$BIN}" "$@" --port 0 >"$S/d.out" 2>>"$S/d.err" </dev/null &
+  env ${envs[@]+"${envs[@]}"} "${DAEMON:-$BIN}" "$@" --port 0 >"$S/d.out" 2>>"$S/d.err" </dev/null &
   SERVER=$!
   URL=
   for _ in $(seq 150); do

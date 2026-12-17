@@ -7,6 +7,7 @@
 #
 # Synthetic data only, isolated HOME, 127.0.0.1 only. Needs curl, jq, python3, sqlite3.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "live_restore_wal.sh: $BIN is not executable" >&2; exit 2; }

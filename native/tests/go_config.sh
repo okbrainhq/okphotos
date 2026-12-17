@@ -15,6 +15,7 @@
 # when the operator authorized the endpoint (--okdisk) and then by marker over OKDisk; probes of
 # a local and an okdisk root; restart keeps everything; native --root is untouched by --okdisk.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "go_config.sh: $BIN is not executable" >&2; exit 1; }
@@ -176,7 +177,7 @@ eq "PUT settings" "$CODE" 200
 eq "PUT settings body" "$(jqb '.verify + "/" + (.apply.idle_minutes|tostring) + "/" + .apply.policy')" size/30/manual
 SETTINGS_VERIFY=size SETTINGS_IDLE=30 gofile "$T" "$T/working" "$T/picked" "$T/backup" >"$S/want.json"
 cmp -s "$T/state/config.json" "$S/want.json" && pass || fail "config.json is not MarshalIndent bytes: $(diff "$S/want.json" "$T/state/config.json" | head -8)"
-eq "config.json mode" "$(stat -c %a "$T/state/config.json")" 600
+eq "config.json mode" "$(st_mode "$T/state/config.json")" 600
 eq "no temp file left" "$(find "$T/state" -maxdepth 1 -name '.config.json.tmp-*' | wc -l)" 0
 eq "catalog copy of settings" "$(setting config)" "$(jq -c . "$S/body")"
 eq "catalog copy of root.working" "$(setting root.working)" "$T/working"

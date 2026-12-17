@@ -11,6 +11,7 @@
 # puts it under build/), removed at the end unless KEEP=1. Synthetic data only; no network
 # beyond the daemon's own 127.0.0.1 port. Needs curl, jq, sqlite3, sha256sum, gzip, od, timeout.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 [ -x "$BIN" ] || { echo "backup.sh: $BIN is not executable" >&2; exit 2; }

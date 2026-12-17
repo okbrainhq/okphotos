@@ -19,14 +19,20 @@
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 unset MAKEFLAGS MFLAGS MAKELEVEL BACKEND NATIVE_SDK OKDISK OKPHOTOS_STATE OKPHOTOS_CACHE OKPHOTOS_TEMP
-[ "$(uname -s)" = Linux ] || { echo "launch: SKIPPED: Linux only"; exit 0; }
+case "$(uname -s)" in Linux|Darwin) ;; *) echo "launch: SKIPPED: Linux/macOS only"; exit 0;; esac
 MAKE=${MAKE:-make}
 B=${LAUNCH_BUILD:-build}
 SDK=${OKCORE_SDK:-$PWD/build/okcore-0.4.2}
-GOBIN=${GO:-$(command -v go || { [ -x "$HOME/.local/go/bin/go" ] && echo "$HOME/.local/go/bin/go"; })}
+GOBIN=${GO:-$(command -v go || true)}
+if [ -z "$GOBIN" ]; then
+  for p in /opt/homebrew/bin/go /usr/local/go/bin/go "$HOME/.local/go/bin/go"; do
+    [ -x "$p" ] && { GOBIN=$p; break; }
+  done
+fi
 [ -x "$GOBIN" ] || { echo "launch: Go not found (GO=/path/to/go)" >&2; exit 2; }
 [ -f "$SDK/VERSION" ] || { echo "launch: no OkCore SDK at $SDK (OKCORE_SDK=...)" >&2; exit 2; }
-for t in curl jq python3 setsid; do command -v "$t" >/dev/null || { echo "launch: $t not found" >&2; exit 2; }; done
+for t in curl jq python3; do command -v "$t" >/dev/null || { echo "launch: $t not found" >&2; exit 2; }; done
+HAS_SETSID=0; command -v setsid >/dev/null 2>&1 && HAS_SETSID=1
 
 W=${LAUNCH_WORK:-$PWD/build/backend-launch}
 case "$W" in /*) ;; *) W=$PWD/$W ;; esac
@@ -53,11 +59,18 @@ launch() { # BACKEND STATE CACHE [OKDISK]
   N=$((N + 1))
   port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
   LOG="$W/run$N-$be.log"
+  local -a cmd
   if [ "$be" = c ]; then
-    setsid env PATH="$W/shim:$PATH" "$MAKE" run BUILD="$B" BACKEND=c OKCORE_SDK="$SDK" GO="$W/shim/go" \
-      STATE="$st" CACHE="$ca" PORT="$port" ${od:+OKDISK="$od"} >"$LOG" 2>&1 </dev/null &
+    cmd=(env PATH="$W/shim:$PATH" "$MAKE" run BUILD="$B" BACKEND=c OKCORE_SDK="$SDK" GO="$W/shim/go"
+      STATE="$st" CACHE="$ca" PORT="$port")
   else
-    setsid "$MAKE" run BUILD="$B" GO="$GOBIN" STATE="$st" CACHE="$ca" PORT="$port" ${od:+OKDISK="$od"} >"$LOG" 2>&1 </dev/null &
+    cmd=("$MAKE" run BUILD="$B" GO="$GOBIN" STATE="$st" CACHE="$ca" PORT="$port")
+  fi
+  [ -n "$od" ] && cmd+=(OKDISK="$od")
+  if [ "$HAS_SETSID" = 1 ]; then
+    setsid "${cmd[@]}" >"$LOG" 2>&1 </dev/null &
+  else
+    python3 -I -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "${cmd[@]}" >"$LOG" 2>&1 </dev/null &
   fi
   MK=$!
   URL="http://127.0.0.1:$port"
@@ -85,7 +98,7 @@ roots() { printf '{"working":"%s/w","picked":"%s/p","backup":"%s/b"%s}' "$1" "$1
 lib() { curl -s "$URL/api/status" | jq -r '.library.library_id // "null"'; }
 idle() { curl -s "$URL/api/settings" | jq -r .apply.idle_minutes; }
 states() { curl -s "$URL/api/storage/roots" | jq -c '[.roots[0:3][].state]'; }
-SCH=$(ls internal/catalog/migrations/*.sql | wc -l)
+SCH=$(ls internal/catalog/migrations/*.sql | wc -l | tr -d ' ')
 
 echo "launch: work $W, build $B, SDK $SDK, Go $GOBIN"
 # ---- A. C first on a new STATE -> Go -> C ------------------------------------------------------

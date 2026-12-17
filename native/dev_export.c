@@ -14,6 +14,7 @@
 #include "lib_filter.h"
 #include "wire_jobs.h"
 
+#include "plat.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -22,7 +23,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -411,7 +411,7 @@ static int excl_hit_fd(const xexcl *x, int fd)
                 close(cur);
                 return 1;
             }
-        int p = openat(cur, "..", O_PATH | O_DIRECTORY | O_CLOEXEC); /* search permission only */
+        int p = openat(cur, "..", APP_O_SEARCH | O_CLOEXEC); /* search permission only */
         if (p < 0 || fstat(p, &up) != 0) {
             if (p >= 0) close(p);
             break;
@@ -589,6 +589,10 @@ static int open_dest(app *a, ok_response *res, const xopts *o)
     int fd = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0 && errno == ENOENT && mkdir(base, 0777) == 0)
         fd = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == ENOTDIR) {
+        struct stat lst;
+        if (lstat(base, &lst) == 0 && S_ISLNK(lst.st_mode)) errno = ELOOP;
+    }
     char rel[PATH_MAX];
     snprintf(rel, sizeof rel, "%s", o->rel);
     char *save = NULL;
@@ -598,7 +602,7 @@ static int open_dest(app *a, ok_response *res, const xopts *o)
             if (mkdirat(fd, c, 0777) == 0 || errno == EEXIST)
                 nfd = openat(fd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         }
-        int e = errno;
+        int e = nfd < 0 ? app_openat_dir_errno(fd, c, errno) : 0;
         close(fd);
         fd    = nfd;
         errno = e;
@@ -958,7 +962,7 @@ static int temp_in(int dirfd, char name[64])
 {
     for (int tries = 0; tries < 100; tries++) {
         unsigned char b[6];
-        if (getrandom(b, sizeof b, 0) != (ssize_t)sizeof b) return -1;
+        if (app_random_bytes(b, sizeof b) != 0) return -1;
         snprintf(name, 64, ".okp-export-%02x%02x%02x%02x%02x%02x.part", b[0], b[1], b[2], b[3], b[4], b[5]);
         int fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0666);
         if (fd >= 0 || errno != EEXIST) return fd;

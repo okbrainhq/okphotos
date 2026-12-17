@@ -1,11 +1,12 @@
-# Native OkPhotos daemon (Linux, C, OkCore 0.4)
+# Native OkPhotos daemon (Linux and macOS, C, OkCore 0.4)
 
-`build/okphotos-native` is the foundation of a Go-free OkPhotos daemon: one C program on the
-OkCore host (consumed only as a binary SDK), linked with `libokphoto`, the system SQLite and
-POSIX threads. It is opt-in and independent: `make build`, `make test`, `make ci`, the Go
-`okphotosd` (its flags, defaults and `var/` state) and the OkCore pilot (`pilot/`) are unchanged;
-the root `Makefile` only includes `native/native.mk` and, after it, `native/dist.mk`. Linux
-only: macOS keeps the Go daemon and its app (`macos/`), unchanged.
+`build/okphotos-native` is the Go-free OkPhotos daemon: one C program on the
+OkCore host (consumed only as a binary SDK), linked with `libokphoto`, the system SQLite,
+zlib, libcurl and POSIX threads (plus Metal/Foundation frameworks on macOS when `METAL=1`).
+It is opt-in and independent: `make build`, `make test`, `make ci`, the Go
+`okphotosd` (its flags, defaults and `var/` state), the macOS menu bar app (`macos/`) and
+the OkCore pilot (`pilot/`) are unchanged; the root `Makefile` only includes `native/native.mk`
+and, after it, `native/dist.mk` (which remains Linux x86_64 only).
 
 ```
 make native                  # build/okphotos-native
@@ -33,17 +34,31 @@ make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2
 
 Every build checks it (`VERSION` 0.4+, `include/ok/jobs.h`, `ok-sdk verify`) and pins it: the
 sha256 of its manifest `SHA256SUMS` (which lists the hash of every SDK file) must equal
-`NATIVE_SDK_SHA256` in `native.mk`, the OkCore 0.4.2 release
+`NATIVE_SDK_SHA256` in `native.mk`, the Linux OkCore 0.4.2 release
 (`ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9`; 0.4.2 is a patch release of 0.4; 0.4 is additive over 0.3:
-16 response headers, an opt-in service listener this daemon does not use). Another SDK needs a new,
-reviewed pin (`NATIVE_SDK_SHA256=<sha256>`; empty or malformed is refused). The package's
+16 response headers, an opt-in service listener this daemon does not use). Another SDK — including a
+trusted locally built macOS SDK — keeps the same verification and needs an explicit, reviewed pin
+(`NATIVE_SDK_SHA256=<64-hex sha256 of SHA256SUMS>`; empty or malformed is refused):
+
+```
+make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2
+sh build/okcore-0.4.2/bin/ok-sdk verify build/okcore-0.4.2
+SHA=$(sha256sum < build/okcore-0.4.2/SHA256SUMS | cut -c1-64)
+make build BACKEND=c NATIVE_SDK_SHA256="$SHA"
+make native-check NATIVE_SDK_SHA256="$SHA"
+```
+
+The package's
 `NOTICES` records the same hash. `main.c` refuses to compile against an older `<ok/ok.h>`. The 0.3 API used: `ok_config.write_handler` and
 `.max_upload` (POST/PUT/PATCH/DELETE), `ok_req_body_fd`/`ok_req_body_size`, `ok_res_sse`, and
 `<ok/jobs.h>` (`ok_jobs_new/free/json/cancel/subscribe`).
 
-libcurl >= 7.85 is required (`pkg-config libcurl`, checked with the SDK): the OKDisk v1 client
+libcurl >= 7.85 is required (`pkg-config libcurl` on Linux; `pkg-config` if installed, else macOS
+system `curl-config`, checked with the SDK): the OKDisk v1 client
 `native/od_*.c` (native/OKDISK.md) used for operator-authorized `okdisk://` roots of a Go
-library (native/EXISTING.md). The package needs `libcurl.so.4` from the system.
+library (native/EXISTING.md). On Linux the package needs `libcurl.so.4` from the system; on macOS
+`build/okphotos-native` links only system libraries (`/usr/lib/libsqlite3.dylib`, `libz`, `libcurl`,
+`libSystem`, Metal/Foundation).
 
 ## Root
 
@@ -230,7 +245,15 @@ launches from `/` with an empty environment on port 0 (UI bytes, `/api/status`, 
   by `GET /api/storage/temp`, but imports always stage in `ROOT/temp`.
 - No `assets`/`folders`/`plan`/develop SSE events (clients refetch); a root without working and
   picked roots answers `GET /api/storage/plan` with `503 root_offline`, as API.md 8.2 says.
-- Linux x86_64 only (the package checks it); no macOS build, no service unit or auto-start, no
+- Offline tarball packaging (`make native-dist`, `make native-dist-check`) is Linux x86_64 only
+  (refused on macOS); no macOS C-daemon `.app` bundle or launchd integration yet (macOS `make build`
+  and `OKPhotos.app` remain on the Go daemon by default). No service unit or auto-start, no
   upgrade path between package versions other than serving the same root with a newer binary.
+- macOS platform notes: confined storage opens (`st_fs.c`) walk segment by segment below the open
+  root fd with `O_NOFOLLOW` and `st_dev` verification (Darwin has no `openat2` syscall); exclusive
+  renames use `renameatx_np(..., RENAME_EXCL)`; anonymous temp files use `O_CREAT|O_EXCL|O_NOFOLLOW`
+  + immediate `unlinkat`; `SQLITE_FCNTL_PERSIST_WAL=0` is set on read-write SQLite connections to
+  match Linux WAL sidecar cleanup; default Go-layout state/cache paths follow `~/Library/Application Support/OKPhotos`
+  and `~/Library/Caches/OKPhotos`, and import volume discovery enumerates `/Volumes`.
 - `LICENSE.md` at the repository root is the single word "MIT" (no copyright line or licence
   text); it is packaged as is.

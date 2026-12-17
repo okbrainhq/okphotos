@@ -39,7 +39,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <sys/mount.h>
+#else
 #include <sys/statfs.h>
+#endif
 #include <dirent.h>
 #include <unistd.h>
 
@@ -710,8 +714,19 @@ static int go_temp_follows_config(st_state *st) {
     return strcmp(src, "cli") && strcmp(src, "env");
 }
 
-/* internal/fsx local_linux.go remoteFS: network and user-space filesystems are not local. */
+/* internal/server/config local_linux.go / local_darwin.go: network and user-space filesystems are not local. */
 static const char *remote_fs(const char *path) {
+#ifdef __APPLE__
+    static const char *const remote[] = {
+        "nfs", "smbfs", "afpfs", "webdav", "ftp", "macfuse", "osxfuse", "fusefs", "cifs",
+    };
+    struct statfs sf;
+    if (statfs(path, &sf) != 0) return "unreadable";
+    for (size_t i = 0; i < sizeof remote / sizeof remote[0]; i++)
+        if (strcmp(sf.f_fstypename, remote[i]) == 0) return remote[i];
+    if (!(sf.f_flags & MNT_LOCAL)) return "remote";
+    return NULL;
+#else
     static const struct { unsigned long magic; const char *name; } fs[] = {
         {0x6969, "nfs"},      {0x517B, "smb"},      {0xFF534D42, "cifs"}, {0xFE534D42, "smb2"}, {0x73757245, "coda"},
         {0x5346414F, "afs"},  {0x6B414653, "kafs"}, {0x01021997, "9p"},   {0x65735546, "fuse"}, {0x00C36400, "ceph"},
@@ -722,6 +737,7 @@ static const char *remote_fs(const char *path) {
     for (size_t i = 0; i < sizeof fs / sizeof fs[0]; i++)
         if ((unsigned long)(unsigned int)sf.f_type == fs[i].magic) return fs[i].name;
     return NULL;
+#endif
 }
 
 int st_temp_check(const char *p, char *why, size_t cap) {

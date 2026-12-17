@@ -18,6 +18,7 @@
  * good: pending rows become cancelled, inserted ones are finished, the import is cancelled.
  */
 #include "im.h"
+#include "plat.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -27,7 +28,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
-#include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -144,7 +144,7 @@ int im_match_sha(sqlite3 *db, const uint8_t sha[32], int64_t *id, int *trash_onl
 /* copies.go newDerivedSHA: the rendition key of a re-import of bytes that are only in Trash. */
 int im_derived_sha(const uint8_t sha[32], uint8_t out[32]) {
     uint8_t nonce[16];
-    if (getrandom(nonce, sizeof nonce, 0) != (ssize_t)sizeof nonce) return -1;
+    if (app_random_bytes(nonce, sizeof nonce) != 0) return -1;
     im_sha256 h;
     im_sha256_init(&h);
     im_sha256_update(&h, "okphotos:reimport", 17);

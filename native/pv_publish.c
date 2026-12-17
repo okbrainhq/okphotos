@@ -33,6 +33,7 @@
 #define _GNU_SOURCE 1
 
 #include "pv.h"
+#include "plat.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -42,7 +43,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -586,7 +586,7 @@ static int pv_local_read(pv_vol *v, const char *rel, uint8_t **out, size_t *n, p
 static void pv_token(char out[10])
 {
     uint8_t b[4] = {0};
-    if (getrandom(b, sizeof b, 0) != (ssize_t)sizeof b) {
+    if (app_random_bytes(b, sizeof b) != 0) {
         unsigned long x = (unsigned long)time(NULL) ^ (unsigned long)getpid() ^ (unsigned long)(uintptr_t)out;
         memcpy(b, &x, sizeof b);
     }

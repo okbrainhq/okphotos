@@ -13,13 +13,19 @@
 # every request; the script then checks for protocol violations, one reused connection, chunk
 # sizes and that no redirect was followed. Synthetic data only; nothing leaves 127.0.0.1.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 here=$(cd "$(dirname "$0")/../.." && pwd) || exit 2
 cd "$here" || exit 2
 die() { echo "okdisk_client.sh: $*" >&2; exit 2; }
-for t in python3 pkg-config "${CC:-cc}"; do command -v "$t" >/dev/null || die "$t not found"; done
-pkg-config --exists libcurl || die "libcurl development files not found (pkg-config libcurl)"
-CURL_CFLAGS=$(pkg-config --cflags libcurl) CURL_LIBS=$(pkg-config --libs libcurl)
+for t in python3 "${CC:-cc}"; do command -v "$t" >/dev/null || die "$t not found"; done
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libcurl 2>/dev/null; then
+  CURL_CFLAGS=$(pkg-config --cflags libcurl) CURL_LIBS=$(pkg-config --libs libcurl)
+elif [ "$(uname -s)" = Darwin ] && command -v curl-config >/dev/null 2>&1; then
+  CURL_CFLAGS=$(curl-config --cflags) CURL_LIBS=$(curl-config --libs)
+else
+  die "libcurl development files not found (pkg-config libcurl / curl-config)"
+fi
 
 mkdir -p build || exit 2
 W=$(mktemp -d "$here/build/okdisk-client-test.XXXXXX") || exit 2
@@ -1203,7 +1209,14 @@ CEOF
 
 # ---- build -------------------------------------------------------------------------------------
 CC=${CC:-cc}
-FLAGS="-std=c11 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Wall -Wextra -Wpedantic -Wshadow -Werror -pthread -Inative"
+if [ "$(uname -s)" = Darwin ]; then
+  PLAT_FLAGS="-D_DARWIN_C_SOURCE"
+  NO_TRUNC=
+else
+  PLAT_FLAGS="-D_GNU_SOURCE -D_FILE_OFFSET_BITS=64"
+  NO_TRUNC="-Wno-format-truncation"
+fi
+FLAGS="-std=c11 $PLAT_FLAGS -Wall -Wextra -Wpedantic -Wshadow -Werror -pthread -Inative"
 for f in native/od_util.c native/od_http.c native/od_ops.c native/od_batch.c; do
   # shellcheck disable=SC2086
   $CC $FLAGS -O2 $CURL_CFLAGS -c "$f" -o "$W/$(basename "$f" .c).o" || die "warnings or errors in $f"
@@ -1213,7 +1226,7 @@ echo 'int main(void){return 0;}' > "$W/san.c"
 # shellcheck disable=SC2086
 $CC $SAN "$W/san.c" -o "$W/san" 2>/dev/null && "$W/san" 2>/dev/null || SAN=
 # shellcheck disable=SC2086
-$CC $FLAGS -Wno-format-truncation -O1 -g $SAN $CURL_CFLAGS native/od_util.c native/od_http.c native/od_ops.c native/od_batch.c "$W/driver.c" \
+$CC $FLAGS $NO_TRUNC -O1 -g $SAN $CURL_CFLAGS native/od_util.c native/od_http.c native/od_ops.c native/od_batch.c "$W/driver.c" \
   -o "$W/driver" $CURL_LIBS || die "cannot build the driver"
 
 # ---- run ---------------------------------------------------------------------------------------
@@ -1229,8 +1242,10 @@ PORT=$(head -1 "$W/port")
 mkdir -p "$W/tmp"
 FAILS=0
 # Proxies in the environment must be ignored: these would make every request fail.
+ASAN_OPTS=detect_leaks=1
+[ "$(uname -s)" = Darwin ] && ASAN_OPTS=detect_leaks=0
 env http_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \
-  no_proxy= NO_PROXY= ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+  no_proxy= NO_PROXY= ASAN_OPTIONS="$ASAN_OPTS" UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
   "$W/driver" "$PORT" "$W/tmp" || FAILS=$((FAILS + 1))
 
 fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }

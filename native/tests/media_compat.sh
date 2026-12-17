@@ -20,6 +20,7 @@
 #
 # Sections are shell functions run in order at the end; add a new one as another function.
 set -eu
+. "$(dirname "$0")/lib/compat.sh"
 
 die() { echo "media_compat.sh: $*" >&2; exit 2; }
 [ -n "${BIN:-}" ] || die "set BIN to the native host binary"
@@ -198,7 +199,7 @@ renditions() {
   req GET "/img/thumb/$SHA1/0"; served t "$SHA1" 0 384x256
   E=$(entry thumbs "$SHA1" 0)
   check "thumb written where it is served" "$(cmp -s "$E" "$T/body" && echo same)" same
-  check "thumb entry private" "$(stat -c %a "$E")|$(stat -c %a "$(dirname "$E")")" "600|700"
+  check "thumb entry private" "$(st_mode "$E")|$(st_mode "$(dirname "$E")")" "600|700"
   req GET "/img/thumb/$SHA1/0"
   check "second request: the cached entry" "$CODE|$(cmp -s "$E" "$T/body" && echo same)" "200|same"
   CODE=$(curl -sS -o "$T/body" -D "$T/hdr" -w '%{http_code}' -H 'X-OKPhotos: 1' -H 'Range: bytes=0-9' "$URL/img/thumb/$SHA1/0") || CODE=000
@@ -211,7 +212,7 @@ renditions() {
   req GET "/img/embedded/$SHA1"
   check "embedded regenerated" "$CODE|$(hdr Content-Type)|$(hdr Cache-Control)|$(hdr ETag)" "200|image/jpeg|$IMM|\"e-$SHA1\""
   check "embedded = the file's JPEG" "$(cmp -s "$T/body" "$T/L1000001.DNG.prev.jpg" && echo same)" same
-  check "embedded entry" "$(cmp -s "$(entry embedded "$SHA1")" "$T/body" && echo same)|$(stat -c %a "$(entry embedded "$SHA1")")" "same|600"
+  check "embedded entry" "$(cmp -s "$(entry embedded "$SHA1")" "$T/body" && echo same)|$(st_mode "$(entry embedded "$SHA1")")" "same|600"
 
   # An unedited RAW with a preview-sized embedded JPEG: renditions from it.
   req GET "/img/preview/$SHA2/0"; served p "$SHA2" 0 2048x1365
@@ -449,7 +450,7 @@ dup_section() {
   N1=$(jq -r '.assets[0].id' "$DT/body") N2=$(jq -r '.assets[1].id' "$DT/body")
   dcheck "duplicate file 1 bytes" "$(dsha "$WR/Dup test/D1 copy.DNG" 2>&1)" "$S1"
   dcheck "duplicate file 2 bytes" "$(dsha "$WR/Dup test/D2 copy.DNG" 2>&1)" "$S2"
-  dcheck "duplicate is its own file" "$(stat -c %h "$WR/Dup test/D1 copy.DNG")" 1
+  dcheck "duplicate is its own file" "$(st_nlink "$WR/Dup test/D1 copy.DNG")" 1
   dcheck "duplicate row" "$(dq "SELECT hex(file_sha256) = upper('$S1'), hex(sha256) != upper('$S1'), tier, stored_path, want_tier,
     want_path, import_id LIKE 'd\_%' ESCAPE '\\', meta_rev, edit_json, stored_verified_at IS NOT NULL, local_state, copy_of IS NULL
     FROM assets WHERE id = $N1")" "1|1|working|Dup test/D1 copy.DNG|picked|Dup test/D1 copy.DNG|1|1|{\"exposure\":0.5}|1|none|1"

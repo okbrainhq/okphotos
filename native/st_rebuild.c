@@ -7,9 +7,10 @@
  * in the tier its sidecar's flag asks for, else the one with a sidecar, else the first. Nothing on
  * a root is written; the library keeps working meanwhile and is not changed. The candidate's
  * schema is the running catalog's (every migration applied; checked equal after the copy). */
-#ifndef _GNU_SOURCE
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "plat.h"
 #include "st_rebuild_int.h"
 #include "go_setup.h"
 #include "wire_jobs.h"
@@ -192,6 +193,7 @@ static sqlite3 *make_candidate(st_state *st, int rbfd, const char *path, const c
         snprintf(why, cap, "creating the candidate");
         goto fail;
     }
+    APP_SQLITE_NO_PERSIST_WAL(db);
     sqlite3_extended_result_codes(db, 1);
     sqlite3_busy_timeout(db, 5000);
     /* the file exists once a statement ran; make it private before anything is in it */

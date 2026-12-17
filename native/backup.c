@@ -25,6 +25,7 @@
 
 #include "bk_backup.h"
 #include "bk_restore_go.h"
+#include "plat.h"
 #include "go_config.h"
 #include "go_layout.h"
 #include "go_setup.h"
@@ -913,8 +914,12 @@ static int bk_open_catalog(const char *path, sqlite3 **out)
     long long n;
     *out = NULL;
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, NULL) !=
-            SQLITE_OK ||
-        sqlite3_busy_timeout(db, 5000) != SQLITE_OK || db_exec(db, "PRAGMA journal_mode=WAL") ||
+            SQLITE_OK) {
+        sqlite3_close(db);
+        return -1;
+    }
+    APP_SQLITE_NO_PERSIST_WAL(db);
+    if (sqlite3_busy_timeout(db, 5000) != SQLITE_OK || db_exec(db, "PRAGMA journal_mode=WAL") ||
         db_exec(db, "PRAGMA synchronous=FULL") || db_exec(db, "PRAGMA foreign_keys=ON") ||
         db_int(db, "SELECT count(*) FROM sqlite_master", &n)) {
         sqlite3_close(db);
@@ -1525,7 +1530,9 @@ static int bk_check_snapshot(const char *dir, const char *name, const char *expe
     sqlite3 *db = NULL;
     char *ic = NULL, *lib = NULL;
     int rc = 0;
-    if (sqlite3_open_v2(staged, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+    int open_ok = sqlite3_open_v2(staged, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK;
+    if (open_ok) APP_SQLITE_NO_PERSIST_WAL(db);
+    if (!open_ok) {
         rc = -2, bk_fail(e, "snapshot_invalid", "%s: not an SQLite database", name);
     } else if (db_text(db, "PRAGMA integrity_check", NULL, NULL, NULL, &ic) || !ic || strcmp(ic, "ok") != 0) {
         rc = -2, bk_fail(e, "snapshot_invalid", "%s: integrity_check: %s", name, ic ? ic : "failed");
@@ -1781,6 +1788,7 @@ static int bk_stage(app *a, ok_job *j, const char *staged, const char *gz, int g
         sqlite3_close(dst);
         return bk_fail(e, "io_error", "creating %s", staged);
     }
+    APP_SQLITE_NO_PERSIST_WAL(dst);
     pthread_mutex_lock(&a->mu);
     sqlite3_backup *bu = a->db ? sqlite3_backup_init(dst, "main", a->db, "main") : NULL;
     pthread_mutex_unlock(&a->mu);
@@ -2632,7 +2640,9 @@ static int bk_od_validate_one(od_client *c, const char *dir, bk_lent *s, const c
     sqlite3 *db = NULL;
     char *ic = NULL, *dlib = NULL;
     long long schema = 0, assets = 0;
-    if (sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
+    int db_open_ok = sqlite3_open_v2(dbp, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK;
+    if (db_open_ok) APP_SQLITE_NO_PERSIST_WAL(db);
+    if (!db_open_ok ||
         db_text(db, "PRAGMA integrity_check", NULL, NULL, NULL, &ic) || !ic || strcmp(ic, "ok") != 0)
         snprintf(s->err, sizeof s->err, "%s: the database fails its integrity check: %s", s->name, ic ? ic : "not a database");
     else if (db_int(db, "SELECT ifnull(max(version), 0) FROM schema_migrations", &schema))
@@ -4029,6 +4039,7 @@ static int bk_stage_schema(const char *staged, const char *name, const char *shi
         long long live = 0, n = -1;
         /* read-write: the last connection's close removes the -wal/-shm it made */
         if (sqlite3_open_v2(staged, &sdb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK) {
+            APP_SQLITE_NO_PERSIST_WAL(sdb);
             mig = bk_migrations(sdb);
             if (pass == 1) {
                 db_text(sdb, "PRAGMA integrity_check", NULL, NULL, NULL, &ic);
@@ -4574,8 +4585,10 @@ static int bk_install(const bk_paths *p, bk_journal *jn, const char *want_lib, i
         /* Best effort: a clean open and close checkpoints the previous catalog's WAL into it,
          * so the file moved aside stands alone. */
         sqlite3 *old = NULL;
-        if (sqlite3_open_v2(p->cat, &old, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK)
+        if (sqlite3_open_v2(p->cat, &old, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK) {
+            APP_SQLITE_NO_PERSIST_WAL(old);
             sqlite3_exec(old, "PRAGMA wal_checkpoint(TRUNCATE)", NULL, NULL, NULL);
+        }
         sqlite3_close(old);
         if (bk_rename_db(p->cat, replaced) || bk_fsync_dir(p->catdir)) {
             fprintf(stderr, "backup: recover: moving %s aside: %s\n", p->cat, strerror(errno));

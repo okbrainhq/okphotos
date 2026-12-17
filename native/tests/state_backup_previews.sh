@@ -26,6 +26,7 @@
 #  - warm: shared thumbnails verified into the local CACHE; request validation;
 #  - cancellation of a previews_build job (hooks binary), and 409 job_running.
 set -u
+. "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 HOOKS_BIN=${HOOKS_BIN:-}
@@ -154,7 +155,7 @@ gofile() { # WORKING PICKED BACKUP [PREVIEWS]
     printf '      "idle_minutes": 15\n    },\n    "auto_demote": false,\n    "verify": "hash",\n'
     printf '    "transfers_per_root": 2,\n    "watchdog_seconds": 30,\n    "cache": {\n      "originals_cap_bytes": 0,\n'
     printf '      "previews_cap_bytes": 1000000000,\n      "embedded_cap_bytes": 0,\n      "proxies_cap_bytes": 1000000000,\n'
-    printf '      "inbox_min_free_bytes": 20000000000\n    },\n    "backup": {\n      "schedule": {\n        "mode": "daily",\n'
+    printf '      "inbox_min_free_bytes": 20000000000\n    },\n    "backup": {\n      "schedule": {\n        "mode": "off",\n'
     printf '        "at": "03:00",\n        "interval_minutes": null,\n        "after_apply": false\n      },\n'
     printf '      "retention": {\n        "daily": 7,\n        "weekly": 4,\n        "monthly": 12\n      }\n    },\n'
     printf '    "deep_verify": {\n      "mode": "off",\n      "at": "01:00",\n      "slice_minutes": 60\n    }\n  }\n}\n'
@@ -469,7 +470,7 @@ req POST /api/storage/previews/warm '{"ids":[1.5]}'
 eq "warm ids float" "$CODE/$(jqb .param)" 400/ids
 req POST /api/storage/previews/warm '{"ids":[0]}'
 eq "warm ids zero" "$CODE/$(jqb .param)" 400/ids
-req POST /api/storage/previews/warm "{\"ids\":[$(seq -s, 1 65)]}"
+req POST /api/storage/previews/warm "{\"ids\":[$(seq_csv 1 65)]}"
 eq "warm 65 ids" "$CODE/$(jqb .param)" 400/ids
 req POST /api/storage/previews/warm '{"ids":[1],"z":2}'
 eq "warm unknown field" "$CODE/$(jqb .param)" 400/z
@@ -509,15 +510,15 @@ done
 check_obj "local thumb 6" "$T/pv/$(srel thumbnails 6)" thumb 6 0 "$JPG_T"
 [ ! -e "$T/pv/$(srel previews 6)" ] && pass || fail "a preview without a cache rendition was published"
 for i in 7 8 9; do [ ! -e "$T/pv/$(srel thumbnails $i)" ] && pass || fail "asset $i (trashed/unsupported) was published"; done
-eq "local modes" "$(stat -c %a "$T/pv/$(srel thumbnails 1)" "$(dirname "$T/pv/$(srel thumbnails 1)")" | sort -u | tr '\n' ' ')" "600 700 " # okphotosd runs with umask 077 too
+eq "local modes" "$(st_mode "$T/pv/$(srel thumbnails 1)" "$(dirname "$T/pv/$(srel thumbnails 1)")" | sort -u | tr '\n' ' ')" "600 700 " # okphotosd runs with umask 077 too
 eq "no temp files left" "$(find "$T/pv" -name '*.part-*' | wc -l)" 0
 eq "only the stable paths" "$(find "$T/pv" -type f ! -path '*/.okphotos/*' | sed "s|$T/pv/||" | grep -cvE '^(thumbnails|previews)/[0-9a-f]{2}/[0-9a-f]{64}\.jpg$')" 0
 # Rerun: everything current, nothing rewritten.
-INO=$(stat -c %i "$T/pv/$(srel thumbnails 1)")
+INO=$(st_ino "$T/pv/$(srel thumbnails 1)")
 req POST /api/storage/previews/build
 eq "rerun" "$(wait_job "$(jqb .job_id)")" done
 eq "rerun result" "$(jj '.result | [.ensured, .skipped, .published, .current, .unrendered] | map(tostring) | join(" ")')" "5 1 0 11 1"
-eq "rerun keeps files" "$(stat -c %i "$T/pv/$(srel thumbnails 1)")" "$INO"
+eq "rerun keeps files" "$(st_ino "$T/pv/$(srel thumbnails 1)")" "$INO"
 # A corrupt shared object (payload hash) and a stale one (another kind's bytes) are republished.
 python3 -I - "$T/pv/$(srel thumbnails 2)" <<'PYEOF'
 import sys
@@ -545,7 +546,7 @@ rm -f "$T/cache/$(crel thumbs 4 0)"
 req POST /api/storage/previews/warm '{"ids":[4, 4, 7, 999]}'
 eq "warm local" "$CODE/$(jqb .ok)" 200/true
 cmp -s "$T/cache/$(crel thumbs 4 0)" "$JPG_T" && pass || fail "warm local: cache entry missing or not the clean bytes"
-eq "warm cache mode" "$(stat -c %a "$T/cache/$(crel thumbs 4 0)")" 600
+eq "warm cache mode" "$(st_mode "$T/cache/$(crel thumbs 4 0)")" 600
 # A marker check: a previews root that went away fails the build with root_offline.
 mv "$T/pv" "$T/pv.away"
 req POST /api/storage/previews/build '{}'

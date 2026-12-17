@@ -1,8 +1,9 @@
 /* st_adopt.c - the cataloguer of files found on a tier root (st_adopt.h). Nothing here writes,
  * renames or removes a file on a root; the only files written are renditions in ROOT/cache. */
-#ifndef _GNU_SOURCE
+#if !defined(__APPLE__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "plat.h"
 #include "st_adopt.h"
 
 #include <errno.h>
@@ -10,7 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -64,7 +64,7 @@ int st_cat_fetch(st_cat *c, int rootfd, const char *role, const char *rel, int d
     f->size = total;
     f->dev = fsb.st_dev;
     f->ino = fsb.st_ino;
-    f->mtime = fsb.st_mtim;
+    f->mtime = APP_STAT_MTIM(fsb);
     const char *slash = strrchr(rel, '/');
     f->fmt = im_format_of(slash ? slash + 1 : rel);
     if (describe && total > 0) {
@@ -82,7 +82,7 @@ static int same_file(int rootfd, const st_found *f) {
     if (fd < 0) return fd;
     struct stat fsb;
     int r = fstat(fd, &fsb) == 0 ? (fsb.st_dev == f->dev && fsb.st_ino == f->ino && fsb.st_size == f->size &&
-                                   fsb.st_mtim.tv_sec == f->mtime.tv_sec && fsb.st_mtim.tv_nsec == f->mtime.tv_nsec)
+                                   APP_STAT_MTIM(fsb).tv_sec == f->mtime.tv_sec && APP_STAT_MTIM(fsb).tv_nsec == f->mtime.tv_nsec)
                                 : -errno;
     close(fd);
     return r;
@@ -134,7 +134,7 @@ static int match_sha(sqlite3 *db, const uint8_t sha[32], long long *id, int *tra
 /* copies.go newDerivedSHA("okphotos:reimport", sha) */
 static int derived_sha(const uint8_t sha[32], uint8_t out[32]) {
     uint8_t nonce[16];
-    if (getrandom(nonce, sizeof nonce, 0) != (ssize_t)sizeof nonce) return -1;
+    if (app_random_bytes(nonce, sizeof nonce) != 0) return -1;
     st_sha256 h;
     st_sha256_init(&h);
     st_sha256_update(&h, "okphotos:reimport", 17);
