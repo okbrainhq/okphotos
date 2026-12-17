@@ -58,6 +58,7 @@ let portrait = false;
 let current = null;     // the mounted instance
 let localSessionSeq = 0;
 const orphans = new Set(); // savers of photos left with an unsaved edit; they retry until saved
+const pendingCloses = new Map(); // assetId -> Set<Promise> of in-flight /api/develop/close requests
 const flushRegistered = new WeakSet();
 
 async function flushOrphanAsset(assetId) {
@@ -68,6 +69,21 @@ async function flushOrphanAsset(assetId) {
 function hasOrphanAsset(assetId) {
   for (const s of orphans) if (s.assetId === assetId) return true;
   return false;
+}
+function trackClose(assetId, promise) {
+  if (assetId == null) return;
+  let set = pendingCloses.get(assetId);
+  if (!set) { set = new Set(); pendingCloses.set(assetId, set); }
+  set.add(promise);
+  promise.finally(() => {
+    set.delete(promise);
+    if (!set.size) pendingCloses.delete(assetId);
+  });
+}
+async function waitPendingClose(assetId) {
+  while (pendingCloses.has(assetId)) {
+    await Promise.all([...pendingCloses.get(assetId)]);
+  }
 }
 
 function loadClipboard() {
@@ -1894,6 +1910,7 @@ function createDevelop(root, ctx) {
     brushTool.setState({painting: false, showOverlay: false});
     const saver = S.saver;
     const session = S.session;
+    const closedId = S.id;
     const name = S.asset?.name || (S.id ? `photo ${S.id}` : "");
     S.session = null;
     S.saver = null;
@@ -1902,7 +1919,7 @@ function createDevelop(root, ctx) {
     histLW.cancel();
     clearTimeout(notReadyTimer);
     clearTimeout(histTimer);
-    if (session) api.post("/api/develop/close", {session}, {quiet: true, priority: "low"}).catch(() => {});
+    if (session) trackClose(closedId, api.post("/api/develop/close", {session}, {quiet: true, priority: "low"}).catch(() => {}));
     if (!saver) return;
     if (!saver.dirty && saver.state !== "error") {
       saver.close();
@@ -2119,8 +2136,9 @@ function createDevelop(root, ctx) {
     root.dataset.id = String(id);
 
     const current = () => token === S.loadToken && !S.stopped;
-    // Only wait for a background save if we are reopening that exact same photo.
+    // Only wait for a background save or close if we are reopening that exact same photo.
     if (hasOrphanAsset(id)) await flushOrphanAsset(id);
+    if (pendingCloses.has(id)) await waitPendingClose(id);
     await ctx.history.currentOp();
     if (!current()) return;
 
@@ -2154,7 +2172,9 @@ function createDevelop(root, ctx) {
         open = await api.post("/api/develop/open", {id}, {quiet: true, priority: "high"});
       }
     } catch (err) {
-      if (open?.session) api.post("/api/develop/close", {session: open.session}, {quiet: true, priority: "low"}).catch(() => {});
+      if (open?.session && open.session !== S.session && S.id !== id) {
+        trackClose(id, api.post("/api/develop/close", {session: open.session}, {quiet: true, priority: "low"}).catch(() => {}));
+      }
       if (!current()) return;
       endPriorityLoading();
       setMode("error");
@@ -2163,8 +2183,11 @@ function createDevelop(root, ctx) {
       return;
     }
     if (!current()) {
-      // Moved on while it opened (holding Right in the filmstrip): free the session at once.
-      if (open?.session) api.post("/api/develop/close", {session: open.session}, {quiet: true, priority: "low"}).catch(() => {});
+      // Moved on while it opened (holding Right in the filmstrip): free the session unless we
+      // already navigated back to this same photo (whose open may reuse the same session id).
+      if (open?.session && open.session !== S.session && S.id !== id) {
+        trackClose(id, api.post("/api/develop/close", {session: open.session}, {quiet: true, priority: "low"}).catch(() => {}));
+      }
       return;
     }
     openRec.tOpen = now() - tStart;
@@ -2212,6 +2235,7 @@ function createDevelop(root, ctx) {
         if (!S.stopped) strip.update({id: res.id, edit_rev: res.edit_rev, sha: openSha});
       },
       onConflict: (data) => {
+        if (orphans.has(saver) || S.saver !== saver) return;
         const mine = S.loadToken;
         ctx.ui.toast({kind: "warn", id: "dev-conflict", title: `${S.asset?.name || "This photo"} was changed elsewhere`, message: "Your settings were kept and saved over the other change.",
           actions: [{label: "Use the other version", run: () => {
@@ -2303,8 +2327,12 @@ function createDevelop(root, ctx) {
     const grid = el("div.dev-pick-grid", spinner());
     const head = el("header.page-head", el("div", el("p.eyebrow", "Module"), el("h1", {tabindex: "-1"}, "Develop"), el("p", "Non-destructive RAW development. Open a photo from the Library, or pick one below.")));
     const pick = el("div.card", el("div.card-head", el("h2", "Open a photo"), el("p", "Recent RAW photos. In the Library, select photos and press D to develop them with the selection as the filmstrip.")), el("div.inset", grid));
-    chart = chartCard(ctx);
-    startPage.append(head, pick, chart);
+    if (api.backendMode() === "mock") {
+      chart = chartCard(ctx);
+      startPage.append(head, pick, chart);
+    } else {
+      startPage.append(head, pick);
+    }
     try {
       const res = await api.get(`/api/assets${api.query({kind: "raw", limit: 24})}`, {quiet: true, signal: ctx.signal});
       grid.replaceChildren();
@@ -2448,6 +2476,10 @@ function createDevelop(root, ctx) {
         }
       }
     }
+    for (const id of list) {
+      if (hasOrphanAsset(id)) await flushOrphanAsset(id);
+    }
+    if (token !== S.loadToken || S.stopped || S.mode === "empty") return;
     const name = list.length === 1
       ? (list[0] === activeId ? (S.asset?.name || null) : (strip.get(list[0])?.name || null))
       : null;

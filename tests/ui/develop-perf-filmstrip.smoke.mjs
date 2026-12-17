@@ -250,6 +250,36 @@ try {
     assert(res.stats.replacementCompleted >= 1, `expected replacementCompleted >= 1: ${JSON.stringify(res.stats)}`);
   });
 
+  await h.check("real daemon: rapid A->B->A reopen with delayed close & unsaved edit avoids session_gone", async () => {
+    const aId = raws[2].id;
+    const bId = raws[3].id;
+    await page.eval(`okDevelop.instance.revealStrip(${aId}); okDevelop.instance.revealStrip(${bId}); true`);
+    await page.eval(`(() => {
+      window.__origFetch = window.fetch.bind(window);
+      window.fetch = (url, init) => {
+        if (typeof url === 'string' && url.includes('/api/develop/close')) {
+          return new Promise((r) => setTimeout(r, 40)).then(() => window.__origFetch(url, init));
+        }
+        return window.__origFetch(url, init);
+      };
+    })()`);
+    try {
+      await page.eval(`okDevelop.instance.setParam('exposure', 1.35); document.querySelector('.filmstrip-cell[data-id="${bId}"]').click();`);
+      await sleep(5);
+      await page.eval(`document.querySelector('.filmstrip-cell[data-id="${aId}"]').click();`);
+      await page.waitFor(`okDevelop.state?.id === ${aId} && okDevelop.state?.mode === 'edit' && okDevelop.state?.renderBusy === false`, {timeout: 10000, what: "reopened A after delayed close"});
+      await sleep(120);
+      await page.eval("okDevelop.instance.setParam('contrast', 12);");
+      await page.eval("okDevelop.instance.flush()");
+      await page.waitFor("okDevelop.state?.renderBusy === false", {timeout: 10000, what: "render after delayed close"});
+      const state = await page.eval("({exp: okDevelop.state.params.exposure, con: okDevelop.state.params.contrast, errs: okDevelop.errors.slice()})");
+      assert(state.exp === 1.35 && state.con === 12, `unsaved edit lost on rapid reopen: ${JSON.stringify(state)}`);
+      assert(!state.errs.some((e) => e.code === "session_gone"), `session_gone during rapid A->B->A: ${JSON.stringify(state.errs)}`);
+    } finally {
+      await page.eval("if (window.__origFetch) { window.fetch = window.__origFetch; delete window.__origFetch; } true");
+    }
+  });
+
   // Seeded library includes a few damaged/video assets whose /img/thumb legitimately answers 503.
   await h.clean(page, "real daemon Develop perf/filmstrip", {
     allow: (f) => f.status === 503 && f.url.startsWith("/img/"),

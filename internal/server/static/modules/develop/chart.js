@@ -18,7 +18,7 @@ export function chartCard(ctx) {
 
   let inFlight = null;
   let pending = false;
-  let useReal = true;
+  let useReal = ctx.api.backendMode() !== "mock";
   let stopped = false;
   const setBadge = (cls, text) => { badge.className = `badge ${cls}`.trim(); setText(badge, text); };
 

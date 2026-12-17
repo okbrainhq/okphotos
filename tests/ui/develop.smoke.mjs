@@ -620,7 +620,7 @@ try {
       // The last photo is remembered within a page: a reloaded page opens the start page.
       await reload(page, "#develop");
       await page.waitFor("!!document.querySelector('section.module[data-module=develop] .page-head')", {what: "start page"});
-      await page.waitFor("['rendered through cgo', 'failed'].includes(document.querySelector('[data-chart-badge]')?.textContent || '')", {timeout: 10000, what: "chart badge settled"});
+      assert(await page.eval("!document.querySelector('[data-chart-badge]')"), "unexpected WP-00 chart card on native daemon");
       await page.waitFor("/cannot be listed/.test(document.querySelector('.dev-pick-grid')?.textContent || '')", {what: "photo list degrades"});
     });
     if (shots) await page.screenshot(join(shots, "develop-daemon.png"));
