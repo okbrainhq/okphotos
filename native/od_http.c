@@ -487,6 +487,7 @@ od_err od_request(od_req *r, const char *rel, const char *to, const void *body, 
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, body_cb);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, r);
     curl_easy_setopt(e, CURLOPT_BUFFERSIZE, 128L << 10);
+    curl_easy_setopt(e, CURLOPT_UPLOAD_BUFFERSIZE, 256L << 10);
     if (get) {
         curl_easy_setopt(e, CURLOPT_HTTPGET, 1L);
     } else {

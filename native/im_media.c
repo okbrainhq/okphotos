@@ -456,12 +456,19 @@ static int rendition(const uint8_t *jpeg, size_t n, int orientation, unsigned ed
                      uint8_t **out, size_t *out_n, pix *fitted) {
     pix d = {0}, f = {0}, u = {0};
     int rc = -1;
-    if (decode_for(jpeg, n, edge, &d) == 0 && resize_fit(&d, edge, &f) == 0 && orient(&f, orientation, &u) == 0 &&
-        encode(&u, quality, out, out_n) == 0) {
-        rc = 0;
-        if (fitted) {
-            *fitted = u;
-            u.p = NULL;
+    if (decode_for(jpeg, n, edge, &d) == 0 && resize_fit(&d, edge, &f) == 0) {
+        pix *up = &f;
+        int ok = 1;
+        if (orientation >= 2 && orientation <= 8) {
+            ok = orient(&f, orientation, &u) == 0;
+            up = &u;
+        }
+        if (ok && encode(up, quality, out, out_n) == 0) {
+            rc = 0;
+            if (fitted) {
+                *fitted = *up;
+                up->p = NULL;
+            }
         }
     }
     pix_free(&d);

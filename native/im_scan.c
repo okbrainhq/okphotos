@@ -499,6 +499,55 @@ static void scan_result(ok_job *job, im_scan *s) {
     free(obj);
 }
 
+typedef struct scan_pool {
+    im_scan *s;
+    const char *areadir;
+    const char *srcrel;
+    im_item *items;
+    size_t n;
+    ok_job *job;
+    int hash;
+    pthread_mutex_t mu;
+    pthread_cond_t cv_work;
+    pthread_cond_t cv_done;
+    size_t next_probe;
+    size_t next_decide;
+    size_t window;
+    uint8_t *done;
+    int stop;
+    int active;
+    int peak;
+} scan_pool;
+
+static void *scan_worker(void *arg) {
+    scan_pool *p = arg;
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        while (!p->stop && !ok_job_cancelled(p->job) &&
+               (p->next_probe >= p->n || p->next_probe >= p->next_decide + p->window)) {
+            if (p->next_probe >= p->n) break;
+            pthread_cond_wait(&p->cv_work, &p->mu);
+        }
+        if (p->stop || ok_job_cancelled(p->job) || p->next_probe >= p->n) {
+            pthread_mutex_unlock(&p->mu);
+            break;
+        }
+        size_t idx = p->next_probe++;
+        p->active++;
+        if (p->active > p->peak) p->peak = p->active;
+        pthread_mutex_unlock(&p->mu);
+
+        probe(p->s, p->areadir, p->srcrel, &p->items[idx], p->job, p->hash);
+
+        pthread_mutex_lock(&p->mu);
+        p->active--;
+        p->done[idx] = 1;
+        pthread_cond_signal(&p->cv_done);
+        pthread_mutex_unlock(&p->mu);
+    }
+    return NULL;
+}
+
 int im_scan_job(ok_job *job, void *arg) {
     im_scan *s = arg;
     app *a = G.a;
@@ -560,23 +609,124 @@ int im_scan_job(ok_job *job, void *arg) {
         hash = total <= (4LL << 30);
     }
     int state = IM_SCAN_DONE;
-    for (size_t i = 0; i < w.n; i++) {
-        if (ok_job_cancelled(job)) { state = IM_SCAN_CANCELLED; break; }
-        probe(s, areadir, srcrel, &w.v[i], job, hash);
-        if (ok_job_cancelled(job)) { state = IM_SCAN_CANCELLED; break; }
-        pthread_mutex_lock(&a->mu);
-        int drc = decide(&d, a->db, s->source, w.v, i, 0);
-        pthread_mutex_unlock(&a->mu);
-        if (drc != SQLITE_OK) {
-            im_log("scan %s: catalog error %d", s->id, drc);
-            wire_job_fail(job, "internal_error", "scan %s: catalog error %d (%s)", s->id, drc, sqlite3_errstr(drc));
-            state = IM_SCAN_FAILED;
-            break;
+    int workers = im_worker_count(w.n, 4, 1);
+    uint8_t *done = workers > 1 ? calloc(w.n, 1) : NULL;
+    if (workers > 1 && done) {
+        scan_pool sp;
+        memset(&sp, 0, sizeof sp);
+        sp.s = s;
+        sp.areadir = areadir;
+        sp.srcrel = srcrel;
+        sp.items = w.v;
+        sp.n = w.n;
+        sp.job = job;
+        sp.hash = hash;
+        sp.window = (size_t)workers * 4 + 8;
+        sp.done = done;
+        pthread_mutex_init(&sp.mu, NULL);
+        pthread_cond_init(&sp.cv_work, NULL);
+        pthread_cond_init(&sp.cv_done, NULL);
+        pthread_t th[4];
+        int spawned = 0;
+        for (int t = 0; t < workers && t < 4; t++) {
+            if (pthread_create(&th[spawned], NULL, scan_worker, &sp) == 0) spawned++;
         }
-        pthread_mutex_lock(&G.mu);
-        s->n_pub = i + 1;
-        pthread_mutex_unlock(&G.mu);
-        ok_job_progress(job, (unsigned)(i + 1), (unsigned)w.n, w.v[i].name);
+        if (spawned == 0) {
+            pthread_cond_destroy(&sp.cv_done);
+            pthread_cond_destroy(&sp.cv_work);
+            pthread_mutex_destroy(&sp.mu);
+            free(done);
+            done = NULL;
+            workers = 1;
+        } else {
+            size_t next = 0;
+            while (next < w.n) {
+                pthread_mutex_lock(&sp.mu);
+                while (!sp.done[next] && !ok_job_cancelled(job)) {
+                    struct timespec ts;
+                    clock_gettime(CLOCK_REALTIME, &ts);
+                    ts.tv_nsec += 25 * 1000 * 1000;
+                    if (ts.tv_nsec >= 1000000000L) {
+                        ts.tv_sec++;
+                        ts.tv_nsec -= 1000000000L;
+                    }
+                    pthread_cond_timedwait(&sp.cv_done, &sp.mu, &ts);
+                }
+                if (ok_job_cancelled(job)) {
+                    sp.stop = 1;
+                    pthread_cond_broadcast(&sp.cv_work);
+                    pthread_mutex_unlock(&sp.mu);
+                    state = IM_SCAN_CANCELLED;
+                    break;
+                }
+                size_t end = next;
+                while (end < w.n && end - next < 16 && sp.done[end]) end++;
+                pthread_mutex_unlock(&sp.mu);
+
+                int drc = SQLITE_OK;
+                size_t decided = next;
+                pthread_mutex_lock(&a->mu);
+                for (size_t i = next; i < end; i++) {
+                    if (ok_job_cancelled(job)) {
+                        state = IM_SCAN_CANCELLED;
+                        break;
+                    }
+                    drc = decide(&d, a->db, s->source, w.v, i, 0);
+                    if (drc != SQLITE_OK) break;
+                    decided = i + 1;
+                }
+                pthread_mutex_unlock(&a->mu);
+                if (drc != SQLITE_OK) {
+                    im_log("scan %s: catalog error %d", s->id, drc);
+                    wire_job_fail(job, "internal_error", "scan %s: catalog error %d (%s)", s->id, drc, sqlite3_errstr(drc));
+                    state = IM_SCAN_FAILED;
+                    break;
+                }
+                if (decided > next) {
+                    pthread_mutex_lock(&G.mu);
+                    s->n_pub = decided;
+                    pthread_mutex_unlock(&G.mu);
+                    ok_job_progress(job, (unsigned)decided, (unsigned)w.n, w.v[decided - 1].name);
+                    next = decided;
+                    pthread_mutex_lock(&sp.mu);
+                    sp.next_decide = next;
+                    pthread_cond_broadcast(&sp.cv_work);
+                    pthread_mutex_unlock(&sp.mu);
+                }
+                if (state != IM_SCAN_DONE) break;
+            }
+            pthread_mutex_lock(&sp.mu);
+            sp.stop = 1;
+            pthread_cond_broadcast(&sp.cv_work);
+            pthread_mutex_unlock(&sp.mu);
+            for (int t = 0; t < spawned; t++) pthread_join(th[t], NULL);
+            im_test_stat_peak("scan", sp.peak, spawned);
+            pthread_cond_destroy(&sp.cv_done);
+            pthread_cond_destroy(&sp.cv_work);
+            pthread_mutex_destroy(&sp.mu);
+            free(done);
+        }
+    }
+    if (workers <= 1) {
+        free(done);
+        for (size_t i = 0; i < w.n; i++) {
+            if (ok_job_cancelled(job)) { state = IM_SCAN_CANCELLED; break; }
+            probe(s, areadir, srcrel, &w.v[i], job, hash);
+            if (ok_job_cancelled(job)) { state = IM_SCAN_CANCELLED; break; }
+            pthread_mutex_lock(&a->mu);
+            int drc = decide(&d, a->db, s->source, w.v, i, 0);
+            pthread_mutex_unlock(&a->mu);
+            if (drc != SQLITE_OK) {
+                im_log("scan %s: catalog error %d", s->id, drc);
+                wire_job_fail(job, "internal_error", "scan %s: catalog error %d (%s)", s->id, drc, sqlite3_errstr(drc));
+                state = IM_SCAN_FAILED;
+                break;
+            }
+            pthread_mutex_lock(&G.mu);
+            s->n_pub = i + 1;
+            pthread_mutex_unlock(&G.mu);
+            ok_job_progress(job, (unsigned)(i + 1), (unsigned)w.n, w.v[i].name);
+        }
     }
     decider_free(&d);
     scan_end(s, state);

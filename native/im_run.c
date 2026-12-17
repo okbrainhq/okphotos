@@ -44,7 +44,40 @@ void im_kill_point(const char *point, int64_t idx) {
         raise(SIGKILL);
     }
 }
+
+void im_test_stat_peak(const char *kind, int peak, int workers) {
+    const char *path = getenv("OKPHOTOS_TEST_IMPORT_STATS");
+    if (!path || !*path) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    char line[128];
+    int n = snprintf(line, sizeof line, "%s peak=%d workers=%d\n", kind, peak, workers);
+    if (n > 0) {
+        ssize_t w = write(fd, line, (size_t)n);
+        (void)w;
+    }
+    close(fd);
+}
 #endif
+
+int im_worker_count(size_t items, int max_cap, int io_bound) {
+    if (items <= 1 || max_cap <= 1) return 1;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 2;
+    int w;
+    if (io_bound) {
+        w = (int)(ncpu / 2);
+        if (w < 2 && ncpu >= 2) w = 2;
+    } else {
+        if (ncpu <= 2) w = (int)ncpu;
+        else if (ncpu <= 4) w = (int)ncpu - 1;
+        else w = (int)ncpu - 2;
+    }
+    if (w < 1) w = 1;
+    if (w > max_cap) w = max_cap;
+    if ((size_t)w > items) w = (int)items;
+    return w;
+}
 
 /* ---- catalog helpers (caller holds a->mu) ------------------------------------------------------ */
 
@@ -623,19 +656,24 @@ static int open_source(const im_row *f) {
     return im_open_in(G.root, area == IM_AREA_INBOX ? "inbox" : "originals", rel, 'f');
 }
 
+/* Writes already-rendered buffers to CACHE/previews and CACHE/thumbs (best effort). */
+static void put_rendition_bufs(ok_job *job, const char *rel, const uint8_t rend[32],
+                               const uint8_t *pv, size_t pn, const uint8_t *th, size_t tn) {
+    if (!th || !pv) return;
+    char hex[65];
+    im_hex(rend, 32, hex);
+    if (im_put_rendition(G.root, "previews", hex, pv, pn) != 0 || im_put_rendition(G.root, "thumbs", hex, th, tn) != 0) {
+        im_log("renditions of %s could not be written", hex);
+        wire_job_log(job, "warn", "%s: thumbnail not cached: the cache could not be written", rel); /* run.go describe */
+    }
+}
+
 /* Writes the renditions of a stored file (best effort: a file without them is still imported). */
 static void renditions(ok_job *job, const char *rel, int fd, int fmt, im_meta *m, const uint8_t rend[32], int render) {
     uint8_t *pv = NULL, *th = NULL;
     size_t pn = 0, tn = 0;
     im_describe(fd, fmt, render, m, &pv, &pn, &th, &tn);
-    if (th && pv) {
-        char hex[65];
-        im_hex(rend, 32, hex);
-        if (im_put_rendition(G.root, "previews", hex, pv, pn) != 0 || im_put_rendition(G.root, "thumbs", hex, th, tn) != 0) {
-            im_log("renditions of %s could not be written", hex);
-            wire_job_log(job, "warn", "%s: thumbnail not cached: the cache could not be written", rel); /* run.go describe */
-        }
-    }
+    put_rendition_bufs(job, rel, rend, pv, pn, th, tn);
     free(pv);
     free(th);
 }
@@ -778,55 +816,95 @@ static int recover_row(im_run *r, im_row *f) {
     return s;
 }
 
-/* Copies, catalogues and stores one pending row. Returns SQLITE_OK unless the catalog failed. */
-static int process(im_run *r, im_row *f) {
+/* Prepared state of one pending row (Phase A: copy, hash, single decode+render). */
+enum { RS_PENDING = 0, RS_PREPPING, RS_PREPPED, RS_PREP_ERR, RS_PREP_CANCEL, RS_LINKED, RS_STORING, RS_DONE };
+
+typedef struct run_slot {
+    size_t row;
+    int state;
+    uint8_t sha[32];
+    uint8_t rend[32];
+    im_meta m;
+    uint8_t *pv, *th;
+    size_t pn, tn;
+    const char *err_code;
+    const char *err_msg;
+    int64_t bytes;
+} run_slot;
+
+static void slot_free_bufs(run_slot *s) {
+    free(s->pv);
+    free(s->th);
+    s->pv = s->th = NULL;
+    s->pn = s->tn = 0;
+}
+
+/* Phase A: copy source to tmp/<idx>.part while hashing, then single decode+render.
+ * Returns RS_PREPPED, RS_PREP_ERR (err_code/err_msg set), or RS_PREP_CANCEL. */
+static int prep_row(im_run *r, const im_row *f, run_slot *s) {
+    s->err_code = s->err_msg = NULL;
+    s->bytes = 0;
     int src = open_source(f);
     if (src < 0) {
-        return im_fail_file(r, f, src == -IM_E_NOTFOUND ? "source_missing" : "read_error",
-                         src == -IM_E_NOTFOUND ? "the source file is gone" : "the source file cannot be read");
+        s->err_code = src == -IM_E_NOTFOUND ? "source_missing" : "read_error";
+        s->err_msg = src == -IM_E_NOTFOUND ? "the source file is gone" : "the source file cannot be read";
+        return RS_PREP_ERR;
     }
     struct stat st;
     if (fstat(src, &st) != 0 || st.st_size != f->size || im_mtime_ns(&st) != f->mtime_ns) {
         close(src);
-        return im_fail_file(r, f, "source_changed", "the file changed since the scan");
+        s->err_code = "source_changed";
+        s->err_msg = "the file changed since the scan";
+        return RS_PREP_ERR;
     }
     int64_t free_b = im_free_bytes(G.root);
     if (free_b >= 0 && free_b - f->size < IM_MIN_FREE) {
         close(src);
-        return im_fail_file(r, f, "no_space", "not enough free space for this file");
+        s->err_code = "no_space";
+        s->err_msg = "not enough free space for this file";
+        return RS_PREP_ERR;
     }
     char part[32];
     part_name(f, part, sizeof part);
     unlinkat(r->tmp, part, 0);
-    uint8_t sha[32];
     int64_t copied = 0;
-    int c = im_copy_hash(src, r->tmp, part, f->size, sha, &copied, r->job);
+    int c = im_copy_hash(src, r->tmp, part, f->size, s->sha, &copied, r->job);
     close(src);
-    r->bytes_done += copied < f->size ? copied : f->size; /* run.go copyOne: chunks written, never past the size */
+    s->bytes = copied < f->size ? copied : f->size;
     if (c != 0) {
-        if (ok_job_cancelled(r->job)) return SQLITE_OK; /* stays pending: cancelled below */
-        return im_fail_file(r, f, c == -IM_E_SPACE ? "no_space" : "read_error", "the file could not be copied");
+        if (ok_job_cancelled(r->job)) return RS_PREP_CANCEL;
+        s->err_code = c == -IM_E_SPACE ? "no_space" : "read_error";
+        s->err_msg = "the file could not be copied";
+        return RS_PREP_ERR;
     }
-    if (copied != f->size || (f->has_scan_sha && memcmp(sha, f->scan_sha, 32) != 0)) {
+    if (copied != f->size || (f->has_scan_sha && memcmp(s->sha, f->scan_sha, 32) != 0)) {
         unlinkat(r->tmp, part, 0);
-        return im_fail_file(r, f, "source_changed", "the file changed since the scan");
+        s->err_code = "source_changed";
+        s->err_msg = "the file changed since the scan";
+        return RS_PREP_ERR;
     }
     im_fsync_dir(r->tmp);
     im_kill_point("copied", f->idx);
-    /* First decode (metadata) from the private copy. */
     int pfd = openat(r->tmp, part, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    im_meta m;
-    memset(&m, 0, sizeof m);
-    m.orientation = 1;
+    memset(&s->m, 0, sizeof s->m);
+    s->m.orientation = 1;
     if (pfd >= 0) {
-        uint8_t *pv, *th;
-        size_t pn, tn;
-        im_describe(pfd, f->fmt, 0, &m, &pv, &pn, &th, &tn);
+        im_describe(pfd, f->fmt, 1, &s->m, &s->pv, &s->pn, &s->th, &s->tn);
+        close(pfd);
     }
-    int truncated = (f->damaged && strcmp(f->damaged, "truncated") == 0) || m.truncated;
-    newasset na = {.sha = sha, .size = f->size, .fmt = f->fmt, .damaged = truncated, .source_path = f->source_path,
-                   .import_id = r->id, .tier = "working", .m = &m};
-    memcpy(na.rend, sha, 32);
+    return RS_PREPPED;
+}
+
+/* Ordered commit + hard-link of a prepped row. Returns SQLITE_OK (with *linked = 1 when Phase B
+ * should write renditions & mark_stored, or *linked = 0 when dup/failed), or an SQLite error. */
+static int commit_and_link(im_run *r, im_row *f, run_slot *s, int *linked) {
+    *linked = 0;
+    char part[32];
+    part_name(f, part, sizeof part);
+    int truncated = (f->damaged && strcmp(f->damaged, "truncated") == 0) || s->m.truncated;
+    newasset na = {.sha = s->sha, .size = f->size, .fmt = f->fmt, .damaged = truncated, .source_path = f->source_path,
+                   .import_id = r->id, .tier = "working", .m = &s->m};
+    memcpy(na.rend, s->sha, 32);
 
     /* a->tier_mu from the transaction that inserts the asset to the link of its file: nobody
      * judges (verify) or moves (storage) the pair in between. */
@@ -837,13 +915,13 @@ static int process(im_run *r, im_row *f) {
     int trash_only = 0, dfd = -1;
     char *fpath = NULL, *name = NULL, *orig = NULL, *wp = NULL;
     int rc = im_q_exec(db, "BEGIN IMMEDIATE");
-    if (rc == SQLITE_OK) rc = im_match_sha(db, sha, &dup, &trash_only);
+    if (rc == SQLITE_OK) rc = im_match_sha(db, s->sha, &dup, &trash_only);
     if (rc == SQLITE_OK && dup) {
         rc = im_q_run(db, "UPDATE import_files SET state = 'duplicate', dup_of = ?1, sha = ?2 WHERE import_id = ?3 AND idx = ?4",
-                   "ibti", dup, sha, r->id, f->idx);
+                   "ibti", dup, s->sha, r->id, f->idx);
     } else if (rc == SQLITE_OK) {
         if (trash_only) {
-            if (im_derived_sha(sha, na.rend) == 0) na.derived = 1;
+            if (im_derived_sha(s->sha, na.rend) == 0) na.derived = 1;
             else rc = SQLITE_ERROR;
         }
         if (rc == SQLITE_OK) rc = im_ensure_folder(db, f->folder, &folder_id, &fpath);
@@ -857,10 +935,10 @@ static int process(im_run *r, im_row *f) {
         if (rc == SQLITE_OK) rc = (wp = im_printf("%s/%s", fpath, name)) ? SQLITE_OK : SQLITE_NOMEM;
         if (rc == SQLITE_OK) rc = insert_asset(db, &na, folder_id, name, wp, wp, &asset_id);
         if (rc == SQLITE_OK) {
-            const char *code = m.problem[0] ? m.problem : NULL;
+            const char *code = s->m.problem[0] ? s->m.problem : NULL;
             rc = im_q_run(db, "UPDATE import_files SET state = 'inserted', asset_id = ?1, dest_name = ?2, sha = ?3, damaged = ?4,"
                            " error = ?5, message = ?6 WHERE import_id = ?7 AND idx = ?8", "itbttt" "ti",
-                       asset_id, name, sha, truncated ? "truncated" : (f->damaged ? f->damaged : NULL), code,
+                       asset_id, name, s->sha, truncated ? "truncated" : (f->damaged ? f->damaged : NULL), code,
                        code ? "the first decode reported a problem" : NULL, r->id, f->idx);
         }
     }
@@ -872,49 +950,147 @@ static int process(im_run *r, im_row *f) {
     free(wp);
     if (rc != SQLITE_OK || dup) pthread_mutex_unlock(&r->a->tier_mu);
     if (rc != SQLITE_OK) {
-        if (pfd >= 0) close(pfd);
         unlinkat(r->tmp, part, 0);
+        slot_free_bufs(s);
         free(fpath);
         free(name);
         im_log("import %s: %s: catalog error %d", r->id, f->rel, rc);
         return im_fail_file(r, f, "internal_error", "the catalog refused the file");
     }
     if (dup) {
-        if (pfd >= 0) close(pfd);
         unlinkat(r->tmp, part, 0);
+        slot_free_bufs(s);
         im_set_state(f, "duplicate");
         f->dup_of = dup;
-        memcpy(f->sha, sha, 32);
+        memcpy(f->sha, s->sha, 32);
         f->has_sha = 1;
         return SQLITE_OK;
     }
-    if (m.problem[0] && strcmp(m.problem, "no_preview") != 0) /* run.go describe */
-        wire_job_log(r->job, "warn", "%s: imported without metadata or preview: the first decode reported %s", f->rel, m.problem);
+    if (s->m.problem[0] && strcmp(s->m.problem, "no_preview") != 0) /* run.go describe */
+        wire_job_log(r->job, "warn", "%s: imported without metadata or preview: the first decode reported %s", f->rel, s->m.problem);
     im_set_state(f, "inserted");
     f->asset_id = asset_id;
-    memcpy(f->sha, sha, 32);
+    memcpy(f->sha, s->sha, 32);
     f->has_sha = 1;
     free(f->dest_name);
     f->dest_name = name;
     if (truncated) { free(f->damaged); f->damaged = im_strdup("truncated"); }
     im_kill_point("inserted", f->idx);
-    int linked = link_part(r, f, fpath);
+    int lrc = link_part(r, f, fpath);
     pthread_mutex_unlock(&r->a->tier_mu);
-    if (linked != 0) {
-        if (pfd >= 0) close(pfd);
-        free(fpath);
+    free(fpath);
+    if (lrc != 0) {
+        slot_free_bufs(s);
         return recover_row(r, f) == SQLITE_OK && strcmp(f->state, "pending") == 0
                    ? im_fail_file(r, f, "write_error", "the file could not be stored")
                    : SQLITE_OK;
     }
-    free(fpath);
     im_kill_point("linked", f->idx);
-    if (pfd >= 0) {
-        im_meta m2;
-        renditions(r->job, f->rel, pfd, f->fmt, &m2, na.rend, 1);
-        close(pfd);
-    }
+    memcpy(s->rend, na.rend, 32);
+    *linked = 1;
+    return SQLITE_OK;
+}
+
+/* Copies, catalogues and stores one pending row (serial path). */
+static int process(im_run *r, im_row *f) {
+    run_slot s;
+    memset(&s, 0, sizeof s);
+    int st = prep_row(r, f, &s);
+    r->bytes_done += s.bytes;
+    if (st == RS_PREP_CANCEL) return SQLITE_OK;
+    if (st == RS_PREP_ERR) return im_fail_file(r, f, s.err_code, s.err_msg);
+    int linked = 0;
+    int rc = commit_and_link(r, f, &s, &linked);
+    if (rc != SQLITE_OK || !linked) return rc;
+    put_rendition_bufs(r->job, f->rel, s.rend, s.pv, s.pn, s.th, s.tn);
+    slot_free_bufs(&s);
     return mark_stored(r, f);
+}
+
+typedef struct run_pipe {
+    im_run *r;
+    run_slot *slots;
+    size_t nw;
+    size_t window;
+    pthread_mutex_t mu;
+    pthread_cond_t cv_work;
+    pthread_cond_t cv_main;
+    size_t next_prep;
+    size_t next_commit;
+    size_t store_scan;
+    int pending_store;
+    int stop_prep;
+    int all_committed;
+    int fatal;
+    int active;
+    int peak;
+} run_pipe;
+
+static void *native_import_worker(void *arg) {
+    run_pipe *p = arg;
+    im_run *r = p->r;
+    for (;;) {
+        int mode = 0; /* 1 = Phase A (prep), 2 = Phase B (store renditions + mark_stored) */
+        size_t pick = p->nw;
+        pthread_mutex_lock(&p->mu);
+        for (;;) {
+            /* Priority: Phase B drains linked rows, frees memory, and always finishes on cancel. */
+            while (p->store_scan < p->nw && p->slots[p->store_scan].state == RS_DONE)
+                p->store_scan++;
+            for (size_t i = p->store_scan; i < p->nw && i < p->next_commit; i++) {
+                if (p->slots[i].state == RS_LINKED) {
+                    pick = i;
+                    mode = 2;
+                    break;
+                }
+            }
+            if (mode) break;
+            if (!p->stop_prep && !p->fatal && !ok_job_cancelled(r->job) &&
+                p->next_prep < p->nw && p->next_prep < p->next_commit + p->window) {
+                pick = p->next_prep++;
+                mode = 1;
+                break;
+            }
+            if (p->all_committed && p->pending_store == 0) break;
+            pthread_cond_wait(&p->cv_work, &p->mu);
+        }
+        if (!mode) {
+            pthread_mutex_unlock(&p->mu);
+            break;
+        }
+        p->slots[pick].state = mode == 1 ? RS_PREPPING : RS_STORING;
+        size_t row = p->slots[pick].row;
+        p->active++;
+        if (p->active > p->peak) p->peak = p->active;
+        pthread_mutex_unlock(&p->mu);
+
+        if (mode == 1) {
+            int st = prep_row(r, &r->rows[row], &p->slots[pick]);
+            pthread_mutex_lock(&p->mu);
+            p->active--;
+            p->slots[pick].state = st;
+            pthread_cond_signal(&p->cv_main);
+            pthread_mutex_unlock(&p->mu);
+        } else {
+            run_slot *s = &p->slots[pick];
+            im_row *f = &r->rows[row];
+            put_rendition_bufs(r->job, f->rel, s->rend, s->pv, s->pn, s->th, s->tn);
+            slot_free_bufs(s);
+            int rc = mark_stored(r, f);
+            pthread_mutex_lock(&p->mu);
+            p->active--;
+            s->state = RS_DONE;
+            p->pending_store--;
+            if (rc != SQLITE_OK) {
+                p->fatal = 1;
+                p->stop_prep = 1;
+            }
+            pthread_cond_signal(&p->cv_main);
+            if (p->all_committed && p->pending_store == 0) pthread_cond_broadcast(&p->cv_work);
+            pthread_mutex_unlock(&p->mu);
+        }
+    }
+    return NULL;
 }
 
 /* run.go stack: RAW+JPEG pairs of this import (same folder, same final base name) become one
@@ -1199,18 +1375,130 @@ int im_import_job(ok_job *job, void *arg) {
     count_work(&r);
     ok_job_progress(job, r.done, r.total, "");
     publish(&r, "copy", 0);
-    for (size_t i = 0; i < r.n && !failed; i++) {
-        im_row *f = &r.rows[i];
-        if (strcmp(f->state, "pending") != 0) continue;
-        if (ok_job_cancelled(job)) { cancelled = 1; break; }
-        if (process(&r, f) != SQLITE_OK) failed = 1;
-        if (strcmp(f->state, "pending") == 0) {
-            if (ok_job_cancelled(job)) { cancelled = 1; break; }
-            continue;
+    size_t nw = 0;
+    for (size_t i = 0; i < r.n && !failed; i++)
+        if (strcmp(r.rows[i].state, "pending") == 0) nw++;
+    int workers = im_worker_count(nw, 8, 0);
+#ifdef APP_TEST_HOOKS
+    /* Preserve strict sequential copied:IDX crash-hook order in native-layout crash tests. */
+    const char *kh = getenv("OKPHOTOS_IMPORT_KILL_AT");
+    if (kh && *kh) workers = 1;
+#endif
+    run_slot *slots = (!failed && nw > 1 && workers > 1) ? calloc(nw, sizeof *slots) : NULL;
+    if (!slots) workers = 1;
+    if (slots) {
+        size_t pos = 0;
+        for (size_t i = 0; i < r.n; i++)
+            if (strcmp(r.rows[i].state, "pending") == 0) { slots[pos].row = i; slots[pos++].state = RS_PENDING; }
+        run_pipe p;
+        memset(&p, 0, sizeof p);
+        p.r = &r;
+        p.slots = slots;
+        p.nw = nw;
+        p.window = (size_t)workers * 2 + 2;
+        pthread_mutex_init(&p.mu, NULL);
+        pthread_cond_init(&p.cv_work, NULL);
+        pthread_cond_init(&p.cv_main, NULL);
+        pthread_t th[8];
+        int spawned = 0;
+        for (int t = 0; t < workers && t < 8; t++) {
+            if (pthread_create(&th[spawned], NULL, native_import_worker, &p) == 0) spawned++;
         }
-        r.done++;
-        ok_job_progress(job, r.done, r.total, base_name(f->rel));
-        publish(&r, "copy", 0);
+        if (spawned == 0) {
+            pthread_cond_destroy(&p.cv_main);
+            pthread_cond_destroy(&p.cv_work);
+            pthread_mutex_destroy(&p.mu);
+            free(slots);
+            slots = NULL;
+            workers = 1;
+        } else {
+            for (size_t k = 0; k < nw && !failed; k++) {
+                int st = RS_PENDING;
+                pthread_mutex_lock(&p.mu);
+                for (;;) {
+                    st = p.slots[k].state;
+                    if (p.fatal) { failed = 1; break; }
+                    if (ok_job_cancelled(job)) { cancelled = 1; p.stop_prep = 1; break; }
+                    if (st == RS_PREPPED || st == RS_PREP_ERR || st == RS_PREP_CANCEL) break;
+                    struct timespec ts;
+                    clock_gettime(CLOCK_REALTIME, &ts);
+                    ts.tv_nsec += 25 * 1000000L;
+                    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+                    pthread_cond_timedwait(&p.cv_main, &p.mu, &ts);
+                }
+                pthread_mutex_unlock(&p.mu);
+                if (failed || cancelled) break;
+                im_row *f = &r.rows[p.slots[k].row];
+                r.bytes_done += p.slots[k].bytes;
+                if (st == RS_PREP_CANCEL) {
+                    if (ok_job_cancelled(job)) { cancelled = 1; break; }
+                    continue;
+                }
+                if (st == RS_PREP_ERR) {
+                    if (im_fail_file(&r, f, p.slots[k].err_code, p.slots[k].err_msg) != SQLITE_OK) { failed = 1; break; }
+                    pthread_mutex_lock(&p.mu);
+                    p.slots[k].state = RS_DONE;
+                    p.next_commit = k + 1;
+                    pthread_cond_broadcast(&p.cv_work);
+                    pthread_mutex_unlock(&p.mu);
+                    r.done++;
+                    ok_job_progress(job, r.done, r.total, base_name(f->rel));
+                    publish(&r, "copy", 0);
+                    continue;
+                }
+                int linked = 0;
+                if (commit_and_link(&r, f, &p.slots[k], &linked) != SQLITE_OK) { failed = 1; break; }
+                pthread_mutex_lock(&p.mu);
+                if (linked) {
+                    p.slots[k].state = RS_LINKED;
+                    p.pending_store++;
+                } else {
+                    p.slots[k].state = RS_DONE;
+                }
+                p.next_commit = k + 1;
+                pthread_cond_broadcast(&p.cv_work);
+                pthread_mutex_unlock(&p.mu);
+                r.done++;
+                ok_job_progress(job, r.done, r.total, base_name(f->rel));
+                publish(&r, "copy", 0);
+            }
+            pthread_mutex_lock(&p.mu);
+            p.stop_prep = 1;
+            p.all_committed = 1;
+            pthread_cond_broadcast(&p.cv_work);
+            pthread_mutex_unlock(&p.mu);
+            for (int t = 0; t < spawned; t++) pthread_join(th[t], NULL);
+            if (p.fatal) failed = 1;
+            /* Clean up any lookahead parts that were prepped after cancel/failure. */
+            for (size_t k = 0; k < nw; k++) {
+                if (p.slots[k].state == RS_PREPPED) {
+                    char part[32];
+                    part_name(&r.rows[p.slots[k].row], part, sizeof part);
+                    unlinkat(r.tmp, part, 0);
+                }
+                slot_free_bufs(&p.slots[k]);
+            }
+            im_test_stat_peak("native_import", p.peak, spawned);
+            pthread_cond_destroy(&p.cv_main);
+            pthread_cond_destroy(&p.cv_work);
+            pthread_mutex_destroy(&p.mu);
+            free(slots);
+        }
+    }
+    if (workers <= 1) {
+        for (size_t i = 0; i < r.n && !failed; i++) {
+            im_row *f = &r.rows[i];
+            if (strcmp(f->state, "pending") != 0) continue;
+            if (ok_job_cancelled(job)) { cancelled = 1; break; }
+            if (process(&r, f) != SQLITE_OK) failed = 1;
+            if (strcmp(f->state, "pending") == 0) {
+                if (ok_job_cancelled(job)) { cancelled = 1; break; }
+                continue;
+            }
+            r.done++;
+            ok_job_progress(job, r.done, r.total, base_name(f->rel));
+            publish(&r, "copy", 0);
+        }
     }
     if (ok_job_cancelled(job)) cancelled = 1;
     if (cancelled && !failed && app_stopping()) {

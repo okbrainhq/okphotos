@@ -310,9 +310,14 @@ void im_report(im_run *r, int logged, int cancelled); /* the job result; logged:
 #ifdef APP_TEST_HOOKS
 /* OKPHOTOS_IMPORT_KILL_AT=POINT:IDX: SIGKILL at POINT for the file IDX (hooks build only). */
 void im_kill_point(const char *point, int64_t idx);
+/* OKPHOTOS_TEST_IMPORT_STATS=PATH: records peak active worker concurrency (hooks build only). */
+void im_test_stat_peak(const char *kind, int peak, int workers);
 #else
 #define im_kill_point(point, idx) ((void)0)
+#define im_test_stat_peak(kind, peak, workers) ((void)0)
 #endif
+/* Bounded worker count for parallel scan/import stages, avoiding oversubscription. */
+int im_worker_count(size_t items, int max_cap, int io_bound);
 
 /* Records the plan of an import (a->mu NOT held). Returns 0 with *import_id set, or an HTTP
  * status with *param and *msg describing a 400. */
@@ -423,6 +428,8 @@ const char *im_go_develop_reason(int fmt, int damaged, const im_meta *m);
 /* runner.describe: the first decode of fd, its rev-0 renditions (and the embedded JPEG, when
  * cached) in CACHE keyed by sha; *has_embedded as ingest's hasEmbedded. */
 void im_go_describe(app *a, int fd, int fmt, const uint8_t sha[32], im_meta *m, int *has_embedded);
+void im_go_describe_caps(app *a, int fd, int fmt, const uint8_t sha[32], int64_t prev_cap, int64_t emb_cap,
+                         im_meta *m, int *has_embedded);
 void im_go_seed(app *a, const uint8_t file_sha[32], const uint8_t rend[32]); /* cache.SeedRenditions */
 /* storage (st_ops.c): the hand-off; with a->mu held, then storage_kick after commit. */
 int storage_queue_store_locked(app *a, long long asset_id);
