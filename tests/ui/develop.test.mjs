@@ -804,17 +804,18 @@ test("Camera B&W is an editable starting point, not a replacement for saved adju
   assert.equal(camera.curve.rgb[1][1], 0.65);
 });
 
-test("Camera Color uses editable RAW settings and switches back without leaving the camera mix behind", () => {
+test("Camera Color uses Leica Q2 Color profile with clean sliders and switches back cleanly", () => {
   const original = S.fullParams({profile: "leica-original", look: "linear", sharpen: {amount: 0}});
   const color = S.withTreatment(original, S.CAMERA_COLOR);
-  assert.equal(color.profile, "auto");
+  assert.equal(color.profile, "leica-q2-color");
   assert.equal(color.look, "standard");
   assert.equal(color.sharpen.amount, 40);
-  assert.ok(color.saturation > -100 && color.saturation < 0);
+  assert.equal(color.saturation, 0);
   assert.ok(color.curve.rgb.some(([x, y]) => y > x));
-  assert.notDeepEqual(color.hsl, S.GENERIC_DEFAULTS.hsl);
+  assert.deepEqual(color.hsl, S.GENERIC_DEFAULTS.hsl);
   const saved = S.canonical(color);
   assert.equal(S.check(saved), null);
+  assert.equal(saved.profile, "leica-q2-color");
   const reopened = S.fullParams(saved);
   assert.ok(S.sameTreatment(reopened, S.CAMERA_COLOR));
   assert.deepEqual(S.withTreatment(reopened, S.GENERIC_DEFAULTS), S.GENERIC_DEFAULTS);
@@ -822,9 +823,17 @@ test("Camera Color uses editable RAW settings and switches back without leaving 
   assert.deepEqual(S.withTreatment(reopened, original), original);
   assert.deepEqual(S.withTreatment(S.CAMERA_BW, S.CAMERA_COLOR), color);
   color.curve.rgb[1][1] = 0.05;
-  color.hsl.h[0] = 0;
   assert.ok(!S.sameTreatment(color, S.CAMERA_COLOR));
   assert.deepEqual(S.CAMERA_COLOR, reopened, "editing the result must not mutate the treatment");
+
+  // Switching off an older saved Camera Color edit resets its untouched legacy HSL mix.
+  const legacy = S.fullParams({
+    saturation: -22,
+    curve: {rgb: S.CAMERA_COLOR.curve.rgb},
+    hsl: {h: [34, -5, -12, 34, 6, 3, -2, 76], s: [6, 13, -4, 0, 0, -6, -8, -14], l: [7, 0, -2, -3, 4, 16, 12, 9]},
+  });
+  assert.deepEqual(S.withTreatment(legacy, S.CAMERA_COLOR), S.CAMERA_COLOR);
+  assert.deepEqual(S.withTreatment(legacy, S.GENERIC_DEFAULTS), S.GENERIC_DEFAULTS);
 });
 
 test("Camera Color preserves manual adjustments, including a custom mixer", () => {

@@ -36,11 +36,15 @@ void okp__k_colour_avx2(const okp__colour *c, float *restrict r, float *restrict
     const float *cb = okp__cs()->cbrt;
     const float (*tl)[3] = c->to_lms, (*fl)[3] = c->from_lms;
     const float (*ta)[3] = c->to_lab, (*fa)[3] = c->from_lab;
+    const int q2_look = (c->flags & OKP__COLOUR_Q2_LOOK) != 0;
     const int hsl = (c->flags & OKP__COLOUR_HSL) != 0;
     const int chroma = (c->flags & (OKP__COLOUR_VIBRANCE | OKP__COLOUR_SATURATION)) != 0;
+    const okp__q2_look_tables *q2 = q2_look ? okp__q2_look() : NULL;
     const float vc0f = OKP__VIBRANCE_C0 * OKP__VIBRANCE_C0, lc0f = OKP__HSL_L_C0 * OKP__HSL_L_C0;
+    const float q2_c0f = OKP__Q2_LOOK_C0 * OKP__Q2_LOOK_C0, q2_lc0f = OKP__Q2_LOOK_LC0 * OKP__Q2_LOOK_LC0;
     const __m256 vib = _mm256_set1_ps(c->vibrance), sat = _mm256_set1_ps(c->saturation);
     const __m256 vc0 = _mm256_set1_ps(vc0f), lc0 = _mm256_set1_ps(lc0f), one = _mm256_set1_ps(1.0f);
+    const __m256 q2_c0 = _mm256_set1_ps(q2_c0f), q2_lc0 = _mm256_set1_ps(q2_lc0f), two = _mm256_set1_ps(2.0f);
     const __m256 tl01 = _mm256_set1_ps(tl[0][1]), tl02 = _mm256_set1_ps(tl[0][2]);
     const __m256 tl11 = _mm256_set1_ps(tl[1][1]), tl12 = _mm256_set1_ps(tl[1][2]);
     const __m256 tl21 = _mm256_set1_ps(tl[2][1]), tl22 = _mm256_set1_ps(tl[2][2]);
@@ -71,6 +75,37 @@ void okp__k_colour_avx2(const okp__colour *c, float *restrict r, float *restrict
         __m256 A = _mm256_add_ps(_mm256_mul_ps(ta11, dm), _mm256_mul_ps(ta12, ds));
         __m256 B = _mm256_add_ps(_mm256_mul_ps(ta21, dm), _mm256_mul_ps(ta22, ds));
 
+        if (q2_look) {
+            const __m256 c2 = _mm256_add_ps(_mm256_mul_ps(A, A), _mm256_mul_ps(B, B));
+            const __m256 u = hue_index(A, B);
+            const __m256i k = _mm256_cvttps_epi32(u);
+            const __m256 f = _mm256_sub_ps(u, _mm256_cvtepi32_ps(k));
+            __m256 a0, a1;
+            a0 = _mm256_i32gather_ps(q2->t_lo, k, 4), a1 = _mm256_i32gather_ps(q2->t_lo + 1, k, 4);
+            const __m256 t_lo = _mm256_add_ps(a0, _mm256_mul_ps(f, _mm256_sub_ps(a1, a0)));
+            a0 = _mm256_i32gather_ps(q2->t_hi, k, 4), a1 = _mm256_i32gather_ps(q2->t_hi + 1, k, 4);
+            const __m256 t_hi = _mm256_add_ps(a0, _mm256_mul_ps(f, _mm256_sub_ps(a1, a0)));
+            a0 = _mm256_i32gather_ps(q2->c_lo, k, 4), a1 = _mm256_i32gather_ps(q2->c_lo + 1, k, 4);
+            const __m256 c_lo = _mm256_add_ps(a0, _mm256_mul_ps(f, _mm256_sub_ps(a1, a0)));
+            a0 = _mm256_i32gather_ps(q2->c_hi, k, 4), a1 = _mm256_i32gather_ps(q2->c_hi + 1, k, 4);
+            const __m256 c_hi = _mm256_add_ps(a0, _mm256_mul_ps(f, _mm256_sub_ps(a1, a0)));
+            a0 = _mm256_i32gather_ps(q2->l_lo, k, 4), a1 = _mm256_i32gather_ps(q2->l_lo + 1, k, 4);
+            const __m256 l_lo = _mm256_add_ps(a0, _mm256_mul_ps(f, _mm256_sub_ps(a1, a0)));
+            a0 = _mm256_i32gather_ps(q2->l_hi, k, 4), a1 = _mm256_i32gather_ps(q2->l_hi + 1, k, 4);
+            const __m256 l_hi = _mm256_add_ps(a0, _mm256_mul_ps(f, _mm256_sub_ps(a1, a0)));
+            const __m256 wc = _mm256_div_ps(c2, _mm256_add_ps(c2, q2_c0));
+            const __m256 wlc = _mm256_div_ps(c2, _mm256_add_ps(c2, q2_lc0));
+            const __m256 tu = _mm256_add_ps(t_lo, _mm256_mul_ps(wc, t_hi));
+            const __m256 tu2 = _mm256_mul_ps(tu, tu);
+            const __m256 inv = _mm256_div_ps(one, _mm256_add_ps(one, tu2));
+            const __m256 cs = _mm256_mul_ps(_mm256_sub_ps(one, tu2), inv);
+            const __m256 sn = _mm256_mul_ps(_mm256_mul_ps(two, tu), inv);
+            const __m256 sc = _mm256_add_ps(c_lo, _mm256_mul_ps(wc, c_hi));
+            const __m256 na = _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(A, cs), _mm256_mul_ps(B, sn)), sc);
+            B = _mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(A, sn), _mm256_mul_ps(B, cs)), sc);
+            A = na;
+            L = _mm256_mul_ps(L, _mm256_add_ps(_mm256_add_ps(one, _mm256_mul_ps(l_lo, wlc)), _mm256_mul_ps(l_hi, wc)));
+        }
         if (hsl) {
             const __m256 c2 = _mm256_add_ps(_mm256_mul_ps(A, A), _mm256_mul_ps(B, B));
             const __m256 u = hue_index(A, B);

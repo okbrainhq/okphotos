@@ -428,7 +428,7 @@ static void test_camera(void)
     CHECK_EQ_INT(ic.generic, 0);
     okp_base *b = fake_base(img, 48, 32);
     okp_params p;
-    const char *ids[] = {"auto", "sony_ilce-7m4", "leica_q2", "no_such_profile"};
+    const char *ids[] = {"auto", "sony_ilce-7m4", "leica_q2", "leica-q2-color", "no_such_profile"};
     for (size_t k = 0; k < sizeof ids / sizeof ids[0]; k++) {
         linear_params(&p);
         snprintf(p.profile, sizeof p.profile, "%s", ids[k]);
@@ -448,7 +448,7 @@ static void test_camera(void)
         double one[3] = {0.4, 0.4, 0.4};
         fill(b, one);
         okp_wb_pick pk = pick_and_check(b, &p, 0, 0.25, 0.75, ids[k]);
-        if (strcmp(id, "auto") == 0 || strcmp(id, "leica_q2") == 0) {
+        if (strcmp(id, "auto") == 0 || strcmp(id, "leica_q2") == 0 || strcmp(id, "leica-q2-color") == 0) {
             CHECK_NEAR(pk.temp, ic.temp, ic.temp * 1e-6);
             CHECK_NEAR(pk.tint, ic.tint, 1e-3);
         }

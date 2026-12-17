@@ -39,6 +39,86 @@ const okp__profile *okp__profile_for_container(const okp__container *ct)
     return okp__profile_find_model(ct->exif.model);
 }
 
+static int container_is_leica_q2(const okp__container *ct)
+{
+    const okp__profile *p = okp__profile_for_container(ct);
+    return p && strcmp(p->id, "leica_q2") == 0;
+}
+
+int okp__profile_is_leica_q2_color(const okp_image *img, const char *profile_id)
+{
+    if (!img || !profile_id || strcmp(profile_id, OKP__PROFILE_LEICA_Q2_COLOR) != 0) return 0;
+    return container_is_leica_q2(okp__image_container(img));
+}
+
+/*
+ * Builds a DNG ForwardMatrix pair for "leica-q2-color" directly from the resolved dual-illuminant
+ * ColorMatrix1/2 (keeping ColorMatrix1/2 unchanged so white-balance temp/tint and WB picking
+ * match leica_q2 identically):
+ *   - D50 calibration (index 1, higher CCT): exact colorimetric ForwardMatrix from ColorMatrix2.
+ *   - Illum A calibration (index 0, lower CCT): 45% exact Illum A ForwardMatrix + 55% D50
+ *     ForwardMatrix, taming the tungsten CM1 red-to-blue crosstalk (+0.43 R->B in Rec.2020)
+ *     while keeping white -> D50 exact and preserving warm-light skin/orange calibration.
+ */
+#define Q2_COLOR_ILLUM_A_BLEND 0.45
+
+static int fm_from_cm_at(const double cm[9], uint32_t illum_code, double fm[9])
+{
+    double xy[2], xyz[3], cam[3], rn[3], inv_cm[9], ca[9], d50[3], w[3];
+    if (okp__illuminant_xy(illum_code, xy) != 0) return -1;
+    okp__xy_to_xyz(xy, xyz);
+    okp__m3_vec(cm, xyz, cam);
+    if (!(cam[0] > 0.0 && cam[1] > 0.0 && cam[2] > 0.0) || !isfinite(cam[0] + cam[1] + cam[2])) return -1;
+    rn[0] = cam[0] / cam[1];
+    rn[1] = 1.0;
+    rn[2] = cam[2] / cam[1];
+    if (okp__m3_inv(cm, inv_cm) != 0) return -1;
+    okp__bradford(xy, okp__xy_d50, ca);
+    okp__m3_mul(ca, inv_cm, fm);
+    okp__m3_scale_cols(fm, rn, fm);
+    double one[3] = {1.0, 1.0, 1.0};
+    okp__m3_vec(fm, one, w);
+    if (!(w[0] > 0.0 && w[1] > 0.0 && w[2] > 0.0) || !isfinite(w[0] + w[1] + w[2])) return -1;
+    okp__xy_to_xyz(okp__xy_d50, d50);
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) fm[i * 3 + j] *= d50[i] / w[i];
+    return 0;
+}
+
+static int apply_q2_color_fm(okp__img_color *out, okp_err *err)
+{
+    if (out->cam.n != 2 || out->cam.has_fm) return OKP_OK;
+    double fm0[9], fm1[9], blend[9], inv[9];
+    if (fm_from_cm_at(out->cam.cm[0], out->cam.illuminant[0], fm0) != 0
+        || fm_from_cm_at(out->cam.cm[1], out->cam.illuminant[1], fm1) != 0)
+        return OKP_OK;
+    for (int k = 0; k < 9; k++)
+        blend[k] = (1.0 - Q2_COLOR_ILLUM_A_BLEND) * fm1[k] + Q2_COLOR_ILLUM_A_BLEND * fm0[k];
+    if (okp__m3_inv(blend, inv) != 0 || okp__m3_inv(fm1, inv) != 0) return OKP_OK;
+
+    memcpy(out->cam.fm[0], blend, sizeof out->cam.fm[0]);
+    memcpy(out->cam.fm[1], fm1, sizeof out->cam.fm[1]);
+    out->cam.has_fm = 1;
+
+    if (okp__cam_to_xyz_d50(&out->cam, out->neutral, out->white_xy, out->cam_to_xyz_d50) != 0
+        || okp__cam_to_work(&out->cam, out->neutral, out->white_xy, out->cam_to_work) != 0)
+        return okp__fail(err, OKP_E_FORMAT, "the colour matrices cannot be inverted (profile \"%s\")",
+                         OKP__PROFILE_LEICA_Q2_COLOR);
+    for (int i = 0; i < 3; i++) {
+        double sum = out->cam_to_work[i * 3] + out->cam_to_work[i * 3 + 1] + out->cam_to_work[i * 3 + 2];
+        if (!(fabs(sum - 1.0) < 1e-9))
+            return okp__fail(err, OKP_E_FORMAT, "the colour matrices do not map white to white (profile \"%s\")",
+                             OKP__PROFILE_LEICA_Q2_COLOR);
+    }
+    double ref_xy[2], ref_work[9];
+    if (okp__cam_white(&out->cam, out->temp, out->tint, ref_xy, out->ref_neutral, NULL) < 0
+        || okp__cam_to_work(&out->cam, out->ref_neutral, ref_xy, ref_work) != 0
+        || okp__m3_inv(ref_work, out->ref_work_to_cam) != 0)
+        return okp__fail(err, OKP_E_FORMAT, "the colour matrices cannot be inverted (profile \"%s\")",
+                         OKP__PROFILE_LEICA_Q2_COLOR);
+    return OKP_OK;
+}
+
 /* ---- levels ---- */
 
 static void resolve_levels(okp__levels *lv, const okp__profile *p, const okp__container *ct)
@@ -204,8 +284,13 @@ int okp__ct_color_init(okp__img_color *ic, const okp__container *ct, const char 
     init_generic(ic);
     if (!ct || !ct->raw.present) return OKP_OK;
 
+    const int q2_color = profile_id && strcmp(profile_id, OKP__PROFILE_LEICA_Q2_COLOR) == 0;
     const okp__profile *p;
-    if (profile_id && *profile_id && strcmp(profile_id, "auto") != 0) {
+    if (q2_color) {
+        if (!container_is_leica_q2(ct))
+            return okp__fail(err, OKP_E_NOT_FOUND, "no camera profile with the id \"%s\"", profile_id);
+        p = okp__profile_for_container(ct);
+    } else if (profile_id && *profile_id && strcmp(profile_id, "auto") != 0) {
         p = okp__profile_find_id(profile_id);
         if (!p) return okp__fail(err, OKP_E_NOT_FOUND, "no camera profile with the id \"%s\"", profile_id);
     } else {
@@ -223,6 +308,7 @@ int okp__ct_color_init(okp__img_color *ic, const okp__container *ct, const char 
     int rc = OKP_E_FORMAT;
     if (p->prefer_file && fc->colors == 3 && (fc->has_cm[0] || fc->has_cm[1])) rc = resolve(&out, ct, p, 1, NULL);
     if (rc != OKP_OK && (rc = resolve(&out, ct, p, 0, err)) != OKP_OK) return rc;
+    if (q2_color && (rc = apply_q2_color_fm(&out, err)) != OKP_OK) return rc;
     *ic = out;
     return OKP_OK;
 }
@@ -288,9 +374,11 @@ int okp__image_stage7(const okp_image *img, const char *profile_id, int as_shot,
     okp__m3_identity(m);
     if (okp__img_color_init(&base, img, NULL, NULL) != OKP_OK) init_generic(&base);
 
+    const int q2_color = okp__profile_is_leica_q2_color(img, profile_id);
     const okp__profile *named = NULL;
-    if (profile_id && *profile_id && strcmp(profile_id, "auto") != 0) named = okp__profile_find_id(profile_id);
-    if (base.generic || !named || named == base.profile) {
+    if (!q2_color && profile_id && *profile_id && strcmp(profile_id, "auto") != 0)
+        named = okp__profile_find_id(profile_id);
+    if (base.generic || (!q2_color && (!named || named == base.profile))) {
         if (as_shot) return 1;
         return okp__img_color_wb(&base, temp, tint, m, NULL);
     }

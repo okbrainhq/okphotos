@@ -62,7 +62,7 @@ int okp__plan_build_cancel(okp__plan *plan, const okp_base *base, const okp_para
     }
 
     if (!okp__channel_curves_build(&plan->channel_curves, p)) plan->stages |= OKP__ST_CHANNEL_CURVES;
-    if (!okp__colour_build(&plan->colour, p)) plan->stages |= OKP__ST_COLOUR;
+    if (!okp__colour_build_for_base(&plan->colour, base, p)) plan->stages |= OKP__ST_COLOUR;
     return okp__layers_plan_build(&plan->layers, base, p, plan, wb, cancel, err);
 }
 
