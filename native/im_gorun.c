@@ -135,11 +135,10 @@ int im_go_insert_asset(sqlite3 *db, const im_go_asset *n, int64_t *id) {
 
 /* runner.describe: the first decode of fd and its renditions at rev 0 in CACHE (keyed by the
  * content hash), the embedded JPEG unchanged when the embedded cache has a cap. */
-void im_go_describe(app *a, int fd, int fmt, const uint8_t sha[32], im_meta *m, int *has_embedded) {
+void im_go_describe_caps(app *a, int fd, int fmt, const uint8_t sha[32], int64_t prev_cap, int64_t emb_cap,
+                         im_meta *m, int *has_embedded) {
     char hex[65], name[80];
     im_hex(sha, 32, hex);
-    int64_t prev_cap = im_go_setting(a, "$.cache.previews_cap_bytes", 1);
-    int64_t emb_cap = im_go_setting(a, "$.cache.embedded_cap_bytes", 1);
     snprintf(name, sizeof name, "%s-0.jpg", hex);
     int have = im_cache_has(a, "thumbs", name) && (prev_cap == 0 || im_cache_has(a, "previews", name));
     snprintf(name, sizeof name, "%s.jpg", hex);
@@ -173,6 +172,12 @@ void im_go_describe(app *a, int fd, int fmt, const uint8_t sha[32], im_meta *m, 
     free(pv);
     free(th);
     free(eb);
+}
+
+void im_go_describe(app *a, int fd, int fmt, const uint8_t sha[32], im_meta *m, int *has_embedded) {
+    int64_t prev_cap = im_go_setting(a, "$.cache.previews_cap_bytes", 1);
+    int64_t emb_cap = im_go_setting(a, "$.cache.embedded_cap_bytes", 1);
+    im_go_describe_caps(a, fd, fmt, sha, prev_cap, emb_cap, m, has_embedded);
 }
 
 /* cache.SeedRenditions: a re-import of bytes only in Trash gets its own rev-0 thumbnail and
@@ -211,7 +216,9 @@ typedef struct gorun {
     int paused;
     unsigned total;
     int64_t bytes_done, bytes_total;
+    int64_t prev_cap, emb_cap;
     time_t event_at;
+    pthread_mutex_t mu; /* leaf lock: guards done, bytes_done, paused, event_at, row asset_id hand-off */
     /* sha -> row index of the file of this import holding those bytes (run.go inflight) */
     uint8_t (*sk)[32];
     long *sv;
@@ -304,8 +311,16 @@ static void publish(gorun *g, const char *phase, int force) {
     if (seq <= 0) return;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    if (!force && ts.tv_sec == g->event_at) return;
+    pthread_mutex_lock(&g->mu);
+    if (!force && ts.tv_sec == g->event_at) {
+        pthread_mutex_unlock(&g->mu);
+        return;
+    }
     g->event_at = ts.tv_sec;
+    unsigned done = g->r.done;
+    int64_t bytes_done = g->bytes_done;
+    int paused = g->paused;
+    pthread_mutex_unlock(&g->mu);
     int64_t stored = 0;
     pthread_mutex_lock(&g->r.a->mu);
     im_q_int(g->r.a->db, &stored, NULL, "SELECT count(*) FROM assets WHERE import_id = ?1 AND tier <> ''", "t", g->r.id);
@@ -314,15 +329,17 @@ static void publish(gorun *g, const char *phase, int force) {
     snprintf(buf, sizeof buf,
              "{\"import_id\":\"%s\",\"job_id\":\"" IM_JOB_ID_FMT "\",\"phase\":\"%s\",\"files_done\":%u,\"files_total\":%u,"
              "\"bytes_done\":%lld,\"bytes_total\":%lld,\"stored\":%lld,\"inbox_paused\":%s}",
-             g->r.id, seq, phase, g->r.done, g->total, (long long)g->bytes_done, (long long)g->bytes_total,
-             (long long)stored, g->paused ? "true" : "false");
+             g->r.id, seq, phase, done, g->total, (long long)bytes_done, (long long)g->bytes_total,
+             (long long)stored, paused ? "true" : "false");
     app_jobs_publish(g->r.a->jobs, "import", buf);
 }
 
 static void file_done(gorun *g, const im_row *f) {
-    g->r.done++;
+    pthread_mutex_lock(&g->mu);
+    unsigned done = ++g->r.done;
+    pthread_mutex_unlock(&g->mu);
     const char *base = strrchr(f->rel, '/');
-    ok_job_progress(g->r.job, g->r.done, g->total, base ? base + 1 : f->rel);
+    ok_job_progress(g->r.job, done, g->total, base ? base + 1 : f->rel);
     publish(g, "copy", 0);
 }
 
@@ -482,7 +499,12 @@ static int wait_room(gorun *g, im_row *f) {
         int64_t freeb = im_free_bytes(r->a->state_dir);
         if (freeb < 0) return GO_FATAL;
         if (freeb - f->size >= min) {
-            if (g->paused) { g->paused = 0; publish(g, "copy", 1); }
+            int was = 0;
+            pthread_mutex_lock(&g->mu);
+            was = g->paused;
+            g->paused = 0;
+            pthread_mutex_unlock(&g->mu);
+            if (was) publish(g, "copy", 1);
             return GO_OK;
         }
         int inbox = app_open_in(r->a, APP_DIR_INBOX, "", 'd');
@@ -490,15 +512,28 @@ static int wait_room(gorun *g, im_row *f) {
         if (inbox >= 0) close(inbox);
         if (used < 0) return GO_FATAL;
         if (used == 0) {
-            if (g->paused) { g->paused = 0; publish(g, "copy", 1); }
+            int was = 0;
+            pthread_mutex_lock(&g->mu);
+            was = g->paused;
+            g->paused = 0;
+            pthread_mutex_unlock(&g->mu);
+            if (was) publish(g, "copy", 1);
             char msg[96];
             snprintf(msg, sizeof msg, "%lld bytes do not fit under the inbox high-water mark", (long long)f->size);
             return fail_row(g, f, "no_space", msg);
         }
+        int now_paused = 0;
+        unsigned done = 0;
+        pthread_mutex_lock(&g->mu);
         if (!g->paused) {
             g->paused = 1;
+            now_paused = 1;
+            done = g->r.done;
+        }
+        pthread_mutex_unlock(&g->mu);
+        if (now_paused) {
             im_log("import %s: inbox at its high-water mark: copying paused until stored files leave it", r->id);
-            ok_job_progress(r->job, r->done, g->total, "inbox_paused: waiting for stored files to leave the inbox");
+            ok_job_progress(r->job, done, g->total, "inbox_paused: waiting for stored files to leave the inbox");
             publish(g, "copy", 1);
         }
         for (int i = 0; i < 3; i++) { /* PollInterval 150 ms */
@@ -584,7 +619,9 @@ static int copy_file(gorun *g, im_row *f) {
         im_sha256_update(&h, buf + off, (size_t)k - off);
         if (write_all(out, buf + off, (size_t)k - off) != 0) { werr = errno ? errno : EIO; break; }
         n += k;
+        pthread_mutex_lock(&g->mu);
         g->bytes_done += k;
+        pthread_mutex_unlock(&g->mu);
     }
     free(buf);
     close(src);
@@ -610,7 +647,9 @@ static int copy_file(gorun *g, im_row *f) {
     long j = inflight_get(g, sha);
     if (j >= 0 && r->rows[j].idx != f->idx) {
         is_dup = 1;
+        pthread_mutex_lock(&g->mu);
         dup_of = r->rows[j].asset_id;
+        pthread_mutex_unlock(&g->mu);
     } else {
         int trash_only = 0;
         pthread_mutex_lock(&r->a->mu);
@@ -642,23 +681,29 @@ static int copy_file(gorun *g, im_row *f) {
     return GO_OK;
 }
 
-/* catalogue: first decode, renditions, then the asset and the row in one transaction. GO_OK
- * when inserted, GO_SKIP when it turned out a duplicate. */
-static int catalogue(gorun *g, im_row *f) {
+/* Parallel stage: first decode + rev-0 renditions into CACHE (no DB lock, no shared state). */
+static int describe_row(gorun *g, const im_row *f, im_meta *m, int *has_emb) {
     im_run *r = &g->r;
     char name[96];
     inbox_name(f, name);
     int fd = openat(g->dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) { im_log("import %s: %s: the inbox file %s is missing", r->id, f->rel, name); return GO_FATAL; }
-    im_meta m;
-    int has_emb = 0;
-    im_go_describe(r->a, fd, f->fmt, f->sha, &m, &has_emb);
+    im_go_describe_caps(r->a, fd, f->fmt, f->sha, g->prev_cap, g->emb_cap, m, has_emb);
     close(fd);
-    int truncated = (f->damaged && strcmp(f->damaged, "truncated") == 0) || (m.ok && m.truncated);
-    im_go_asset n = {.sha = f->sha, .size = f->size, .fmt = f->fmt, .damaged = truncated, .m = &m,
+    return GO_OK;
+}
+
+/* Ordered commit stage: inserts the asset and updates import_files in one transaction. GO_OK
+ * when inserted, GO_SKIP when it turned out a duplicate. */
+static int catalogue_commit(gorun *g, im_row *f, im_meta *m, int has_emb) {
+    im_run *r = &g->r;
+    char name[96];
+    inbox_name(f, name);
+    int truncated = (f->damaged && strcmp(f->damaged, "truncated") == 0) || (m->ok && m->truncated);
+    im_go_asset n = {.sha = f->sha, .size = f->size, .fmt = f->fmt, .damaged = truncated, .m = m,
                      .has_embedded = has_emb, .source_path = f->source_path, .import_id = r->id};
     memcpy(n.rend, f->sha, 32);
-    const char *problem = m.problem[0] ? m.problem : NULL;
+    const char *problem = m->problem[0] ? m->problem : NULL;
     app *a = r->a;
     pthread_mutex_lock(&a->mu);
     sqlite3 *db = a->db;
@@ -711,7 +756,9 @@ static int catalogue(gorun *g, im_row *f) {
         return GO_SKIP;
     }
     im_set_state(f, "inserted");
+    pthread_mutex_lock(&g->mu);
     f->asset_id = asset_id;
+    pthread_mutex_unlock(&g->mu);
     free(f->dest_name);
     f->dest_name = dest;
     if (truncated) { free(f->damaged); f->damaged = im_strdup("truncated"); }
@@ -722,6 +769,15 @@ static int catalogue(gorun *g, im_row *f) {
     if (after != before) app_jobs_publish(a->jobs, "folders", "{\"reason\":\"import\"}");
     pv_schedule(a, asset_id); /* ingest Config.OnCommitted: the shared previews follow */
     return GO_OK;
+}
+
+/* Serial helper used when nw <= 1 or worker pool unavailable. */
+static int catalogue(gorun *g, im_row *f) {
+    im_meta m;
+    int has_emb = 0;
+    int rc = describe_row(g, f, &m, &has_emb);
+    if (rc != GO_OK) return rc;
+    return catalogue_commit(g, f, &m, has_emb);
 }
 
 /* The hand-off (ingest.Storer -> storage StoreInbox): idempotent per asset. 0, or -1 when the
@@ -789,14 +845,7 @@ static int handoff(gorun *g, im_row *f) {
     return 0;
 }
 
-/* process: catalogue a copied file and hand it off (or only hand off an inserted one). */
-static int process(gorun *g, im_row *f) {
-    if (st_is(f, "copied")) {
-        int c = catalogue(g, f);
-        if (c != GO_OK) return c == GO_SKIP ? GO_OK : c;
-        im_kill_point("inserted", f->idx);
-    }
-    if (!st_is(f, "inserted")) return GO_OK;
+static int finish_handoff(gorun *g, im_row *f) {
     if (handoff(g, f) != 0) {
         g->handoff_failed++;
         im_log("import %s: %s: hand-off to the store operation failed", g->r.id, f->rel);
@@ -810,22 +859,303 @@ static int process(gorun *g, im_row *f) {
     return GO_OK;
 }
 
+/* process: catalogue a copied file and hand it off (or only hand off an inserted one). */
+static int process(gorun *g, im_row *f) {
+    if (st_is(f, "copied")) {
+        int c = catalogue(g, f);
+        if (c != GO_OK) return c == GO_SKIP ? GO_OK : c;
+        im_kill_point("inserted", f->idx);
+    }
+    if (!st_is(f, "inserted")) return GO_OK;
+    return finish_handoff(g, f);
+}
+
+/* Bounded 3-stage pipeline: sequential Copier (in idx order) -> parallel Decode/Render/Cache
+ * workers -> strictly idx-ordered Committer & Handoff. Preserves deterministic dedup/collision
+ * naming, inbox high-water mark draining, immediate storage handoff, and every crash point. */
+enum { GS_PENDING = 0, GS_COPIED, GS_DECODING, GS_DECODED, GS_HANDOFF, GS_SKIPPED, GS_FATAL };
+
+typedef struct go_slot {
+    size_t row;
+    int state;
+    im_meta m;
+    int has_emb;
+} go_slot;
+
+typedef struct go_pipe {
+    gorun *g;
+    go_slot *slots;
+    size_t nw;
+    size_t window;
+    pthread_mutex_t mu;
+    pthread_cond_t cv_copy;
+    pthread_cond_t cv_decode;
+    pthread_cond_t cv_commit;
+    size_t next_commit;
+    size_t decode_scan;
+    int copier_done;
+    int copy_cancelled;
+    int fatal;
+    int stop;
+    int active;
+    int peak;
+} go_pipe;
+
+static void pipe_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, long ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += ms * 1000000L;
+    while (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(cv, mu, &ts);
+}
+
+static void *go_copier_worker(void *arg) {
+    go_pipe *p = arg;
+    gorun *g = p->g;
+    for (size_t k = 0; k < p->nw; k++) {
+        pthread_mutex_lock(&p->mu);
+        if (p->slots[k].state != GS_PENDING) {
+            pthread_mutex_unlock(&p->mu);
+            continue;
+        }
+        while (!p->stop && !cancelled(g) && k >= p->next_commit + p->window)
+            pipe_timedwait(&p->cv_copy, &p->mu, 25);
+        if (p->stop || cancelled(g)) {
+            if (!p->stop) p->copy_cancelled = 1;
+            p->copier_done = 1;
+            pthread_cond_broadcast(&p->cv_decode);
+            pthread_cond_broadcast(&p->cv_commit);
+            pthread_mutex_unlock(&p->mu);
+            return NULL;
+        }
+        size_t row = p->slots[k].row;
+        pthread_mutex_unlock(&p->mu);
+
+        int c = copy_file(g, &g->r.rows[row]);
+
+        pthread_mutex_lock(&p->mu);
+        if (c == GO_OK) {
+            p->slots[k].state = GS_COPIED;
+            pthread_cond_signal(&p->cv_decode);
+        } else if (c == GO_SKIP) {
+            p->slots[k].state = GS_SKIPPED;
+            pthread_cond_signal(&p->cv_commit);
+        } else if (c == GO_CANCEL) {
+            p->copy_cancelled = 1;
+            p->copier_done = 1;
+            pthread_cond_broadcast(&p->cv_decode);
+            pthread_cond_broadcast(&p->cv_commit);
+            pthread_mutex_unlock(&p->mu);
+            return NULL;
+        } else {
+            p->fatal = 1;
+            p->stop = 1;
+            p->copier_done = 1;
+            pthread_cond_broadcast(&p->cv_decode);
+            pthread_cond_broadcast(&p->cv_commit);
+            pthread_mutex_unlock(&p->mu);
+            return NULL;
+        }
+        pthread_mutex_unlock(&p->mu);
+    }
+    pthread_mutex_lock(&p->mu);
+    p->copier_done = 1;
+    pthread_cond_broadcast(&p->cv_decode);
+    pthread_cond_broadcast(&p->cv_commit);
+    pthread_mutex_unlock(&p->mu);
+    return NULL;
+}
+
+static void *go_decode_worker(void *arg) {
+    go_pipe *p = arg;
+    gorun *g = p->g;
+    for (;;) {
+        size_t pick = p->nw;
+        pthread_mutex_lock(&p->mu);
+        for (;;) {
+            if (p->stop || p->copy_cancelled || app_stopping()) break;
+            while (p->decode_scan < p->nw &&
+                   (p->slots[p->decode_scan].state == GS_HANDOFF ||
+                    p->slots[p->decode_scan].state == GS_SKIPPED ||
+                    p->slots[p->decode_scan].state == GS_DECODING ||
+                    p->slots[p->decode_scan].state == GS_DECODED))
+                p->decode_scan++;
+            if (p->decode_scan < p->nw && p->slots[p->decode_scan].state == GS_COPIED) {
+                pick = p->decode_scan++;
+                break;
+            }
+            if (p->copier_done) break;
+            pthread_cond_wait(&p->cv_decode, &p->mu);
+        }
+        if (pick >= p->nw) {
+            pthread_mutex_unlock(&p->mu);
+            break;
+        }
+        p->slots[pick].state = GS_DECODING;
+        size_t row = p->slots[pick].row;
+        p->active++;
+        if (p->active > p->peak) p->peak = p->active;
+        pthread_mutex_unlock(&p->mu);
+
+        im_meta m;
+        int has_emb = 0;
+        int rc = describe_row(g, &g->r.rows[row], &m, &has_emb);
+
+        pthread_mutex_lock(&p->mu);
+        p->active--;
+        if (rc == GO_OK) {
+            p->slots[pick].m = m;
+            p->slots[pick].has_emb = has_emb;
+            p->slots[pick].state = GS_DECODED;
+        } else {
+            p->slots[pick].state = GS_FATAL;
+            p->fatal = 1;
+            p->stop = 1;
+            pthread_cond_broadcast(&p->cv_copy);
+            pthread_cond_broadcast(&p->cv_decode);
+        }
+        pthread_cond_signal(&p->cv_commit);
+        pthread_mutex_unlock(&p->mu);
+    }
+    return NULL;
+}
+
 /* run: the queued files (copied, inserted) first, then the pending ones in source order. */
 static int go_run(gorun *g) {
     im_run *r = &g->r;
     g->total = 0;
     r->done = 0;
     g->bytes_total = g->bytes_done = 0;
+    g->prev_cap = im_go_setting(r->a, "$.cache.previews_cap_bytes", 1);
+    g->emb_cap = im_go_setting(r->a, "$.cache.embedded_cap_bytes", 1);
+    size_t nw = 0;
+    int has_pending = 0;
     for (size_t i = 0; i < r->n; i++) {
         im_row *f = &r->rows[i];
-        if (st_is(f, "pending")) { g->total++; g->bytes_total += f->size; }
-        else if (st_is(f, "copied") || st_is(f, "inserted")) g->total++;
+        if (st_is(f, "pending")) { g->total++; g->bytes_total += f->size; nw++; has_pending = 1; }
+        else if (st_is(f, "copied") || st_is(f, "inserted")) { g->total++; nw++; }
         else if (st_is(f, "stored") || st_is(f, "failed")) { g->total++; r->done++; }
         /* as ingest's load: OnCommitted again for the rows already catalogued */
         if ((st_is(f, "inserted") || st_is(f, "stored")) && f->asset_id > 0) pv_schedule(r->a, f->asset_id);
     }
     ok_job_progress(r->job, r->done, g->total, "importing");
     publish(g, "copy", 1);
+    if (nw == 0) return GO_OK;
+
+    int workers = im_worker_count(nw, 8, 0);
+    go_slot *slots = (nw > 1 && workers > 1) ? calloc(nw, sizeof *slots) : NULL;
+    if (slots) {
+        size_t pos = 0;
+        for (size_t i = 0; i < r->n; i++) {
+            im_row *f = &r->rows[i];
+            if (st_is(f, "copied")) { slots[pos].row = i; slots[pos++].state = GS_COPIED; }
+            else if (st_is(f, "inserted")) { slots[pos].row = i; slots[pos++].state = GS_HANDOFF; }
+        }
+        for (size_t i = 0; i < r->n; i++) {
+            im_row *f = &r->rows[i];
+            if (st_is(f, "pending")) { slots[pos].row = i; slots[pos++].state = GS_PENDING; }
+        }
+        go_pipe p;
+        memset(&p, 0, sizeof p);
+        p.g = g;
+        p.slots = slots;
+        p.nw = nw;
+        p.window = (size_t)workers * 2 + 2;
+        p.copier_done = !has_pending;
+        pthread_mutex_init(&p.mu, NULL);
+        pthread_cond_init(&p.cv_copy, NULL);
+        pthread_cond_init(&p.cv_decode, NULL);
+        pthread_cond_init(&p.cv_commit, NULL);
+
+        pthread_t th[8], copier;
+        int spawned = 0, copier_started = 0;
+        for (int t = 0; t < workers && t < 8; t++) {
+            if (pthread_create(&th[spawned], NULL, go_decode_worker, &p) == 0) spawned++;
+        }
+        if (spawned > 0 && has_pending) {
+            if (pthread_create(&copier, NULL, go_copier_worker, &p) == 0) copier_started = 1;
+        }
+        if (spawned == 0 || (has_pending && !copier_started)) {
+            pthread_mutex_lock(&p.mu);
+            p.stop = 1;
+            p.copier_done = 1;
+            pthread_cond_broadcast(&p.cv_copy);
+            pthread_cond_broadcast(&p.cv_decode);
+            pthread_mutex_unlock(&p.mu);
+            for (int t = 0; t < spawned; t++) pthread_join(th[t], NULL);
+            pthread_cond_destroy(&p.cv_commit);
+            pthread_cond_destroy(&p.cv_decode);
+            pthread_cond_destroy(&p.cv_copy);
+            pthread_mutex_destroy(&p.mu);
+            free(slots);
+            slots = NULL;
+        } else {
+            int rc = GO_OK;
+            for (size_t k = 0; k < nw; k++) {
+                int st;
+                size_t row;
+                im_meta m;
+                int has_emb = 0;
+                pthread_mutex_lock(&p.mu);
+                for (;;) {
+                    st = p.slots[k].state;
+                    if (p.fatal || st == GS_FATAL) { rc = GO_FATAL; break; }
+                    if (cancelled(g)) { rc = GO_CANCEL; break; }
+                    if (st == GS_DECODED || st == GS_HANDOFF || st == GS_SKIPPED) break;
+                    if (p.copy_cancelled) { rc = GO_CANCEL; break; }
+                    pipe_timedwait(&p.cv_commit, &p.mu, 25);
+                }
+                if (rc != GO_OK) {
+                    p.stop = 1;
+                    pthread_cond_broadcast(&p.cv_copy);
+                    pthread_cond_broadcast(&p.cv_decode);
+                    pthread_mutex_unlock(&p.mu);
+                    break;
+                }
+                row = p.slots[k].row;
+                if (st == GS_DECODED) {
+                    m = p.slots[k].m;
+                    has_emb = p.slots[k].has_emb;
+                }
+                pthread_mutex_unlock(&p.mu);
+
+                im_row *f = &r->rows[row];
+                if (st == GS_DECODED) {
+                    int c = catalogue_commit(g, f, &m, has_emb);
+                    if (c == GO_FATAL) { rc = GO_FATAL; break; }
+                    if (c == GO_OK) {
+                        im_kill_point("inserted", f->idx);
+                        st = GS_HANDOFF;
+                    }
+                }
+                if (st == GS_HANDOFF) {
+                    int h = finish_handoff(g, f);
+                    if (h != GO_OK) { rc = h; break; }
+                }
+                pthread_mutex_lock(&p.mu);
+                p.next_commit = k + 1;
+                pthread_cond_signal(&p.cv_copy);
+                pthread_mutex_unlock(&p.mu);
+            }
+            pthread_mutex_lock(&p.mu);
+            p.stop = 1;
+            pthread_cond_broadcast(&p.cv_copy);
+            pthread_cond_broadcast(&p.cv_decode);
+            pthread_mutex_unlock(&p.mu);
+            if (copier_started) pthread_join(copier, NULL);
+            for (int t = 0; t < spawned; t++) pthread_join(th[t], NULL);
+            im_test_stat_peak("go_import", p.peak, spawned);
+            pthread_cond_destroy(&p.cv_commit);
+            pthread_cond_destroy(&p.cv_decode);
+            pthread_cond_destroy(&p.cv_copy);
+            pthread_mutex_destroy(&p.mu);
+            free(slots);
+            return rc;
+        }
+    }
     for (size_t i = 0; i < r->n; i++) {
         im_row *f = &r->rows[i];
         if (!st_is(f, "copied") && !st_is(f, "inserted")) continue;
@@ -905,6 +1235,7 @@ static int go_pass(gorun *g) {
 int im_go_import_job(ok_job *job, void *arg) {
     const im_jobarg *ja = arg;
     gorun g = {.r = {.a = G.a, .job = job, .id = ja->text, .tmp = -1}, .dir = -1, .honor_cancel = 1};
+    pthread_mutex_init(&g.mu, NULL);
     int ret = 0, resume_next = 1;
     int rc = go_pass(&g);
     if (rc == GO_OK && g.r.state && strcmp(g.r.state, "running") != 0) { /* finished already: its result */
@@ -962,6 +1293,7 @@ failed:
     ret = -1;
 out:
     gorun_close(&g);
+    pthread_mutex_destroy(&g.mu);
     im_rows_free(&g.r);
     free(g.r.source);
     free(g.r.dest);

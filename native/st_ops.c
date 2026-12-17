@@ -7,6 +7,7 @@
 #endif
 #include "st_internal.h"
 #include "st_adopt.h"
+#include "od_client.h"
 #include "policy.h"
 #include "wire_events.h"
 #include "wire_jobs.h"
@@ -16,7 +17,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <signal.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LIVE "('queued','running','retrying','blocked')"
@@ -1047,35 +1050,106 @@ static step_res uncertain(int err, const char *what) {
     return r;
 }
 
+#define ST_MAX_ROOT_CLIENTS 8
+#define ST_MAX_WORKERS 8
+#define ST_ROOT_TTL_NS (5LL * 1000000000LL)
+#define ST_LOCAL_TTL_NS (2LL * 1000000000LL)
+#define ST_DIR_CACHE_MAX 1024
+
+static long long mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static int stop_cancel_cb(void *u) {
+    (void)u;
+    return app_stopping();
+}
+
+typedef struct root_pool {
+    st_root base;
+    int loaded;
+    long long checked_ns;
+    unsigned epoch;
+    int active;
+    int draining;
+    int offline_tripped;
+    pthread_mutex_t mkdir_mu;            /* coalesces concurrent first-time remote mkdir misses */
+    od_client *ods[ST_MAX_ROOT_CLIENTS]; /* slot 0 == base.od */
+    int od_busy[ST_MAX_ROOT_CLIENTS];
+    char **dirs;                         /* created directories verified in current epoch */
+    size_t ndirs, capdirs;
+} root_pool;
+
+struct exctx;
+
+/* Per-worker view of the executor: owns its leased od_client handles and private tier_held flag. */
+typedef struct wctx {
+    struct exctx *x;
+    st_state *st;
+    ok_job *job;
+    int inboxfd, cachefd;
+    st_root roots[2];
+    unsigned epoch[2];
+    st_settings set;
+    int tier_held;
+    int remote_ok[2];
+    int hit_offline[2];
+} wctx;
+
+enum { OP_SLOT_FREE = 0, OP_SLOT_QUEUED, OP_SLOT_RUNNING, OP_SLOT_DONE };
+
+typedef struct op_slot {
+    int in_use;            /* dispatcher-only occupancy flag (never touched by workers) */
+    int state;             /* OP_SLOT_*: guarded strictly by x->mu */
+    long long id;
+    long long asset_id;
+    char kind[24];
+    char src_root[16], dst_root[16];
+    char *src, *dst;
+    int root_used[2];
+    int od_slot[2];
+    wctx w;
+} op_slot;
+
 typedef struct exctx {
     st_state *st;
     ok_job *job;
-    st_root roots[2];
     int inboxfd, cachefd;
     st_settings set;
-    int tier_held;    /* run_op holds a->tier_mu around the current step */
+    pthread_mutex_t mu;      /* leaf lock: pool dirs, worker queue, slot states */
+    pthread_mutex_t trim_mu; /* serializes cache adopt + st_cache_trim_originals */
+    pthread_cond_t cv_work;
+    pthread_cond_t cv_done;
+    root_pool pool[2];
+    op_slot slots[ST_MAX_WORKERS];
+    int nactive;
+    int q[ST_MAX_WORKERS];
+    int q_head, q_tail, q_count;
+    int stop;
     long long *stuck; /* operations that ended blocked with their roots online: not picked again */
     size_t nstuck, capstuck;
 } exctx;
 
 /* a->tier_mu (app.h "Tier files"): the executor holds st_state.exec, then tier_mu, then a->mu.
  * Never across network I/O: steps on an okdisk:// root run without it (no import writes there). */
-static void tier_lock(exctx *x) { pthread_mutex_lock(&x->st->a->tier_mu); }
-static void tier_unlock(exctx *x) { pthread_mutex_unlock(&x->st->a->tier_mu); }
+static void tier_lock(wctx *x) { pthread_mutex_lock(&x->st->a->tier_mu); }
+static void tier_unlock(wctx *x) { pthread_mutex_unlock(&x->st->a->tier_mu); }
 
-static st_root *root_of(exctx *x, const char *role) {
+static st_root *root_of(wctx *x, const char *role) {
     int i = tier_index(role);
     if (i < 0 || !st_tier_online(&x->roots[i])) return NULL;
     return &x->roots[i];
 }
 
 /* The local directory of an online root (adopt: a ROOT library's local tiers only); -1 otherwise. */
-static int rootfd_of(exctx *x, const char *role) {
+static int rootfd_of(wctx *x, const char *role) {
     st_root *r = root_of(x, role);
     return r && !r->okdisk ? r->fd : -1;
 }
 
-static int op_remote(exctx *x, const st_op *o) {
+static int op_remote(wctx *x, const st_op *o) {
     int i = tier_index(o->src_root), j = tier_index(o->dst_root);
     return (i >= 0 && x->roots[i].okdisk) || (j >= 0 && x->roots[j].okdisk);
 }
@@ -1104,9 +1178,86 @@ static int t_parent_mkdir(const st_root *t, const char *rel) {
     return st_t_mkdirall(t, dir);
 }
 
+static void dir_cache_clear_locked(root_pool *p) {
+    for (size_t i = 0; i < p->ndirs; i++) free(p->dirs[i]);
+    free(p->dirs);
+    p->dirs = NULL;
+    p->ndirs = p->capdirs = 0;
+}
+
+static int dir_cache_has(exctx *x, int ridx, unsigned epoch, const char *dir) {
+    if (ridx < 0 || ridx > 1) return 0;
+    int hit = 0;
+    pthread_mutex_lock(&x->mu);
+    root_pool *p = &x->pool[ridx];
+    if (p->epoch == epoch) {
+        for (size_t i = 0; i < p->ndirs; i++)
+            if (!strcmp(p->dirs[i], dir)) { hit = 1; break; }
+    }
+    pthread_mutex_unlock(&x->mu);
+    return hit;
+}
+
+static void dir_cache_add(exctx *x, int ridx, unsigned epoch, const char *dir) {
+    if (ridx < 0 || ridx > 1) return;
+    pthread_mutex_lock(&x->mu);
+    root_pool *p = &x->pool[ridx];
+    if (p->epoch == epoch && p->ndirs < ST_DIR_CACHE_MAX) {
+        int exists = 0;
+        for (size_t i = 0; i < p->ndirs; i++)
+            if (!strcmp(p->dirs[i], dir)) { exists = 1; break; }
+        if (!exists) {
+            if (p->ndirs == p->capdirs) {
+                size_t nc = p->capdirs ? p->capdirs * 2 : 32;
+                if (nc > ST_DIR_CACHE_MAX) nc = ST_DIR_CACHE_MAX;
+                char **nd = realloc(p->dirs, nc * sizeof *nd);
+                if (nd) { p->dirs = nd; p->capdirs = nc; }
+            }
+            if (p->ndirs < p->capdirs) {
+                char *d = st_dup(dir);
+                if (d) p->dirs[p->ndirs++] = d;
+            }
+        }
+    }
+    pthread_mutex_unlock(&x->mu);
+}
+
+static void dir_cache_evict(exctx *x, int ridx, const char *dir) {
+    if (ridx < 0 || ridx > 1) return;
+    pthread_mutex_lock(&x->mu);
+    root_pool *p = &x->pool[ridx];
+    for (size_t i = 0; i < p->ndirs; i++) {
+        if (!strcmp(p->dirs[i], dir)) {
+            free(p->dirs[i]);
+            p->dirs[i] = p->dirs[--p->ndirs];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&x->mu);
+}
+
+/* Parent mkdir with per-root online-epoch directory cache (skips redundant OKDisk mkdir RTTs
+ * and coalesces simultaneous first-time misses on the same directory). */
+static int t_parent_mkdir_cached(wctx *w, int ridx, const st_root *t, const char *rel) {
+    char dir[4096];
+    int r = dir_part(rel, dir, sizeof dir);
+    if (r || !dir[0]) return r;
+    if (!st_tier_remote(t) || ridx < 0 || ridx > 1) return st_t_mkdirall(t, dir);
+    if (dir_cache_has(w->x, ridx, w->epoch[ridx], dir)) return 0;
+    pthread_mutex_lock(&w->x->pool[ridx].mkdir_mu);
+    if (dir_cache_has(w->x, ridx, w->epoch[ridx], dir)) {
+        pthread_mutex_unlock(&w->x->pool[ridx].mkdir_mu);
+        return 0;
+    }
+    r = st_t_mkdirall(t, dir);
+    if (!r) dir_cache_add(w->x, ridx, w->epoch[ridx], dir);
+    pthread_mutex_unlock(&w->x->pool[ridx].mkdir_mu);
+    return r;
+}
+
 /* Moves a bad copy into the root's trash, never deleting it (STORAGE.md 8 and 8.7). A copy that
  * is already gone needs nothing. Takes a->tier_mu itself for a local root. */
-static int quarantine(exctx *x, const st_root *t, const char *rel, long long opid) {
+static int quarantine(wctx *x, const st_root *t, const char *rel, long long opid) {
     char date[16];
     st_fmt_date(time(NULL), date);
     int lock = !st_tier_remote(t) && !x->tier_held;
@@ -1128,11 +1279,23 @@ static int quarantine(exctx *x, const st_root *t, const char *rel, long long opi
 
 /* Copies srcfd (exactly size bytes) to rel and checks the bytes against the asset's hash. A copy
  * that does not match is moved into the trash. Records detail.wrote. */
-static step_res put_checked(exctx *x, const st_root *dst, const char *rel, int srcfd, const st_asset *a, st_op *o) {
+static step_res put_checked(wctx *x, int ridx, const st_root *dst, const char *rel, int srcfd, const st_asset *a, st_op *o) {
     char tag[24];
     snprintf(tag, sizeof tag, "%lld", o->id);
     uint8_t sha[32];
-    int r = st_t_put_fd(dst, rel, srcfd, a->size, tag, sha, NULL, NULL);
+    int r = st_t_put_fd(dst, rel, srcfd, a->size, tag, sha, stop_cancel_cb, NULL);
+    if (r == -ENOENT && st_tier_remote(dst) && ridx >= 0 && ridx <= 1) {
+        /* If a cached directory vanished externally, recreate it and retry once. */
+        char dir[4096];
+        if (dir_part(rel, dir, sizeof dir) == 0 && dir[0]) {
+            dir_cache_evict(x->x, ridx, dir);
+            if (st_t_mkdirall(dst, dir) == 0 && lseek(srcfd, 0, SEEK_SET) == 0) {
+                dir_cache_add(x->x, ridx, x->epoch[ridx], dir);
+                r = st_t_put_fd(dst, rel, srcfd, a->size, tag, sha, stop_cancel_cb, NULL);
+            }
+        }
+    }
+    if (r == ST_E_CANCEL) return fail(ST_E_CANCEL, "io_error", "cancelled; resumed later");
     if (r == -EEXIST) return fail(r, "dest_exists", "the destination exists");
     if (r == ST_E_SHORT) return fail(r, "io_error", "the source is shorter or longer than recorded");
     if (r) return fail(r, r == -ENOSPC ? "no_space" : "io_error", NULL);
@@ -1148,7 +1311,7 @@ static step_res put_checked(exctx *x, const st_root *dst, const char *rel, int s
 }
 
 /* The `put` step found the destination present with the asset's size: verify decides. */
-static step_res put_found(exctx *x, st_op *o) {
+static step_res put_found(wctx *x, st_op *o) {
     opdet d;
     det_parse(o, &d);
     if (d.wrote) {
@@ -1158,7 +1321,18 @@ static step_res put_found(exctx *x, st_op *o) {
     return ok_next();
 }
 
-static step_res verify_copy(exctx *x, const st_root *t, const char *rel, const st_asset *a) {
+static step_res verify_copy(wctx *x, const st_root *t, const char *rel, const st_asset *a) {
+    if (!x->set.verify_size && st_tier_remote(t)) {
+        /* OKDisk hash returns both size and sha256 (and ENOENT if absent): skip redundant pre-stat. */
+        uint8_t sha[32];
+        int64_t n = 0;
+        int r = st_t_hash(t, rel, sha, &n, stop_cancel_cb, NULL);
+        if (r == ST_E_CANCEL) return fail(ST_E_CANCEL, "io_error", "cancelled; resumed later");
+        if (r == -ENOENT) return fail(r, "source_missing", NULL);
+        if (r) return uncertain(r, "the copy cannot be read");
+        if (n != a->size || memcmp(sha, a->sha, 32)) return fail(ST_E_HASH, "dest_exists", "a different file is at the destination");
+        return ok_next();
+    }
     int64_t size;
     int r = st_t_stat(t, rel, &size);
     if (r == -ENOENT) return fail(r, "source_missing", NULL);
@@ -1167,7 +1341,8 @@ static step_res verify_copy(exctx *x, const st_root *t, const char *rel, const s
     if (x->set.verify_size) return ok_next();
     uint8_t sha[32];
     int64_t n;
-    r = st_t_hash(t, rel, sha, &n, NULL, NULL);
+    r = st_t_hash(t, rel, sha, &n, stop_cancel_cb, NULL);
+    if (r == ST_E_CANCEL) return fail(ST_E_CANCEL, "io_error", "cancelled; resumed later");
     if (r == -ENOENT) return fail(r, "source_missing", NULL);
     if (r) return uncertain(r, "the copy cannot be read");
     if (n != a->size || memcmp(sha, a->sha, 32)) return fail(ST_E_HASH, "dest_exists", "a different file is at the destination");
@@ -1181,7 +1356,7 @@ enum { ST_DIFFERENT = 0, ST_INTACT = 1, ST_UNKNOWN = -1 };
 /* ST_INTACT: size, and the hash unless verify is "size" (force_hash: always the hash).
  * ST_DIFFERENT: absent (-ENOENT only; *why = -ENOENT) or present with another size or hash
  * (*why = 0). ST_UNKNOWN: could not be examined (*why = the error). Local directory. */
-static int intact(exctx *x, int fd, const char *rel, const st_asset *a, int force_hash, int *why) {
+static int intact(wctx *x, int fd, const char *rel, const st_asset *a, int force_hash, int *why) {
     int64_t size, n;
     int r = st_stat(fd, rel, &size, NULL);
     *why = r;
@@ -1198,7 +1373,16 @@ static int intact(exctx *x, int fd, const char *rel, const st_asset *a, int forc
 }
 
 /* The same on a tier root (local or okdisk: the server's hash). */
-static int intact_tier(exctx *x, const st_root *t, const char *rel, const st_asset *a, int force_hash, int *why) {
+static int intact_tier(wctx *x, const st_root *t, const char *rel, const st_asset *a, int force_hash, int *why) {
+    if (st_tier_remote(t) && (!x->set.verify_size || force_hash)) {
+        uint8_t sha[32];
+        int64_t n = 0;
+        int r = st_t_hash(t, rel, sha, &n, stop_cancel_cb, NULL);
+        *why = r;
+        if (r == -ENOENT) return ST_DIFFERENT;
+        if (r) return ST_UNKNOWN;
+        return n == a->size && !memcmp(sha, a->sha, 32) ? ST_INTACT : ST_DIFFERENT;
+    }
     int64_t size, n;
     int r = st_t_stat(t, rel, &size);
     *why = r;
@@ -1207,7 +1391,7 @@ static int intact_tier(exctx *x, const st_root *t, const char *rel, const st_ass
     if (size != a->size) return ST_DIFFERENT;
     if (x->set.verify_size && !force_hash) return ST_INTACT;
     uint8_t sha[32];
-    r = st_t_hash(t, rel, sha, &n, NULL, NULL);
+    r = st_t_hash(t, rel, sha, &n, stop_cancel_cb, NULL);
     *why = r;
     if (r == -ENOENT) return ST_DIFFERENT;
     if (r) return ST_UNKNOWN;
@@ -1218,7 +1402,7 @@ static int intact_tier(exctx *x, const st_root *t, const char *rel, const st_ass
  * there is definitely none, or another negative error when a copy could not be judged (such a
  * copy is neither used nor dropped). Only a copy that is present and definitely another file
  * is dropped from the cache. */
-static int open_local(exctx *x, const st_asset *a, int check_hash) {
+static int open_local(wctx *x, const st_asset *a, int check_hash) {
     char ext[17], rel[256];
     int unsure = 0, why = 0;
     st_ext_of(a->name, ext);
@@ -1252,7 +1436,7 @@ static int open_local(exctx *x, const st_asset *a, int check_hash) {
 /* Copies the file of fd (size bytes, read from its start) into CACHE as rel through a temp name
  * (st_put_fd: fsync, no-replace rename), checking the bytes against the asset's hash: the
  * cross-filesystem path of cache.Adopt / cache.Writer. 0, ST_E_HASH (nothing kept), -errno. */
-static int copy_into_cache(exctx *x, int fd, const char *rel, const st_asset *a, long long opid) {
+static int copy_into_cache(wctx *x, int fd, const char *rel, const st_asset *a, long long opid) {
     if (lseek(fd, 0, SEEK_SET) < 0) return -errno;
     char tag[32];
     snprintf(tag, sizeof tag, "c%lld", opid);
@@ -1268,7 +1452,7 @@ static int copy_into_cache(exctx *x, int fd, const char *rel, const st_asset *a,
 
 /* An existing cache entry where a new copy should go: kept when intact (0), else dropped so the
  * new copy can take its place (1), or an error when it cannot be judged. */
-static int cache_existing(exctx *x, const char *rel, const st_asset *a) {
+static int cache_existing(wctx *x, const char *rel, const st_asset *a) {
     int why, v = intact(x, x->cachefd, rel, a, 1, &why);
     if (v == ST_INTACT) return 0;
     if (v == ST_UNKNOWN) return why ? why : -EIO;
@@ -1280,7 +1464,7 @@ static int cache_existing(exctx *x, const char *rel, const st_asset *a) {
  * directory, its SHA-256 checked against the asset, then renamed into CACHE/originals (copied
  * when the temp directory is on another filesystem). 0, ST_E_HASH (the source does not match:
  * nothing is cached), or another error. */
-static int fetch_to_cache(exctx *x, const st_root *src, const char *srel, const st_asset *a, long long opid) {
+static int fetch_to_cache(wctx *x, const st_root *src, const char *srel, const st_asset *a, long long opid) {
     if (x->cachefd < 0) return -ENOENT;
     char ext[17], rel[256], name[96], rnd[17];
     st_ext_of(a->name, ext);
@@ -1315,7 +1499,7 @@ static int fetch_to_cache(exctx *x, const st_root *src, const char *srel, const 
     return r;
 }
 
-static step_res do_sidecar(exctx *x, const st_root *t, const char *orig_rel, const st_op *o, long long *rev) {
+static step_res do_sidecar(wctx *x, const st_root *t, const char *orig_rel, const st_op *o, long long *rev) {
     st_asset a;
     pthread_mutex_lock(&x->st->a->mu);
     int r = st_asset_load_locked(x->st->a->db, o->asset_id, &a);
@@ -1353,7 +1537,7 @@ static step_res do_sidecar(exctx *x, const st_root *t, const char *orig_rel, con
 /* A copy that the verify step found wrong or gone (internal/storage verifyOriginal): gone -> put
  * again; a copy this operation wrote that reads back wrong -> moved into the trash and written
  * again from `back`; a different file it did not write is a foreign file: a permanent error. */
-static step_res verify_written(exctx *x, st_op *o, const st_root *t, const st_asset *a, const char *back) {
+static step_res verify_written(wctx *x, st_op *o, const st_root *t, const st_asset *a, const char *back) {
     step_res r = verify_copy(x, t, o->dst, a);
     if (r.kind != R_ERR || (r.err != -ENOENT && r.err != ST_E_HASH)) return r;
     opdet d;
@@ -1390,8 +1574,9 @@ static step_res verify_written(exctx *x, st_op *o, const st_root *t, const st_as
 
 /* Go layout: the cap of the cache's originals after an entry was added or released (cache
  * evictLocked); an evicted entry of this asset leaves it without a local copy. */
-static void cache_settle(exctx *x, const st_asset *a, const char *keep) {
+static void cache_settle(wctx *x, const st_asset *a, const char *keep) {
     if (!x->st->go) return;
+    pthread_mutex_lock(&x->x->trim_mu);
     st_cache_trim_originals(x->st, x->set.cap[3], keep);
     char ext[17], rel[256];
     int64_t sz;
@@ -1408,12 +1593,13 @@ static void cache_settle(exctx *x, const st_asset *a, const char *keep) {
         sqlite3_finalize(s);
         pthread_mutex_unlock(&x->st->a->mu);
     }
+    pthread_mutex_unlock(&x->x->trim_mu);
 }
 
 /* store's unpin in a Go layout (internal/storage storeUnpin): the stored copy is looked at once
  * more; then the inbox copy becomes the cache copy (cache.Adopt: rename, or copy + fsync +
  * rename + remove across filesystems) when the originals cap has room, else it is removed. */
-static step_res store_unpin_go(exctx *x, st_op *o, const st_asset *a, const st_root *dst) {
+static step_res store_unpin_go(wctx *x, st_op *o, const st_asset *a, const st_root *dst) {
     st_state *st = x->st;
     char ext[17], rel[256];
     st_ext_of(a->name, ext);
@@ -1465,31 +1651,35 @@ static step_res store_unpin_go(exctx *x, st_op *o, const st_asset *a, const st_r
         }
         long long cap = x->set.cap[3];
         int adopted = 0;
-        if (cap > 0 && a->size <= cap && x->cachefd >= 0 && parent_mkdir(x->cachefd, rel) == 0) {
-            int r = st_rename2(x->inboxfd, o->src, x->cachefd, rel);
-            if (r == -EEXIST) {
-                int c = cache_existing(x, rel, a);
-                if (c < 0) return uncertain(c, "the cache copy cannot be read");
-                if (c == 0) r = st_remove(x->inboxfd, o->src); /* the same bytes are cached already */
-                else r = st_rename2(x->inboxfd, o->src, x->cachefd, rel);
+        if (cap > 0 && a->size <= cap && x->cachefd >= 0) {
+            pthread_mutex_lock(&x->x->trim_mu);
+            int r = parent_mkdir(x->cachefd, rel);
+            if (r == 0) {
+                r = st_rename2(x->inboxfd, o->src, x->cachefd, rel);
+                if (r == -EEXIST) {
+                    int c = cache_existing(x, rel, a);
+                    if (c < 0) { pthread_mutex_unlock(&x->x->trim_mu); return uncertain(c, "the cache copy cannot be read"); }
+                    if (c == 0) r = st_remove(x->inboxfd, o->src); /* the same bytes are cached already */
+                    else r = st_rename2(x->inboxfd, o->src, x->cachefd, rel);
+                }
+                if (r == -EXDEV) { /* another filesystem: copy, verify, then remove the inbox copy */
+                    int fd = st_open_file(x->inboxfd, o->src);
+                    if (fd < 0) { pthread_mutex_unlock(&x->x->trim_mu); return uncertain(fd, "the inbox copy cannot be read"); }
+                    r = copy_into_cache(x, fd, rel, a, o->id);
+                    close(fd);
+                    if (r == 0) r = st_remove(x->inboxfd, o->src);
+                    else if (r == ST_E_HASH) r = 1; /* went bad after the root copy was verified: removed */
+                }
+                if (r < 0) { pthread_mutex_unlock(&x->x->trim_mu); return fail(r, r == -ENOSPC ? "no_space" : "io_error", NULL); }
+                adopted = r == 0;
+                if (adopted) st_cache_trim_originals(st, cap, strrchr(rel, '/') + 1);
             }
-            if (r == -EXDEV) { /* another filesystem: copy, verify, then remove the inbox copy */
-                int fd = st_open_file(x->inboxfd, o->src);
-                if (fd < 0) return uncertain(fd, "the inbox copy cannot be read");
-                r = copy_into_cache(x, fd, rel, a, o->id);
-                close(fd);
-                if (r == 0) r = st_remove(x->inboxfd, o->src);
-                else if (r == ST_E_HASH) r = 1; /* went bad after the root copy was verified: removed */
-            }
-            if (r < 0) return fail(r, r == -ENOSPC ? "no_space" : "io_error", NULL);
-            adopted = r == 0;
+            pthread_mutex_unlock(&x->x->trim_mu);
         }
         if (!adopted) {
             int r = st_remove(x->inboxfd, o->src);
             if (r) return fail(r, "io_error", NULL);
             local = "none";
-        } else {
-            st_cache_trim_originals(st, cap, strrchr(rel, '/') + 1);
         }
         if (a->import_id && st_rel_ok(a->import_id, 0)) st_rmdir_empty(x->inboxfd, a->import_id);
     }
@@ -1504,7 +1694,7 @@ static step_res store_unpin_go(exctx *x, st_op *o, const st_asset *a, const st_r
 /* internal/storage takeBack: the recheck of STORAGE.md 8.2 found the verified copy gone or
  * wrong. The source was never touched, so the catalog goes back to it and the operation stops as
  * failed at its first step (a retry copies again); the asset loses its verification time. */
-static step_res take_back(exctx *x, st_op *o, const st_asset *a, const st_root *dst, int present) {
+static step_res take_back(wctx *x, st_op *o, const st_asset *a, const st_root *dst, int present) {
     st_state *st = x->st;
     opdet d;
     det_parse(o, &d);
@@ -1589,7 +1779,7 @@ static int adopt_extra(sqlite3 *db, const st_cat_out *out, void *user) {
     return rc;
 }
 
-static step_res run_adopt(exctx *x, st_op *o, const st_asset *a) {
+static step_res run_adopt(wctx *x, st_op *o, const st_asset *a) {
     st_state *st = x->st;
     step_res skip = {R_SKIP, 0, NULL, ""};
     if (!strcmp(o->step, "check")) {
@@ -1643,9 +1833,10 @@ static step_res run_adopt(exctx *x, st_op *o, const st_asset *a) {
 }
 
 /* One step of one operation. Steps with a catalog effect commit it themselves. */
-static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
+static step_res run_step(wctx *x, st_op *o, const st_asset *a) {
     st_state *st = x->st;
     const char *k = o->kind, *s = o->step;
+    int dst_idx = tier_index(o->dst_root);
     st_root *src = root_of(x, o->src_root), *dst = root_of(x, o->dst_root);
     int tierop = !strcmp(k, "promote") || !strcmp(k, "demote");
     if (!strcmp(k, "store")) {
@@ -1661,23 +1852,35 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
                 o->dst = st_dup(a->want_path);
                 if (!o->dst) return fail(-ENOMEM, "io_error", NULL);
             }
-            int r = t_parent_mkdir(dst, o->dst);
+            int r = t_parent_mkdir_cached(x, dst_idx, dst, o->dst);
             return r ? fail(r, "io_error", NULL) : ok_next();
         }
         if (!strcmp(s, "put")) {
             int64_t size;
-            int dr = st_t_stat(dst, o->dst, &size);
-            if (dr == 0) {
-                if (size == a->size) return put_found(x, o); /* verify decides */
-                return fail(-EEXIST, "dest_exists", "another file is at the destination");
+            int pre_checked = !(o->attempts == 1 && st_tier_remote(dst));
+            if (pre_checked) {
+                int dr = st_t_stat(dst, o->dst, &size);
+                if (dr == 0) {
+                    if (size == a->size) return put_found(x, o); /* verify decides */
+                    return fail(-EEXIST, "dest_exists", "another file is at the destination");
+                }
+                if (dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
             }
-            if (dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
             if (x->inboxfd < 0 || !o->src) return fail(-ENOENT, "source_missing", "the inbox is unavailable");
             int fd = st_open_file(x->inboxfd, o->src);
+            if (fd == -ENOENT && !pre_checked) {
+                int dr = st_t_stat(dst, o->dst, &size);
+                if (dr == 0 && size == a->size) return put_found(x, o);
+            }
             if (fd == -ENOENT) return fail(fd, "source_missing", "the inbox copy is missing");
             if (fd < 0) return uncertain(fd, "the inbox copy cannot be read");
-            step_res r = put_checked(x, dst, o->dst, fd, a, o);
+            step_res r = put_checked(x, dst_idx, dst, o->dst, fd, a, o);
             close(fd);
+            if (!pre_checked && r.kind == R_ERR && r.err == -EEXIST) {
+                int dr = st_t_stat(dst, o->dst, &size);
+                if (dr == 0 && size == a->size) return put_found(x, o);
+                if (dr && dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
+            }
             return r;
         }
         if (!strcmp(s, "verify")) return verify_written(x, o, dst, a, "put");
@@ -1767,17 +1970,20 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
             return fail(-ENOENT, "source_missing", "no copy of the original to read");
         }
         if (!strcmp(s, "mkdir")) {
-            int r = t_parent_mkdir(dst, o->dst);
+            int r = t_parent_mkdir_cached(x, dst_idx, dst, o->dst);
             return r ? fail(r, "io_error", NULL) : ok_next();
         }
         if (!strcmp(s, "put")) {
             int64_t size;
-            int dr = st_t_stat(dst, o->dst, &size);
-            if (dr == 0) {
-                if (size == a->size) return put_found(x, o);
-                return fail(-EEXIST, "dest_exists", "another file is at the destination");
+            int pre_checked = !(o->attempts == 1 && st_tier_remote(dst));
+            if (pre_checked) {
+                int dr = st_t_stat(dst, o->dst, &size);
+                if (dr == 0) {
+                    if (size == a->size) return put_found(x, o);
+                    return fail(-EEXIST, "dest_exists", "another file is at the destination");
+                }
+                if (dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
             }
-            if (dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
             int fd = open_local(x, a, 0);
             if (fd == -ENOENT && st_tier_remote(src)) {
                 int r = fetch_to_cache(x, src, o->src, a, o->id);
@@ -1787,10 +1993,19 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
             } else if (fd == -ENOENT) {
                 fd = st_t_open_file(src, o->src);
             }
+            if (fd == -ENOENT && !pre_checked) {
+                int dr = st_t_stat(dst, o->dst, &size);
+                if (dr == 0 && size == a->size) return put_found(x, o);
+            }
             if (fd == -ENOENT) return fail(fd, "source_missing", NULL);
             if (fd < 0) return uncertain(fd, "the source cannot be read");
-            step_res r = put_checked(x, dst, o->dst, fd, a, o);
+            step_res r = put_checked(x, dst_idx, dst, o->dst, fd, a, o);
             close(fd);
+            if (!pre_checked && r.kind == R_ERR && r.err == -EEXIST) {
+                int dr = st_t_stat(dst, o->dst, &size);
+                if (dr == 0 && size == a->size) return put_found(x, o);
+                if (dr && dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
+            }
             return r;
         }
         if (!strcmp(s, "verify")) return verify_written(x, o, dst, a, "local");
@@ -1876,7 +2091,7 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
                     /* the trash name is taken: `.<op>` is appended, fixed before the rename */
                     char *nd = NULL;
                     if (asprintf(&nd, "%s.%lld", o->dst, o->id) < 0) return fail(-ENOMEM, "io_error", NULL);
-                    int r = t_parent_mkdir(t, nd);
+                    int r = t_parent_mkdir_cached(x, dst_idx, t, nd);
                     if (r) { free(nd); return fail(r, "io_error", NULL); }
                     pthread_mutex_lock(&st->a->mu);
                     int e = op_update_locked(st->a->db, o->id, "dst = ?3, step = 'rename'", nd, NULL);
@@ -1888,7 +2103,7 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
                     return ok_next();
                 }
             }
-            int r = t_parent_mkdir(t, o->dst);
+            int r = t_parent_mkdir_cached(x, dst_idx, t, o->dst);
             if (r) return fail(r, "io_error", NULL);
             return ok_next();
         }
@@ -2013,11 +2228,11 @@ static step_res run_step(exctx *x, st_op *o, const st_asset *a) {
             int dr = st_t_stat(dst, o->dst, &size);
             if (dr == 0 && size == a->size) return ok_next();
             if (dr && dr != -ENOENT) return uncertain(dr, "the destination cannot be checked");
-            if (t_parent_mkdir(dst, o->dst)) return fail(-EIO, "io_error", NULL);
+            if (t_parent_mkdir_cached(x, dst_idx, dst, o->dst)) return fail(-EIO, "io_error", NULL);
             int fd = open_local(x, a, 0);
             if (fd == -ENOENT) return fail(-ENOENT, "source_missing", NULL);
             if (fd < 0) return uncertain(fd, "the local copy cannot be read");
-            step_res r = put_checked(x, dst, o->dst, fd, a, o);
+            step_res r = put_checked(x, dst_idx, dst, o->dst, fd, a, o);
             close(fd);
             return r;
         }
@@ -2279,7 +2494,7 @@ static void kill_point(const st_op *o, const char *step, const char *when) {
 #endif
 
 /* Runs one operation as far as it can go now. */
-static void run_op(exctx *x, long long id) {
+static void run_op(wctx *x, long long id) {
     st_state *st = x->st;
     sqlite3 *db = st->a->db;
     st_op o;
@@ -2363,7 +2578,23 @@ static void run_op(exctx *x, long long id) {
 #ifdef APP_TEST_HOOKS
         if (sr.kind != R_ERR) kill_point(&o, ran, "after");
 #endif
-        if (sr.kind == R_ERR) { record_error(st, &o, &sr); break; }
+        int si = tier_index(o.src_root), di = tier_index(o.dst_root);
+        if (sr.kind == R_ERR) {
+            if (sr.err == ST_E_CANCEL) {
+                pthread_mutex_lock(&st->a->mu);
+                op_update_locked(db, id, "state = 'queued', next_try_at = NULL", NULL, NULL);
+                pthread_mutex_unlock(&st->a->mu);
+                break;
+            }
+            if (sr.err == ST_E_OFFLINE) {
+                if (si >= 0) x->hit_offline[si] = 1;
+                if (di >= 0) x->hit_offline[di] = 1;
+            }
+            record_error(st, &o, &sr);
+            break;
+        }
+        if (si >= 0 && x->roots[si].okdisk) x->remote_ok[si] = 1;
+        if (di >= 0 && x->roots[di].okdisk) x->remote_ok[di] = 1;
         if (sr.kind == R_PARK) break;
         if (sr.kind == R_DONE || sr.kind == R_SKIP) {
             pthread_mutex_lock(&st->a->mu);
@@ -2415,12 +2646,52 @@ out:
 
 static const char *const phase1 = "('local','mkdir','put','verify','commit','sidecar')";
 
-/* Picks the next operation that can make progress now; 0 when none. *soon is set when a
- * retrying operation is due within 30 s. */
-static long long next_runnable(exctx *x, int *soon) {
+typedef struct pick_cand {
+    long long id;
+    long long asset_id;
+    char kind[24];
+    char src_root[16], dst_root[16];
+    char *src, *dst;
+    int root_used[2];
+} pick_cand;
+
+static int loc_conflicts(const char *r1, const char *p1, const char *r2, const char *p2) {
+    if (!r1 || !r1[0] || !r2 || !r2[0] || !p1 || !p1[0] || !p2 || !p2[0]) return 0;
+    return !strcmp(r1, r2) && !strcasecmp(p1, p2);
+}
+
+static int op_conflicts_slot(const op_slot *s, const char *sr, const char *sp, const char *dr, const char *dp) {
+    return loc_conflicts(sr, sp, s->src_root, s->src) ||
+           loc_conflicts(sr, sp, s->dst_root, s->dst) ||
+           loc_conflicts(dr, dp, s->src_root, s->src) ||
+           loc_conflicts(dr, dp, s->dst_root, s->dst);
+}
+
+/* Picks the next non-conflicting operation that can make progress now within the per-root
+ * transfers_per_root budget; 0 when none. Enforces oldest-live-op-per-asset, path exclusion,
+ * exclusive adopt, and phase-2 promote/demote batch barriers. */
+static long long pick_runnable(exctx *x, pick_cand *cand, int *soon) {
     sqlite3 *db = x->st->a->db;
+    memset(cand, 0, sizeof *cand);
     *soon = 0;
     time_t now = time(NULL);
+    int per_root = x->set.transfers_per_root;
+    if (per_root < 1) per_root = 1;
+    if (per_root > ST_MAX_ROOT_CLIENTS) per_root = ST_MAX_ROOT_CLIENTS;
+
+    int root_online[2], can_dispatch[2], can_block[2];
+    int any_adopt = 0;
+    for (int t = 0; t < 2; t++) {
+        root_pool *p = &x->pool[t];
+        root_online[t] = p->loaded && p->base.state == ST_ONLINE;
+        can_dispatch[t] = root_online[t] && !p->draining && !p->offline_tripped && p->active < per_root;
+        can_block[t] = p->loaded && p->base.state != ST_ONLINE && p->active == 0 && !p->draining && !p->offline_tripped;
+    }
+    for (int i = 0; i < ST_MAX_WORKERS; i++)
+        if (x->slots[i].in_use && !strcmp(x->slots[i].kind, "adopt")) any_adopt = 1;
+
+    long long *seen_assets = NULL;
+    size_t nseen = 0, capseen = 0;
     long long pick = 0;
     pthread_mutex_lock(&x->st->a->mu);
     sqlite3_stmt *s = NULL;
@@ -2428,24 +2699,60 @@ static long long next_runnable(exctx *x, int *soon) {
      * the others stay queued until a clean verify clears it. */
     app_reconcile rr;
     int hold = st_reconcile_locked(db, &rr);
-    if (sqlite3_prepare_v2(db, "SELECT id, kind, step, state, ifnull(batch_id,0), ifnull(src_root,''), ifnull(dst_root,''), "
-                               "ifnull(next_try_at,'') FROM ops WHERE state IN ('queued','retrying','blocked') "
-                               "AND (?1 = 0 OR batch_id IN (SELECT id FROM batches WHERE kind = 'repair')) ORDER BY id", -1, &s, NULL) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT id, kind, step, state, ifnull(batch_id,0), ifnull(asset_id,0), "
+                               "ifnull(src_root,''), ifnull(src,''), ifnull(dst_root,''), ifnull(dst,''), "
+                               "ifnull(next_try_at,'') FROM ops WHERE state IN ('queued','running','retrying','blocked') "
+                               "AND (?1 = 0 OR batch_id IN (SELECT id FROM batches WHERE kind = 'repair')) ORDER BY id",
+                           -1, &s, NULL) == SQLITE_OK) {
         sqlite3_bind_int(s, 1, hold);
         while (sqlite3_step(s) == SQLITE_ROW) {
             long long id = sqlite3_column_int64(s, 0);
-            int stuck = 0;
-            for (size_t i = 0; i < x->nstuck && !stuck; i++) stuck = x->stuck[i] == id;
-            if (stuck) continue;
             const char *kind = (const char *)sqlite3_column_text(s, 1), *step = (const char *)sqlite3_column_text(s, 2);
             const char *state = (const char *)sqlite3_column_text(s, 3);
             long long batch = sqlite3_column_int64(s, 4);
-            const char *sr = (const char *)sqlite3_column_text(s, 5), *dr = (const char *)sqlite3_column_text(s, 6);
-            const char *nt = (const char *)sqlite3_column_text(s, 7);
-            int need_online = 1;
-            if (tier_index(sr) >= 0 && x->roots[tier_index(sr)].state != ST_ONLINE) need_online = 0;
-            if (tier_index(dr) >= 0 && x->roots[tier_index(dr)].state != ST_ONLINE) need_online = 0;
-            if (!need_online) continue; /* stays (or becomes, when it runs) blocked */
+            long long asset_id = sqlite3_column_int64(s, 5);
+            const char *sr = (const char *)sqlite3_column_text(s, 6), *sp = (const char *)sqlite3_column_text(s, 7);
+            const char *dr = (const char *)sqlite3_column_text(s, 8), *dp = (const char *)sqlite3_column_text(s, 9);
+            const char *nt = (const char *)sqlite3_column_text(s, 10);
+
+            /* Only the oldest live op per asset may run (preserves per-asset ordering). */
+            int asset_busy = 0;
+            if (asset_id != 0) {
+                for (size_t i = 0; i < nseen && !asset_busy; i++)
+                    if (seen_assets[i] == asset_id) asset_busy = 1;
+                if (!asset_busy) {
+                    for (int i = 0; i < ST_MAX_WORKERS && !asset_busy; i++)
+                        if (x->slots[i].in_use && x->slots[i].asset_id == asset_id) asset_busy = 1;
+                }
+                if (nseen == capseen) {
+                    size_t nc = capseen ? capseen * 2 : 64;
+                    long long *na = realloc(seen_assets, nc * sizeof *na);
+                    if (na) { seen_assets = na; capseen = nc; }
+                }
+                if (nseen < capseen) seen_assets[nseen++] = asset_id;
+            }
+            if (!strcmp(state, "running")) continue;
+            if (asset_busy) continue;
+
+            int active_id = 0;
+            for (int i = 0; i < ST_MAX_WORKERS && !active_id; i++)
+                if (x->slots[i].in_use && x->slots[i].id == id) active_id = 1;
+            if (active_id) continue;
+
+            int stuck = 0;
+            for (size_t i = 0; i < x->nstuck && !stuck; i++) stuck = x->stuck[i] == id;
+            if (stuck) continue;
+
+            if (any_adopt || (!strcmp(kind, "adopt") && x->nactive > 0)) continue;
+
+            int t0 = tier_index(sr), t1 = tier_index(dr);
+            if ((t0 >= 0 && !can_dispatch[t0]) || (t1 >= 0 && !can_dispatch[t1])) continue;
+
+            int pconf = 0;
+            for (int i = 0; i < ST_MAX_WORKERS && !pconf; i++)
+                if (x->slots[i].in_use && op_conflicts_slot(&x->slots[i], sr, sp, dr, dp)) pconf = 1;
+            if (pconf) continue;
+
             if (!strcmp(state, "retrying")) {
                 time_t t = st_parse_time(nt);
                 if (t > now) {
@@ -2469,13 +2776,23 @@ static long long next_runnable(exctx *x, int *soon) {
                 if (n > 0) continue; /* the release phase waits for every copy of the batch */
             }
             pick = id;
+            cand->id = id;
+            cand->asset_id = asset_id;
+            snprintf(cand->kind, sizeof cand->kind, "%s", kind);
+            snprintf(cand->src_root, sizeof cand->src_root, "%s", sr);
+            snprintf(cand->dst_root, sizeof cand->dst_root, "%s", dr);
+            cand->src = sp && *sp ? st_dup(sp) : NULL;
+            cand->dst = dp && *dp ? st_dup(dp) : NULL;
+            if (t0 >= 0) cand->root_used[t0] = 1;
+            if (t1 >= 0) cand->root_used[t1] = 1;
             break;
         }
     }
     sqlite3_finalize(s);
+    free(seen_assets);
     /* operations whose root is offline are recorded as blocked (nothing written, I8) */
     for (int i = 0; i < 2; i++) {
-        if (x->roots[i].state == ST_ONLINE) continue;
+        if (!can_block[i]) continue;
         sqlite3_stmt *u = NULL;
         if (sqlite3_prepare_v2(db, "UPDATE ops SET state = 'blocked', next_try_at = NULL, updated_at = ?2, last_error = '{\"error\":\"root_offline\",\"message\":\"the root this operation needs is not online\"}' WHERE state IN ('queued','retrying') "
                                    "AND (src_root = ?1 OR dst_root = ?1)", -1, &u, NULL) == SQLITE_OK) {
@@ -2643,7 +2960,8 @@ static void note_stuck(exctx *x, long long id) {
             stuck = 1;
             for (int c = 0; c < 2; c++) {
                 int t = tier_index((const char *)sqlite3_column_text(s, c));
-                if (t >= 0 && x->roots[t].state != ST_ONLINE) stuck = 0;
+                if (t >= 0 && (x->pool[t].base.state != ST_ONLINE || x->pool[t].offline_tripped || x->pool[t].draining))
+                    stuck = 0;
             }
         }
     }
@@ -2661,13 +2979,241 @@ static void note_stuck(exctx *x, long long id) {
     fprintf(stderr, "storage: operation %lld is blocked with its roots online; not retried in this run\n", id);
 }
 
-/* Runs the runnable operations, one after the other: of batch (a storage_apply job), or of the
+static void pool_close_root(exctx *x, root_pool *p) {
+    /* Slot 0 is p->base.od (closed by st_root_close); close extra pooled clients 1..N-1 first. */
+    for (int i = 1; i < ST_MAX_ROOT_CLIENTS; i++) {
+        if (p->ods[i]) od_close(p->ods[i]);
+        p->ods[i] = NULL;
+        p->od_busy[i] = 0;
+    }
+    p->ods[0] = NULL;
+    p->od_busy[0] = 0;
+    st_root_close(&p->base);
+    pthread_mutex_lock(&x->mu);
+    dir_cache_clear_locked(p);
+    pthread_mutex_unlock(&x->mu);
+    p->loaded = 0;
+}
+
+/* Refreshes tier root handles with a 5 s OKDisk marker cache TTL (STORAGE.md 5.2 / 16.2) and
+ * immediate invalidation on configured path change or ST_E_OFFLINE. Never closes a root while
+ * workers are active on it (sets draining until active reaches 0). */
+static void refresh_tiers(exctx *x, int force_all, int force_offline) {
+    static const char *const roles[2] = {"working", "picked"};
+    long long now = mono_ns();
+    for (int t = 0; t < 2; t++) {
+        root_pool *p = &x->pool[t];
+        char cfg[PATH_MAX];
+        st_root_cfg_path(x->st, roles[t], cfg, sizeof cfg);
+        int path_changed = !p->loaded || strcmp(cfg, p->base.path) != 0;
+        int need = force_all || path_changed || p->offline_tripped || p->draining;
+        if (!need && p->base.state == ST_ONLINE) {
+            if (p->base.okdisk) {
+                if (now - p->checked_ns >= ST_ROOT_TTL_NS) need = 1;
+            } else {
+                if (now - p->checked_ns >= ST_LOCAL_TTL_NS ||
+                    faccessat(p->base.fd, ST_MARKER_REL, R_OK, 0) != 0)
+                    need = 1;
+            }
+        } else if (!need && p->base.state != ST_ONLINE) {
+            if (cfg[0] && (force_offline || now - p->checked_ns >= ST_ROOT_TTL_NS)) need = 1;
+        }
+        if (!need) continue;
+        if (p->active > 0) {
+            p->draining = 1;
+            continue;
+        }
+        pool_close_root(x, p);
+        st_root_load(x->st, roles[t], &p->base);
+        p->ods[0] = p->base.od;
+        p->loaded = 1;
+        p->checked_ns = mono_ns();
+        pthread_mutex_lock(&x->mu);
+        p->epoch++;
+        pthread_mutex_unlock(&x->mu);
+        p->draining = 0;
+        p->offline_tripped = 0;
+    }
+}
+
+static void *exec_worker(void *arg) {
+    exctx *x = arg;
+    for (;;) {
+        int sidx = -1;
+        pthread_mutex_lock(&x->mu);
+        while (!x->stop && x->q_count == 0) pthread_cond_wait(&x->cv_work, &x->mu);
+        if (x->q_count > 0) {
+            sidx = x->q[x->q_head];
+            x->q_head = (x->q_head + 1) % ST_MAX_WORKERS;
+            x->q_count--;
+            x->slots[sidx].state = OP_SLOT_RUNNING;
+        }
+        pthread_mutex_unlock(&x->mu);
+        if (sidx < 0) break;
+
+        op_slot *sl = &x->slots[sidx];
+        run_op(&sl->w, sl->id);
+
+        pthread_mutex_lock(&x->mu);
+        sl->state = OP_SLOT_DONE;
+        pthread_cond_signal(&x->cv_done);
+        pthread_mutex_unlock(&x->mu);
+    }
+    return NULL;
+}
+
+static int reap_done(exctx *x, long long batch, ok_job *job, int *completed) {
+    int reaped = 0;
+    long long done_ids[ST_MAX_WORKERS];
+    int done_off[ST_MAX_WORKERS];
+    int ndone = 0;
+    long long now = mono_ns();
+
+    pthread_mutex_lock(&x->mu);
+    for (int i = 0; i < ST_MAX_WORKERS; i++) {
+        op_slot *sl = &x->slots[i];
+        if (sl->state != OP_SLOT_DONE) continue;
+        done_ids[ndone] = sl->id;
+        done_off[ndone] = sl->w.hit_offline[0] || sl->w.hit_offline[1];
+        ndone++;
+        for (int t = 0; t < 2; t++) {
+            if (sl->od_slot[t] >= 0) x->pool[t].od_busy[sl->od_slot[t]] = 0;
+            if (sl->root_used[t]) x->pool[t].active--;
+            if (sl->w.remote_ok[t]) x->pool[t].checked_ns = now;
+            if (sl->w.hit_offline[t]) x->pool[t].offline_tripped = 1;
+        }
+        free(sl->src);
+        free(sl->dst);
+        memset(sl, 0, sizeof *sl);
+        sl->od_slot[0] = sl->od_slot[1] = -1;
+        x->nactive--;
+        reaped++;
+    }
+    pthread_mutex_unlock(&x->mu);
+
+    for (int i = 0; i < ndone; i++) {
+        if (!done_off[i]) note_stuck(x, done_ids[i]);
+        (*completed)++;
+        if (job && batch && (*completed % 8 == 0)) settle_batch(x->st, batch, job, 0);
+    }
+    return reaped;
+}
+
+static int dispatch_cand(exctx *x, const pick_cand *c, pthread_t th[], int *nworkers) {
+    int sidx = -1;
+    for (int i = 0; i < ST_MAX_WORKERS; i++)
+        if (!x->slots[i].in_use) { sidx = i; break; }
+    if (sidx < 0) return -1;
+
+    int per_root = x->set.transfers_per_root;
+    if (per_root < 1) per_root = 1;
+    if (per_root > ST_MAX_ROOT_CLIENTS) per_root = ST_MAX_ROOT_CLIENTS;
+
+    int leased[2] = {-1, -1};
+    for (int t = 0; t < 2; t++) {
+        if (!c->root_used[t] || !x->pool[t].base.okdisk) continue;
+        root_pool *p = &x->pool[t];
+        int slot = -1;
+        for (int s = 0; s < per_root; s++)
+            if (!p->od_busy[s]) { slot = s; break; }
+        if (slot < 0) goto fail;
+        if (!p->ods[slot]) {
+            char err[200];
+            p->ods[slot] = app_root_okdisk(x->st->a, t ? "picked" : "working", err, sizeof err);
+            if (!p->ods[slot]) {
+                p->offline_tripped = 1;
+                goto fail;
+            }
+        }
+        p->od_busy[slot] = 1;
+        leased[t] = slot;
+    }
+
+    op_slot *sl = &x->slots[sidx];
+    memset(sl, 0, sizeof *sl);
+    sl->in_use = 1;
+    sl->id = c->id;
+    sl->asset_id = c->asset_id;
+    snprintf(sl->kind, sizeof sl->kind, "%s", c->kind);
+    snprintf(sl->src_root, sizeof sl->src_root, "%s", c->src_root);
+    snprintf(sl->dst_root, sizeof sl->dst_root, "%s", c->dst_root);
+    sl->src = c->src;
+    sl->dst = c->dst;
+    sl->od_slot[0] = leased[0];
+    sl->od_slot[1] = leased[1];
+
+    sl->w.x = x;
+    sl->w.st = x->st;
+    sl->w.job = x->job;
+    sl->w.inboxfd = x->inboxfd;
+    sl->w.cachefd = x->cachefd;
+    sl->w.set = x->set;
+    sl->w.tier_held = 0;
+    for (int t = 0; t < 2; t++) {
+        sl->root_used[t] = c->root_used[t];
+        if (c->root_used[t]) x->pool[t].active++;
+        sl->w.roots[t] = x->pool[t].base;
+        sl->w.epoch[t] = x->pool[t].epoch;
+        if (x->pool[t].base.okdisk) {
+            if (leased[t] >= 0) {
+                sl->w.roots[t].od = x->pool[t].ods[leased[t]];
+            } else {
+                sl->w.roots[t].od = NULL;
+                sl->w.roots[t].state = ST_OFFLINE;
+            }
+        }
+    }
+    x->nactive++;
+
+    if (*nworkers < x->nactive && *nworkers < ST_MAX_WORKERS) {
+        if (pthread_create(&th[*nworkers], NULL, exec_worker, x) == 0) (*nworkers)++;
+    }
+    if (*nworkers == 0) {
+        /* Fallback when thread creation fails: run synchronously on this thread. */
+        sl->state = OP_SLOT_RUNNING;
+        run_op(&sl->w, sl->id);
+        sl->state = OP_SLOT_DONE;
+        return 0;
+    }
+
+    pthread_mutex_lock(&x->mu);
+    sl->state = OP_SLOT_QUEUED;
+    x->q[x->q_tail] = sidx;
+    x->q_tail = (x->q_tail + 1) % ST_MAX_WORKERS;
+    x->q_count++;
+    pthread_cond_signal(&x->cv_work);
+    pthread_mutex_unlock(&x->mu);
+    return 0;
+
+fail:
+    for (int t = 0; t < 2; t++)
+        if (leased[t] >= 0) x->pool[t].od_busy[leased[t]] = 0;
+    free(c->src);
+    free(c->dst);
+    return -1;
+}
+
+static void wait_done_brief(exctx *x) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 50 * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&x->mu);
+    int any_done = 0;
+    for (int i = 0; i < ST_MAX_WORKERS; i++)
+        if (x->slots[i].state == OP_SLOT_DONE) any_done = 1;
+    if (!any_done) pthread_cond_timedwait(&x->cv_done, &x->mu, &ts);
+    pthread_mutex_unlock(&x->mu);
+}
+
+/* Runs the runnable operations with bounded per-root concurrency (transfers_per_root, 1..8)
+ * and persistent OKDisk keep-alive connections: of batch (a storage_apply job), or of the
  * runner (batch 0, runner_tok its token of slot 1). The runner ends in one of two ways: a stop of
  * the daemon (the slot stays its own until its job is destroyed), or a look that found nothing
- * to run followed by st_runner_idle giving the slot up (*runner_tok is 0 then). A kick that
- * found the slot taken makes it look again instead, so an operation queued while the runner is
- * ending is never left without one. The operations it could not move (x.stuck) stay excluded
- * for the whole job, however often it looks again. */
+ * to run (with zero active ops) followed by st_runner_idle giving the slot up (*runner_tok is 0
+ * then). A kick that found the slot taken makes it look again instead, so an operation queued
+ * while the runner is ending is never left without one. The operations it could not move
+ * (x.stuck) stay excluded for the whole job, however often it looks again. */
 static int execute(st_state *st, ok_job *job, long long batch, unsigned *runner_tok) {
     pthread_mutex_lock(&st->exec);
     if (batch) {
@@ -2679,50 +3225,104 @@ static int execute(st_state *st, ok_job *job, long long batch, unsigned *runner_
     memset(&x, 0, sizeof x);
     /* No root is open yet: fd 0 after the memset would make the first st_root_close close
      * whatever descriptor 0 is at that moment (stdin, or a client socket once stdin is gone). */
-    for (int i = 0; i < 2; i++) x.roots[i].fd = -1;
+    for (int i = 0; i < 2; i++) {
+        x.pool[i].base.fd = -1;
+        pthread_mutex_init(&x.pool[i].mkdir_mu, NULL);
+    }
+    for (int i = 0; i < ST_MAX_WORKERS; i++) x.slots[i].od_slot[0] = x.slots[i].od_slot[1] = -1;
     x.st = st;
     x.job = job;
     x.inboxfd = st_dir_fd(st, ST_DIR_INBOX, 0);
     x.cachefd = st_dir_fd(st, ST_DIR_CACHE, 0);
-    int cancelled = 0;
-    for (int pass = 0;; pass++) {
+    pthread_mutex_init(&x.mu, NULL);
+    pthread_mutex_init(&x.trim_mu, NULL);
+    pthread_cond_init(&x.cv_work, NULL);
+    pthread_cond_init(&x.cv_done, NULL);
+
+    pthread_t workers[ST_MAX_WORKERS];
+    int nworkers = 0;
+    int cancelled = 0, completed = 0;
+    int force_all = 1, force_offline = 0;
+
+    for (;;) {
+        reap_done(&x, batch, job, &completed);
         if (job && !cancelled && ok_job_cancelled(job)) {
             cancelled = 1;
             /* a stop of the daemon is not a cancel: the batch stays as it is and resumes at the
              * next start (storage RunBatch) */
             if (batch && !app_stopping()) cancel_batch(st, batch);
         }
-        /* a cancelled runner, or a stop of the daemon, ends between operations: the rest stay queued */
-        if (cancelled && (!batch || app_stopping())) break;
-        for (int i = 0; i < 2; i++) st_root_close(&x.roots[i]);
-        load_tiers(st, x.roots);
-        pthread_mutex_lock(&st->a->mu);
-        st_settings_locked(st, &x.set);
-        pthread_mutex_unlock(&st->a->mu);
-        int soon = 0;
-        long long id = next_runnable(&x, &soon);
-        if (!id) {
-            if (soon && !cancelled) {
-                for (int i = 0; i < 10 && !(job && ok_job_cancelled(job)); i++) usleep(100000);
+        /* a cancelled runner, or a stop of the daemon, ends between operations: wait for active ops */
+        if (cancelled && (!batch || app_stopping())) {
+            if (x.nactive > 0) {
+                wait_done_brief(&x);
                 continue;
-            }
-            if (runner_tok && *runner_tok && !cancelled) {
-#ifdef APP_TEST_HOOKS
-                st_test_runner_point("idle");
-#endif
-                /* a stop of the daemon is not answered with more work: the rest stay queued */
-                if (app_stopping()) break;
-                if (st_runner_idle(st, *runner_tok)) continue; /* kicked since the look: look again */
-                *runner_tok = 0; /* the slot is free: the next kick starts a new runner */
             }
             break;
         }
-        run_op(&x, id);
-        note_stuck(&x, id);
-        if (job && batch && pass % 8 == 0) settle_batch(st, batch, job, 0);
+        refresh_tiers(&x, force_all, force_offline);
+        force_all = 0;
+        force_offline = 0;
+        pthread_mutex_lock(&st->a->mu);
+        st_settings_locked(st, &x.set);
+        pthread_mutex_unlock(&st->a->mu);
+
+        int dispatched = 0, soon = 0;
+        while (x.nactive < ST_MAX_WORKERS) {
+            pick_cand cand;
+            if (!pick_runnable(&x, &cand, &soon)) break;
+            if (dispatch_cand(&x, &cand, workers, &nworkers) != 0) break;
+            dispatched++;
+            /* Reap immediately if synchronous fallback ran an op. */
+            if (nworkers == 0) reap_done(&x, batch, job, &completed);
+        }
+        if (dispatched > 0) continue;
+
+        if (x.nactive > 0) {
+            wait_done_brief(&x);
+            continue;
+        }
+        /* All active ops finished; if a root was draining or tripped offline, reload before idling. */
+        if (x.pool[0].draining || x.pool[0].offline_tripped ||
+            x.pool[1].draining || x.pool[1].offline_tripped)
+            continue;
+
+        if (soon && !cancelled) {
+            for (int i = 0; i < 10 && !(job && ok_job_cancelled(job)); i++) usleep(100000);
+            continue;
+        }
+        if (runner_tok && *runner_tok && !cancelled) {
+#ifdef APP_TEST_HOOKS
+            st_test_runner_point("idle");
+#endif
+            /* a stop of the daemon is not answered with more work: the rest stay queued */
+            if (app_stopping()) break;
+            if (st_runner_idle(st, *runner_tok)) {
+                /* kicked since the look: re-check any offline roots immediately, keep online cache */
+                force_offline = 1;
+                continue;
+            }
+            *runner_tok = 0; /* the slot is free: the next kick starts a new runner */
+        }
+        break;
     }
+
+    pthread_mutex_lock(&x.mu);
+    x.stop = 1;
+    pthread_cond_broadcast(&x.cv_work);
+    pthread_mutex_unlock(&x.mu);
+    for (int i = 0; i < nworkers; i++) pthread_join(workers[i], NULL);
+    reap_done(&x, batch, job, &completed);
+
     free(x.stuck);
-    for (int i = 0; i < 2; i++) st_root_close(&x.roots[i]);
+    for (int i = 0; i < 2; i++) {
+        pool_close_root(&x, &x.pool[i]);
+        pthread_mutex_destroy(&x.pool[i].mkdir_mu);
+    }
+    pthread_cond_destroy(&x.cv_done);
+    pthread_cond_destroy(&x.cv_work);
+    pthread_mutex_destroy(&x.trim_mu);
+    pthread_mutex_destroy(&x.mu);
     if (x.inboxfd >= 0) close(x.inboxfd);
     if (x.cachefd >= 0) close(x.cachefd);
     if (batch) settle_batch(st, batch, job, 1);

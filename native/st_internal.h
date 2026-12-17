@@ -90,6 +90,8 @@ typedef struct st_settings {
     char policy[16];
     int auto_demote;
     int verify_size;           /* verify: "size" */
+    int transfers_per_root;    /* 1..8, default 2 (STORAGE.md 5.1) */
+    int watchdog_seconds;      /* 5..600, default 30 */
     long long cap[5];          /* thumbs(unused), previews, embedded, originals, proxies */
     long long inbox_min_free;
 } st_settings;
@@ -121,6 +123,8 @@ int st_role_index(const char *role);   /* 0..3 or -1 */
 void st_root_resolve(st_state *st, const char *role, const char *path, const char *library_id, st_root *r);
 /* Loads the configured root of a role (locks a->mu itself) and resolves it. */
 void st_root_load(st_state *st, const char *role, st_root *r);
+/* Reads the configured path string of role without any directory or network I/O ("" if unset). */
+void st_root_cfg_path(st_state *st, const char *role, char *out, size_t cap);
 void st_root_close(st_root *r);
 /* Opens the confined ROOT subdirectory (e.g. "inbox", "cache"), creating it when create
  * (native layout only; -EBADF in a Go layout). */

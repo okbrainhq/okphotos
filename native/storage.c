@@ -254,6 +254,8 @@ int st_has_library_locked(sqlite3 *db) {
 void st_settings_locked(st_state *st, st_settings *s) {
     memset(s, 0, sizeof *s);
     strcpy(s->policy, "manual");
+    s->transfers_per_root = 2;
+    s->watchdog_seconds = 30;
     s->cap[1] = 1000000000LL; /* previews */
     s->cap[4] = 1000000000LL; /* proxies */
     s->inbox_min_free = 20000000000LL;
@@ -265,6 +267,10 @@ void st_settings_locked(st_state *st, st_settings *s) {
         snprintf(s->policy, sizeof s->policy, "%s", f->s.apply_policy);
         s->auto_demote = f->s.auto_demote;
         s->verify_size = !strcmp(f->s.verify, "size");
+        if (f->s.transfers_per_root >= 1 && f->s.transfers_per_root <= 8)
+            s->transfers_per_root = (int)f->s.transfers_per_root;
+        if (f->s.watchdog_seconds >= 5 && f->s.watchdog_seconds <= 600)
+            s->watchdog_seconds = (int)f->s.watchdog_seconds;
         s->cap[1] = f->s.previews_cap;
         s->cap[2] = f->s.embedded_cap;
         s->cap[3] = f->s.originals_cap;
@@ -283,6 +289,10 @@ void st_settings_locked(st_state *st, st_settings *s) {
     if (ad && ad->t == SJ_BOOL) s->auto_demote = ad->b;
     const sj *vf = sj_get(v, "verify");
     if (vf && vf->t == SJ_STR && !strcmp(vf->s, "size")) s->verify_size = 1;
+    const sj *tp = sj_get(v, "transfers_per_root");
+    if (tp && tp->t == SJ_NUM && tp->is_int && tp->i >= 1 && tp->i <= 8) s->transfers_per_root = (int)tp->i;
+    const sj *wd = sj_get(v, "watchdog_seconds");
+    if (wd && wd->t == SJ_NUM && wd->is_int && wd->i >= 5 && wd->i <= 600) s->watchdog_seconds = (int)wd->i;
     const sj *c = sj_get(v, "cache");
     static const char *const keys[5] = {NULL, "previews_cap_bytes", "embedded_cap_bytes", "originals_cap_bytes", "proxies_cap_bytes"};
     for (int i = 1; i < 5; i++) {
@@ -695,6 +705,28 @@ static void root_load(st_state *st, const char *role, st_root *r) {
 void st_root_load(st_state *st, const char *role, st_root *r) {
     root_load(st, role, r);
     root_observed(r, 0);
+}
+
+void st_root_cfg_path(st_state *st, const char *role, char *out, size_t cap) {
+    if (!out || !cap) return;
+    out[0] = 0;
+    if (st->go) {
+        int idx = go_role_index(role);
+        if (idx < 0 || !st->a->go) return;
+        go_file *f = malloc(sizeof *f);
+        if (!f) return;
+        go_store_get(st->a->go, f);
+        if (f->root_set[idx]) snprintf(out, cap, "%s", f->root[idx]);
+        free(f);
+        return;
+    }
+    char key[32];
+    snprintf(key, sizeof key, "root.%s", role);
+    pthread_mutex_lock(&st->a->mu);
+    char *path = st_setting_locked(st->a->db, key);
+    pthread_mutex_unlock(&st->a->mu);
+    if (path) snprintf(out, cap, "%s", path);
+    free(path);
 }
 
 void st_root_close(st_root *r) {
