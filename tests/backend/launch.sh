@@ -22,7 +22,13 @@ unset MAKEFLAGS MFLAGS MAKELEVEL BACKEND NATIVE_SDK OKDISK OKPHOTOS_STATE OKPHOT
 case "$(uname -s)" in Linux|Darwin) ;; *) echo "launch: SKIPPED: Linux/macOS only"; exit 0;; esac
 MAKE=${MAKE:-make}
 B=${LAUNCH_BUILD:-build}
-SDK=${OKCORE_SDK:-$PWD/build/okcore-0.4.2}
+if [ -n "${OKCORE_SDK:-}" ]; then
+  SDK=$OKCORE_SDK
+elif [ "$(uname -s)" = Darwin ] && [ -f "$PWD/../okcore/build/sdk/VERSION" ]; then
+  SDK=$(cd "$PWD/../okcore/build/sdk" && pwd)
+else
+  SDK=$PWD/build/okcore-0.4.2
+fi
 GOBIN=${GO:-$(command -v go || true)}
 if [ -z "$GOBIN" ]; then
   for p in /opt/homebrew/bin/go /usr/local/go/bin/go "$HOME/.local/go/bin/go"; do

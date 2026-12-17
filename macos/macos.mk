@@ -1,13 +1,14 @@
 # macos/macos.mk - the macOS menu bar app (WP-E4; OKDisk's build-macos-server and test-macos
 # targets, ported). Included by the root Makefile.
 #
-#   make macos-app            build/OKPhotos.app: launcher + okphotosd + okphotoctl, icon,
-#                             system dylibs only (otool), signed ad hoc (included in `make build`)
+#   make macos-app            build/OKPhotos.app: launcher + okphotosd (Go) + okphotos-native (C)
+#                             + okphotoctl, icon, system dylibs only (otool), signed ad hoc
+#                             (included in default macOS `make build`)
 #   make test-macos           macos-app, then static bundle checks (plist, icons, dylibs,
-#                             signature), the menu button check and the launcher lifecycle
-#                             against a relocated copy with the real daemon (no app is opened)
-#   make test-macos-menu      the AppKit status button check only
-#   make test-macos-launcher  the launcher lifecycle with stand-in helpers (no core or daemon build)
+#                             signature), the menu/switching checks and the launcher lifecycle
+#                             against a relocated copy with both real daemons (no app is opened)
+#   make test-macos-menu      the AppKit status button and Backend submenu checks
+#   make test-macos-launcher  the launcher lifecycle with stand-in helpers (no core, Go, or SDK build)
 #
 # Host architecture only (as OKDisk): Go, cc and clang all build for the machine they run on.
 # On any other OS these targets stop with a message.
@@ -30,17 +31,17 @@ $(MACOS_DIR)/OKPhotos: macos/PhotosApp.m macos/PhotosConfig.m $(MACOS_MENU) $(MA
 	@mkdir -p "$(@D)"
 	xcrun clang $(MACOS_FLAGS) -framework Cocoa $(filter %.m,$^) -o "$@"
 
-$(MACOS_APP_SIG): $(MACOS_DIR)/OKPhotos $(CORE_CLI) $(BUILD)/okphotosd $(BUILD)/version.stamp \
+$(MACOS_APP_SIG): $(MACOS_DIR)/OKPhotos $(CORE_CLI) $(BUILD)/okphotosd $(BUILD)/okphotos-native $(BUILD)/version.stamp \
                   macos/bundle.sh macos/assets/render-icon.m macos/macos.mk
-	/bin/bash macos/bundle.sh "$(BUILD)" "$(MACOS_DIR)/OKPhotos" "$(CORE_CLI)" "$(BUILD)/okphotosd" "$(VERSION)"
+	/bin/bash macos/bundle.sh "$(BUILD)" "$(MACOS_DIR)/OKPhotos" "$(CORE_CLI)" "$(BUILD)/okphotosd" "$(BUILD)/okphotos-native" "$(VERSION)"
 
 macos-app: $(MACOS_APP_SIG)
 
-$(MACOS_DIR)/lifecycle: macos/tests/lifecycle.m macos/PhotosConfig.m $(MACOS_RUNTIME) $(MACOS_HEADERS) macos/macos.mk
+$(MACOS_DIR)/lifecycle: macos/tests/lifecycle.m macos/PhotosConfig.m $(MACOS_MENU) $(MACOS_MENU_HEADERS) macos/macos.mk
 	@mkdir -p "$(@D)"
-	xcrun clang $(MACOS_FLAGS) -framework Foundation -Imacos $(filter %.m,$^) -o "$@"
+	xcrun clang $(MACOS_FLAGS) -framework Cocoa -Imacos $(filter %.m,$^) -o "$@"
 
-$(MACOS_DIR)/menu-status-test: macos/tests/menu-status.m macos/MenuStatus.m macos/MenuStatus.h macos/macos.mk
+$(MACOS_DIR)/menu-status-test: macos/tests/menu-status.m macos/PhotosConfig.m $(MACOS_MENU) $(MACOS_MENU_HEADERS) macos/macos.mk
 	@mkdir -p "$(@D)"
 	xcrun clang $(MACOS_FLAGS) -framework Cocoa -Imacos $(filter %.m,$^) -o "$@"
 

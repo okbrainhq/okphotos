@@ -3,9 +3,10 @@
 `build/okphotos-native` is the Go-free OkPhotos daemon: one C program on the
 OkCore host (consumed only as a binary SDK), linked with `libokphoto`, the system SQLite,
 zlib, libcurl and POSIX threads (plus Metal/Foundation frameworks on macOS when `METAL=1`).
-It is opt-in and independent: `make build`, `make test`, `make ci`, the Go
-`okphotosd` (its flags, defaults and `var/` state), the macOS menu bar app (`macos/`) and
-the OkCore pilot (`pilot/`) are unchanged; the root `Makefile` only includes `native/native.mk`
+It is opt-in on Linux (`make build`, `make test`, `make ci`, the Go `okphotosd`, and the OkCore
+pilot `pilot/` are unchanged); on macOS, plain `make build` and `make macos-app` also bundle
+`build/okphotos-native` alongside `build/okphotosd` in `build/OKPhotos.app` (defaulting to Go;
+explicit `make build BACKEND=go` skips it). The root `Makefile` only includes `native/native.mk`
 and, after it, `native/dist.mk` (which remains Linux x86_64 only).
 
 ```
@@ -26,7 +27,9 @@ Exit statuses: 0 ok (also after SIGINT/SIGTERM), 1 failure, 2 usage, 3 root lock
 
 ## SDK
 
-`NATIVE_SDK` defaults to `$(abspath build/okcore-0.4.2)` (ignored by git), a verified offline copy:
+`NATIVE_SDK` defaults to `$(abspath build/okcore-0.4.2)` on Linux, and on macOS defaults to the
+sibling `../okcore/build/sdk` when present (otherwise `$(abspath build/okcore-0.4.2)`). You can
+fetch an offline copy with:
 
 ```
 make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2
@@ -34,11 +37,14 @@ make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2
 
 Every build checks it (`VERSION` 0.4+, `include/ok/jobs.h`, `ok-sdk verify`) and pins it: the
 sha256 of its manifest `SHA256SUMS` (which lists the hash of every SDK file) must equal
-`NATIVE_SDK_SHA256` in `native.mk`, the Linux OkCore 0.4.2 release
-(`ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9`; 0.4.2 is a patch release of 0.4; 0.4 is additive over 0.3:
-16 response headers, an opt-in service listener this daemon does not use). Another SDK — including a
-trusted locally built macOS SDK — keeps the same verification and needs an explicit, reviewed pin
-(`NATIVE_SDK_SHA256=<64-hex sha256 of SHA256SUMS>`; empty or malformed is refused):
+`NATIVE_SDK_SHA256` in `native.mk` — pinned to the Linux OkCore 0.4.2 release on Linux
+(`ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9`) and to the macOS arm64
+OkCore 0.4.2 SDK on Apple Silicon
+(`cac1b725e3429540329bbb34a8c0b24b349d2217882e51c2c1ee3e63c21c8160`; 0.4.2 is a patch release of
+0.4; 0.4 is additive over 0.3: 16 response headers, an opt-in service listener this daemon does
+not use). Any other SDK — including non-arm64 macOS or another locally built SDK — keeps the same
+verification and requires an explicit, reviewed pin (`NATIVE_SDK_SHA256=<64-hex sha256 of
+SHA256SUMS>`; empty or malformed is refused):
 
 ```
 make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2
@@ -246,9 +252,12 @@ launches from `/` with an empty environment on port 0 (UI bytes, `/api/status`, 
 - No `assets`/`folders`/`plan`/develop SSE events (clients refetch); a root without working and
   picked roots answers `GET /api/storage/plan` with `503 root_offline`, as API.md 8.2 says.
 - Offline tarball packaging (`make native-dist`, `make native-dist-check`) is Linux x86_64 only
-  (refused on macOS); no macOS C-daemon `.app` bundle or launchd integration yet (macOS `make build`
-  and `OKPhotos.app` remain on the Go daemon by default). No service unit or auto-start, no
-  upgrade path between package versions other than serving the same root with a newer binary.
+  (refused on macOS). On macOS, `build/OKPhotos.app` bundles both Go (`okphotosd`, default) and
+  C (`okphotos-native`), switchable via the **Backend** menu bar submenu (`macos/README.md`);
+  `okphotos-native` launched by `OKPhotos.app` receives no implicit `--okdisk` grants, so
+  `okdisk://` roots stay offline until authorized via CLI or served by Go. No launchd/systemd
+  auto-start integration, and no upgrade path between package versions other than serving the
+  same root with a newer binary.
 - macOS platform notes: confined storage opens (`st_fs.c`) walk segment by segment below the open
   root fd with `O_NOFOLLOW` and `st_dev` verification (Darwin has no `openat2` syscall); exclusive
   renames use `renameatx_np(..., RENAME_EXCL)`; anonymous temp files use `O_CREAT|O_EXCL|O_NOFOLLOW`

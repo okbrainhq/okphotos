@@ -14,13 +14,15 @@ trap 'rm -rf "$scratch"' EXIT
 case "$mode" in
     stand-ins)
         xcrun clang -Wall -Wextra -Werror macos/tests/standin.c -o "$scratch/standin"
-        /bin/bash macos/bundle.sh "$scratch/out" "$macos_dir/OKPhotos" "$scratch/standin" "$scratch/standin" 0.0.0-test
+        /bin/bash macos/bundle.sh "$scratch/out" "$macos_dir/OKPhotos" "$scratch/standin" "$scratch/standin" "$scratch/standin" 0.0.0-test
         source="$scratch/out"
         ;;
     integrated)
         source="$build"
-        daemon="$source/OKPhotos.app/Contents/Helpers/okphotosd"
-        [[ -x "$daemon" ]] || { echo "Missing daemon helper: $daemon" >&2; exit 1; }
+        for helper in okphotosd okphotos-native okphotoctl; do
+            bin="$source/OKPhotos.app/Contents/Helpers/$helper"
+            [[ -x "$bin" ]] || { echo "Missing helper: $bin" >&2; exit 1; }
+        done
         ;;
     *) exit 2 ;;
 esac

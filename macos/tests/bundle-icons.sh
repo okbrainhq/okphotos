@@ -24,9 +24,10 @@ check_key CFBundlePackageType APPL
 check_key LSUIElement true
 check_key LSMultipleInstancesProhibited true
 check_key CFBundleIconFile "$icon"
-for bin in "Contents/MacOS/OKPhotos" "Contents/Helpers/okphotosd" "Contents/Helpers/okphotoctl"; do
+for bin in "Contents/MacOS/OKPhotos" "Contents/Helpers/okphotosd" "Contents/Helpers/okphotos-native" "Contents/Helpers/okphotoctl"; do
     [[ -x "$app/$bin" ]] || fail "$app: missing $bin"
     otool -L "$app/$bin" | awk -v bin="$bin" 'NR > 1 && $1 !~ /^\/usr\/lib\// && $1 !~ /^\/System\/Library\// { print "Non-system dylib in " bin ":", $1 > "/dev/stderr"; bad = 1 } END { exit bad }'
+    /usr/bin/codesign --verify --strict "$app/$bin"
 done
 resource="$app/Contents/Resources/$icon"
 resources=("$app"/Contents/Resources/*.icns)
@@ -48,4 +49,4 @@ for size in 16 32 128 256 512; do
             fail "$file: expected ${pixels}x${pixels} with alpha"
     done
 done
-printf 'Signed OKPhotos bundle: system dylibs only, valid icons at all 10 logical size/scale variants.\n'
+printf 'Signed dual-backend OKPhotos bundle: system dylibs only, valid icons at all 10 logical size/scale variants.\n'

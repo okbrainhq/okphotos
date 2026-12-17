@@ -189,10 +189,29 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
                  startGrace:(NSTimeInterval)startGrace stopGrace:(NSTimeInterval)stopGrace {
     if ((self = [super init])) {
         _root = root; _port = port; _command = [command copy];
+        _lock = -1;
         _startGrace = startGrace; _stopGrace = stopGrace;
         _detail = @"Stopped";
     }
     return self;
+}
+
+- (NSArray<NSString *> *)command { return _command; }
+
+- (BOOL)setCommand:(NSArray<NSString *> *)command {
+    if (_pid || _phase == OPStarting || _phase == OPReady || _phase == OPStopping) return NO;
+    _command = [command copy];
+    return YES;
+}
+
+- (BOOL)resetToStopped {
+    if (_pid || _phase == OPStarting || _phase == OPReady || _phase == OPStopping) return NO;
+    _stopError = nil;
+    _forced = NO;
+    _probing = NO;
+    _phase = OPStopped;
+    _detail = @"Stopped";
+    return YES;
 }
 
 - (NSURL *)logURL { return [_root URLByAppendingPathComponent:@"service.log"]; }
@@ -222,6 +241,7 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
     close(fd);
     if (rc) {
         close(_lock);
+        _lock = -1;
         [self setPhase:OPFailed detail:[NSString stringWithFormat:@"Could not launch service: %s", strerror(rc)]];
         return;
     }
@@ -250,6 +270,7 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
     BOOL stopped = _phase == OPStopping;
     _pid = 0;
     close(_lock);
+    _lock = -1;
     [_timer invalidate];
     _timer = nil;
     NSString *error = _stopError;

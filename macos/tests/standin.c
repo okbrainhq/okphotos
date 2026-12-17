@@ -33,6 +33,8 @@ int main(int argc, char **argv) {
     sigemptyset(&act.sa_mask);
     sigaction(SIGTERM, &act, NULL);
     signal(SIGPIPE, SIG_IGN);
+    const char *base = strrchr(argv[0], '/');
+    base = base ? base + 1 : argv[0];
     int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
     struct sockaddr_in addr = { .sin_len = sizeof(addr), .sin_family = AF_INET,
         .sin_port = htons((unsigned short)atoi(port_str)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
@@ -42,8 +44,21 @@ int main(int argc, char **argv) {
         int client = accept(fd, NULL, NULL);
         if (client < 0) continue;
         char request[512];
-        const char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        if (read(client, request, sizeof(request)) > 0) (void)write(client, reply, sizeof(reply) - 1);
+        ssize_t n = read(client, request, sizeof(request) - 1);
+        if (n > 0) {
+            request[n] = '\0';
+            if (strncmp(request, "GET /api/status ", 16) == 0) {
+                char body[256], reply[512];
+                int blen = snprintf(body, sizeof(body), "{\"app\":\"okphotos\",\"helper\":\"%s\",\"pid\":%ld}", base, (long)getpid());
+                int rlen = snprintf(reply, sizeof(reply),
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                    blen, body);
+                if (rlen > 0) (void)write(client, reply, (size_t)rlen);
+            } else {
+                const char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                (void)write(client, reply, sizeof(reply) - 1);
+            }
+        }
         close(client);
     }
     close(fd);
