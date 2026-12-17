@@ -160,7 +160,7 @@ marker "$T/working" working
 marker "$T/picked" picked
 marker "$T/backup" backup
 marker "$T/pv" previews
-setcfg() { gofile "$1" "$T/picked" "$T/backup" "$T/pv" >"$T/state/config.json"; chmod 600 "$T/state/config.json"; }
+setcfg() { gofile "$1" "$T/picked" "$T/backup" "${2-$T/pv}" >"$T/state/config.json"; chmod 600 "$T/state/config.json"; }
 setcfg "$T/working"
 (umask 077 && cp "$G/L1.DNG" "$T/working/Trip/L1.DNG" && cp "$G/L1.DNG" "$T/working/Trip/L1 copy.DNG" &&
   cp "$G/C3.JPG" "$T/working/Trip/C3.JPG" && cp "$G/other.jpg" "$T/working/Trip/B4.JPG" && cp "$G/L2.DNG" "$T/picked/Trip/L2.DNG" &&
@@ -312,11 +312,28 @@ done
 eq "previews: nothing for the mismatching asset" "$(find "$T/pv" -name "$SHA4.jpg" | wc -l)" 0
 eq "previews: raw preview rendered into CACHE" "$(dim "$(centry previews "$SHA2" 0)")" 2048x1365
 eq "previews: still no original on the SSD" "$(originals)/$(leftovers)" 0/0
+# Cold GET /img/thumb and /img/preview with shared previews populated and working offline:
+# served from the shared previews root with zero original fetches.
+mv "$T/working/.okphotos/root.json" "$T/working-marker"
+dropcache
+n0=$(fetches local)
+req GET "/img/thumb/$SHA1/0"
+eq "cold shared thumb (working offline)" "$CODE/$(cmp -s "$S/body" "$S/thumb1" && echo same)/$(fetches local)" "200/same/$n0"
+req GET "/img/preview/$SHA1/0"
+eq "cold shared preview (working offline)" "$CODE/$(dim)/$(fetches local)" "200/1200x800/$n0"
+mv "$T/working-marker" "$T/working/.okphotos/root.json"
+# Cold GET /img/thumb with previews root offline falls back cleanly to original rendering.
+mv "$T/pv/.okphotos/root.json" "$T/pv-marker"
+dropcache
+n0=$(fetches local)
+req GET "/img/thumb/$SHA1/0"
+eq "cold thumb fallback when previews root offline" "$CODE/$(cmp -s "$S/body" "$S/thumb1" && echo same)/$(($(fetches local) - n0))" "200/same/1"
+mv "$T/pv-marker" "$T/pv/.okphotos/root.json"
 integrity "cap 0"
 stop
 
-# ==== 2. originals_cap > 0: the verified copy is kept and reused =================================
-CAP=1000000000 setcfg "$T/working"
+# ==== 2. originals_cap > 0: the verified copy is kept and reused (no previews root) ===============
+CAP=1000000000 setcfg "$T/working" ""
 dropcache
 start --state "$T/state" --cache "$T/cache" || exit 1
 req GET "/img/preview/$SHA3/0"
@@ -402,7 +419,7 @@ eq "okdisk mkdir" "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'X-OKDis
   "$FX/mkdir?library=$LIB&path=Trip&role=working&root=W")" 204
 eq "okdisk put L1" "$(od_put Trip/L1.DNG "$G/L1.DNG")" 204
 eq "okdisk put B4 (not the catalog's)" "$(od_put Trip/B4.JPG "$G/other.jpg")" 204
-CAP=1000000000 setcfg "$OKD/W"
+CAP=1000000000 setcfg "$OKD/W" ""
 dropcache
 rm -rf "$T/cache/originals" && mkdir -p "$T/cache/originals"
 seen() { grep -c '"share": "W"' "$S/fix.log"; }

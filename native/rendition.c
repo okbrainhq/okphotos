@@ -40,6 +40,7 @@
 #include "rendition.h"
 
 #include "dev_internal.h"
+#include "pv.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -712,7 +713,7 @@ static int load(app *a, int64_t id, const char *file_sha, dv_asset *x, char *why
     return 0;
 }
 
-int rendition_render(app *a, int64_t id, const char *file_sha, int preview, int64_t rev)
+static int rendition_render_impl(app *a, int64_t id, const char *file_sha, int preview, int64_t rev, int allow_shared)
 {
     const char *kind = preview ? "previews" : "thumbs";
     char why[300] = "", name[96], rel[192], key[128];
@@ -729,6 +730,9 @@ int rendition_render(app *a, int64_t id, const char *file_sha, int preview, int6
         flight fl;
         flight_begin(&fl, key);
         fd = cache_open(a, rel); /* produced meanwhile */
+        if (fd < 0 && allow_shared && a->layout == APP_LAYOUT_GO) {
+            if (pv_fetch_rendition(a, id, x.sha, preview, rev) == 1) fd = cache_open(a, rel);
+        }
         if (fd < 0) {
             rbuf b = {0};
             fd = produce(a, &x, preview, &b, why, sizeof why) == 0 ? publish(a, kind, x.sha, name, b.p, b.n, rev, why, sizeof why) : -1;
@@ -742,6 +746,16 @@ log:
         fprintf(stderr, "okphotos: GET /img/%s: asset %lld rev %lld: %s\n", preview ? "preview" : "thumb", (long long)id,
                 (long long)rev, why[0] ? why : "failed");
     return fd;
+}
+
+int rendition_render(app *a, int64_t id, const char *file_sha, int preview, int64_t rev)
+{
+    return rendition_render_impl(a, id, file_sha, preview, rev, 1);
+}
+
+int rendition_render_local(app *a, int64_t id, const char *file_sha, int preview, int64_t rev)
+{
+    return rendition_render_impl(a, id, file_sha, preview, rev, 0);
 }
 
 int rendition_embedded(app *a, int64_t id, const char *file_sha)

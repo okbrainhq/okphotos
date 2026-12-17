@@ -23,6 +23,11 @@
  * duplicate's file_sha256), 64 lowercase hex, as library.c's lookup found it. */
 int rendition_render(app *a, int64_t id, const char *file_sha, int preview, int64_t rev);
 
+/* Same as rendition_render, but always renders from the original (never consults the shared
+ * previews root). Used by pv_ensure after it already verified a shared-preview miss so it cannot
+ * recurse into shared preview reads. */
+int rendition_render_local(app *a, int64_t id, const char *file_sha, int preview, int64_t rev);
+
 /* The camera-embedded JPEG of asset `id`'s original, unchanged, written to
  * cache/embedded/ab/cd/<file_sha>.jpg. */
 int rendition_embedded(app *a, int64_t id, const char *file_sha);
