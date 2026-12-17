@@ -27,31 +27,29 @@ Exit statuses: 0 ok (also after SIGINT/SIGTERM), 1 failure, 2 usage, 3 root lock
 
 ## SDK
 
-`NATIVE_SDK` defaults to `$(abspath build/okcore-0.4.2)` on Linux, and on macOS defaults to the
-sibling `../okcore/build/sdk` when present (otherwise `$(abspath build/okcore-0.4.2)`). You can
-fetch an offline copy with:
+`NATIVE_SDK` (and `OKCORE_SDK`) defaults to the vendored in-tree OkCore 0.4.2 SDK at
+`third_party/okcore/<os>-<arch>/` (never a sibling `../okcore/build/sdk` or a stale
+`build/okcore-*` directory). All four platforms (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`,
+and `linux-aarch64`) are vendored from OkCore 0.4.2 (`77381a9`); the Linux SDKs were cross-built
+with Zig cc 0.14.1 targeting `gnu.2.28` glibc (not musl). See `third_party/okcore/README.md` for
+pinned digests and refresh instructions.
+
+Every build verifies the SDK through `third_party/okcore/verify-sdk.sh` **before** executing
+anything from the SDK (`bin/ok-embed`, `bin/ok-sdk`) or compiling/linking `libokcore.a`:
+
+1. Checks that the SHA-256 of `<SDK>/SHA256SUMS` equals the per-platform pin in
+   `third_party/okcore/sdk.mk` (or an explicit `NATIVE_SDK_SHA256` / `OKCORE_SDK_SHA256` override;
+   empty or malformed is refused).
+2. Verifies every file in the SDK byte-for-byte against `SHA256SUMS` (no missing, modified,
+   unlisted/spurious files, empty directories, or symlinks), plus executable bits on `bin/ok-embed`
+   and `bin/ok-sdk`, `VERSION` 0.4+, required headers (`include/ok/jobs.h`), and matching `HOST`.
+
+Explicit local SDK overrides remain supported (including on unshipped or custom platforms):
 
 ```
-make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2
-```
-
-Every build checks it (`VERSION` 0.4+, `include/ok/jobs.h`, `ok-sdk verify`) and pins it: the
-sha256 of its manifest `SHA256SUMS` (which lists the hash of every SDK file) must equal
-`NATIVE_SDK_SHA256` in `native.mk` — pinned to the Linux OkCore 0.4.2 release on Linux
-(`ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9`) and to the macOS arm64
-OkCore 0.4.2 SDK on Apple Silicon
-(`cac1b725e3429540329bbb34a8c0b24b349d2217882e51c2c1ee3e63c21c8160`; 0.4.2 is a patch release of
-0.4; 0.4 is additive over 0.3: 16 response headers, an opt-in service listener this daemon does
-not use). Any other SDK — including non-arm64 macOS or another locally built SDK — keeps the same
-verification and requires an explicit, reviewed pin (`NATIVE_SDK_SHA256=<64-hex sha256 of
-SHA256SUMS>`; empty or malformed is refused):
-
-```
-make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2
-sh build/okcore-0.4.2/bin/ok-sdk verify build/okcore-0.4.2
-SHA=$(sha256sum < build/okcore-0.4.2/SHA256SUMS | cut -c1-64)
-make build BACKEND=c NATIVE_SDK_SHA256="$SHA"
-make native-check NATIVE_SDK_SHA256="$SHA"
+SHA=$( (sha256sum < /path/to/okcore-sdk/SHA256SUMS 2>/dev/null || shasum -a 256 < /path/to/okcore-sdk/SHA256SUMS) | cut -c1-64 )
+make build BACKEND=c OKCORE_SDK=/path/to/okcore-sdk NATIVE_SDK_SHA256="$SHA"
+make native-check NATIVE_SDK=/path/to/okcore-sdk NATIVE_SDK_SHA256="$SHA"
 ```
 
 The package's

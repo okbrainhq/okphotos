@@ -5,8 +5,9 @@
 #                          (build/OKPhotos.app, bundling both okphotosd and okphotos-native)
 #   make build BACKEND=go  explicit single-backend Go build (no SDK; skips macOS dual-backend app).
 #                          build/selected/okphotosd -> ../okphotosd
-#   make build BACKEND=c   C core + `make native` (build/okphotos-native; OKCORE_SDK=DIR, no
-#                          Go), then build/selected/okphotosd -> ../okphotos-native (README.md)
+#   make build BACKEND=c   C core + `make native` (build/okphotos-native; uses vendored in-tree
+#                          third_party/okcore/<os>-<arch>/ by default, override OKCORE_SDK=DIR or
+#                          NATIVE_SDK=DIR; no Go), then build/selected/okphotosd -> ../okphotos-native
 #   make test              QUICK BASELINE: C unit tests + `go vet` + `go test ./...` with scratch
 #                          directories. Passing it does NOT mean the gates below pass.
 #   make run               build, then start the daemon on 127.0.0.1:$(PORT) with state in var/
@@ -31,6 +32,8 @@
 #                          (alias: make test-backend-switch)
 #   make test-backend-launch opt-in: `make run BACKEND=c|go` on one STATE: C first -> Go -> C and
 #                          Go first -> C -> Go, numeric 127.0.0.1, private HOME (tests/backend)
+#   make test-sdk          opt-in: isolated standalone-clone, override, unknown-platform, Go-only,
+#                          and negative tamper checks for third_party/okcore/ (tests/sdk/verify.sh)
 #   make test-import-drive import from the read-only sample drive; needs OKPHOTOS_DRIVE [WP-B5]
 #   make ci                build, test, storage-gate, bench-gate, test-ui (and test-roots,
 #                          test-samples when configured) with one summary (tests/ci.sh) [WP-E1]
@@ -44,10 +47,12 @@
 #   make test-macos        macOS: bundle, icon, menu button and launcher lifecycle checks (macos/)
 #
 #   make okcore-pilot      opt-in: build/okphotos-grid, a read-only C thumbnail grid on the OkCore
-#                          SDK (OKCORE_SDK); make okcore-run serves it, make okcore-check tests it.
-#                          Not part of build, test or ci (pilot/README.md, pilot/pilot.mk)
-#   make native            opt-in: build/okphotos-native, the Go-free native Linux daemon on OkCore 0.3
-#                          (NATIVE_SDK); native-init ROOT=DIR, native-run, native-check (native/README.md);
+#                          SDK (third_party/okcore/<os>-<arch>/ by default, override OKCORE_SDK);
+#                          make okcore-run serves it, make okcore-check tests it. Not part of build,
+#                          test or ci (pilot/README.md, pilot/pilot.mk)
+#   make native            opt-in: build/okphotos-native, the Go-free native daemon on OkCore 0.4.2
+#                          (third_party/okcore/<os>-<arch>/ by default, override NATIVE_SDK or
+#                          OKCORE_SDK); native-init ROOT=DIR, native-run, native-check (native/README.md);
 #                          native-dist / native-dist-check: Go-free offline tarball (native/dist/README)
 #
 # How later work packages plug in WITHOUT editing this file:
@@ -100,8 +105,8 @@ endif
 # other than exactly `go` or `c` (also empty) is an error before anything is built. Explicit
 # BACKEND=go builds only the Go backend (no OkCore SDK needed, skips macOS dual-backend app).
 # Explicit BACKEND=c applies to `make build` and `make run` only: it builds the C core and the
-# existing `native` target (NATIVE_SDK, or OKCORE_SDK=DIR given on the command line or in the
-# environment) and never runs Go. Every build then points $(BUILD)/selected/okphotosd at the
+# existing `native` target (in-tree third_party/okcore/<os>-<arch>/ by default, or explicit
+# OKCORE_SDK=DIR / NATIVE_SDK=DIR override) and never runs Go. Every build then points $(BUILD)/selected/okphotosd at the
 # backend just built: a relative symlink, replaced atomically (rename) and only after the whole
 # backend built; a failed build exits non-zero and leaves the previous selection as it was. Both
 # backends keep their own outputs ($(BUILD)/okphotosd, $(BUILD)/okphotos-native).
@@ -125,17 +130,9 @@ ifneq ($(filter-out build all run,$(or $(MAKECMDGOALS),build)),)
 $(error BACKEND=c applies to `make build` and `make run` only, not to: $(filter-out build all run,$(MAKECMDGOALS)) (native targets: native/README.md))
 endif
 endif
-# OKCORE_SDK given by the user (command line or environment, before pilot/pilot.mk's default)
-# selects the SDK of the native build (NATIVE_SDK, native/native.mk) for BACKEND=c, macos-app,
-# and default macOS builds.
-ifneq ($(filter-out undefined default file override automatic,$(origin OKCORE_SDK)),)
-ifneq ($(filter-out undefined default file override automatic,$(origin NATIVE_SDK)),)
-ifneq ($(abspath $(NATIVE_SDK)),$(abspath $(OKCORE_SDK)))
-$(error OKCORE_SDK=$(OKCORE_SDK) and NATIVE_SDK=$(NATIVE_SDK) differ; give one of them)
-endif
-endif
-NATIVE_SDK := $(abspath $(OKCORE_SDK))
-endif
+# Tracked vendored OkCore 0.4.2 SDK resolution and per-platform SHA256SUMS pins
+# (in-tree third_party/okcore/<os>-<arch>/ by default; supports OKCORE_SDK and NATIVE_SDK overrides).
+include third_party/okcore/sdk.mk
 SELECTED_LINK := $(BUILD)/selected/okphotosd
 SELECTED_BIN  := $(if $(filter c,$(BACKEND_SEL)),okphotos-native,okphotosd)
 SELECTED_REL  := ../$(SELECTED_BIN)
@@ -154,7 +151,7 @@ GO_SRC := $(shell find cmd internal tools -type f \( -name '*.go' -o -path '*/st
 
 .PHONY: all build daemon tools test test-go run bench core-asan-go fuzz test-samples \
         storage-gate test-roots test-ui test-import-drive clean bench-gate ci build-selected \
-        test-backend test-backend-switch test-backend-launch
+        test-backend test-backend-switch test-backend-launch test-sdk
 
 all: build
 
@@ -194,6 +191,9 @@ test-backend-switch: test-backend
 # Opt-in: the same `make run` line for both daemons, C first and Go first (tests/backend/launch.sh).
 test-backend-launch:
 	@MAKE="$(MAKE)" bash tests/backend/launch.sh
+# Opt-in: vendored SDK verification, standalone clone, override, unknown-platform & negative tamper tests.
+test-sdk:
+	@MAKE="$(MAKE)" sh tests/sdk/verify.sh
 
 daemon: $(BUILD)/okphotosd
 tools: $(BUILD)/goldendiff

@@ -9,19 +9,19 @@ OKPhotos keeps two daemons, both supported on Linux and macOS:
 
 | `BACKEND` | Builds | Own output | Needs |
 |---|---|---|---|
-| unset (default) | Linux: C core, Go daemon, tools. macOS: also builds the dual-backend `build/OKPhotos.app` (bundling both Go `okphotosd` and C `okphotos-native`) | `build/okphotosd` (+ `build/okphotos-native` and `build/OKPhotos.app` on macOS) | Go 1.22+ (macOS default app also needs verified OkCore 0.4.2 SDK, sibling `../okcore/build/sdk` when available) |
+| unset (default) | Linux: C core, Go daemon, tools. macOS: also builds the dual-backend `build/OKPhotos.app` (bundling both Go `okphotosd` and C `okphotos-native`) | `build/okphotosd` (+ `build/okphotos-native` and `build/OKPhotos.app` on macOS) | Go 1.22+ (macOS default app uses the vendored in-tree OkCore 0.4.2 SDK under `third_party/okcore/<os>-<arch>/`) |
 | `go` (explicit) | C core, Go daemon, tools (single-backend Go build; skips dual-backend macOS app) | `build/okphotosd` | Go 1.22+, no SDK |
-| `c` (explicit) | C core + the existing `make native` target; never runs Go | `build/okphotos-native` | OkCore 0.4.2 SDK (pinned, `native/native.mk`) |
+| `c` (explicit) | C core + the existing `make native` target; never runs Go | `build/okphotos-native` | Vendored in-tree OkCore 0.4.2 SDK (`third_party/okcore/<os>-<arch>/`, pinned in `third_party/okcore/sdk.mk`) |
 
 ```
-make build                                              # Linux: Go CLI; macOS: Go CLI + dual-backend OKPhotos.app (sibling ../okcore/build/sdk when available)
-make build OKCORE_SDK=/path/to/okcore/build/sdk         # macOS: explicit verified SDK path (arm64 manifest pinned in native/native.mk)
+make build                                              # Linux: Go CLI; macOS: Go CLI + dual-backend OKPhotos.app (uses in-tree third_party/okcore/<os>-<arch>/)
 make build BACKEND=go                                   # explicit single-backend Go build (no SDK needed)
-make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2   # SDK, offline copy (once)
-make build BACKEND=c OKCORE_SDK=$PWD/build/okcore-0.4.2 # explicit single-backend C build (Linux & macOS arm64 use pinned 0.4.2 hashes)
-# Other locally built SDKs (e.g. non-arm64 macOS): verify and pass SHA256SUMS digest explicitly:
-SHA=$(sha256sum < build/okcore-0.4.2/SHA256SUMS | cut -c1-64)
-make build BACKEND=c OKCORE_SDK=$PWD/build/okcore-0.4.2 NATIVE_SDK_SHA256="$SHA"
+make build BACKEND=c                                    # explicit single-backend C build (uses in-tree third_party/okcore/<os>-<arch>/, no Go needed)
+# Explicit SDK override (for a verified local SDK copy or unshipped platform):
+make build BACKEND=c OKCORE_SDK=/path/to/okcore-sdk
+# Other locally built SDKs whose SHA256SUMS differs from third_party/okcore/sdk.mk:
+SHA=$( (sha256sum < /path/to/okcore-sdk/SHA256SUMS 2>/dev/null || shasum -a 256 < /path/to/okcore-sdk/SHA256SUMS) | cut -c1-64 )
+make build BACKEND=c OKCORE_SDK=/path/to/okcore-sdk NATIVE_SDK_SHA256="$SHA"
 ```
 
 - Every successful build also points **`build/selected/okphotosd`** at the backend
@@ -36,19 +36,23 @@ make build BACKEND=c OKCORE_SDK=$PWD/build/okcore-0.4.2 NATIVE_SDK_SHA256="$SHA"
   `build/OKPhotos.app` with a **Backend** menu bar submenu (default Go, persisted per app; see
   `macos/README.md`). Explicit `make build BACKEND=go` and `make build BACKEND=c` build only
   their single backend (no SDK needed for `BACKEND=go`; no Go needed for `BACKEND=c`).
-- No build runs a daemon or touches `var/` or a native root. The C SDK is pinned and checked
-  as described in `native/README.md` (Linux packaging targets `make dist` and `make native-dist`
-  remain Linux-only).
+- No build runs a daemon or touches `var/` or a native root. The C SDK defaults to the vendored
+  in-tree copy under `third_party/okcore/<os>-<arch>/` and is verified against its pinned
+  `SHA256SUMS` digest in `third_party/okcore/sdk.mk` before checking all files or executing
+  anything (`third_party/okcore/README.md`, `native/README.md`; Linux packaging targets `make dist`
+  and `make native-dist` remain Linux-only).
 
 `make test-backend` (alias `make test-backend-switch`; opt-in, not in `make test`/`ci`) runs `tests/backend/switch.sh`:
 go -> c -> go -> plain `make` in `build/backend-switch` without cleaning, with a trapped `go`
 shim for the C builds, a failed C build, invalid values, `make -j4`, and the two refusals.
+`make test-sdk` (opt-in) runs `tests/sdk/verify.sh` in an isolated temp clone to verify standalone
+in-tree builds, overrides, unknown-platform errors, Go-only independence, and negative tamper checks.
 
 ## Running either backend (Linux and macOS): one command
 
 ```
 make run                                             # okphotosd (Go, the default), var/state, var/cache, port 8780
-make run BACKEND=c OKCORE_SDK=$PWD/build/okcore-0.4.2   # the Go-free C daemon, the same STATE/CACHE/PORT
+make run BACKEND=c                                   # the Go-free C daemon (uses in-tree third_party/okcore/<os>-<arch>/), same STATE/CACHE/PORT
 make run BACKEND=c STATE=$HOME/okp/state CACHE=$HOME/okp/cache PORT=8781 OKDISK=config
 ```
 
@@ -120,7 +124,7 @@ The C daemon's own tests (no Go, no network beyond numeric 127.0.0.1, all data g
 `build/`), and the opt-in ones that run the real okphotosd against the same library:
 
 ```
-make native-check NATIVE_SDK=$PWD/build/okcore-0.4.2      # native/tests/*.sh, both binaries (the default SDK path)
+make native-check                                         # native/tests/*.sh, both binaries (uses in-tree third_party/okcore/<os>-<arch>/)
 B=$PWD/build/okphotos-native H=$PWD/build/native/okphotos-native-hooks
 GOPROXY=off GOTOOLCHAIN=local make daemon                 # build/okphotosd, for the two below
 BIN=$B HOOKS_BIN=$H bash native/compat/state/restore.sh   # live restore; also a snapshot an older okphotosd wrote

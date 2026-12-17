@@ -8,3 +8,10 @@
 *.dng
 *.ARW
 *.arw
+# Vendored OkCore SDKs: keep full uncompressed trees (including lib/*.a and bin/*) tracked despite global ignores
+!third_party/okcore/
+!third_party/okcore/**/
+!third_party/okcore/**
+!third_party/okcore/**/*.a
+third_party/okcore/*/build/
+.DS_Store

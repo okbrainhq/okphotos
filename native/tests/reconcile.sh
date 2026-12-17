@@ -15,7 +15,7 @@
 # Every check compares root files before and after: nothing on a root is written by any of it.
 # Catalog rows are seeded with the sqlite3 CLI only while the daemon is stopped.
 # Needs curl, jq, sqlite3, sha256sum, cc, build/okphotoctl (make core) and the SDK headers
-# (NATIVE_SDK, default build/okcore-0.4.2). No network beyond 127.0.0.1. KEEP=1 keeps the scratch.
+# (in-tree third_party/okcore/<os>-<arch>/ by default, override NATIVE_SDK or OKCORE_SDK). No network beyond 127.0.0.1. KEEP=1 keeps the scratch.
 set -u
 . "$(dirname "$0")/lib/compat.sh"
 
@@ -28,7 +28,7 @@ for c in curl jq sqlite3 sha256sum cc; do command -v "$c" >/dev/null || die "$c 
 [ "$(id -u)" != 0 ] || die "run as a normal user"
 CTL=${OKPHOTOCTL:-build/okphotoctl}
 [ -x "$CTL" ] || make -s core >/dev/null || die "cannot build $CTL (make core)"
-SDK=${NATIVE_SDK:-$here/build/okcore-0.4.2}
+SDK=$(sh "$here/third_party/okcore/resolve-sdk.sh" --path) || die "cannot resolve OkCore SDK (NATIVE_SDK=...)"
 [ -f "$SDK/include/ok/ok.h" ] || die "no OkCore SDK headers at $SDK (NATIVE_SDK=...)"
 
 W=$(mktemp -d "${TMPDIR:-/tmp}/okp-native-reconcile.XXXXXX") || exit 2

@@ -48,20 +48,22 @@ bundling both the Go daemon (`okphotosd` + `okphotoctl`) and the C daemon (`okph
 ## Build and run from `main`
 
 Prerequisites on macOS 11+: Xcode Command Line Tools (`clang`, `codesign`, `iconutil`, `otool`,
-`plutil`), Go 1.22+, and a verified OkCore 0.4.2 SDK for `okphotos-native`.
+`plutil`), Go 1.22+, and the vendored in-tree OkCore 0.4.2 SDK under
+`third_party/okcore/darwin-<arch>/` (no sibling `../okcore` checkout required).
 
-On macOS, `NATIVE_SDK` defaults to the sibling `../okcore/build/sdk` when present (otherwise
-`build/okcore-0.4.2`), and on Apple Silicon (`arm64`) pins its verified `SHA256SUMS` manifest
-digest (`cac1b725e3429540329bbb34a8c0b24b349d2217882e51c2c1ee3e63c21c8160` in `native/native.mk`;
-other Darwin architectures require an explicit reviewed `NATIVE_SDK_SHA256=<64-hex>`). You can
-also pass `OKCORE_SDK=/path/to/sdk` (or `NATIVE_SDK=...`) explicitly:
+By default `NATIVE_SDK` / `OKCORE_SDK` resolves to `third_party/okcore/darwin-<arch>/` and checks
+its per-platform `SHA256SUMS` digest pinned in `third_party/okcore/sdk.mk` before verifying all
+SDK files or executing anything (`third_party/okcore/README.md`). You can also override with an
+explicit verified local SDK (`OKCORE_SDK=/path/to/sdk` or `NATIVE_SDK=/path/to/sdk`, plus
+`NATIVE_SDK_SHA256=<64-hex>` for a custom local SDK):
 
 ```sh
 git checkout main
-make build                                          # builds core + okphotosd + okphotos-native + tools + dual-backend build/OKPhotos.app
-make macos-app OKCORE_SDK=/path/to/okcore/build/sdk # build just OKPhotos.app with an explicit verified SDK
+make build                                          # standalone build: core + okphotosd + okphotos-native + tools + dual-backend build/OKPhotos.app
+make macos-app                                      # build just OKPhotos.app using the vendored in-tree SDK
+make macos-app OKCORE_SDK=/path/to/okcore-sdk       # build OKPhotos.app with an explicit verified SDK override
 make build BACKEND=go                               # explicit single-backend Go build (no SDK needed, skips OKPhotos.app)
-make build BACKEND=c OKCORE_SDK=/path/to/sdk        # explicit single-backend C build (no Go needed, skips OKPhotos.app)
+make build BACKEND=c                                # explicit single-backend C build (uses vendored SDK, no Go needed, skips OKPhotos.app)
 open build/OKPhotos.app
 ```
 
@@ -109,7 +111,7 @@ open -n build/OKPhotos.app --args --state-root "$scratch/app" --port 18780
 ```sh
 make test-macos-menu                                  # AppKit status button, Backend submenu, checkmarks, persistence, and error checks
 make test-macos-launcher                              # launcher & Go->C->Go switching lifecycle with stand-in helpers (no Go, core, or SDK build)
-make test-macos OKCORE_SDK=/path/to/okcore/build/sdk  # builds OKPhotos.app, checks plist/icons/dylibs/signatures, menu checks,
+make test-macos                                       # builds OKPhotos.app (in-tree SDK), checks plist/icons/dylibs/signatures, menu checks,
                                                       # and relocated bundle Go->C->Go lifecycle with both real daemons + failure fixtures
 ```
 

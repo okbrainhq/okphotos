@@ -11,23 +11,19 @@
 # BACKEND values fail before anything is built, that make -j4 works, and that a symlinked
 # selected/ or a real file at selected/okphotosd is refused, never written through or replaced. It runs no daemon and uses no state (var/ or
 # a native root). Offline: GOPROXY=off GOTOOLCHAIN=local. Needs Go and the OkCore 0.4.2 SDK
-# (OKCORE_SDK, default build/okcore-0.4.2; native/README.md "SDK").
+# (in-tree third_party/okcore/<os>-<arch>/ by default, override OKCORE_SDK=DIR or NATIVE_SDK=DIR).
 set -u
 cd "$(dirname "$0")/../.." || exit 2
-unset MAKEFLAGS MFLAGS MAKELEVEL BACKEND NATIVE_SDK
+SDK_OVERRIDE=${OKCORE_SDK:-${NATIVE_SDK:-}}
+unset MAKEFLAGS MFLAGS MAKELEVEL BACKEND NATIVE_SDK OKCORE_SDK
 MAKE=${MAKE:-make}
 B=${SWITCH_BUILD:-build/backend-switch}
-if [ -n "${OKCORE_SDK:-}" ]; then
-  SDK=$OKCORE_SDK
-elif [ "$(uname -s)" = Darwin ] && [ -f "$PWD/../okcore/build/sdk/VERSION" ]; then
-  SDK=$(cd "$PWD/../okcore/build/sdk" && pwd)
-else
-  SDK=$PWD/build/okcore-0.4.2
-fi
-export GOPROXY=off GOTOOLCHAIN=local
 case "$(uname -s)" in Linux|Darwin) ;; *) echo "switch: SKIPPED: Linux/macOS only"; exit 0;; esac
-[ -f "$SDK/VERSION" ] || { echo "switch: no OkCore SDK at $SDK (OKCORE_SDK=...); fetch it offline:" >&2
-  echo "  make -C /path/to/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.4.2" >&2; exit 2; }
+SDK=$(OKCORE_SDK="$SDK_OVERRIDE" sh third_party/okcore/resolve-sdk.sh --path) || exit 2
+export GOPROXY=off GOTOOLCHAIN=local
+[ -f "$SDK/VERSION" ] || { echo "switch: no OkCore SDK at $SDK (set OKCORE_SDK=/path/to/sdk or NATIVE_SDK=/path/to/sdk)" >&2; exit 2; }
+SDK_ARG=
+[ -n "$SDK_OVERRIDE" ] && SDK_ARG="OKCORE_SDK=$SDK"
 
 L=$B/selected/okphotosd
 work=$B/switch-test; rm -rf "$work"; mkdir -p "$work/shim"
@@ -64,9 +60,15 @@ expect_link ../okphotosd
 go_sig=$(sig "$B/okphotosd")
 
 # 2. c, with the trapped go shim first on PATH and as GO
-if run 2-c env PATH="$PWD/$work/shim:$PATH" "$MAKE" build BUILD="$B" BACKEND=c OKCORE_SDK="$SDK" GO="$PWD/$work/shim/go"; then ok "BACKEND=c built"; else bad "BACKEND=c (see $work/2-c.log)"; fi
+if run 2-c env PATH="$PWD/$work/shim:$PATH" "$MAKE" build BUILD="$B" BACKEND=c ${SDK_ARG:+"$SDK_ARG"} GO="$PWD/$work/shim/go"; then ok "BACKEND=c built"; else bad "BACKEND=c (see $work/2-c.log)"; fi
 [ -s "$work/go-calls.log" ] && bad "BACKEND=c ran Go: $(cat "$work/go-calls.log")" || ok "BACKEND=c made 0 Go calls (trapped shim)"
-grep -qF "$SDK/include" "$B/native/sdk.stamp" 2>/dev/null && ok "OKCORE_SDK reached the native build" || bad "OKCORE_SDK not used"
+SDK_PHYS=$(cd "$SDK" && pwd -P)
+SDK_LOGICAL=$(cd "$SDK" && pwd)
+if grep -qF "$SDK_LOGICAL/include" "$B/native/sdk.stamp" 2>/dev/null || grep -qF "$SDK_PHYS/include" "$B/native/sdk.stamp" 2>/dev/null; then
+  ok "expected SDK reached the native build ($SDK)"
+else
+  bad "expected SDK not used"
+fi
 expect_link ../okphotos-native
 [ "$(sig "$B/okphotosd")" = "$go_sig" ] && ok "Go output untouched by C build" || bad "C build changed $B/okphotosd"
 c_sig=$(sig "$B/okphotos-native")
@@ -80,11 +82,11 @@ expect_link ../okphotosd
 [ "$(sig "$B/okphotos-native")" = "$c_sig" ] && ok "C output untouched by Go builds" || bad "Go build changed $B/okphotos-native"
 
 # 4. c again, then plain make (the default) back to go, all without clean
-run 4-c env PATH="$PWD/$work/shim:$PATH" "$MAKE" build BUILD="$B" BACKEND=c OKCORE_SDK="$SDK" GO="$PWD/$work/shim/go" || bad "BACKEND=c again"
+run 4-c env PATH="$PWD/$work/shim:$PATH" "$MAKE" build BUILD="$B" BACKEND=c ${SDK_ARG:+"$SDK_ARG"} GO="$PWD/$work/shim/go" || bad "BACKEND=c again"
 expect_link ../okphotos-native
 [ -s "$work/go-calls.log" ] && bad "C builds ran Go" || ok "still 0 Go calls"
 if [ "$(uname -s)" = Darwin ]; then
-  run 4-default "$MAKE" BUILD="$B" OKCORE_SDK="$SDK" || bad "plain make (see $work/4-default.log)"
+  run 4-default "$MAKE" BUILD="$B" ${SDK_ARG:+"$SDK_ARG"} || bad "plain make (see $work/4-default.log)"
   [ -x "$B/OKPhotos.app/Contents/Helpers/okphotosd" ] && [ -x "$B/OKPhotos.app/Contents/Helpers/okphotos-native" ] &&
     ok "plain make on macOS bundled both Go and C helpers in OKPhotos.app" || bad "plain make on macOS missing dual-backend helpers"
 else
@@ -109,20 +111,23 @@ if run 5-run env PATH="$PWD/$work/shim:$PATH" "$MAKE" test BUILD="$B" BACKEND=c 
 
 # 6. make -j4 build BACKEND=c, and refusals to write through a symlinked selected/ or over a
 #    real file at selected/okphotosd (both left untouched; the next build then recovers)
-C="env PATH=$PWD/$work/shim:$PATH $MAKE -j4 build BUILD=$B BACKEND=c OKCORE_SDK=$SDK GO=$PWD/$work/shim/go"
-run 6-j4 $C && ok "make -j4 build BACKEND=c" || bad "make -j4 BACKEND=c (see $work/6-j4.log)"
+run_c_j4() {
+  tag=$1
+  run "$tag" env PATH="$PWD/$work/shim:$PATH" "$MAKE" -j4 build BUILD="$B" BACKEND=c ${SDK_ARG:+"$SDK_ARG"} GO="$PWD/$work/shim/go"
+}
+run_c_j4 6-j4 && ok "make -j4 build BACKEND=c" || bad "make -j4 BACKEND=c (see $work/6-j4.log)"
 expect_link ../okphotos-native
 rm -f "$L"; echo real > "$L"
-if run 6-realfile $C; then bad "real file at $L replaced"; else
+if run_c_j4 6-realfile; then bad "real file at $L replaced"; else
   [ "$(cat "$L")" = real ] && [ ! -L "$L" ] && ok "real file at selected/okphotosd refused, kept" || bad "real file changed"; fi
 rm -f "$L"; rmdir "$B/selected"; mkdir -p "$work/elsewhere"; ln -s "$PWD/$work/elsewhere" "$B/selected"
-if run 6-symdir $C; then bad "symlinked selected/ written through"; else
+if run_c_j4 6-symdir; then bad "symlinked selected/ written through"; else
   [ -z "$(ls -A "$work/elsewhere")" ] && ok "symlinked selected/ refused, target untouched" || bad "wrote through symlinked selected/"; fi
 rm -f "$B/selected"
-run 6-recover $C && ok "recovers after removal" || bad "recover (see $work/6-recover.log)"
+run_c_j4 6-recover && ok "recovers after removal" || bad "recover (see $work/6-recover.log)"
 expect_link ../okphotos-native
 if [ "$(uname -s)" = Darwin ]; then
-  run 6-default "$MAKE" -j4 BUILD="$B" OKCORE_SDK="$SDK" || bad "plain make -j4 (see $work/6-default.log)"
+  run 6-default "$MAKE" -j4 BUILD="$B" ${SDK_ARG:+"$SDK_ARG"} || bad "plain make -j4 (see $work/6-default.log)"
 else
   run 6-default "$MAKE" -j4 BUILD="$B" OKCORE_SDK=/nonexistent || bad "plain make -j4 (see $work/6-default.log)"
 fi

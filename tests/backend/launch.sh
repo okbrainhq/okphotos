@@ -15,20 +15,15 @@
 # Every C launch runs with a trapped `go` shim first on PATH and as GO: running C needs no Go.
 # OKDISK grants reach the C daemon only (`config` -> --okdisk-from-config); okphotosd prints a note.
 # Offline: GOPROXY=off GOTOOLCHAIN=local. Needs Go (GO=..., found on PATH or ~/.local/go/bin) and
-# the OkCore 0.4.2 SDK (OKCORE_SDK, default build/okcore-0.4.2).
+# the OkCore 0.4.2 SDK (in-tree third_party/okcore/<os>-<arch>/ by default, override OKCORE_SDK or NATIVE_SDK).
 set -u
 cd "$(dirname "$0")/../.." || exit 2
-unset MAKEFLAGS MFLAGS MAKELEVEL BACKEND NATIVE_SDK OKDISK OKPHOTOS_STATE OKPHOTOS_CACHE OKPHOTOS_TEMP
+SDK_OVERRIDE=${OKCORE_SDK:-${NATIVE_SDK:-}}
+unset MAKEFLAGS MFLAGS MAKELEVEL BACKEND NATIVE_SDK OKCORE_SDK OKDISK OKPHOTOS_STATE OKPHOTOS_CACHE OKPHOTOS_TEMP
 case "$(uname -s)" in Linux|Darwin) ;; *) echo "launch: SKIPPED: Linux/macOS only"; exit 0;; esac
 MAKE=${MAKE:-make}
 B=${LAUNCH_BUILD:-build}
-if [ -n "${OKCORE_SDK:-}" ]; then
-  SDK=$OKCORE_SDK
-elif [ "$(uname -s)" = Darwin ] && [ -f "$PWD/../okcore/build/sdk/VERSION" ]; then
-  SDK=$(cd "$PWD/../okcore/build/sdk" && pwd)
-else
-  SDK=$PWD/build/okcore-0.4.2
-fi
+SDK=$(OKCORE_SDK="$SDK_OVERRIDE" sh third_party/okcore/resolve-sdk.sh --path) || exit 2
 GOBIN=${GO:-$(command -v go || true)}
 if [ -z "$GOBIN" ]; then
   for p in /opt/homebrew/bin/go /usr/local/go/bin/go "$HOME/.local/go/bin/go"; do
@@ -67,8 +62,9 @@ launch() { # BACKEND STATE CACHE [OKDISK]
   LOG="$W/run$N-$be.log"
   local -a cmd
   if [ "$be" = c ]; then
-    cmd=(env PATH="$W/shim:$PATH" "$MAKE" run BUILD="$B" BACKEND=c OKCORE_SDK="$SDK" GO="$W/shim/go"
+    cmd=(env PATH="$W/shim:$PATH" "$MAKE" run BUILD="$B" BACKEND=c GO="$W/shim/go"
       STATE="$st" CACHE="$ca" PORT="$port")
+    [ -n "$SDK_OVERRIDE" ] && cmd+=(OKCORE_SDK="$SDK")
   else
     cmd=("$MAKE" run BUILD="$B" GO="$GOBIN" STATE="$st" CACHE="$ca" PORT="$port")
   fi

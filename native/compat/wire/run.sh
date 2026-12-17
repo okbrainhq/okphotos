@@ -25,13 +25,16 @@ REPO=$(pwd -P)
 REF=${1:-main}
 COMMIT=$(git rev-parse --verify "$REF^{commit}") || die "unknown ref $REF"
 W=$REPO/build/compat-wire
-if [ -z "${OKCORE_VERSION:-}" ] && [ -n "${NATIVE_SDK:-}" ] && [ -f "$NATIVE_SDK/VERSION" ]; then
-  OKCORE_VERSION=$(cat "$NATIVE_SDK/VERSION")
+if [ -z "${OKCORE_VERSION:-}" ] && [ -n "${NATIVE_SDK:-${OKCORE_SDK:-}}" ] && [ -f "${NATIVE_SDK:-$OKCORE_SDK}/VERSION" ]; then
+  OKCORE_VERSION=$(cat "${NATIVE_SDK:-$OKCORE_SDK}/VERSION")
 fi
 OKCORE_VERSION=${OKCORE_VERSION:-0.4.2}
 case "$OKCORE_VERSION" in *[!0-9.]*|'') die "OKCORE_VERSION must look like 0.4.0";; esac
-SDK=${NATIVE_SDK:-$REPO/build/okcore-$OKCORE_VERSION}
-OKCORE_SDK_SRC=${OKCORE_SDK_SRC:-/home/azero/data/projects/okcore/build/sdk}
+SDK_SOURCE=override
+if [ -z "${NATIVE_SDK:-}" ] && [ -z "${OKCORE_SDK:-}" ]; then
+  SDK_SOURCE=vendored
+fi
+SDK=$(sh "$REPO/third_party/okcore/resolve-sdk.sh" --path) || die "cannot resolve OkCore SDK"
 HERE=$REPO/native/compat/wire
 
 # Tools, found with the caller's environment before it is isolated.
@@ -42,18 +45,15 @@ done
 [ -n "$GO_BIN" ] || die "no Go toolchain for the reference daemon (GO=/path/to/go)"
 for t in python3 cc make git tar curl; do command -v $t >/dev/null || die "$t not found"; done
 
-if [ ! -f "$SDK/VERSION" ]; then
-  echo "wire: fetching the OkCore SDK to $SDK" >&2
-  make -C "$OKCORE_SDK_SRC" fetch DEST="$SDK" >&2 || die "SDK fetch failed"
-fi
+[ -f "$SDK/VERSION" ] || die "no OkCore SDK at $SDK (set NATIVE_SDK=... or OKCORE_SDK=...)"
+SDK_PIN=$(sh "$REPO/third_party/okcore/resolve-sdk.sh" --pin)
+PLAT=$(sh "$REPO/third_party/okcore/resolve-sdk.sh" --platform 2>/dev/null || true)
+sh "$REPO/third_party/okcore/verify-sdk.sh" \
+  --sdk "$SDK" --sha256 "$SDK_PIN" --min-version 0.4.0 \
+  --platform "$PLAT" --source "$SDK_SOURCE" --label wire \
+  --require-file include/ok/jobs.h --require-file web/live.js --require-file web/live.css || die "$SDK failed SDK verification"
 [ "$(cat "$SDK/VERSION")" = "$OKCORE_VERSION" ] || die "$SDK is OkCore $(cat "$SDK/VERSION"), not $OKCORE_VERSION"
-# The native build pins the 0.3.0 manifest; another release is pinned here by its own verified
-# manifest (ok-sdk verify checks every file against SHA256SUMS), or by NATIVE_SDK_SHA256 given.
-if [ -z "${NATIVE_SDK_SHA256:-}" ] && [ "$OKCORE_VERSION" != 0.3.0 ]; then
-  sh "$SDK/bin/ok-sdk" verify "$SDK" >/dev/null || die "$SDK fails ok-sdk verify"
-  NATIVE_SDK_SHA256=$(sha256sum < "$SDK/SHA256SUMS" | cut -c1-64)
-fi
-SDKPIN=${NATIVE_SDK_SHA256:+NATIVE_SDK_SHA256=$NATIVE_SDK_SHA256}
+SDKPIN=${SDK_PIN:+NATIVE_SDK_SHA256=$SDK_PIN}
 
 mkdir -p "$W" && chmod 700 "$W"
 RUN=$W/run

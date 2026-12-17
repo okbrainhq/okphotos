@@ -4,7 +4,7 @@
 #
 #   sh native/compat/events/run.sh
 #
-# Environment: NATIVE_SDK (default build/okcore-0.4.2), GO (default go; ~/.local/go/bin/go if
+# Environment: NATIVE_SDK / OKCORE_SDK (default in-tree third_party/okcore/<os>-<arch>/), GO (default go; ~/.local/go/bin/go if
 # that is missing), WIRE_BUILD (default build/wire-compat, git-ignored), SEEDS (default "1 2 3"),
 # CASES (per seed, default 400), SAN=1 (ASan + UBSan build), CC.
 #
@@ -18,7 +18,7 @@
 #    through a job's life, GET/list/cancel bodies, the stream limit, module events.
 set -eu
 
-SDK=${NATIVE_SDK:-build/okcore-0.4.2}
+SDK=$(sh third_party/okcore/resolve-sdk.sh --path)
 B=${WIRE_BUILD:-build/wire-compat}
 SEEDS=${SEEDS:-1 2 3}
 CASES=${CASES:-400}
@@ -26,7 +26,7 @@ GO=${GO:-go}
 command -v "$GO" >/dev/null 2>&1 || GO=$HOME/.local/go/bin/go
 CC=${CC:-cc}
 
-[ -f "$SDK/include/ok/jobs.h" ] || { echo "run.sh: no OkCore SDK at $SDK (make -C .../okcore/build/sdk fetch DEST=\$PWD/$SDK)" >&2; exit 1; }
+[ -f "$SDK/include/ok/jobs.h" ] || { echo "run.sh: no OkCore SDK at $SDK (set NATIVE_SDK=... or OKCORE_SDK=...)" >&2; exit 1; }
 [ -f go.mod ] && [ -d native ] || { echo "run.sh: run from the repository root" >&2; exit 1; }
 mkdir -p "$B"
 chmod 700 "$B"
