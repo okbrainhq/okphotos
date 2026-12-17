@@ -9,7 +9,7 @@
 //   - Tab reaches only visible elements, and every focused element shows a focus ring;
 //   - no exceptions, console errors, CSP violations or unexpected failed requests.
 //
-//   node tests/ui/visual.smoke.mjs --daemon build/okphotosd [--shots DIR] [--only mock|daemon] [--screen ID]
+//   node tests/ui/visual.smoke.mjs --daemon build/okphotos-native [--shots DIR] [--only mock|daemon] [--screen ID]
 //
 // With --shots every screen is saved as <backend>-<screen>-<size>.png, for a person to look at.
 // The mock data is invented; no screenshot here shows a real photo.

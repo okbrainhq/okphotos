@@ -1,11 +1,13 @@
 OKPhotos @VERSION@ for Linux (@ARCH@)
 =====================================
 
-OKPhotos is a photo library: a daemon (okphotosd) with a web UI on http://127.0.0.1:8780/,
-reachable from this machine only. okphotoctl is its decoder helper (and a command-line tool).
+OKPhotos is a photo library: a native C daemon (okphotos-native) with a web UI on
+http://127.0.0.1:8780/, reachable from this machine only. okphotoctl is the standalone
+command-line imaging tool.
 
-Needs: glibc and the system SQLite library (libsqlite3.so.0; package "sqlite" or "libsqlite3-0").
-Nothing else. LIBS.txt lists the shared libraries the binaries ask for.
+Needs: glibc and the system SQLite (libsqlite3.so.0), zlib (libz.so.1) and libcurl
+(libcurl.so.4, 7.85+) libraries. Nothing else. LIBS.txt lists the shared libraries the
+binaries ask for.
 
 
 Install (for you only, no root)
@@ -15,9 +17,9 @@ Install (for you only, no root)
     cd okphotos-@VERSION@-linux-@ARCH@
     ./install.sh                  # into ~/.local; --dry-run shows what it would do
 
-This puts okphotosd, okphotoctl and okphotos-open in ~/.local/bin, the systemd user unit in
-~/.local/share/systemd/user/okphotos.service, the menu entry and icon in ~/.local/share, and this
-README in ~/.local/share/doc/okphotos. Running it again (for example with a newer tarball)
+This puts okphotos-native, okphotoctl and okphotos-open in ~/.local/bin, the systemd user unit
+in ~/.local/share/systemd/user/okphotos.service, the menu entry and icon in ~/.local/share, and
+this README in ~/.local/share/doc/okphotos. Running it again (for example with a newer tarball)
 replaces the same files. `--prefix DIR` installs elsewhere, but then systemd and the desktop do
 not find the unit and the menu entry.
 
@@ -55,8 +57,6 @@ use another port, create ~/.config/okphotos/okphotos.env (absolute paths, no ~):
     OKPHOTOS_PORT=8780
 
 then `systemctl --user restart okphotos.service`. okphotos-open reads the same file.
-`okphotosd --help` lists the daemon's options and modes (for example maintenance commands such as
-a catalog rebuild); stop the service before running one by hand on the same STATE.
 
 
 Uninstall
@@ -73,6 +73,6 @@ root). The library on the storage folders is never deleted.
 Version
 -------
 
-    okphotosd --version
+    okphotos-native --version
 
 The same version is in GET /api/status ("version").

@@ -2,7 +2,7 @@
 # native/tests/go_strict.sh - config.json of a served Go library is read as strictly as
 # okphotosd's config.Open, and the temp directory is checked as config.CheckTempDir.
 #
-#   BIN=/abs/build/okphotos-native [OKPHOTOSD=/abs/okphotosd] bash native/tests/go_strict.sh
+#   BIN=/abs/build/okphotos-native bash native/tests/go_strict.sh
 #
 # Fresh isolated trees under a private temp directory; the OKDisk v1 fixture of
 # native/tests/okdisk_client.sh listens on numeric 127.0.0.1 only. Checks:
@@ -14,16 +14,11 @@
 #   - config.json temp_dir that is missing or not writable is not used and never created (the
 #     default CACHE/tmp serves); a configured temp directory removed later is not re-created
 #     by a backup.
-# With OKPHOTOSD (a real okphotosd), every config variant is also given to okphotosd, which must
-# accept or refuse it the same, and okphotosd reopens the library after the native daemon wrote
-# config.json.
 set -u
 . "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
-GOD=${OKPHOTOSD:-}
 [ -x "$BIN" ] || { echo "go_strict.sh: $BIN is not executable" >&2; exit 1; }
-[ -z "$GOD" ] || [ -x "$GOD" ] || { echo "go_strict.sh: $GOD is not executable" >&2; exit 1; }
 for t in curl jq sqlite3 sha256sum python3; do
   command -v "$t" >/dev/null || { echo "go_strict.sh: $t not found" >&2; exit 1; }
 done
@@ -42,7 +37,6 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM
 export HOME="$S/home" XDG_DATA_HOME= XDG_CACHE_HOME= OKPHOTOS_STATE= OKPHOTOS_CACHE= OKPHOTOS_TEMP=
 export no_proxy='*' NO_PROXY='*' http_proxy= HTTP_PROXY= https_proxy= HTTPS_PROXY= all_proxy= ALL_PROXY=
-export GOPROXY=off GOTOOLCHAIN=local
 mkdir -p "$HOME"
 
 pass() { PASSES=$((PASSES + 1)); }
@@ -96,15 +90,13 @@ mkgo() { # T
 }
 
 URL=
-start() { # KIND ARGS... (KIND native|go)
-  local kind=$1
+start() { # KIND ARGS...
   shift
   "$@" --port 0 >"$S/d.out" 2>"$S/d.err" </dev/null &
   SERVER=$!
   URL=
   for _ in $(seq 200); do
-    if [ "$kind" = go ]; then URL=$(sed -n 's/.*listening on \(http:\/\/127\.0\.0\.1:[0-9]*\/\).*/\1/p' "$S/d.out" "$S/d.err" 2>/dev/null | head -1)
-    else URL=$(head -n1 "$S/d.out" 2>/dev/null); fi
+    URL=$(head -n1 "$S/d.out" 2>/dev/null)
     case "$URL" in http://127.0.0.1:*/) return 0 ;; esac
     kill -0 "$SERVER" 2>/dev/null || break
     sleep 0.1
@@ -156,9 +148,8 @@ EOF
 
 # try KIND T -> "ok" (served) or "refused" (exited); a served daemon is stopped again.
 try() {
-  local kind=$1 t=$2
-  if [ "$kind" = go ]; then start go "$GOD" --state "$t/state" --cache "$t/cache"
-  else start native "$BIN" --state "$t/state" --cache "$t/cache"; fi
+  local t=$2
+  start native "$BIN" --state "$t/state" --cache "$t/cache"
   if [ -n "$SERVER" ]; then stop; echo ok; else echo refused; fi
 }
 
@@ -202,12 +193,6 @@ for v in "${VARIANTS[@]}"; do
   if [ "$want" = refused ]; then
     eq "native: $name leaves config.json and the catalog" "$(sums "$T0")" "$before"
     grep -q 'config.json' "$S/d.err" && pass || fail "native: $name: no config.json message: $(tail -2 "$S/d.err")"
-  fi
-  if [ -n "$GOD" ]; then
-    rm -rf "$T0/cache/tmp"
-    got=$(try go "$T0")
-    eq "okphotosd: $name" "$got" "$want"
-    [ "$want" = refused ] && eq "okphotosd: $name leaves config.json" "$(sha256sum <"$T0/state/config.json" | cut -c1-64)" "${before%% *}"
   fi
 done
 
@@ -281,40 +266,6 @@ eq "backup with the configured temp" "$CODE/$(wait_job "$(jqb .job_id)")" 202/do
 eq "staging below the configured temp" "$(test -d "$S/ext/okphotos-native-backup" && echo yes || echo no)" yes
 stop
 
-# ---- 4. okphotosd reopens what the native daemon wrote -----------------------------------------
-if [ -n "$GOD" ]; then
-  G="$S/g"
-  mkdir -m 700 "$G" "$G/working" "$G/picked" "$G/backup"
-  start go "$GOD" --state "$G/state" --cache "$G/cache" || fail "okphotosd new library: $(tail -3 "$S/d.err")"
-  req PUT /api/storage/roots "{\"working\":\"$G/working\",\"picked\":\"$G/picked\",\"backup\":\"$G/backup\",\"create_markers\":true}"
-  eq "okphotosd: roots" "$CODE" 200
-  for j in $(jqb '.probe_jobs[].job_id'); do wait_job "$j" >/dev/null; done
-  stop
-  start native "$BIN" --state "$G/state" --cache "$G/cache" || fail "native on okphotosd library: $(cat "$S/d.err")"
-  before=$(sums "$G")
-  req PUT /api/settings '{"cache":{"originals_cap_bytes":9223372036854775808}}'
-  eq "native on Go: PUT overflow" "$CODE" 400
-  req PUT /api/storage/roots "{\"working\":\"$G/working\\u0000\",\"picked\":\"$G/picked\",\"backup\":\"$G/backup\"}"
-  eq "native on Go: PUT roots NUL" "$CODE/$(jqb .reason)" 400/not_absolute
-  eq "native on Go: refusals change nothing" "$(sums "$G")" "$before"
-  req PUT /api/settings '{"verify":"size","cache":{"proxies_cap_bytes":9223372036854775807}}'
-  eq "native on Go: PUT settings" "$CODE" 200
-  stop
-  start go "$GOD" --state "$G/state" --cache "$G/cache" || fail "okphotosd reopen: $(tail -3 "$S/d.err")"
-  req GET /api/settings
-  eq "okphotosd reopen: settings" "$CODE/$(jqb '.verify + "/" + (.cache.proxies_cap_bytes|tostring)')" 200/size/9223372036854775807
-  req GET /api/storage/roots
-  eq "okphotosd reopen: roots" "$CODE/$(jqb '[.roots[].state] | join(",")')" 200/online,online,online,unset
-  stop
-  # A config.json refused by both is not rewritten by either.
-  variant "$G" '"verify": "size"' '"verify": "size\u0000"'
-  before=$(sha256sum <"$G/state/config.json")
-  eq "native on Go: NUL config refused" "$(try native "$G")" refused
-  eq "okphotosd: NUL config refused" "$(try go "$G")" refused
-  eq "NUL config not rewritten" "$(sha256sum <"$G/state/config.json")" "$before"
-else
-  echo "go_strict.sh: OKPHOTOSD not set; okphotosd differential and reopen skipped"
-fi
 
 echo "go_strict.sh: $PASSES passed, $FAILS failed"
 [ "$FAILS" = 0 ]

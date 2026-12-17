@@ -7,8 +7,8 @@
 # Explicit overrides OKCORE_SDK=DIR and NATIVE_SDK=DIR (plus NATIVE_SDK_SHA256=<64-hex> or
 # OKCORE_SDK_SHA256=<64-hex> for a trusted local SDK) are supported.
 #
-# Unknown or unshipped platforms never fail at parse time so Go-only targets
-# (`make build BACKEND=go`, `make test`, `make core`, `make daemon`) remain independent.
+# Unknown or unshipped platforms never fail at parse time so core-only targets
+# (`make core`, `make core-test`, `make clean`) remain independent of the SDK.
 
 OKCORE_VERSION             := 0.4.2
 OKCORE_SUPPORTED_PLATFORMS := darwin-arm64 darwin-x86_64 linux-x86_64 linux-aarch64

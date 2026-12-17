@@ -8,24 +8,27 @@ ARW; docs/SAMPLES.md), which is outside git.
 
 ## Run it from a clean checkout
 
-On macOS use the Apple command line tools and Go. The regular build includes
-[Metal JPEG export](EXPORT_GPU.md); a desktop app is not required. Set the
-three storage folders in Settings. New configurations reserve a quarter of free STATE space
-(1 GiB to 20 GB) for imports. Existing configurations keep their saved value; on a small disk
-check **Inbox: keep free on the STATE disk** before importing.
+OKPhotos uses the native C daemon (`build/okphotos-native`) backed by the vendored OkCore SDK
+in `third_party/okcore/<os>-<arch>/` — no Go toolchain is required. On macOS, use the Apple
+command line tools; the regular build includes [Metal JPEG export](EXPORT_GPU.md) and builds
+`build/OKPhotos.app`. Set the three storage folders in Settings. New configurations reserve a
+quarter of free STATE space (1 GiB to 20 GB) for imports. Existing configurations keep their
+saved value; on a small disk check **Inbox: keep free on the STATE disk** before importing.
 
 ```sh
-make build                        # C core, okphotoctl, okphotosd, goldendiff, and on macOS build/OKPhotos.app (needs a C compiler, Go and SQLite)
+make build                        # C core, okphotoctl, okphotos-native, and on macOS build/OKPhotos.app (needs a C compiler, SQLite, zlib, libcurl)
 make run                          # daemon on http://127.0.0.1:8780/, STATE/CACHE in ./var (override STATE= CACHE= PORT=)
 # From another terminal, open the browser UI:
 open http://127.0.0.1:8780/       # macOS
 xdg-open http://127.0.0.1:8780/   # Linux
 ```
 
-Checked on 2026-12-11 from `git archive` of this branch into an empty directory: build, `make
-run`, `GET /api/status`, the Library shell in headless Chromium. Installed/desktop use: `make dist`
-(Linux tarball with a systemd user unit, `packaging/linux/README`) or on macOS `make build` (or
-`make macos-app`) and `open build/OKPhotos.app` (menu bar app, `macos/README.md`).
+Installed/desktop use: `make dist` (Linux tarball with a systemd user unit,
+`packaging/linux/README`) or on macOS `make build` / `make macos-app` and `open build/OKPhotos.app`
+(menu bar app, `macos/README.md`).
+
+*(The milestone and gate tables below are the historical 2026-12-11 wave 0–5 completion record
+from before the Go backend was retired.)*
 
 ## Milestones
 

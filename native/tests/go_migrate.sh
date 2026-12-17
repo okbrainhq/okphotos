@@ -3,7 +3,7 @@
 # (go_catalog_upgrade in native/go_migrate.c, wired into --state startup in native/main.c).
 #
 #   BIN=/abs/build/okphotos-native [HOOKS_BIN=/abs/build/native/okphotos-native-hooks] \
-#     [OKPHOTOSD=/abs/build/okphotosd] bash native/tests/go_migrate.sh
+#     bash native/tests/go_migrate.sh
 #
 # Tests:
 #   1. Real generated older schemas (v1, v2, v3 from internal/catalog/migrations/*.sql) populated
@@ -34,18 +34,14 @@
 #      copy; crash at after_rollback leaves original untouched (nlink=1) AND durable 0600 rollback
 #      copy (separate inode, nlink=1) safe for both native retry (never clobbering) and Go reopen;
 #      crash at after_install leaves durably upgraded catalog + rollback copy and cleans scratch.
-#   6. Real Go okphotosd reopen of upgraded v1, v2, v3 catalogs (verifying rollback copy stays
-#      untouched), Go reopen right after after_rollback crash (zero stale hard link risk), and
-#      Go SIGKILL WAL recovery (both first-open and normal current-schema active WAL).
+#   6. Live SIGKILL WAL recovery on current-schema libraries created and written by okphotos-native.
 set -u
 . "$(dirname "$0")/lib/compat.sh"
 
 BIN=${BIN:?set BIN to the absolute path of okphotos-native}
 HBIN=${HOOKS_BIN:-}
-GOD=${OKPHOTOSD:-}
 [ -x "$BIN" ] || { echo "go_migrate.sh: $BIN is not executable" >&2; exit 1; }
 [ -z "$HBIN" ] || [ -x "$HBIN" ] || { echo "go_migrate.sh: $HBIN is not executable" >&2; exit 1; }
-[ -z "$GOD" ] || [ -x "$GOD" ] || { echo "go_migrate.sh: $GOD is not executable" >&2; exit 1; }
 for t in curl jq sqlite3 sha256sum flock python3; do
   command -v "$t" >/dev/null || { echo "go_migrate.sh: $t not found" >&2; exit 1; }
 done
@@ -63,7 +59,6 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM
 export HOME="$S/home" XDG_DATA_HOME= XDG_CACHE_HOME= OKPHOTOS_STATE= OKPHOTOS_CACHE= OKPHOTOS_TEMP=
 export no_proxy='*' NO_PROXY='*' http_proxy= HTTP_PROXY= https_proxy= HTTPS_PROXY= all_proxy= ALL_PROXY=
-export GOPROXY=off GOTOOLCHAIN=local
 mkdir -p "$HOME"
 
 pass() { PASSES=$((PASSES + 1)); }
@@ -273,17 +268,12 @@ manifest() { tree_manifest "$1" nolock; }
 
 URL=
 start_bin() { # KIND CMD ARGS...
-  local kind=$1
   shift
   "$@" --port 0 >"$S/d.out" 2>"$S/d.err" </dev/null &
   SERVER=$!
   URL=
   for _ in $(seq 200); do
-    if [ "$kind" = go ]; then
-      URL=$(sed -n 's/.*listening on \(http:\/\/127\.0\.0\.1:[0-9]*\/\).*/\1/p' "$S/d.out" "$S/d.err" 2>/dev/null | head -1)
-    else
-      URL=$(head -n1 "$S/d.out" 2>/dev/null)
-    fi
+    URL=$(head -n1 "$S/d.out" 2>/dev/null)
     case "$URL" in http://127.0.0.1:*/) return 0 ;; esac
     kill -0 "$SERVER" 2>/dev/null || break
     sleep 0.1
@@ -909,129 +899,34 @@ else
   echo "go_migrate.sh: HOOKS_BIN not set; fault/crash rollback hooks skipped"
 fi
 
-# ---- 6. Real Go okphotosd reopen of upgraded v1, v2, v3 libraries ------------------------------
-if [ -n "$GOD" ]; then
-  for ver in 1 2 3; do
-    TG="$S/up_v$ver"
-    start_bin go "$GOD" --state "$TG/state" --cache "$TG/cache" || { fail "go reopen v$ver: start failed: $(tail -5 "$S/d.err")"; continue; }
+# ---- 6. Live native SIGKILL WAL recovery on current-schema libraries --------------------------
+TK="$S/native_sigkill_wal"
+mkdir -p "$TK/state" "$TK/cache" "$TK/w" "$TK/p" "$TK/b"
+chmod 700 "$TK" "$TK/state" "$TK/cache" "$TK/w" "$TK/p" "$TK/b"
+if start_bin native "$BIN" --state "$TK/state" --cache "$TK/cache"; then
+  req PUT /api/storage/roots "{\"working\":\"$TK/w\",\"picked\":\"$TK/p\",\"backup\":\"$TK/b\",\"create_markers\":true}"
+  eq "native sigkill: create library" "$ST" 200
+  NKLIB=$(jq -r .library_id "$S/body")
+  req POST /api/folders '{"op":"create","parent_id":null,"name":"NativeSigkillWal"}'
+  eq "native sigkill: create folder" "$ST" 200
+  kill -KILL "$SERVER" 2>/dev/null
+  wait "$SERVER" 2>/dev/null || true
+  SERVER=
+  NKDB="$TK/state/catalog/okphotos.db"
+  if start_bin native "$BIN" --state "$TK/state" --cache "$TK/cache"; then
+    grep -q "upgraded catalog" "$S/d.err" && fail "native sigkill: unexpectedly logged upgrade" || pass
     req GET /api/status
-    eq "go reopen v$ver: status" "$ST/$(jq -r '.library.schema | tostring' "$S/body")/$(jq -r .library.library_id "$S/body")" "200/$LAST/$LIB"
-    eq "go reopen v$ver: assets count" "$(jq -r '.library.assets | tostring' "$S/body")" 2
+    eq "native sigkill reopen: status" "$ST/$(jq -r .library.schema "$S/body")/$(jq -r .library.library_id "$S/body")" "200/$LAST/$NKLIB"
     req GET /api/folders
-    eq "go reopen v$ver: folders" "$ST/$(jq '[.folders[]] | length' "$S/body")" 200/2
-    req GET /api/assets
-    eq "go reopen v$ver: assets" "$ST/$(jq '[.items[]] | length' "$S/body")" 200/2
-    req GET /api/keywords
-    eq "go reopen v$ver: keywords" "$ST/$(jq -r '.keywords[0].name' "$S/body")" 200/Travel
-    req GET /api/collections
-    eq "go reopen v$ver: collections" "$ST/$(jq -r '.collections[0].name' "$S/body")" 200/Best
-    req POST /api/folders '{"op":"create","parent_id":null,"name":"GoAfterUpgrade"}'
-    eq "go reopen v$ver: Go write after upgrade" "$ST" 200
+    eq "native sigkill reopen: WAL folder served" "$ST/$(jq '[.folders[] | select(.name=="NativeSigkillWal")] | length' "$S/body")" 200/1
     stop_srv
-    eq "go reopen v$ver: integrity_check" "$(sqlite3 "$TG/state/catalog/okphotos.db" 'PRAGMA integrity_check;')" ok
-    eq "go reopen v$ver: foreign_key_check" "$(sqlite3 "$TG/state/catalog/okphotos.db" 'PRAGMA foreign_key_check;' | wc -l)" 0
-    # Verify rollback copy remained completely untouched (no stale hard link / sidecar risk).
-    verify_rollback_copy "go reopen v$ver" "$TG/state/catalog/okphotos.db" "$ver" "${UP_ORIG_SHA[$ver]}" 1
-  done
-
-  # Real Go okphotosd reopen right after native crashes at after_rollback: proves zero stale hard
-  # link risk because Go mutates okphotos.db in place while the preserved rollback copy stays intact.
-  if [ -n "$HBIN" ]; then
-    TGR="$S/go_after_rollback_crash"
-    mkgo_ver "$TGR" 2
-    GRDB="$TGR/state/catalog/okphotos.db"
-    GR_ORIG_SHA=$(sha256sum <"$GRDB" | cut -c1-64)
-    OKPHOTOS_MIGRATE_CRASH_AT=after_rollback timeout 20 "$HBIN" --state "$TGR/state" --cache "$TGR/cache" --port 0 >"$S/r.out" 2>"$S/r.err" </dev/null
-    eq "go after_rollback: crash exit 77" "$?" 77
-    if start_bin go "$GOD" --state "$TGR/state" --cache "$TGR/cache"; then
-      req GET /api/status
-      eq "go after_rollback: Go opened & upgraded" "$ST/$(jq -r '.library.schema | tostring' "$S/body")" "200/$LAST"
-      req POST /api/folders '{"op":"create","parent_id":null,"name":"GoAfterRollbackCrash"}'
-      eq "go after_rollback: Go write" "$ST" 200
-      stop_srv
-      verify_rollback_copy "go after_rollback" "$GRDB" 2 "$GR_ORIG_SHA" 1
-      # Native reopen cleans abandoned scratch dir and serves Go's folder cleanly.
-      if start_bin native "$BIN" --state "$TGR/state" --cache "$TGR/cache"; then
-        req GET /api/folders
-        eq "go after_rollback native: folder served" "$ST/$(jq '[.folders[] | select(.name=="GoAfterRollbackCrash")] | length' "$S/body")" 200/1
-        stop_srv
-        no_leftovers "go after_rollback native" "$GRDB"
-        verify_rollback_copy "go after_rollback native" "$GRDB" 2 "$GR_ORIG_SHA" 1
-      else
-        fail "go after_rollback native: start failed: $(cat "$S/d.err")"
-      fi
-    else
-      fail "go after_rollback: Go start failed: $(tail -5 "$S/d.err")"
-    fi
-  fi
-
-  # Real Go okphotosd first-open SIGKILL crash: main okphotos.db has 0 tables/user_version=0 while
-  # all schema/library_id/folder data live only in okphotos.db-wal; native must open it cleanly.
-  TK="$S/go_first_open_kill"
-  mkdir -p "$TK/state" "$TK/cache" "$TK/w" "$TK/p" "$TK/b"
-  chmod 700 "$TK" "$TK/state" "$TK/cache" "$TK/w" "$TK/p" "$TK/b"
-  if start_bin go "$GOD" --state "$TK/state" --cache "$TK/cache"; then
-    req PUT /api/storage/roots "{\"working\":\"$TK/w\",\"picked\":\"$TK/p\",\"backup\":\"$TK/b\",\"create_markers\":true}"
-    eq "go sigkill: create library" "$ST" 200
-    GKLIB=$(jq -r .library_id "$S/body")
-    req POST /api/folders '{"op":"create","parent_id":null,"name":"GoFirstOpenWal"}'
-    eq "go sigkill: create folder" "$ST" 200
-    kill -KILL "$SERVER" 2>/dev/null
-    wait "$SERVER" 2>/dev/null || true
-    SERVER=
-    GKDB="$TK/state/catalog/okphotos.db"
-    [ -s "$GKDB-wal" ] && pass || fail "go sigkill: expected non-empty -wal"
-    eq "go sigkill: immutable main file empty" "$(sqlite3 "file:$GKDB?immutable=1" 'SELECT count(*) FROM sqlite_master;')" 0
-    if start_bin native "$BIN" --state "$TK/state" --cache "$TK/cache"; then
-      grep -q "upgraded catalog" "$S/d.err" && fail "go sigkill: unexpectedly logged upgrade" || pass
-      req GET /api/status
-      eq "go sigkill native: status" "$ST/$(jq -r .library.schema "$S/body")/$(jq -r .library.library_id "$S/body")" "200/$LAST/$GKLIB"
-      req GET /api/folders
-      eq "go sigkill native: WAL folder served" "$ST/$(jq '[.folders[] | select(.name=="GoFirstOpenWal")] | length' "$S/body")" 200/1
-      stop_srv
-      no_leftovers "go sigkill native" "$GKDB"
-      eq "go sigkill native: integrity_check" "$(sqlite3 "$GKDB" 'PRAGMA integrity_check;')" ok
-    else
-      fail "go sigkill: native failed to open first-open crash DB: $(cat "$S/d.err")"
-    fi
+    no_leftovers "native sigkill reopen" "$NKDB"
+    eq "native sigkill reopen: integrity_check" "$(sqlite3 "$NKDB" 'PRAGMA integrity_check;')" ok
   else
-    fail "go sigkill: okphotosd start failed: $(tail -5 "$S/d.err")"
-  fi
-
-  # Real Go okphotosd normal current-schema SIGKILL crash (main okphotos.db already at schema LAST
-  # with uncheckpointed folder write in -wal): native opens cleanly without copying or upgrading,
-  # then Go reopens cleanly.
-  TK2="$S/go_current_wal_kill"
-  mkgo_ver "$TK2" "$LAST"
-  if start_bin go "$GOD" --state "$TK2/state" --cache "$TK2/cache"; then
-    req POST /api/folders '{"op":"create","parent_id":null,"name":"GoCurrentWal"}'
-    eq "go current wal kill: create folder" "$ST" 200
-    kill -KILL "$SERVER" 2>/dev/null
-    wait "$SERVER" 2>/dev/null || true
-    SERVER=
-    GK2DB="$TK2/state/catalog/okphotos.db"
-    [ -s "$GK2DB-wal" ] && pass || fail "go current wal kill: expected non-empty -wal"
-    if start_bin native "$BIN" --state "$TK2/state" --cache "$TK2/cache"; then
-      grep -q "upgraded catalog" "$S/d.err" && fail "go current wal kill: unexpectedly logged upgrade" || pass
-      req GET /api/folders
-      eq "go current wal kill native: WAL folder served" "$ST/$(jq '[.folders[] | select(.name=="GoCurrentWal")] | length' "$S/body")" 200/1
-      stop_srv
-      no_leftovers "go current wal kill native" "$GK2DB"
-      if start_bin go "$GOD" --state "$TK2/state" --cache "$TK2/cache"; then
-        req GET /api/folders
-        eq "go current wal kill reopen: folder served" "$ST/$(jq '[.folders[] | select(.name=="GoCurrentWal")] | length' "$S/body")" 200/1
-        stop_srv
-      else
-        fail "go current wal kill: Go reopen failed: $(tail -5 "$S/d.err")"
-      fi
-    else
-      fail "go current wal kill: native start failed: $(cat "$S/d.err")"
-    fi
-  else
-    fail "go current wal kill: Go start failed: $(tail -5 "$S/d.err")"
+    fail "native sigkill: reopen failed: $(cat "$S/d.err")"
   fi
 else
-  echo "go_migrate.sh: OKPHOTOSD not set; real Go okphotosd reopen skipped"
+  fail "native sigkill: start failed: $(tail -5 "$S/d.err")"
 fi
 
 echo "go_migrate.sh: $PASSES passed, $FAILS failed"

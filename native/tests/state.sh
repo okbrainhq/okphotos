@@ -5,11 +5,8 @@
 #   BIN=/abs/build/okphotos-native sh native/tests/state.sh     (from the repository root;
 #                                                               `make native-check` does this)
 #
-# No Go here: the Go directories are written the way okphotosd writes them (config.json of
-# internal/server/config, .okphotos/root.json markers of internal/fsx, STATE/lock) around a
-# catalog made by `$BIN init` (the shipped migrations, a library_id). The real Go -> native ->
-# Go round trip on trees made by the real okphotosd is the opt-in harness
-# native/compat/state/roundtrip.sh (OKPHOTOS_COMPAT_GO=1 here runs it after these tests).
+# No Go here: the standard STATE/CACHE layout (config.json, .okphotos/root.json markers,
+# STATE/lock) is constructed around a catalog made by `$BIN init` (shipped migrations, library_id).
 #
 # Checks: a good tree serves (status, roots online, a catalog write); every refusal (bad paths,
 # config.json, catalog schema, damage, restore journal, lock) exits before writing anything (a
@@ -353,9 +350,4 @@ stop
 
 echo "state.sh: $PASSES passed, $FAILS failed"
 [ "$FAILS" -eq 0 ] || exit 1
-
-if [ "${OKPHOTOS_COMPAT_GO:-0}" = 1 ]; then
-  echo "state.sh: OKPHOTOS_COMPAT_GO=1: native/compat/state/roundtrip.sh"
-  BIN="$BIN" sh native/compat/state/roundtrip.sh || exit 1
-fi
 exit 0

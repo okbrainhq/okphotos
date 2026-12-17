@@ -8,7 +8,7 @@
 //      retention, catalog isolation, flags untouched);
 //   4. Shortcut guards for dialogs, editable fields and modifier keys.
 //
-//   node tests/ui/library-ui.smoke.mjs [--daemon build/okphotosd] [--chrome PATH]
+//   node tests/ui/library-ui.smoke.mjs [--daemon build/okphotos-native] [--chrome PATH]
 import {spawn} from "node:child_process";
 import {existsSync, mkdtempSync, readFileSync, rmSync} from "node:fs";
 import {createServer as createHttpServer} from "node:http";
@@ -21,7 +21,7 @@ import {launch, findChromium} from "./lib/cdp.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const STATIC_DIR = resolve(here, "..", "..", "internal", "server", "static");
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const chrome = args.chrome || findChromium();
 if (!chrome) {
   console.log("library-ui smoke: SKIPPED: no Chromium found (set CHROME=/path/to/chrome)");

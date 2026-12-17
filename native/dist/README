@@ -12,11 +12,11 @@ system; NOTICES lists them and the licences. Unpack anywhere; the directory may 
 
   bin/okphotos-native-launch --state DIR --cache DIR [--temp DIR] [--port N]
                              [--okdisk okdisk://IP[:PORT]/Share]... [--okdisk-from-config]
-      Serves the library in okphotosd's layout (the same STATE/CACHE a Go
-      `okphotosd --state DIR --cache DIR` uses; run one daemon at a time). A new or empty
-      STATE gets okphotosd's first start: set the storage folders in Settings to create the
-      library. No network connection unless granted (--okdisk, or --okdisk-from-config for
-      the okdisk:// roots config.json already holds).
+      Serves a library in the standard STATE/CACHE layout (compatible with existing OKPhotos
+      libraries; one daemon at a time via STATE/lock). A new or empty STATE gets a fresh first
+      start: set the storage folders in Settings to create the library. No network connection
+      unless granted (--okdisk, or --okdisk-from-config for numeric-IP okdisk:// roots
+      config.json already holds).
 
   bin/okphotos-native init --root DIR          create a native root (DIR must not exist)
   bin/okphotos-native --root DIR [--port N]    serve an existing native root on 127.0.0.1

@@ -9,11 +9,10 @@
 #
 #   okphotos-native-launch --state DIR --cache DIR [--temp DIR] [--port N]
 #                          [--okdisk okdisk://IP[:PORT]/Share]... [--okdisk-from-config]
-#       the okphotosd (Go) layout, with okphotosd's own command line: the same STATE and CACHE a
-#       Go `okphotosd --state DIR --cache DIR --port N` uses, so either daemon can be started on
-#       them in turn (never both: STATE/lock). A new or empty STATE gets okphotosd's first start.
-#       No network connection unless granted: --okdisk names an endpoint, --okdisk-from-config
-#       grants the okdisk:// roots the STATE's config.json already holds at start.
+#       standard STATE/CACHE layout (compatible with existing OKPhotos libraries; locked via
+#       STATE/lock). A new or empty STATE gets a fresh first start. No network connection unless
+#       granted: --okdisk names an endpoint, --okdisk-from-config grants numeric-IP okdisk://
+#       roots that STATE/config.json already holds at start.
 #
 # The first stdout line is the URL. Exit statuses are okphotos-native's (0 also after
 # SIGINT/SIGTERM, 2 usage, 3 STATE or root locked by another daemon).
@@ -44,7 +43,7 @@ done
 case "$port" in ''|*[!0-9]*) usage ;; esac
 [ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || usage
 if [ -n "$state" ] || [ -n "$cache" ] || [ -n "$temp" ] || [ "$okdisk" = 1 ]; then
-  # The okphotosd layout: explicit STATE and CACHE, never a native root, never --base.
+  # Standard STATE/CACHE library layout: explicit STATE and CACHE, never a native root, never --base.
   [ -n "$state" ] && [ -n "$cache" ] && [ "$based" = 0 ] || usage
   exec "$pkg/bin/okphotos-native" --state "$state" --cache "$cache" ${temp:+--temp "$temp"} --port "$port" "$@"
 fi

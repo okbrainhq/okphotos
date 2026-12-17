@@ -1,7 +1,7 @@
 # Vendored OkCore 0.4.2 SDKs (`third_party/okcore/`)
 
-OKPhotos supports standalone clone builds of the C daemon (`make native`, `make build BACKEND=c`,
-macOS default `make build` / `make macos-app`) and the OkCore pilot (`make okcore-pilot`) by
+OKPhotos supports standalone clone builds of the C daemon (`make native`, `make build`,
+macOS `make macos-app`) and the OkCore pilot (`make okcore-pilot`) by
 shipping full, uncompressed prebuilt OkCore 0.4.2 SDK trees directly in Git (not Git LFS, not
 submodules) under:
 
@@ -23,11 +23,10 @@ All four vendored SDKs are built from OkCore **0.4.2** (commit `77381a9`), and t
 
 - **Linux ABI note:** `linux-x86_64` and `linux-aarch64` were locally cross-built from OkCore
   `77381a9` using **Zig cc 0.14.1** targeting **`gnu.2.28` glibc** (not musl). On musl Linux or
-  older glibc hosts, supply a locally built SDK via `OKCORE_SDK=/path/to/sdk NATIVE_SDK_SHA256=<64-hex>`
-  or use Go-only builds (`make build BACKEND=go`).
-- **Unknown or unshipped platforms:** fail with a helpful error when building C/native/pilot
-  targets; Go-only builds (`make build BACKEND=go`, `make test`, `make core`, `make daemon`) remain
-  completely independent and never touch this directory.
+  older glibc hosts, supply a locally built SDK via `OKCORE_SDK=/path/to/sdk NATIVE_SDK_SHA256=<64-hex>`.
+- **Unknown or unshipped platforms:** fail with a helpful error when building native or pilot
+  targets (supply a verified local SDK via `OKCORE_SDK=/path/to/sdk NATIVE_SDK_SHA256=<64-hex>`);
+  core-only targets (`make core`, `make core-test`, `make clean`) never touch this directory.
 
 ## Resolution and overrides
 

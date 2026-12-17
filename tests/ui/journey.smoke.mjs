@@ -6,12 +6,12 @@
 //   save and apply a preset → export a JPEG → the storage plan shows the promotion → apply →
 //   back up → restore that backup.
 //
-// The daemon has three scratch roots; the source is written by tests/ui/seedlib -source
+// The daemon has three scratch roots; the source is written by tests/ui/seedlib.mjs -source
 // (synthetic DNGs of the golden chart, one JPEG, one empty and one truncated DNG). Nothing comes
 // from a real photo. With OKPHOTOS_SAMPLES set, a second daemon imports a few of the local
 // sample RAW files and opens one in Develop; screenshots are never taken of those.
 //
-//   node tests/ui/journey.smoke.mjs --daemon build/okphotosd [--shots DIR]
+//   node tests/ui/journey.smoke.mjs --daemon build/okphotos-native [--shots DIR]
 import {readdirSync, readFileSync, existsSync, mkdirSync, statSync, copyFileSync} from "node:fs";
 import {join} from "node:path";
 import {harness, assert, MOD} from "./lib/e2.mjs";
@@ -62,7 +62,7 @@ try {
   const d = await h.daemon({label: "journey", roots: true});
   await d.api("PUT", "/api/settings", {cache: {inbox_min_free_bytes: 1073741824}});
   const source = h.source("card", {files: 8, seed: 3});
-  assert(source, "no Go toolchain for tests/ui/seedlib");
+  assert(source, "failed to create synthetic source with tests/ui/seedlib.mjs");
   const status0 = (await d.api("GET", "/api/status")).data;
   const caps = status0.core?.caps || [];
   h.note(`daemon core caps: ${caps.join(", ")}; source ${source}`);

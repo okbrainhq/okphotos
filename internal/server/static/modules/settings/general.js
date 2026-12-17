@@ -212,7 +212,7 @@ export function createGeneralForm(ctx, {keys = {}} = {}) {
         el("strong", `Overridden by ${t.source === "cli" ? t.override_flag : t.override_env}. `),
         `Precedence is ${t.override_flag} > ${t.override_env} > Settings > default. `,
         t.restart_required
-          ? `Your saved setting (${t.configured_path || t.default_path}) will take effect only after restarting okphotosd without that override.`
+          ? `Your saved setting (${t.configured_path || t.default_path}) will take effect only after restarting OKPhotos without that override.`
           : "Saving a folder here stores it in config.json for future restarts without that override."));
     }
     if (t.fallback_reason) {

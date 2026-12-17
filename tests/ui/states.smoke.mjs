@@ -13,7 +13,7 @@
 //   - the daemon restarts under the open page (Library, then Develop): the page shows it offline,
 //     reconnects, refetches, and Develop reopens its session and paints again.
 //
-//   node tests/ui/states.smoke.mjs --daemon build/okphotosd [--shots DIR]
+//   node tests/ui/states.smoke.mjs --daemon build/okphotos-native [--shots DIR]
 import {renameSync, existsSync} from "node:fs";
 import {join} from "node:path";
 import {harness, assert, tcpProxy} from "./lib/e2.mjs";

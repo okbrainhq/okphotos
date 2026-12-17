@@ -1,7 +1,7 @@
 #!/bin/bash
-# packaging/test-dist.sh - `make test-dist` (WP-E4): the Linux tarball, end to end, in scratch
-# directories only. Never touches ~/.local, ~/.config, the user's systemd manager or autostart,
-# and leaves no daemon running.
+# packaging/test-dist.sh - `make test-dist`: the Linux release tarball (native C daemon), end to
+# end, in scratch directories only. Never touches ~/.local, ~/.config, the user's systemd manager
+# or autostart, and leaves no daemon running. No Go required.
 #
 #  1. build the tarball twice from scratch (packaging/dist.sh) in two different build
 #     directories: the bytes must be identical; names, owners (0/0) and mtimes are checked
@@ -10,10 +10,9 @@
 #     `desktop-file-validate` (each when installed); the installed binaries pass check-libs.sh
 #  3. the unit's ExecStart, run by hand with the unit's Environment= lines and its EnvironmentFile
 #     (a scratch okphotos.env with scratch STATE, CACHE and a free port), in an empty environment
-#     with PATH=/usr/bin:/bin (okphotoctl is not on it)
-#  4. over HTTP (packaging/disttest): status with the guard header and the stamped version, the
-#     guard itself, roots, scan, import of a synthetic DNG; metadata and preview that only the
-#     bundled okphotoctl can give
+#     with PATH=/usr/bin:/bin
+#  4. over HTTP (packaging/disttest.py): status with the guard header and the stamped version, the
+#     guard itself, roots, scan, import of a synthetic DNG; metadata and embedded/thumb/preview JPEGs
 #  5. SIGTERM: exit status 0 within the unit's TimeoutStopSec
 #  6. okphotos-open (systemctl replaced by a stub that knows no unit) starts the daemon again,
 #     detached; the catalog still has the asset; SIGTERM again
@@ -26,7 +25,6 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 [[ $(uname -s) == Linux ]] || { echo "test-dist: SKIPPED: Linux only"; exit 0; }
-GO=${GO:-$(command -v go || echo "$HOME/.local/go/bin/go")}
 export MAKE=${MAKE:-make}
 version=${VERSION:-$(sh "$root/packaging/version.sh")}
 export VERSION=$version
@@ -34,8 +32,6 @@ base=${TEST_DIST_SCRATCH:-$HOME/data}
 [[ -d $base ]] || base=${TMPDIR:-/tmp}
 scratch=$(mktemp -d "$base/okphotos-test-dist.XXXXXXXX")
 pids=()
-# alive PID: running, not a zombie (a detached daemon whose exit nobody has collected yet, as
-# under a subreaper that does not reap, has exited all the same).
 alive() { [[ -r /proc/$1/stat ]] && [[ $(awk '{ print $3 }' "/proc/$1/stat" 2>/dev/null) != Z ]]; }
 step() { printf '\ntest-dist: == %s\n' "$*"; }
 fail() { echo "test-dist: FAILED: $*" >&2; exit 1; }
@@ -67,8 +63,8 @@ $name/LICENSE.md
 $name/README
 $name/bin/
 $name/bin/okphotoctl
+$name/bin/okphotos-native
 $name/bin/okphotos-open
-$name/bin/okphotosd
 $name/install.sh
 $name/share/
 $name/share/applications/
@@ -114,7 +110,7 @@ echo "test-dist: installed (and reinstalled identically):"
 unit="$prefix/share/systemd/user/okphotos.service"
 desktop="$prefix/share/applications/okphotos.desktop"
 ! grep -n '@[A-Z]*@' "$unit" "$desktop" || fail "placeholders left in the installed files"
-grep -q "^ExecStart=$prefix/bin/okphotosd " "$unit" || fail "ExecStart does not name the installed okphotosd"
+grep -q "^ExecStart=$prefix/bin/okphotos-native " "$unit" || fail "ExecStart does not name the installed okphotos-native"
 grep -q "^Exec=$prefix/bin/okphotos-open$" "$desktop" || fail "the desktop entry does not run the installed okphotos-open"
 if command -v systemd-analyze >/dev/null 2>&1; then
   out=$(systemd-analyze verify --user "$unit" 2>&1) || fail "systemd-analyze verify: $out"
@@ -133,9 +129,9 @@ fi
 if command -v xmllint >/dev/null 2>&1; then
   xmllint --noout "$prefix/share/icons/hicolor/scalable/apps/okphotos.svg" || fail "icon is not well-formed SVG"
 fi
-sh "$root/packaging/check-libs.sh" "$prefix/bin/okphotosd" "$prefix/bin/okphotoctl"
-[[ $("$prefix/bin/okphotosd" --version) == "okphotosd $version "* ]] || fail "okphotosd --version: $("$prefix/bin/okphotosd" --version)"
-echo "test-dist: $("$prefix/bin/okphotosd" --version)"
+sh "$root/packaging/check-libs.sh" "$prefix/bin/okphotos-native" "$prefix/bin/okphotoctl"
+[[ $("$prefix/bin/okphotos-native" --version) == "okphotos-native $version "* ]] || fail "okphotos-native --version: $("$prefix/bin/okphotos-native" --version)"
+echo "test-dist: $("$prefix/bin/okphotos-native" --version)"
 
 # ---- 3. the unit's ExecStart, by hand ----------------------------------------------------------
 step "run the unit's ExecStart by hand"
@@ -149,20 +145,21 @@ free_port() {
 }
 port=$(free_port)
 confhome="$scratch/config"
-mkdir -p "$confhome/okphotos"
+mkdir -p "$confhome/okphotos" "$scratch/home"
 printf 'OKPHOTOS_STATE=%s\nOKPHOTOS_CACHE=%s\nOKPHOTOS_PORT=%s\n' "$scratch/state" "$scratch/cache" "$port" \
   > "$confhome/okphotos/okphotos.env"
-# The unit's environment, as systemd builds it: Environment= lines in order, then the
-# EnvironmentFile (%E is $XDG_CONFIG_HOME of the user manager, here the scratch one).
 unit_env=()
-while IFS= read -r line; do unit_env+=("${line#Environment=}"); done < <(grep '^Environment=' "$unit")
+while IFS= read -r line; do
+  kv="${line#Environment=}"
+  kv="${kv//%h/$scratch/home}"
+  unit_env+=("$kv")
+done < <(grep '^Environment=' "$unit")
 envfile=$(sed -n 's/^EnvironmentFile=-\{0,1\}//p' "$unit")
 [[ $envfile == "%E/okphotos/okphotos.env" ]] || fail "unexpected EnvironmentFile=$envfile"
 while IFS= read -r line; do [[ $line == *=* ]] && unit_env+=("$line"); done < "$confhome/okphotos/okphotos.env"
 exec_line=$(sed -n 's/^ExecStart=//p' "$unit")
 timeout_stop=$(sed -n 's/^TimeoutStopSec=//p' "$unit")
 echo "test-dist: ExecStart=$exec_line"
-# ${NAME} is one argument, with the value from the unit's environment (systemd.service(5)).
 argv=()
 for word in $exec_line; do
   if [[ $word =~ ^\$\{([A-Z_]+)\}$ ]]; then
@@ -179,20 +176,18 @@ env -i HOME="$scratch/home" PATH=/usr/bin:/bin "${unit_env[@]}" "${argv[@]}" >"$
 pid=$!
 pids+=("$pid")
 for _ in $(seq 1 600); do
-  grep -q 'listening on' "$log1" && break
+  grep -q "^http://127\.0\.0\.1:$port/$" "$log1" && break
   alive "$pid" || { cat "$log1"; fail "the daemon exited at start"; }
   sleep 0.1
 done
-grep -q "listening on http://127.0.0.1:$port" "$log1" || { cat "$log1"; fail "no 'listening on' line for port $port"; }
+grep -q "^http://127\.0\.0\.1:$port/$" "$log1" || { cat "$log1"; fail "no URL line for port $port"; }
 sed -n '1p' "$log1"
 
 # ---- 4. HTTP --------------------------------------------------------------------------------
 step "HTTP: status, guard, roots, import a synthetic DNG, preview"
-CGO_ENABLED=0 "$GO" build -C "$root" -o "$scratch/disttest" ./packaging/disttest
-"$scratch/disttest" fixture "$scratch/source"
-"$scratch/disttest" check -base "http://127.0.0.1:$port" -roots "$scratch/roots" \
-  -source "$scratch/source" -version "$version" || { cat "$log1"; fail "HTTP check"; }
-! grep -q 'okphotoctl not found' "$log1" || fail "the daemon did not find okphotoctl"
+python3 "$root/packaging/disttest.py" fixture "$scratch/source" --ctl "$prefix/bin/okphotoctl"
+python3 "$root/packaging/disttest.py" check --base "http://127.0.0.1:$port" --roots "$scratch/roots" \
+  --source "$scratch/source" --version "$version" || { cat "$log1"; fail "HTTP check"; }
 
 # ---- 5. SIGTERM ------------------------------------------------------------------------------
 step "SIGTERM: clean exit within TimeoutStopSec=$timeout_stop"
@@ -227,7 +222,7 @@ echo "test-dist: okphotos-open -> $url, pid $pid2, catalog reopened with the ass
 url2=$(env -i HOME="$scratch/home" PATH="$scratch/fakebin:/usr/bin:/bin" XDG_CONFIG_HOME="$confhome" \
   XDG_STATE_HOME="$scratch/xdgstate" "$prefix/bin/okphotos-open" --no-browser)
 [[ $url2 == "$url" ]] || fail "second okphotos-open printed '$url2'"
-[[ $(grep -c 'listening on' "$scratch/xdgstate/okphotos/okphotos.log") == 1 ]] || fail "okphotos-open started a second daemon"
+[[ $(grep -c "^http://127\.0\.0\.1:$port/$" "$scratch/xdgstate/okphotos/okphotos.log") == 1 ]] || fail "okphotos-open started a second daemon"
 t0=$(date +%s%N)
 kill -TERM "$pid2"
 for _ in $(seq 1 $(( timeout_stop * 10 ))); do alive "$pid2" || break; sleep 0.1; done
@@ -252,7 +247,7 @@ step "uninstall --purge (STATE and CACHE from the scratch okphotos.env)"
 purge() { env XDG_CONFIG_HOME="$confhome" "$prefix/share/okphotos/uninstall.sh" --no-systemd --purge --yes; }
 # Refused while a daemon holds STATE (its flock on STATE/lock), and nothing is removed.
 if ( flock -x 9 && purge ) 9>"$scratch/state/lock"; then fail "--purge went ahead while STATE was locked"; fi
-[[ -f $scratch/state/config.json && -f $prefix/bin/okphotosd ]] || fail "a refused --purge removed something"
+[[ -f $scratch/state/config.json && -f $prefix/bin/okphotos-native ]] || fail "a refused --purge removed something"
 purge
 [[ ! -e $scratch/state && ! -e $scratch/cache ]] || fail "--purge left STATE or CACHE"
 [[ $(snapshot) == "$before" ]] || fail "uninstall --purge did not restore the prefix"

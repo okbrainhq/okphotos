@@ -2,7 +2,7 @@
 // through tests/ui/lib/cdp.mjs, against the in-browser mock (?mock=1), plus a mount check against
 // the daemon (?mock=0).
 //
-//   node tests/ui/backup.smoke.mjs --daemon build/okphotosd [--chrome PATH] [--shots DIR]
+//   node tests/ui/backup.smoke.mjs --daemon build/okphotos-native [--chrome PATH] [--shots DIR]
 //
 // Checks: the snapshot list with states and the latest marker; Back up now with progress and
 // its result; with the backup root offline the button is disabled with the reason, nothing is

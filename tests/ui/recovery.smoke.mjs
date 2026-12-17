@@ -1,4 +1,4 @@
-// tests/ui/recovery.smoke.mjs - end-to-end headless Chromium pass against the real okphotosd
+// tests/ui/recovery.smoke.mjs - end-to-end headless Chromium pass against the real okphotos-native
 // daemon using isolated temporary fixtures ONLY:
 //   1. Create a real library, import a photo, take 2 valid backups + add a corrupt backup file.
 //   2. Delete var/ completely and start a fresh daemon on empty STATE/CACHE.
@@ -77,7 +77,7 @@ if (!chrome) {
   console.log("recovery smoke: SKIPPED: no Chromium found");
   process.exit(process.env.STRICT === "1" ? 1 : 0);
 }
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "okphotos-recovery-smoke-")));
 let browser = null;
 let d1 = null;

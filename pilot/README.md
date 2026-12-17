@@ -196,36 +196,20 @@ reruns next time. With nothing changed it is a no-op (about 0.05 s). To force a 
 `tests/run.sh GRID ROOT` works on any pilot root, e.g. a large benchmark fixture. It talks only
 to the grid's numeric `127.0.0.1` ephemeral port (`curl -q --noproxy 127.0.0.1 -g`).
 
-## Benchmarking against the Go daemon
+## Benchmarking against `okphotos-native`
 
-Make one fixture and give each server its own copy (the daemon writes to its state: WAL,
-`PRAGMA optimize`, `lock`, and missing thumbnails it generates):
+Make one fixture and give each server its own copy (the full daemon writes to its state):
 
 ```
-make core daemon okcore-pilot                       # okphotoctl, okphotosd (Go), okphotos-grid
+make core native okcore-pilot                        # okphotoctl, okphotos-native, okphotos-grid
 B=$HOME/data/okphotos-bench                          # a real disk; /tmp is tmpfs here
 make okcore-fixture OKCORE_FIXTURE=$B/root OKCORE_ASSETS=2000     # ~0.08 s per asset
-cp -R $B/root $B/go && chmod -R u+w $B/go
-build/okphotos-grid --root $B/root --port 0                                         # C
-build/okphotosd --state $B/go/state --cache $B/go/cache --temp $B/go/tmp --port 0   # Go
+build/okphotos-grid --root $B/root --port 0
 ```
 
 Then use the URLs of `$B/root/fixture.tsv` rows with status 200 (`/img/thumb/<sha>/<rev>`) and
-`/api/assets?limit=N`. Tradeoffs to keep in mind:
-
-- **Same bytes, same cache headers.** Bodies, `ETag`, `Cache-Control` and the 304 path match
-  (README "Revisions"). Use a client that does not cache and sends no `If-None-Match`, or measure
-  the 304 path separately on both.
-- **Connections.** OkCore closes every connection (`Connection: close`); Go keeps them alive.
-  Compare with keep-alive off on both, or report both modes.
-- **Non-200 rows differ by design**: Go regenerates `DSCF0008`'s thumbnail (on the first request,
-  then it is a hit) and serves `L1000007`'s stale rev 2; the pilot answers 503. Leave them out.
-- **List work differs**: Go's summary also computes `pending` (an `ops` subquery) and storage
-  fields; its status adds root and backup state.
-- **Serving path**: the pilot opens and reads each file into memory and OkCore copies it into
-  the response (4 workers, one SQLite connection each); Go streams from the file with
-  goroutine-per-connection concurrency. Warm the page cache (or drop it) the same way for both.
-- **Machine load**: this machine is shared; repeat runs and report spread.
+`/api/assets?limit=N`. (Note: the historical Go-daemon benchmark harness `pilot/compare/` was
+removed when the Go backend was retired; `pilot/perf.md` keeps the historical measurements.)
 
 ## Not done / TODO
 

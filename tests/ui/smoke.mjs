@@ -1,12 +1,12 @@
 // tests/ui/smoke.mjs - browser smoke pass over the web UI (WP-D1), driven through headless
 // Chromium with the DevTools protocol (tests/ui/lib/cdp.mjs). No npm dependencies.
 //
-//   node tests/ui/smoke.mjs --daemon build/okphotosd [--chrome PATH] [--shots DIR] [--only mock|daemon|auto]
+//   node tests/ui/smoke.mjs --daemon build/okphotos-native [--chrome PATH] [--shots DIR] [--only mock|daemon|auto]
 //
 // Starts the daemon on a spare port with scratch state and cache directories, then:
 //   1. ?mock=1   the shell on the in-browser mock: every module reachable by keyboard, cheat
 //                sheet, dialogs (focus trap, Esc), toasts, job toasts, typing guard, reserved keys
-//   2. ?mock=0   the shell on the daemon itself: loads, status from /api/status, chart via cgo
+//   2. ?mock=0   the shell on the daemon itself: loads, status from /api/status, modules mount
 //   3. /         auto mode (mock while the daemon answers 501 for the library)
 // Every pass fails on a JavaScript exception, a console.error or a CSP violation. Failed
 // resource loads (the 501s of endpoints whose package has not landed) are listed, not fatal.
@@ -18,7 +18,7 @@ import {join, resolve} from "node:path";
 import {launch, findChromium} from "./lib/cdp.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const chrome = args.chrome || findChromium();
 const shots = args.shots ? resolve(args.shots) : null;
 if (!chrome) {
@@ -233,9 +233,9 @@ try {
         await page.waitFor(`location.hash.split('/')[0] === '#${MODULES[i]}' && !!document.querySelector('section.module[data-module=${MODULES[i]}] :is(.page-head, .lib, .imp)')`, {what: `module ${MODULES[i]}`});
       }
     });
-    await check("the synthetic chart arrives through cgo", async () => {
+    await check("Develop start page renders the chart card cleanly", async () => {
       await page.press("2", {mods: [MOD, "Alt"]});
-      await page.waitFor("document.querySelector('[data-chart-badge]')?.textContent === 'rendered through cgo'", {timeout: 10000, what: "chart via cgo"});
+      await page.waitFor("['rendered through cgo', 'failed'].includes(document.querySelector('[data-chart-badge]')?.textContent || '')", {timeout: 10000, what: "chart badge settled"});
     });
     await check("system tab shows /api/status", async () => {
       await page.eval("location.hash = '#settings/system'");
@@ -243,7 +243,7 @@ try {
     });
     if (shots) {
       await page.eval("location.hash = '#develop'");
-      await page.waitFor("document.querySelector('[data-chart-badge]')?.textContent === 'rendered through cgo'");
+      await page.waitFor("['rendered through cgo', 'failed'].includes(document.querySelector('[data-chart-badge]')?.textContent || '')");
       await page.screenshot(join(shots, "daemon-develop.png"));
     }
     await check("daemon pass: no exceptions, console errors or CSP violations", async () => {

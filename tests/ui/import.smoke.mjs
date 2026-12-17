@@ -2,7 +2,7 @@
 // through the DevTools protocol (tests/ui/lib/cdp.mjs), against the in-browser mock (?mock=1),
 // plus a mount check against the daemon (?mock=0), whose import endpoints belong to WP-C4.
 //
-//   node tests/ui/import.smoke.mjs --daemon build/okphotosd [--chrome PATH] [--shots DIR]
+//   node tests/ui/import.smoke.mjs --daemon build/okphotos-native [--chrome PATH] [--shots DIR]
 //   node tests/ui/import.smoke.mjs --base http://127.0.0.1:PORT   (a server of the static UI; no daemon pass)
 //
 // Covers: the whole flow from a typed path and from a shortcut to the Library grid with real key
@@ -19,7 +19,7 @@ import {join, resolve} from "node:path";
 import {launch, findChromium} from "./lib/cdp.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
-const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotosd");
+const daemonPath = resolve(args.daemon || process.env.OKPHOTOS_DAEMON || "build/okphotos-native");
 const chrome = args.chrome || findChromium();
 const shots = args.shots ? resolve(args.shots) : null;
 if (!chrome) {

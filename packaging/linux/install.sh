@@ -39,7 +39,7 @@ case "$prefix" in *[!A-Za-z0-9_./+@:-]*)
 esac
 prefix=${prefix%/}
 [ "$(uname -s)" = Linux ] || { echo "install.sh: this package is for Linux" >&2; exit 2; }
-for f in bin/okphotosd bin/okphotoctl bin/okphotos-open share/systemd/user/okphotos.service \
+for f in bin/okphotos-native bin/okphotoctl bin/okphotos-open share/systemd/user/okphotos.service \
          share/applications/okphotos.desktop share/icons/hicolor/scalable/apps/okphotos.svg \
          LICENSE.md README; do
   [ -f "$here/$f" ] || { echo "install.sh: $here/$f is missing: run it from the unpacked tarball" >&2; exit 1; }
@@ -92,7 +92,7 @@ put() { # put MODE SOURCE DEST [substitute]
     if [ "$dry" = 1 ]; then
       echo "would: install -m $1 $2 $3"
     else
-      # Through a temporary name and rename: replacing a running okphotosd is safe.
+      # Through a temporary name and rename: replacing a running okphotos-native is safe.
       tmp="$3.okphotos-install.$$"
       cp "$2" "$tmp" && chmod "$1" "$tmp" && mv -f "$tmp" "$3"
     fi
@@ -107,7 +107,7 @@ if [ -f "$manifest" ]; then
   olddirs=$(grep '^dir ' "$manifest" || true)
 fi
 
-put 755 "$here/bin/okphotosd"   "$bindir/okphotosd"
+put 755 "$here/bin/okphotos-native" "$bindir/okphotos-native"
 put 755 "$here/bin/okphotoctl"  "$bindir/okphotoctl"
 put 755 "$here/bin/okphotos-open" "$bindir/okphotos-open"
 put 644 "$here/share/systemd/user/okphotos.service" "$prefix/share/systemd/user/okphotos.service" substitute
@@ -140,13 +140,13 @@ if [ "$dry" = 1 ]; then
   echo "dry run: nothing was changed"
   exit 0
 fi
-echo "Installed OKPhotos $("$bindir/okphotosd" --version 2>/dev/null | sed -n '1s/^okphotosd //p') into $prefix"
+echo "Installed OKPhotos $("$bindir/okphotos-native" --version 2>/dev/null | sed -n '1s/^okphotos-native //p') into $prefix"
 case ":$PATH:" in *":$bindir:"*) ;; *) echo "  note: $bindir is not on PATH" ;; esac
 if [ "$prefix" = "$HOME/.local" ]; then
   echo "  start now and at every login:  systemctl --user enable --now okphotos.service"
   echo "  or open it from the applications menu (OKPhotos), which starts it when needed"
 else
   echo "  prefix is not ~/.local: systemd and the desktop will not find the unit and the entry;"
-  echo "  run $bindir/okphotos-open, or $bindir/okphotosd directly"
+  echo "  run $bindir/okphotos-open, or $bindir/okphotos-native directly"
 fi
 echo "  uninstall:  $datadir/uninstall.sh"
