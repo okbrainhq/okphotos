@@ -36,7 +36,7 @@ import {buildLayers} from "./develop/layers.js";
 import {buildPanels} from "./develop/panels.js";
 import {histogramView} from "./develop/histogram.js";
 import {buildLeft} from "./develop/left.js";
-import {buildFilmstrip, createStripLoader, createStripSelection} from "./develop/filmstrip.js";
+import {buildFilmstrip, createStripLoader, createStripSelection, createPreviewPreloader} from "./develop/filmstrip.js";
 import {isPreviewRootConfigured} from "../lib/img-scheduler.js";
 import {chooseGroups, presetDialog, DEFAULT_COPY_GROUPS} from "./develop/dialogs.js";
 import {chartCard} from "./develop/chart.js";
@@ -65,6 +65,10 @@ async function flushOrphanAsset(assetId) {
     if (s.assetId === assetId) await Promise.race([s.flush(), new Promise((r) => setTimeout(r, 5000))]);
   }
 }
+function hasOrphanAsset(assetId) {
+  for (const s of orphans) if (s.assetId === assetId) return true;
+  return false;
+}
 
 function loadClipboard() {
   try { return JSON.parse(localStorage.getItem(CLIPBOARD_KEY) || "null"); } catch { return null; }
@@ -72,10 +76,10 @@ function loadClipboard() {
 
 // Debug and test hook (like globalThis.okphotosMock): state, request log, frame timings.
 const debug = {
-  requests: [], paints: [], timings: [], histograms: [], saves: [], errors: [],
+  requests: [], paints: [], timings: [], histograms: [], saves: [], errors: [], opens: [],
   get state() { return current?.state() ?? null; },
   push(list, item) { const a = debug[list]; a.push(item); if (a.length > LOG_MAX) a.splice(0, a.length - LOG_MAX); },
-  reset() { for (const k of ["requests", "paints", "timings", "histograms", "saves", "errors"]) debug[k].length = 0; },
+  reset() { for (const k of ["requests", "paints", "timings", "histograms", "saves", "errors", "opens"]) debug[k].length = 0; },
 };
 globalThis.okDevelop = debug;
 
@@ -188,11 +192,67 @@ function createDevelop(root, ctx) {
   const stripSel = createStripSelection();
   let latestStatus = ctx.store?.get?.().status || null;
   const canWarmPreviews = () => isPreviewRootConfigured(latestStatus);
+  const previewPreloader = createPreviewPreloader({delayMs: 90, max: 2, readyMax: 8});
+  let dragging = false;
+  let priorityTimer = 0;
+  let deferredTimer = 0;
+  let deferredFollowup = null;
+  let activeOpenRec = null;
+
+  function activePreviewUrl() {
+    const a = S.asset || (S.id != null ? strip.get(S.id) : null);
+    if (a?.sha && a.edit_rev != null && a.kind !== "video") return api.previewURL(a);
+    if (S.open?.sha && S.open.edit_rev != null) return api.previewURL(S.open);
+    return null;
+  }
+
+  function warmUpcomingPreviews(upcomingIds, {id: activeId, dir = 1, order = []} = {}) {
+    if (S.stopped || dragging || S.mode === "empty" || S.mode === "loading") return;
+    if (S.mode === "edit" && S.paintedSeq < 0) return;
+    const at = activeId != null ? order.indexOf(activeId) : -1;
+    const step = dir < 0 ? -1 : 1;
+    const candidates = [...(upcomingIds || [])];
+    if (at >= 0) {
+      for (const offset of [step, 2 * step, -step, 3 * step]) {
+        const nid = order[at + offset];
+        if (nid != null && nid !== activeId && !candidates.includes(nid)) candidates.push(nid);
+      }
+    }
+    const urls = [];
+    for (const cid of candidates) {
+      const a = strip.get(cid);
+      if (!a || !a.sha || a.edit_rev == null || a.kind === "video") continue;
+      const u = api.previewURL(a);
+      if (u && !urls.includes(u)) urls.push(u);
+      if (urls.length >= 3) break;
+    }
+    if (!urls.length) {
+      previewPreloader.pause({preserve: activePreviewUrl()});
+      return;
+    }
+    previewPreloader.update(urls, {preserve: activePreviewUrl()});
+  }
+
+  function endPriorityLoading() {
+    clearTimeout(priorityTimer);
+    priorityTimer = 0;
+    strip.setPriorityLoading(false);
+  }
+
+  function runDeferredFollowup() {
+    clearTimeout(deferredTimer);
+    deferredTimer = 0;
+    const fn = deferredFollowup;
+    deferredFollowup = null;
+    fn?.();
+  }
+
   const strip = buildFilmstrip({
     thumbURL: (a) => api.thumbURL(a),
     onSelect: (id, mods) => onStripSelect(id, mods),
     onStep: (d) => step(d),
     onContext: (id, e) => stripMenu(id, e),
+    onSummaries: () => stripLoader.refresh(),
     api,
     canWarm: canWarmPreviews,
   });
@@ -227,7 +287,11 @@ function createDevelop(root, ctx) {
     el("div.dev-heading", title, sub),
     el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, brushBtn, clipBtn, fullscreenBtn, el("span.sep"), saveBadge, exportBtn));
 
-  const stripLoader = createStripLoader(api, strip, {onOrder: (ids) => stripSel.setOrder(ids)});
+  const stripLoader = createStripLoader(api, strip, {
+    onOrder: (ids) => stripSel.setOrder(ids),
+    onUpcoming: (ids, info) => warmUpcomingPreviews(ids, info),
+    isBusy: () => dragging || !renderLW.idle,
+  });
   const opening = el("div.dev-opening");
   const fsExitBtn = iconButton("fullscreen-exit", "Exit fullscreen", () => exitFullscreen(), {cls: "small dev-fs-exit"});
   setTip(fsExitBtn, "Exit fullscreen", "F / Esc");
@@ -261,7 +325,7 @@ function createDevelop(root, ctx) {
     send: async (payload, seq, signal, job) => {
       const body = {...payload.body, seq};
       debug.push("requests", {seq, t: now(), interactive: job.interactive, body});
-      const res = await api.raw("POST", "/api/develop/render", body, {signal, quiet: true});
+      const res = await api.raw("POST", "/api/develop/render", body, {signal, quiet: true, priority: "high"});
       job.tHeaders = now();
       const w = Number(res.headers.get("X-OKPhotos-Width"));
       const h = Number(res.headers.get("X-OKPhotos-Height"));
@@ -277,11 +341,20 @@ function createDevelop(root, ctx) {
       const bitmap = await createImageBitmap(new ImageData(pixels, r.w, r.h));
       job.tDecoded = now();
       if (S.stopped || job.payload.token !== S.loadToken || job.seq <= S.paintedSeq) { bitmap.close?.(); return; }
+      const firstPaint = S.paintedSeq < 0;
       S.paintedSeq = job.seq;
-      if (openingKey) clearOpening();
+      if (openingKey || opening.childElementCount) clearOpening();
       const v = job.payload.body.view;
       view.present({bitmap, rect: {x: v.x, y: v.y, w: v.w, h: v.h}, w: r.w, h: r.h, seq: job.seq, geomKey: job.payload.geomKey, place: job.payload.place, pixels});
       job.tPainted = now();
+      if (firstPaint) {
+        if (activeOpenRec && activeOpenRec.token === job.payload.token) {
+          activeOpenRec.tCanvas = job.tPainted - activeOpenRec.tStart;
+          if (activeOpenRec.tPreview == null) activeOpenRec.tPreview = activeOpenRec.tCanvas;
+        }
+        endPriorityLoading();
+        runDeferredFollowup();
+      }
       stripLoader.painted();
       view.canvas.dataset.seq = String(job.seq);
       view.canvas.dataset.frames = String(Number(view.canvas.dataset.frames || 0) + 1);
@@ -332,7 +405,8 @@ function createDevelop(root, ctx) {
 
   // t0: the input event's timestamp; th: when its handler started (event-loop delay = th − t0).
   function requestRender({interactive = false, t0 = null, th = null} = {}) {
-    if (!S.session || !view.ready || S.stopped) return;
+    if (!S.session || S.stopped) return;
+    if (!view.ready && !view.measure()) return;
     const rect = view.request(interactive ? 0.5 : 1);
     const flags = S.tool === "crop" ? ["no_crop"] : [];
     const body = {session: S.session, params: canonical(shownParams()), view: {...rect, flags}, fmt: "rgba8"};
@@ -369,6 +443,7 @@ function createDevelop(root, ctx) {
     S.lastFinalKey = null;
     debug.push("errors", {where: "render", code: err?.code, message: err?.message, seq: job?.seq});
     if (job?.payload.token !== S.loadToken || S.stopped) return;
+    endPriorityLoading();
     if (err?.code === "session_gone") { reopenSession(); return; }
     if (err?.code === "root_offline") {
       // This view needs the original (1:1, or lens switches the proxy was not built with): the
@@ -383,6 +458,7 @@ function createDevelop(root, ctx) {
       notReadyTimer = setTimeout(() => { requestRender(); requestHistogram(); }, 1000);
       return;
     }
+    runDeferredFollowup();
     showStageMessage(err?.code === "decode_failed" ? "This photo could not be decoded." : "The photo could not be rendered.", err);
   }
 
@@ -494,11 +570,14 @@ function createDevelop(root, ctx) {
       S.reset = false;
       if (S.before) setBefore(false);
       if (!final) {
+        dragging = true;
+        previewPreloader.pause({preserve: activePreviewUrl()});
         if (resync) syncUI();
         requestRender({interactive: true, t0, th});
         requestHistogram({interactive: true});
         return;
       }
+      dragging = false;
       const stepLabel = clampEditLabel(`${layer.name}: ${label || PARAM[key]?.label || "Edit"}`);
       const coalKey = `layer:${S.selectedLayer}:${index === null ? key : `${key}[${index}]`}`;
       commit(stepLabel, coalKey);
@@ -527,11 +606,14 @@ function createDevelop(root, ctx) {
     S.reset = false;
     if (S.before) setBefore(false);
     if (!final) {
+      dragging = true;
+      previewPreloader.pause({preserve: activePreviewUrl()});
       if (resync) syncUI();
       requestRender({interactive: true, t0, th});
       requestHistogram({interactive: true});
       return;
     }
+    dragging = false;
     commit(label || PARAM[key]?.label || "Edit", index === null ? key : `${key}[${index}]`);
   }
 
@@ -1797,7 +1879,14 @@ function createDevelop(root, ctx) {
   // Leave the open photo: apply an open crop, stop its renders, save its edit. A saver that
   // cannot finish (daemon away, a slow PUT) is not dropped: it keeps retrying in the background
   // (`orphans`, module level) and says so, so no edit is lost by moving on.
-  async function closePhoto() {
+  // When switching to a different photo (`waitSave: false`), the flush starts immediately in the
+  // background instead of stalling the next photo's /api/develop/open.
+  async function closePhoto({waitSave = true} = {}) {
+    dragging = false;
+    endPriorityLoading();
+    clearTimeout(deferredTimer);
+    deferredTimer = 0;
+    deferredFollowup = null;
     if (S.tool === "crop") commitCrop();
     if (S.tool === "brush") setTool(null);
     S.selectedLayer = -1;
@@ -1813,8 +1902,25 @@ function createDevelop(root, ctx) {
     histLW.cancel();
     clearTimeout(notReadyTimer);
     clearTimeout(histTimer);
-    if (session) api.post("/api/develop/close", {session}, {quiet: true}).catch(() => {});
+    if (session) api.post("/api/develop/close", {session}, {quiet: true, priority: "low"}).catch(() => {});
     if (!saver) return;
+    if (!saver.dirty && saver.state !== "error") {
+      saver.close();
+      return;
+    }
+    if (!waitSave) {
+      orphans.add(saver);
+      saver.orphanName = name;
+      Promise.race([saver.flush(), new Promise((r) => setTimeout(r, 5000))]).then(() => {
+        if (saver.dirty || saver.state === "error") {
+          ctx.ui.toast({kind: "warn", id: `dev-orphan-${name}`, title: `The last edit of ${name} is not saved yet`, message: "It is retried in the background until the daemon takes it."});
+        } else {
+          orphans.delete(saver);
+          saver.close();
+        }
+      });
+      return;
+    }
     await Promise.race([saver.flush(), new Promise((r) => setTimeout(r, 5000))]);
     if (saver.dirty || saver.state === "error") {
       orphans.add(saver);
@@ -1837,39 +1943,165 @@ function createDevelop(root, ctx) {
   // Separate from the editable canvas. Only a current revision may cover the
   // empty canvas, never a rendered frame, a tool overlay or an error.
   let openingKey = null;
+  let openingGen = 0;
+  let openingRecs = []; // [{kind, url, img, loaded, visible}]
+  function releaseOpeningRec(rec) {
+    rec.img.onload = null;
+    rec.img.onerror = null;
+    if (rec.img.parentNode === opening) rec.img.remove();
+    if (rec.kind === "preview" && rec.loaded && rec.url && previewPreloader.retain(rec.url, rec.img)) return;
+    rec.img.removeAttribute("src");
+  }
   function clearOpening() {
+    openingGen++;
     openingKey = null;
-    for (const img of opening.children) img.removeAttribute("src");
+    for (const rec of openingRecs) releaseOpeningRec(rec);
+    openingRecs = [];
+    for (const img of [...opening.children]) {
+      img.onload = null;
+      img.onerror = null;
+      img.removeAttribute("src");
+    }
     opening.replaceChildren();
+  }
+  function decodeOpeningImg(img) {
+    if (typeof img?.decode !== "function") return Promise.resolve(true);
+    return img.decode().then(() => true, () => false);
   }
   function showOpening(a) {
     if (!a?.sha || a.edit_rev == null || S.paintedSeq >= 0 || S.stopped) return;
     const key = `${S.id}:${a.sha}:${a.edit_rev}`;
     if (key === openingKey) return;
-    clearOpening();
+    const samePhoto = openingKey && openingKey.startsWith(`${S.id}:`);
+    const priorVisible = samePhoto ? openingRecs.filter((r) => r.visible && r.loaded) : [];
+    const dropNow = openingRecs.filter((r) => !priorVisible.includes(r));
+    for (const rec of dropNow) releaseOpeningRec(rec);
+    openingRecs = priorVisible.slice();
     openingKey = key;
-    for (const url of [api.thumbURL(a), api.previewURL(a)]) {
-      if (!url) continue;
-      const img = el("img", {alt: "", decoding: "async", hidden: true});
-      img.onload = () => {
-        if (img.parentNode !== opening) return;
-        img.hidden = false;
-        if (S.mode === "loading") stageMsg.hidden = true;
-      };
+    const myGen = ++openingGen;
+    const myToken = S.loadToken;
+    const tUrl = api.thumbURL(a);
+    const pUrl = api.previewURL(a);
+    const cachedFull = Boolean(pUrl && previewPreloader.isReady(pUrl));
+    let fullShown = false;
+
+    const notePreview = () => {
+      if (activeOpenRec && activeOpenRec.token === myToken && activeOpenRec.tPreview == null) {
+        activeOpenRec.tPreview = now() - activeOpenRec.tStart;
+      }
+    };
+    const clearPrior = () => {
+      for (const old of priorVisible.splice(0)) {
+        const idx = openingRecs.indexOf(old);
+        if (idx >= 0) openingRecs.splice(idx, 1);
+        releaseOpeningRec(old);
+      }
+    };
+    const reveal = (rec) => {
+      if (myGen !== openingGen || myToken !== S.loadToken || S.paintedSeq >= 0 || S.stopped) return;
+      if (!openingRecs.includes(rec)) return;
+      if (rec.kind === "thumb" && fullShown) return;
+      if (rec.kind === "preview") {
+        fullShown = true;
+        previewPreloader.retain(rec.url, rec.img);
+      }
+      rec.loaded = true;
+      rec.visible = true;
+      rec.img.hidden = false;
+      clearPrior();
+      if (S.mode === "loading") stageMsg.hidden = true;
+      notePreview();
+    };
+    const startImg = (kind, url, {syncDecode = false} = {}) => {
+      if (!url) return;
+      const img = el("img", {alt: "", decoding: syncDecode ? "sync" : "async", hidden: true});
+      if ("fetchPriority" in img) {
+        try { img.fetchPriority = "high"; } catch { /* ignore */ }
+      }
+      const rec = {kind, url, img, loaded: false, visible: false};
+      openingRecs.push(rec);
       opening.append(img);
+      const onLoaded = () => {
+        if (myGen !== openingGen || myToken !== S.loadToken || S.paintedSeq >= 0 || S.stopped) return;
+        if (syncDecode && img.complete && img.naturalWidth > 0) {
+          reveal(rec);
+          return;
+        }
+        decodeOpeningImg(img).then((ok) => {
+          if (!ok) return;
+          reveal(rec);
+        });
+      };
+      img.onload = onLoaded;
+      img.onerror = () => {
+        if (myGen !== openingGen || myToken !== S.loadToken) return;
+        if (kind === "preview" && cachedFull && tUrl && !openingRecs.some((r) => r.kind === "thumb")) {
+          startImg("thumb", tUrl);
+        }
+      };
       img.src = url;
+      if (img.complete && img.naturalWidth > 0) {
+        img.onload = null;
+        if (kind === "preview" && cachedFull) {
+          reveal(rec);
+        } else if (kind === "thumb") {
+          // Cached filmstrip/grid thumbnail: show immediately without waiting an extra microtask.
+          reveal(rec);
+        } else {
+          onLoaded();
+        }
+      }
+    };
+
+    if (cachedFull) {
+      startImg("preview", pUrl, {syncDecode: true});
+      return;
     }
+    if (tUrl) startImg("thumb", tUrl);
+    if (pUrl) startImg("preview", pUrl);
   }
 
   let detailCtl;
   async function openPhoto(id) {
     const token = ++S.loadToken;
+    const tStart = now();
     stripLoader.cancel();
     detailCtl?.abort();
     detailCtl = new AbortController();
+
+    // Seed summaries & find already-known metadata synchronously (filmstrip cache or Library handoff)
+    // so the selected photo displays immediately before any network round-trip.
+    const handoff = S.route.handoff?.module === "develop" ? S.route.handoff : null;
+    if (handoff?.summaries?.length) strip.seed(handoff.summaries);
+    const known = (handoff?.asset?.id === id ? handoff.asset : null)
+      || strip.get(id)
+      || (S.asset?.id === id ? S.asset : null);
+    const knownPreviewUrl = known?.sha && known.edit_rev != null && known.kind !== "video" ? api.previewURL(known) : null;
+
+    // Selected photo priority: abort speculative preloads for other photos (keeping this photo's
+    // preview if already warming/decoded) and briefly pause non-selected filmstrip thumb loads.
+    previewPreloader.pause({preserve: knownPreviewUrl});
+    strip.setPriorityLoading(true);
+    clearTimeout(priorityTimer);
+    priorityTimer = setTimeout(() => endPriorityLoading(), 350);
+
+    const openRec = {
+      id,
+      token,
+      tStart,
+      tPreview: null,
+      tOpen: null,
+      tCanvas: null,
+      fromCache: Boolean(known),
+      fromHandoff: Boolean(handoff?.asset?.id === id),
+      previewCached: Boolean(knownPreviewUrl && previewPreloader.isReady(knownPreviewUrl)),
+    };
+    activeOpenRec = openRec;
+    debug.push("opens", openRec);
+
     clearOpening();
     setMode("loading");
-    const closing = closePhoto();
+    closePhoto({waitSave: false});
     Object.assign(S, {id, asset: null, open: null, caps: null, params: null, defaults: null, history: null, saved: [], before: false, selectedLayer: -1, inspectMask: false, paintedSeq: -1, lastFinalKey: null});
     stripSel.ensureActive(id);
     paintSelection();
@@ -1877,32 +2109,35 @@ function createDevelop(root, ctx) {
     if (S.tool) setTool(null);
     view.clear();
     hist.set(null);
-    setText(title, `Photo ${id}`);
-    setText(sub, "");
+    if (known) setAsset(known);
+    else { setText(title, `Photo ${id}`); setText(sub, ""); }
     paintSave("idle");
     stageMsg.hidden = false;
     stageMsg.replaceChildren(spinner(), el("span.muted", "Opening…"));
+    if (known) showOpening(known);
     lastPhoto = {id, search: routeSearch(S.route, id)};
     root.dataset.id = String(id);
 
-    // Metadata can supply a cheap preview while open/decode runs, but a slow
-    // detail request must not hold up the first render (or a stale close).
     const current = () => token === S.loadToken && !S.stopped;
-    const detail = api.get(`/api/assets/${id}`, {quiet: true, signal: detailCtl.signal}).then((r) => {
-      if (!current() || r.asset.id !== id) return;
-      const a = r.asset;
-      if (S.saver && S.saver.rev > a.edit_rev) a.edit_rev = S.saver.rev;
-      setAsset(a);
-      if (S.mode === "loading") showOpening(a);
-      if (S.mode === "unsupported") showUnsupportedPreview(a);
-    }, () => {});
-    await closing;
+    // Only wait for a background save if we are reopening that exact same photo.
+    if (hasOrphanAsset(id)) await flushOrphanAsset(id);
     await ctx.history.currentOp();
     if (!current()) return;
+
     let open;
+    let detail;
     try {
-      const request = api.post("/api/develop/open", {id}, {quiet: true});
-      // Explicit selections and filters do not depend on folder metadata.
+      // Send /api/develop/open FIRST at high priority before metadata detail & strip requests.
+      const request = api.post("/api/develop/open", {id}, {quiet: true, priority: "high"});
+      detail = api.get(`/api/assets/${id}`, {quiet: true, signal: detailCtl.signal}).then((r) => {
+        if (!current() || r.asset.id !== id) return;
+        const a = r.asset;
+        if (S.saver && S.saver.rev > a.edit_rev) a.edit_rev = S.saver.rev;
+        setAsset(a);
+        if (S.mode === "loading") showOpening(a);
+        if (S.mode === "unsupported") showUnsupportedPreview(a);
+      }, () => {});
+      // Explicit selections, filters, or already-known folder metadata start the strip right away.
       if (!loadStrip(S.asset)) detail.then(() => {
         if (current() && !loadStrip(S.asset)) strip.set([], id);
       });
@@ -1916,11 +2151,12 @@ function createDevelop(root, ctx) {
         setText(stageMsg.lastChild, "Fetching the original…");
         await new Promise((resolve) => setTimeout(resolve, 150));
         if (token !== S.loadToken || S.stopped) break;
-        open = await api.post("/api/develop/open", {id}, {quiet: true});
+        open = await api.post("/api/develop/open", {id}, {quiet: true, priority: "high"});
       }
     } catch (err) {
-      if (open?.session) api.post("/api/develop/close", {session: open.session}, {quiet: true}).catch(() => {});
+      if (open?.session) api.post("/api/develop/close", {session: open.session}, {quiet: true, priority: "low"}).catch(() => {});
       if (!current()) return;
+      endPriorityLoading();
       setMode("error");
       showStageMessage(err?.code === "not_implemented" ? "Develop is not available from the daemon yet." : err?.code === "root_offline" ? "The original is on a storage root that is offline." : "This photo could not be opened.", err);
       debug.push("errors", {where: "open", code: err?.code, message: err?.message});
@@ -1928,13 +2164,15 @@ function createDevelop(root, ctx) {
     }
     if (!current()) {
       // Moved on while it opened (holding Right in the filmstrip): free the session at once.
-      if (open?.session) api.post("/api/develop/close", {session: open.session}, {quiet: true}).catch(() => {});
+      if (open?.session) api.post("/api/develop/close", {session: open.session}, {quiet: true, priority: "low"}).catch(() => {});
       return;
     }
+    openRec.tOpen = now() - tStart;
     S.open = open;
     S.caps = open.capabilities;
     S.sha = open.sha;
     if (!open.capabilities?.develop) {
+      endPriorityLoading();
       setMode("unsupported");
       const reason = open.capabilities?.reason || "other";
       stageMsg.hidden = false;
@@ -1956,6 +2194,7 @@ function createDevelop(root, ctx) {
     S.H = up.h;
     S.localSessionId = ++localSessionSeq;
     S.history = createHistory({label: "Open", params: clone(S.params), reset: S.reset});
+    const openSha = open.sha;
     const saver = S.saver = createSaver({
       rev: open.edit_rev, stored: open.params,
       put: async (body) => {
@@ -1969,7 +2208,8 @@ function createDevelop(root, ctx) {
         if (S.saver === saver) paintSave(st, info);
       },
       onSaved: (res) => {
-        if (S.asset && S.asset.id === res.id) { S.asset.edit_rev = res.edit_rev; strip.update({id: res.id, edit_rev: res.edit_rev}); }
+        if (S.asset && S.asset.id === res.id) S.asset.edit_rev = res.edit_rev;
+        if (!S.stopped) strip.update({id: res.id, edit_rev: res.edit_rev, sha: openSha});
       },
       onConflict: (data) => {
         const mine = S.loadToken;
@@ -1993,14 +2233,22 @@ function createDevelop(root, ctx) {
     paintHistory();
     paintCropInfo();
     left.setClipboard(clipboardText(clipboard));
+    // Measure stage synchronously if ResizeObserver has not fired yet so first render starts immediately.
+    if (!view.ready) view.measure();
     requestRender();
-    requestHistogram();
-    // History saved before this session (6.1), shown below the session's steps.
-    api.get(`/api/assets/${id}/edit/history?limit=50`, {quiet: true}).then((res) => {
-      if (token !== S.loadToken) return;
-      S.saved = res.items || [];
-      paintHistory();
-    }).catch(() => {});
+    // Defer histogram & saved-history until the first canvas frame paints (with a 300 ms safety ceiling)
+    // so nothing contends with the first editable frame on the base render lock or HTTP pool.
+    deferredFollowup = () => {
+      if (!current()) return;
+      requestHistogram();
+      api.get(`/api/assets/${id}/edit/history?limit=50`, {quiet: true, priority: "low"}).then((res) => {
+        if (token !== S.loadToken) return;
+        S.saved = res.items || [];
+        paintHistory();
+      }).catch(() => {});
+    };
+    clearTimeout(deferredTimer);
+    deferredTimer = setTimeout(() => runDeferredFollowup(), 300);
   }
 
   function setAsset(a) {
@@ -2037,7 +2285,13 @@ function createDevelop(root, ctx) {
 
   function showUnsupportedPreview(a) {
     const src = api.previewURL(a);
-    if (src) stageMsg.prepend(el("img.dev-preview", {alt: a.name || "", src}));
+    if (!src) return;
+    const existing = stageMsg.querySelector("img.dev-preview");
+    if (existing) {
+      if (existing.getAttribute("src") === src) return;
+      existing.remove();
+    }
+    stageMsg.prepend(el("img.dev-preview", {alt: a.name || "", src}));
   }
 
   // ---- start page (no photo) -----------------------------------------------------------------------
@@ -2211,10 +2465,10 @@ function createDevelop(root, ctx) {
   let assetsTimer = 0;
   ctx.events.on("assets", (data) => {
     if (data.reason !== "edit" || !S.id) return;
-    if (data.ids && !data.ids.includes(S.id)) {
-      const mine = data.ids.filter((id) => strip.hasId(id)).slice(0, 1000);
-      if (mine.length) api.post("/api/assets/batch", {ids: mine}, {quiet: true}).then((r) => r.items.forEach((a) => strip.update(a))).catch(() => {});
-      return;
+    if (data.ids) {
+      const othersEdited = data.ids.filter((id) => id !== S.id && strip.hasId(id)).slice(0, 1000);
+      if (othersEdited.length) api.post("/api/assets/batch", {ids: othersEdited}, {quiet: true}).then((r) => r.items.forEach((a) => strip.update(a))).catch(() => {});
+      if (!data.ids.includes(S.id)) return;
     }
     clearTimeout(assetsTimer);
     assetsTimer = setTimeout(() => checkExternalEdit(), 400);
@@ -2227,6 +2481,8 @@ function createDevelop(root, ctx) {
       const res = await api.get(`/api/assets/${S.id}/edit`, {quiet: true});
       if (token !== S.loadToken || saver !== S.saver || saver.dirty || res.edit_rev <= saver.rev) return;
       saver.adopt(res.edit_rev, res.params);
+      if (S.asset && S.asset.id === S.id) S.asset.edit_rev = res.edit_rev;
+      strip.update({id: S.id, edit_rev: res.edit_rev, sha: S.sha || S.asset?.sha});
       if (S.tool === "crop") closeCrop();
       S.params = res.params ? fullParams(res.params) : clone(S.defaults);
       S.reset = res.params === null;
@@ -2281,14 +2537,19 @@ function createDevelop(root, ctx) {
       S.stopped = true;
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       if (fsActive) exitFullscreen({restoreFocus: false});
+      endPriorityLoading();
+      clearTimeout(deferredTimer);
+      deferredTimer = 0;
+      deferredFollowup = null;
       stripLoader.cancel();
+      previewPreloader.clear();
       strip.dispose();
       detailCtl?.abort();
       clearOpening();
       S.loadToken++;
       chart?.stop();
       clearTimeout(assetsTimer);
-      await closePhoto();
+      await closePhoto({waitSave: true});
       brushTool.destroy();
       view.destroy();
       hist.destroy();
@@ -2316,5 +2577,8 @@ function createDevelop(root, ctx) {
     revealStrip: (id) => strip.reveal(id),
     flush: () => S.saver?.flush(),
     stripStats: () => strip.stats(),
+    previewCacheStats: () => previewPreloader.stats(),
+    isPreviewReady: (url) => previewPreloader.isReady(url),
+    updateStrip: (asset) => strip.update(asset),
   };
 }

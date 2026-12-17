@@ -27,6 +27,22 @@ export function createView({onViewChange, onPick = null}) {
   let wheelTimer = 0;
   let listeners = new Set(); // repaint listeners (the crop overlay)
 
+  function measure() {
+    const r = stage.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return false;
+    dpr = globalThis.devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(r.width * dpr));
+    const h = Math.max(1, Math.round(r.height * dpr));
+    if (w === C.w && h === C.h) return true;
+    C = {w, h};
+    canvas.width = w;
+    canvas.height = h;
+    bg = getComputedStyle(stage).backgroundColor || bg;
+    applyMode();
+    paintNow();
+    return true;
+  }
+
   const ro = new ResizeObserver((entries) => {
     const r = entries[0].contentRect;
     dpr = globalThis.devicePixelRatio || 1;
@@ -175,6 +191,7 @@ export function createView({onViewChange, onPick = null}) {
     get frame() { return frame; },
     get geomKey() { return geomKey; },
     get ready() { return C.w > 0; },
+    measure,
     // The developed size and a key naming the geometry (crop, rotate, flip, no_crop). `reset`
     // puts the view back to fit (a new photo, the crop tool).
     setGeometry(size, key, {reset = false} = {}) {

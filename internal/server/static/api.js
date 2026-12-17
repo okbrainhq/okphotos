@@ -62,8 +62,9 @@ export function onApiError(fn) { errorHook = fn; }
 // Codes that are part of normal control flow and never reported by default.
 const SILENT = new Set(["superseded"]);
 
-async function send(method, path, body, {signal, quiet = false, expect = [], real = false, rootsCap = false} = {}) {
+async function send(method, path, body, {signal, quiet = false, expect = [], real = false, rootsCap = false, priority = null} = {}) {
   const init = {method, headers: {[HEADER]: "1"}, credentials: "omit", cache: "no-store", signal};
+  if (priority) init.priority = priority;
   if (rootsCap && rootsCapToken && method === "PUT" && path === "/api/storage/roots" && (real || backend.mode === "real")) {
     init.headers[ROOTS_CAP_HEADER] = rootsCapToken;
     init.mode = "same-origin";

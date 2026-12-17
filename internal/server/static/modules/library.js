@@ -60,6 +60,7 @@ export default {
     instance = null;
   },
   developHash() { return instance?.developHash(); },
+  developHandoff(id) { return instance?.developHandoff?.(id) ?? null; },
   onRoute(route) { instance?.onRoute(route); },
 };
 
@@ -1517,6 +1518,27 @@ function createLibrary(root, ctx) {
     return M.developHash(state, selection, source);
   }
 
+  function developHandoff(targetId = null) {
+    const id = Number.isInteger(targetId) && targetId > 0 ? targetId : selection.active;
+    if (id == null) return null;
+    const asset = source.get(id);
+    const summaries = [];
+    const seen = new Set();
+    const add = (a) => {
+      if (!a || seen.has(a.id)) return;
+      seen.add(a.id);
+      summaries.push({...a});
+    };
+    if (asset) add(asset);
+    const idx = source.indexOf(id);
+    if (idx >= 0) {
+      const lo = Math.max(0, idx - 6);
+      const hi = Math.min(source.ids.length - 1, idx + 12);
+      for (let i = lo; i <= hi; i++) add(source.get(source.ids[i]));
+    }
+    return {id, asset: asset ? {...asset} : null, summaries};
+  }
+
   // ---- keys ------------------------------------------------------------------------------------------
 
   const reg = (keys, label, group, run, extra = {}) => ctx.keys.register({keys, label, group, run, ...extra});
@@ -1763,5 +1785,5 @@ function createLibrary(root, ctx) {
     if (globalThis.okphotosLibrary?.source === source) delete globalThis.okphotosLibrary;
   }
 
-  return {start, dispose, onRoute, developHash};
+  return {start, dispose, onRoute, developHash, developHandoff};
 }

@@ -144,7 +144,7 @@ function harness(t) {
   return {strip, api, calls, loader: createStripLoader(api, strip), advance: () => t.mock.timers.tick(200)};
 }
 
-test("non-first window, cross-boundary lookahead, first-frame gate, overlap dedup and raw 204", async (t) => {
+test("non-first window, cross-boundary lookahead, first-frame gate, full-window prefetch, identical-window dedup and raw 204", async (t) => {
   const {strip, api, calls, loader, advance} = harness(t);
   const ids = Array.from({length: 2200}, (_, i) => 4000 - i);
   let gets = 0;
@@ -164,11 +164,17 @@ test("non-first window, cross-boundary lookahead, first-frame gate, overlap dedu
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].slice(0, 3), ["POST", "/api/develop/prefetch", {asset_ids: ids.slice(edge + 1, edge + 4)}]);
   assert.equal(calls[0][3].quiet, true);
+  // Staying on the same selection dedupes the identical lookahead window within TTL.
+  loader.refresh();
+  advance();
+  await tick();
+  assert.equal(calls.length, 1);
+  // Stepping forward sends the full 3-ID lookahead window so async 204 latest-wins queues never drop unstarted items.
   loader.cancel();
   await load(edge + 1);
   loader.painted();
   advance();
-  assert.deepEqual(calls[1][2].asset_ids, [ids[edge + 4]]);
+  assert.deepEqual(calls[1][2].asset_ids, ids.slice(edge + 2, edge + 5));
   assert.equal(gets, 1);
   loader.cancel();
 });

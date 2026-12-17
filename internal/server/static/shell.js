@@ -286,8 +286,20 @@ export function startShell({mode = "real"} = {}) {
   function navigate(to, {replace = false} = {}) {
     let hash = typeof to === "string" ? (to.startsWith("#") ? to : `#${to}`) : formatHash(to);
     pendingHandoff = null;
-    if (hash === "#develop" && current?.id === "library") hash = current.def?.developHash?.() || hash;
-    else if (current?.id === "develop") {
+    if (hash === "#develop" && current?.id === "library") {
+      hash = current.def?.developHash?.() || hash;
+      const np = parseHash(hash);
+      const id = Number(np.params.get("id"));
+      const h = current.def?.developHandoff?.(Number.isInteger(id) && id > 0 ? id : null);
+      if (h) pendingHandoff = {...h, module: "develop", hash, from: "library"};
+    } else if (current?.id === "library") {
+      const target = parseHash(hash);
+      if (target.module === "develop") {
+        const id = Number(target.params.get("id"));
+        const h = current.def?.developHandoff?.(Number.isInteger(id) && id > 0 ? id : null);
+        if (h) pendingHandoff = {...h, module: "develop", hash, from: "library"};
+      }
+    } else if (current?.id === "develop") {
       const target = parseHash(hash);
       if (target.module === "library") {
         const keys = [...target.params.keys()];
