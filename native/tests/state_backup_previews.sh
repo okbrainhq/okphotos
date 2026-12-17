@@ -639,6 +639,95 @@ else
   echo "state_backup_previews.sh: HOOKS_BIN not set; cancellation checks skipped" >&2
 fi
 
+# B7. Cold GET /img/thumb & /img/preview via okdisk previews, cache-first warm, coalescing,
+# freshness/corruption rejection, stale fallback, unauthorized isolation, and warm+GET joining.
+setcfg "$OKD/Bk" "$OKD/Pv"
+start --state "$T/state" --cache "$T/cache" --okdisk "$OKD/Bk" --okdisk "$OKD/Pv" || exit 1
+# B7.1: All-cached warm hint makes zero OKDisk requests (no marker, no batch, no file).
+putcache thumbs 2 0 "$JPG_T"
+putcache thumbs 4 0 "$JPG_T"
+putcache thumbs 5 0 "$JPG_T"
+P0=$(seen Pv)
+req POST /api/storage/previews/warm '{"ids":[2,4,5]}'
+eq "warm all-cached ok" "$CODE/$(jqb .ok)" 200/true
+eq "warm all-cached zero OKDisk requests" "$(($(seen Pv) - P0))" 0
+# B7.2: Direct cold GET /img/thumb and /img/preview with originals absent -> served from OKDisk Pv.
+rm -f "$T/cache/$(crel thumbs 2 0)" "$T/cache/$(crel previews 2 0)"
+B0=$(seen_op Pv batch) F0=$(ops Pv file | grep -vc root.json)
+req GET "/img/thumb/$(shaof 2)/0"
+eq "cold shared okdisk thumb" "$CODE/$(cmp -s "$S/body" "$JPG_T" && echo same)" 200/same
+eq "cold shared okdisk thumb cached mode" "$(st_mode "$T/cache/$(crel thumbs 2 0)")" 600
+eq "cold shared okdisk thumb used batch" "$(($(seen_op Pv batch) - B0))/$(($(ops Pv file | grep -vc root.json) - F0))" 1/0
+req GET "/img/preview/$(shaof 2)/0"
+eq "cold shared okdisk preview" "$CODE/$(cmp -s "$S/body" "$JPG_P" && echo same)" 200/same
+# 304 Not Modified on cached thumb makes zero OKDisk requests.
+P0=$(seen Pv)
+C304=$(curl -sS -o /dev/null -w '%{http_code}' -H "If-None-Match: \"t-$(shaof 2)-0\"" "${URL%/}/img/thumb/$(shaof 2)/0")
+eq "shared thumb 304 zero requests" "$C304/$(($(seen Pv) - P0))" 304/0
+# B7.3: Concurrent cold GET /img/thumb coalesces into shared batch reads.
+rm -f "$T/cache/$(crel thumbs 2 0)" "$T/cache/$(crel thumbs 4 0)" "$T/cache/$(crel thumbs 5 0)"
+B0=$(seen_op Pv batch) F0=$(ops Pv file | grep -vc root.json)
+curl -sS -o "$S/c2" -w '%{http_code}' "${URL%/}/img/thumb/$(shaof 2)/0" >"$S/c2.code" & p2=$!
+curl -sS -o "$S/c4" -w '%{http_code}' "${URL%/}/img/thumb/$(shaof 4)/0" >"$S/c4.code" & p4=$!
+curl -sS -o "$S/c5" -w '%{http_code}' "${URL%/}/img/thumb/$(shaof 5)/0" >"$S/c5.code" & p5=$!
+wait "$p2" "$p4" "$p5"
+eq "concurrent cold GET codes" "$(cat "$S/c2.code")/$(cat "$S/c4.code")/$(cat "$S/c5.code")" 200/200/200
+cmp -s "$S/c2" "$JPG_T" && cmp -s "$S/c4" "$JPG_T" && cmp -s "$S/c5" "$JPG_T" && pass || fail "concurrent cold GET bytes mismatch"
+NB=$(( $(seen_op Pv batch) - B0 ))
+[ "$NB" -ge 1 ] && [ "$NB" -le 3 ] && pass || fail "concurrent cold GET batch count=$NB"
+eq "concurrent cold GET no single-file reads" "$(($(ops Pv file | grep -vc root.json) - F0))" 0
+# B7.4: Wrong-kind / corrupt shared thumb is rejected (never cached) and falls back cleanly.
+# Asset 3 still has preview bytes at thumbnails/<ab>/<sha3>.jpg from B4 (wrong kind).
+rm -f "$T/cache/$(crel thumbs 3 0)"
+req GET "/img/thumb/$(shaof 3)/0"
+eq "wrong-kind shared thumb rejected (503 no original)" "$CODE/$(jqb .error)" 503/unavailable
+[ ! -e "$T/cache/$(crel thumbs 3 0)" ] && pass || fail "wrong-kind shared thumb was cached"
+# Asset 1 (edit_rev=3): plant corrupt shared thumb and older local rev 2 -> serves stale rev 2!
+rm -f "$T/cache/$(crel thumbs 1 3)"
+putcache thumbs 1 2 "$JPG_T"
+od_get Pv previews "$(srel thumbnails 1)" "$S/o1.jpg" >/dev/null
+printf 'corrupt' >>"$S/o1.jpg"
+eq "plant corrupt thumb 1" "$(od_put replace Pv previews "$(srel thumbnails 1)" "$S/o1.jpg")" 204
+H1="$S/h1.hdr"
+C1=$(curl -sS -D "$H1" -o "$S/b1" -w '%{http_code}' "${URL%/}/img/thumb/$(shaof 1)/3")
+eq "corrupt shared thumb falls back to stale local rev" "$C1/$(grep -ci '^X-OKPhotos-Stale: 1' "$H1")/$(cmp -s "$S/b1" "$JPG_T" && echo same)" 200/1/same
+[ ! -e "$T/cache/$(crel thumbs 1 3)" ] && pass || fail "corrupt shared thumb published rev 3"
+grep -q violation "$S/fix.log" && fail "fixture saw protocol violations in B7: $(grep violation "$S/fix.log" | head -3)" || pass
+stop
+
+# B7.5: Concurrent delayed warm + immediate cold GET joins the single warm batch (hooks build).
+if [ -n "$HOOKS_BIN" ] && [ -x "$HOOKS_BIN" ]; then
+  setcfg "$OKD/Bk" "$OKD/Pv"
+  rm -f "$T/cache/$(crel thumbs 2 0)" "$T/cache/$(crel thumbs 4 0)" "$T/cache/$(crel thumbs 5 0)"
+  export PV_TEST_WARM_DELAY_MS=250
+  USE_BIN=$HOOKS_BIN
+  start --state "$T/state" --cache "$T/cache" --okdisk "$OKD/Bk" --okdisk "$OKD/Pv" || exit 1
+  B0=$(seen_op Pv batch) F0=$(ops Pv file | grep -vc root.json)
+  curl -sS -o "$S/wjoin" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H 'X-OKPhotos: 1' \
+    -H "Origin: ${URL%/}" --data-binary '{"ids":[2,4,5]}' "${URL%/}/api/storage/previews/warm" >"$S/wjoin.code" & pw=$!
+  sleep 0.06
+  curl -sS -o "$S/j2" -w '%{http_code}' "${URL%/}/img/thumb/$(shaof 2)/0" >"$S/j2.code" & p2=$!
+  curl -sS -o "$S/j4" -w '%{http_code}' "${URL%/}/img/thumb/$(shaof 4)/0" >"$S/j4.code" & p4=$!
+  curl -sS -o "$S/j5" -w '%{http_code}' "${URL%/}/img/thumb/$(shaof 5)/0" >"$S/j5.code" & p5=$!
+  wait "$pw" "$p2" "$p4" "$p5"
+  eq "warm+GET join codes" "$(cat "$S/wjoin.code")/$(cat "$S/j2.code")/$(cat "$S/j4.code")/$(cat "$S/j5.code")" 200/200/200/200
+  cmp -s "$S/j2" "$JPG_T" && cmp -s "$S/j4" "$JPG_T" && cmp -s "$S/j5" "$JPG_T" && pass || fail "warm+GET join bytes mismatch"
+  eq "warm+GET join single batch, zero single-file reads" "$(($(seen_op Pv batch) - B0))/$(($(ops Pv file | grep -vc root.json) - F0))" 1/0
+  grep -q violation "$S/fix.log" && fail "fixture saw protocol violations in B7.5: $(grep violation "$S/fix.log" | head -3)" || pass
+  stop
+  unset PV_TEST_WARM_DELAY_MS USE_BIN
+fi
+
+# B7.6: Unauthorized okdisk previews root on cold GET is never contacted.
+setcfg "$OKD/Bk" "$OKD/Pv"
+rm -f "$T/cache/$(crel thumbs 2 0)"
+P0=$(seen Pv)
+start --state "$T/state" --cache "$T/cache" || exit 1
+req GET "/img/thumb/$(shaof 2)/0"
+eq "unauthorized previews cold GET: 503" "$CODE/$(jqb .error)" 503/unavailable
+eq "unauthorized previews cold GET: zero requests" "$(($(seen Pv) - P0))" 0
+stop
+
 eq "only 127.0.0.1 in the fixture log" "$(jq -r '.peer // empty' "$S/fix.log" | sort -u | grep -vc '^127\.0\.0\.1$')" 0
 echo "state_backup_previews.sh: $PASSES passed, $FAILS failed"
 [ "$FAILS" -eq 0 ]

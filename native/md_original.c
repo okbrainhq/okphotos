@@ -302,8 +302,9 @@ static long long originals_cap(app *a)
 }
 
 /* Fetches row r's file into fd (truncated first) and checks it against the catalog's size and
- * the file hash. 0, or -errno (-EBADMSG: the root's copy is not this file). */
-static int fetch_row(app *a, const md_row *r, const uint8_t want[32], int fd)
+ * the file hash. sync_file: fsync fd before returning (only needed when publishing to SSD cache,
+ * not for an unlinked anonymous temp file). 0, or -errno (-EBADMSG: the root's copy is not this file). */
+static int fetch_row(app *a, const md_row *r, const uint8_t want[32], int fd, int sync_file)
 {
     st_root root;
     int remote = 0;
@@ -329,7 +330,7 @@ static int fetch_row(app *a, const md_row *r, const uint8_t want[32], int fd)
                 r->tier, r->stored_path, r->id);
         return -EBADMSG;
     }
-    if (fsync(fd) != 0) return -errno;
+    if (sync_file && fsync(fd) != 0) return -errno;
     fprintf(stderr, "okphotos: original %s:%s fetched from its %s root (%lld bytes, SHA-256 checked)\n", r->tier,
             r->stored_path, remote ? "okdisk" : "local", (long long)n);
     return 0;
@@ -485,7 +486,7 @@ int md_open_original_go(app *a, const char *tier, const char *stored_path, const
         int got = -ENOENT;
         for (int i = 0; i < n; i++) {
             if (!rows[i].tier[0]) continue;
-            int e = fetch_row(a, &rows[i], want, tfd);
+            int e = fetch_row(a, &rows[i], want, tfd, keep);
             if (e == 0) {
                 got = 0;
                 break;

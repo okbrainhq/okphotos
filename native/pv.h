@@ -28,6 +28,15 @@ int pv_handle(app *a, const ok_request *req, ok_response *res);
  * <= 0, and once the daemon stops. Call it without holding a->mu or a->tier_mu. */
 void pv_schedule(app *a, long long asset_id);
 
+/* On-demand shared rendition lookup for GET /img/thumb and /img/preview (APP_LAYOUT_GO only).
+ * Joins a matching in-flight warm/shared fetch for (root_gen, kind, sha, rev) or performs a
+ * bounded coalesced batch read from the configured previews root, verifying the APP15 OKPREV
+ * freshness marker and current catalog identity before atomically publishing to local CACHE.
+ * Returns 1 when verified bytes were written to local CACHE (caller reopens cache), or 0 when
+ * unset, missed, stale, corrupt, offline, or timed out (caller falls back to original render).
+ * Must be called without holding a->mu or a->tier_mu. */
+int pv_fetch_rendition(app *a, long long id, const char *sha_hex, int preview, long long rev);
+
 /* ---- the APP15 OKPREV v1 marker (internal/sharedpreview/format.go) ------------------------- */
 
 enum { PV_KIND_THUMB = 1, PV_KIND_PREVIEW = 2 };

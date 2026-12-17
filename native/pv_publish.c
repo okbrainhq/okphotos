@@ -56,18 +56,32 @@
 #define PV_MAX_WARM 64            /* DefaultMaxWarmAssets */
 #define PV_MAX_QUEUE 65536        /* pv_schedule: ids waiting */
 #define PV_ONLINE_SECS 5          /* fsx MarkerTTL: the root is re-checked at most this often */
+#define PV_THUMB_BATCH 32         /* sharedpreview.DefaultThumbBatchSize */
+#define PV_PREVIEW_BATCH 8        /* sharedpreview.DefaultPreviewBatchSize */
+#define PV_MAX_BATCHES 2          /* sharedpreview.DefaultMaxConcurrentBatches */
+#define PV_MAX_PENDING 128        /* bounded queued coalesced GET misses */
+#define PV_COALESCE_MS 2          /* sharedpreview.DefaultCoalesceWindow */
+#define PV_WAIT_MS 15000          /* bounded wait for joined warm / coalesced batch */
 
 #ifdef APP_TEST_HOOKS
 /* Test builds only (okphotos-native-hooks): PV_TEST_DELAY_MS=N waits N ms before each asset of a
- * previews_build job, so a test can cancel it midway. */
+ * previews_build job, so a test can cancel it midway; PV_TEST_WARM_DELAY_MS=N waits N ms after
+ * pv_post_warm registers pending flights, so a test can deterministically join warm with GET. */
 static void pv_test_delay(void)
 {
     const char *s = getenv("PV_TEST_DELAY_MS");
     if (s && atoi(s) > 0)
         usleep((useconds_t)atoi(s) * 1000);
 }
+static void pv_test_warm_delay(void)
+{
+    const char *s = getenv("PV_TEST_WARM_DELAY_MS");
+    if (s && atoi(s) > 0)
+        usleep((useconds_t)atoi(s) * 1000);
+}
 #else
 #define pv_test_delay() ((void)0)
+#define pv_test_warm_delay() ((void)0)
 #endif
 
 /* ---- APP15 OKPREV v1 (internal/sharedpreview/format.go) ------------------------------------- */
@@ -964,9 +978,9 @@ static int pv_ensure(app *a, pv_vol *v, const pv_asset *x, pv_stats *st, pv_err 
         }
         if (r == 1 && pv_can_generate(x)) {
             /* allowRender: renderFallback (develop.Renditions), the rendition made from the
-             * original now and kept in CACHE (rendition.c; the original found by
-             * app_open_original: inbox, SSD copy, or fetched from its tier root, verified). */
-            int fd = rendition_render(a, x->id, NULL, kinds[k] == PV_KIND_PREVIEW, x->rev);
+             * original now and kept in CACHE (rendition.c; local-only so it never recurses into
+             * shared preview reads). */
+            int fd = rendition_render_local(a, x->id, NULL, kinds[k] == PV_KIND_PREVIEW, x->rev);
             if (fd >= 0) {
                 int rr = pv_read_fd(fd, &raw, &rn);
                 close(fd);
@@ -1341,6 +1355,418 @@ static int pv_post_build(app *a, const ok_request *req, ok_response *res)
     return app_json(res, 202, buf);
 }
 
+/* ---- shared rendition reads: warm joining, progressive delivery & coalesced batches ---------- */
+
+enum { PV_FL_PENDING = 0, PV_FL_HIT = 1, PV_FL_MISS = 2, PV_FL_ERR = 3 };
+
+/* Fast lock-only check of the configured previews root path in config.json (no I/O).
+ * Returns 1 when set (filling out when non-NULL and *is_okdisk when non-NULL), 0 when unset. */
+static int pv_previews_cfg(app *a, char out[PATH_MAX], int *is_okdisk)
+{
+    if (out)
+        out[0] = '\0';
+    if (is_okdisk)
+        *is_okdisk = 0;
+    if (!a || a->layout != APP_LAYOUT_GO || !a->go)
+        return 0;
+    go_file *f = malloc(sizeof *f);
+    if (!f)
+        return 0;
+    go_store_get(a->go, f);
+    int set = f->root_set[GO_PREVIEWS] && f->root[GO_PREVIEWS][0] != '\0';
+    if (set) {
+        if (out)
+            snprintf(out, PATH_MAX, "%s", f->root[GO_PREVIEWS]);
+        if (is_okdisk)
+            *is_okdisk = strncmp(f->root[GO_PREVIEWS], "okdisk://", 9) == 0;
+    }
+    free(f);
+    return set;
+}
+
+typedef struct pv_flight {
+    struct pv_flight *next;   /* PF.flights: active (PV_FL_PENDING) entries */
+    struct pv_flight *qnext;  /* PF.pending: queued entries awaiting batch pickup */
+    char root_path[PATH_MAX]; /* configured previews root path when registered */
+    int kind;                 /* PV_KIND_THUMB or PV_KIND_PREVIEW */
+    long long id;
+    char sha[65];
+    uint8_t shab[32];
+    long long rev;
+    char rel[96];
+    int state;                /* PV_FL_* */
+    int listed;               /* 1 while in PF.flights */
+    int queued;               /* 1 while in PF.pending */
+    int refs;                 /* freed when refs == 0 */
+} pv_flight;
+
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int init;
+    pv_flight *flights;
+    pv_flight *qhead, *qtail;
+    int pending_count;
+    int pending_kind[3];      /* indexed by PV_KIND_THUMB (1), PV_KIND_PREVIEW (2) */
+    int coalescing[3];        /* 1 while a leader is in its 2 ms coalesce window for kind */
+    int active_batches;
+} PF = {.mu = PTHREAD_MUTEX_INITIALIZER};
+
+static long long pv_mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void pv_pf_ensure_init_locked(void)
+{
+    if (!PF.init) {
+        app_cond_init_mono(&PF.cv);
+        PF.init = 1;
+    }
+}
+
+static void pv_pf_wait_ms_locked(long long ms)
+{
+    if (ms <= 0)
+        return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    long long ns = (long long)ts.tv_nsec + ms * 1000000LL;
+    ts.tv_sec += (time_t)(ns / 1000000000LL);
+    ts.tv_nsec = (long)(ns % 1000000000LL);
+    app_cond_timedwait_mono(&PF.cv, &PF.mu, &ts);
+}
+
+static pv_flight *pv_flight_find_locked(const char *root_path, int kind, const char *sha, long long rev)
+{
+    for (pv_flight *f = PF.flights; f; f = f->next) {
+        if (f->kind == kind && f->rev == rev && strcmp(f->sha, sha) == 0 && strcmp(f->root_path, root_path) == 0)
+            return f;
+    }
+    return NULL;
+}
+
+static void pv_flight_unlist_locked(pv_flight *f)
+{
+    if (!f->listed)
+        return;
+    for (pv_flight **pp = &PF.flights; *pp; pp = &(*pp)->next) {
+        if (*pp == f) {
+            *pp = f->next;
+            break;
+        }
+    }
+    f->next = NULL;
+    f->listed = 0;
+}
+
+static void pv_flight_unqueue_locked(pv_flight *f)
+{
+    if (!f->queued)
+        return;
+    pv_flight *prev = NULL;
+    for (pv_flight *cur = PF.qhead; cur; prev = cur, cur = cur->qnext) {
+        if (cur == f) {
+            if (prev)
+                prev->qnext = cur->qnext;
+            else
+                PF.qhead = cur->qnext;
+            if (PF.qtail == cur)
+                PF.qtail = prev;
+            cur->qnext = NULL;
+            cur->queued = 0;
+            PF.pending_count--;
+            if (cur->kind >= 1 && cur->kind <= 2)
+                PF.pending_kind[cur->kind]--;
+            break;
+        }
+    }
+}
+
+static void pv_flight_unref_locked(pv_flight *f)
+{
+    if (!f)
+        return;
+    if (--f->refs == 0)
+        free(f);
+}
+
+static void pv_flight_finish(pv_flight *f, int state)
+{
+    pthread_mutex_lock(&PF.mu);
+    if (f->state == PV_FL_PENDING) {
+        f->state = state;
+        pv_flight_unlist_locked(f);
+        pv_flight_unqueue_locked(f);
+        pthread_cond_broadcast(&PF.cv);
+    }
+    pthread_mutex_unlock(&PF.mu);
+}
+
+static int pv_hex_to_bytes(const char *hex, uint8_t out[32])
+{
+    if (!hex || strlen(hex) != 64)
+        return -1;
+    for (int i = 0; i < 32; i++) {
+        int hi = pv_hex((unsigned char)hex[2 * i]);
+        int lo = pv_hex((unsigned char)hex[2 * i + 1]);
+        if (hi < 0 || lo < 0)
+            return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+typedef struct pv_prog_ctx {
+    app *a;
+    pv_flight **items;
+    unsigned char *done;
+    size_t n;
+    const char *root_path;
+} pv_prog_ctx;
+
+/* Verifies one delivered shared object (APP15 OKPREV freshness + current catalog identity +
+ * unchanged configured previews root), publishes clean bytes atomically into local CACHE, and
+ * wakes waiters. */
+static void pv_deliver_item(pv_prog_ctx *ctx, size_t idx, const void *data, size_t len, od_err item_err)
+{
+    if (idx >= ctx->n || ctx->done[idx])
+        return;
+    ctx->done[idx] = 1;
+    pv_flight *f = ctx->items[idx];
+    if (item_err != OD_OK) {
+        int st = (item_err == OD_ENOENT || item_err == OD_EMISMATCH) ? PV_FL_MISS : PV_FL_ERR;
+        pv_flight_finish(f, st);
+        return;
+    }
+    if (!data || len == 0 || len > PV_MAX_OBJECT) {
+        pv_flight_finish(f, PV_FL_MISS);
+        return;
+    }
+    uint8_t *clean = NULL;
+    size_t cn = 0;
+    int u = pv_unwrap((const uint8_t *)data, len, f->kind, f->shab, f->rev, &clean, &cn);
+    if (u != 0) {
+        free(clean);
+        pv_flight_finish(f, u == PV_FMT_NOMEM ? PV_FL_ERR : PV_FL_MISS);
+        return;
+    }
+    /* Re-verify previews root identity and current catalog row before publishing clean bytes. */
+    char cur_root[PATH_MAX];
+    pv_asset chk;
+    memset(&chk, 0, sizeof chk);
+    chk.id = f->id;
+    chk.rev = f->rev;
+    memcpy(chk.sha, f->sha, sizeof chk.sha);
+    int st = PV_FL_MISS;
+    if (pv_previews_cfg(ctx->a, cur_root, NULL) && strcmp(cur_root, ctx->root_path) == 0 &&
+        pv_current(ctx->a, &chk) == 1)
+        st = pv_cache_put(ctx->a, f->kind, &chk, clean, cn) == 0 ? PV_FL_HIT : PV_FL_ERR;
+    free(clean);
+    pv_flight_finish(f, st);
+}
+
+static int pv_prog_batch_cb(void *arg, size_t idx, const void *data, size_t len, od_err item_err)
+{
+    pv_prog_ctx *ctx = arg;
+    pv_deliver_item(ctx, idx, data, len, item_err);
+    return app_stopping() ? 1 : 0;
+}
+
+/* Executes one batch of n shared-preview reads with progressive per-item verification, atomic
+ * cache publication, and waiter wakeup. Always resolves every flight in items[0..n-1]. */
+static void pv_run_batch(app *a, pv_vol *v, pv_flight **items, size_t n, const char *root_path)
+{
+    if (n == 0)
+        return;
+    const char *rels[PV_MAX_WARM];
+    unsigned char done[PV_MAX_WARM];
+    if (n > PV_MAX_WARM)
+        n = PV_MAX_WARM;
+    memset(done, 0, n);
+    for (size_t i = 0; i < n; i++)
+        rels[i] = items[i]->rel;
+    pv_prog_ctx ctx = {a, items, done, n, root_path};
+    if (!v->okdisk) {
+        for (size_t i = 0; i < n && !app_stopping(); i++) {
+            uint8_t *buf = NULL;
+            size_t blen = 0;
+            pv_err le = {0};
+            int r = pv_local_read(v, rels[i], &buf, &blen, &le);
+            if (r == 0)
+                pv_deliver_item(&ctx, i, buf, blen, OD_OK);
+            else
+                pv_deliver_item(&ctx, i, NULL, 0, le.cls == PV_MISS ? OD_ENOENT : OD_EIO);
+            free(buf);
+        }
+    } else {
+        (void)od_batch(v->od, rels, n, pv_prog_batch_cb, &ctx);
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (!done[i])
+            pv_flight_finish(items[i], PV_FL_ERR);
+    }
+}
+
+int pv_fetch_rendition(app *a, long long id, const char *sha_hex, int preview, long long rev)
+{
+    if (!a || a->layout != APP_LAYOUT_GO || !a->go || id <= 0 || rev < 0 || app_stopping())
+        return 0;
+    char root_path[PATH_MAX];
+    int is_okd = 0;
+    if (!pv_previews_cfg(a, root_path, &is_okd))
+        return 0;
+    uint8_t shab[32];
+    if (pv_hex_to_bytes(sha_hex, shab) != 0)
+        return 0;
+    int kind = preview ? PV_KIND_PREVIEW : PV_KIND_THUMB;
+    size_t max_batch = (size_t)(preview ? PV_PREVIEW_BATCH : PV_THUMB_BATCH);
+    long long deadline = pv_mono_ns() + (long long)PV_WAIT_MS * 1000000LL;
+
+    pthread_mutex_lock(&PF.mu);
+    pv_pf_ensure_init_locked();
+    pv_flight *existing = pv_flight_find_locked(root_path, kind, sha_hex, rev);
+    if (existing) {
+        existing->refs++;
+        while (existing->state == PV_FL_PENDING && !app_stopping()) {
+            long long rem_ms = (deadline - pv_mono_ns()) / 1000000LL;
+            if (rem_ms <= 0)
+                break;
+            pv_pf_wait_ms_locked(rem_ms > 100 ? 100 : rem_ms);
+        }
+        int st = existing->state;
+        pv_flight_unref_locked(existing);
+        pthread_mutex_unlock(&PF.mu);
+        return st == PV_FL_HIT ? 1 : 0;
+    }
+    if (PF.pending_count >= PV_MAX_PENDING) {
+        pthread_mutex_unlock(&PF.mu);
+        return 0;
+    }
+    pv_flight *f = calloc(1, sizeof *f);
+    if (!f) {
+        pthread_mutex_unlock(&PF.mu);
+        return 0;
+    }
+    snprintf(f->root_path, sizeof f->root_path, "%s", root_path);
+    f->kind = kind;
+    f->id = id;
+    memcpy(f->sha, sha_hex, 65);
+    memcpy(f->shab, shab, 32);
+    f->rev = rev;
+    pv_rel(kind, sha_hex, f->rel);
+    f->state = PV_FL_PENDING;
+    f->listed = 1;
+    f->next = PF.flights;
+    PF.flights = f;
+    f->queued = 1;
+    if (PF.qtail)
+        PF.qtail->qnext = f;
+    else
+        PF.qhead = f;
+    PF.qtail = f;
+    PF.pending_count++;
+    PF.pending_kind[kind]++;
+    f->refs = 2; /* 1 for caller, 1 for queue/batch owner */
+    pthread_cond_broadcast(&PF.cv);
+
+    while (f->queued && !app_stopping()) {
+        long long rem_ms = (deadline - pv_mono_ns()) / 1000000LL;
+        if (rem_ms <= 0)
+            break;
+        if (PF.active_batches < PV_MAX_BATCHES && !PF.coalescing[kind]) {
+            PF.active_batches++;
+            PF.coalescing[kind] = 1;
+            if (is_okd && (size_t)PF.pending_kind[kind] < max_batch) {
+                long long cend = pv_mono_ns() + (long long)PV_COALESCE_MS * 1000000LL;
+                if (cend > deadline)
+                    cend = deadline;
+                while (f->queued && (size_t)PF.pending_kind[kind] < max_batch && !app_stopping()) {
+                    long long crem = (cend - pv_mono_ns()) / 1000000LL;
+                    if (crem <= 0)
+                        break;
+                    pv_pf_wait_ms_locked(crem);
+                }
+            }
+            PF.coalescing[kind] = 0;
+            if (app_stopping() || pv_mono_ns() >= deadline) {
+                PF.active_batches--;
+                pthread_cond_broadcast(&PF.cv);
+                break;
+            }
+            pv_flight *batch[PV_THUMB_BATCH];
+            size_t nb = 0;
+            pv_flight *prev = NULL, *cur = PF.qhead;
+            while (cur && nb < max_batch) {
+                pv_flight *nxt = cur->qnext;
+                if (cur->kind == kind && strcmp(cur->root_path, root_path) == 0) {
+                    if (prev)
+                        prev->qnext = nxt;
+                    else
+                        PF.qhead = nxt;
+                    if (PF.qtail == cur)
+                        PF.qtail = prev;
+                    cur->qnext = NULL;
+                    cur->queued = 0;
+                    PF.pending_count--;
+                    PF.pending_kind[kind]--;
+                    batch[nb++] = cur; /* inherits queue ref */
+                } else {
+                    prev = cur;
+                }
+                cur = nxt;
+            }
+            if (nb == 0) {
+                PF.active_batches--;
+                pthread_cond_broadcast(&PF.cv);
+                continue;
+            }
+            pthread_cond_broadcast(&PF.cv);
+            pthread_mutex_unlock(&PF.mu);
+
+            pv_vol v;
+            char why[256];
+            if (pv_vol_open(a, &v, why, sizeof why) == PV_ROOT_ONLINE && strcmp(v.path, root_path) == 0) {
+                pv_run_batch(a, &v, batch, nb, root_path);
+                pv_vol_close(&v);
+            } else {
+                pv_vol_close(&v);
+                for (size_t i = 0; i < nb; i++)
+                    pv_flight_finish(batch[i], PV_FL_ERR);
+            }
+            pthread_mutex_lock(&PF.mu);
+            for (size_t i = 0; i < nb; i++)
+                pv_flight_unref_locked(batch[i]);
+            PF.active_batches--;
+            pthread_cond_broadcast(&PF.cv);
+            continue;
+        }
+        pv_pf_wait_ms_locked(rem_ms > 100 ? 100 : rem_ms);
+    }
+
+    if (f->queued) {
+        /* Timed out or stopping before any batch picked up f: withdraw cleanly. */
+        pv_flight_unqueue_locked(f);
+        pv_flight_unlist_locked(f);
+        f->state = PV_FL_ERR;
+        pthread_cond_broadcast(&PF.cv);
+        pv_flight_unref_locked(f); /* queue ref */
+    } else {
+        while (f->state == PV_FL_PENDING && !app_stopping()) {
+            long long rem_ms = (deadline - pv_mono_ns()) / 1000000LL;
+            if (rem_ms <= 0)
+                break;
+            pv_pf_wait_ms_locked(rem_ms > 100 ? 100 : rem_ms);
+        }
+    }
+    int st = f->state;
+    pv_flight_unref_locked(f); /* caller ref */
+    pthread_mutex_unlock(&PF.mu);
+    return st == PV_FL_HIT ? 1 : 0;
+}
+
 /* ---- POST /api/storage/previews/warm --------------------------------------------------------- */
 
 static int pv_post_warm(app *a, const ok_request *req, ok_response *res)
@@ -1430,14 +1856,11 @@ done:
     pthread_mutex_unlock(&a->mu);
     if (!have)
         return app_error(res, 409, "no_library", "there is no library yet: set the storage roots or restore a backup");
-    pv_vol v;
-    char why[256];
-    if (n == 0 || pv_vol_open(a, &v, why, sizeof why) != PV_ROOT_ONLINE) /* unset or offline: a no-op */
+    char root_path[PATH_MAX];
+    if (n == 0 || !pv_previews_cfg(a, root_path, NULL))
         return app_json(res, 200, "{\"ok\":true}");
-    /* Warm: shared thumbnails not yet in the cache, read in one batch, verified, stripped. */
+    /* Filter local cache hits first: zero OKDisk requests when all hinted thumbnails are cached. */
     pv_asset x[PV_MAX_WARM];
-    char rels[PV_MAX_WARM][96];
-    const char *rp[PV_MAX_WARM];
     int nt = 0;
     for (int i = 0; i < n; i++) {
         if (pv_asset_get(a, ids[i], &x[nt]) != 1 || !pv_supported(&x[nt]))
@@ -1449,25 +1872,54 @@ done:
             close(fd);
             continue;
         }
-        pv_rel(PV_KIND_THUMB, x[nt].sha, rels[nt]);
-        rp[nt] = rels[nt];
         nt++;
     }
-    pv_item *it = nt ? calloc((size_t)nt, sizeof *it) : NULL;
-    pv_err e = {0};
-    if (it) {
-        pv_fetch(&v, rp, (size_t)nt, it, &e);
-        for (int i = 0; i < nt; i++) {
-            uint8_t *clean = NULL;
-            size_t cn = 0;
-            if (it[i].data && pv_unwrap(it[i].data, it[i].len, PV_KIND_THUMB, x[i].shab, x[i].rev, &clean, &cn) == 0)
-                pv_cache_put(a, PV_KIND_THUMB, &x[i], clean, cn);
-            free(clean);
-        }
-        pv_items_free(it, (size_t)nt);
-        free(it);
+    if (nt == 0)
+        return app_json(res, 200, "{\"ok\":true}");
+    /* Register pending flights before network I/O so concurrent GET /img/thumb joins this batch
+     * instead of racing to fetch full originals. Skip any key already in flight. */
+    pv_flight *batch[PV_MAX_WARM];
+    size_t nw = 0;
+    pthread_mutex_lock(&PF.mu);
+    pv_pf_ensure_init_locked();
+    for (int i = 0; i < nt; i++) {
+        if (pv_flight_find_locked(root_path, PV_KIND_THUMB, x[i].sha, x[i].rev))
+            continue;
+        pv_flight *f = calloc(1, sizeof *f);
+        if (!f)
+            continue;
+        snprintf(f->root_path, sizeof f->root_path, "%s", root_path);
+        f->kind = PV_KIND_THUMB;
+        f->id = x[i].id;
+        memcpy(f->sha, x[i].sha, 65);
+        memcpy(f->shab, x[i].shab, 32);
+        f->rev = x[i].rev;
+        pv_rel(PV_KIND_THUMB, x[i].sha, f->rel);
+        f->state = PV_FL_PENDING;
+        f->listed = 1;
+        f->next = PF.flights;
+        PF.flights = f;
+        f->refs = 1;
+        batch[nw++] = f;
     }
-    pv_vol_close(&v);
+    pthread_mutex_unlock(&PF.mu);
+    if (nw == 0)
+        return app_json(res, 200, "{\"ok\":true}");
+    pv_test_warm_delay();
+    pv_vol v;
+    char why[256];
+    if (pv_vol_open(a, &v, why, sizeof why) == PV_ROOT_ONLINE && strcmp(v.path, root_path) == 0) {
+        pv_run_batch(a, &v, batch, nw, root_path);
+        pv_vol_close(&v);
+    } else {
+        pv_vol_close(&v);
+        for (size_t i = 0; i < nw; i++)
+            pv_flight_finish(batch[i], PV_FL_ERR);
+    }
+    pthread_mutex_lock(&PF.mu);
+    for (size_t i = 0; i < nw; i++)
+        pv_flight_unref_locked(batch[i]);
+    pthread_mutex_unlock(&PF.mu);
     return app_json(res, 200, "{\"ok\":true}");
 }
 
