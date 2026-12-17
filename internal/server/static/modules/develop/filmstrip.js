@@ -15,12 +15,251 @@ const validId = (n) => Number.isSafeInteger(n) && n > 0;
 const uniqueIds = (arr) => [...new Set((arr || []).filter(validId))];
 const DEV_CELL_PITCH = 92; // 88 px cell + 4 px gap (develop.css)
 const DEV_LIST_PAD = 8;
-const DEV_OVERSCAN = 3;
+const DEV_OVERSCAN_AHEAD = 5;
+const DEV_OVERSCAN_BEHIND = 3;
 const DEV_FAST = 2.5;
 const DEV_SETTLE_MS = 90;
 const STRIP_BATCH = 200;
 const STRIP_BATCH_CONCURRENT = 2;
 const STRIP_CACHE_MAX = 20000;
+
+async function defaultDecodeImage(img) {
+  if (!img) return false;
+  if (typeof img.decode === "function") {
+    try { await img.decode(); } catch { return false; }
+  }
+  return img.naturalWidth === undefined || img.naturalWidth > 0;
+}
+
+// Pure stale-safe, flicker-free image slot controller for a virtualized thumbnail cell (unit-tested
+// under Node). Keeps the prior decoded bitmap visible on screen while a new revision for the SAME
+// asset loads and decodes in an off-DOM staging <img>, swaps atomically on decode, keeps the prior
+// bitmap on replacement failure, cancels obsolete staging loads on rapid edits, and clears
+// immediately when the cell is recycled to a different asset or unmounted.
+export function createThumbSlot({
+  images,
+  initialImg,
+  createImage,
+  replaceImage,
+  decodeImage = defaultDecodeImage,
+  onStateChange = null,
+  stats = null,
+}) {
+  let img = initialImg;
+  let assetId = null;
+  let loadedUrl = null;
+  let wantUrl = null;
+  let failedUrl = null;
+  let pendingImg = null;
+  let pendingUrl = null;
+  let pendingOnLoad = null;
+  let pendingOnError = null;
+  let initOnLoad = null;
+  let initOnError = null;
+  let gen = 0;
+
+  function bumpStat(key) {
+    if (stats && typeof stats[key] === "number") stats[key]++;
+  }
+
+  function cancelPending() {
+    if (!pendingImg) return;
+    const old = pendingImg;
+    pendingImg = null;
+    pendingUrl = null;
+    pendingOnLoad = null;
+    pendingOnError = null;
+    images.cancel(old);
+  }
+
+  function reset() {
+    gen++;
+    cancelPending();
+    images.cancel(img);
+    assetId = null;
+    loadedUrl = null;
+    wantUrl = null;
+    failedUrl = null;
+    initOnLoad = null;
+    initOnError = null;
+    onStateChange?.({visible: true, empty: false, img});
+  }
+
+  function bind(id) {
+    if (assetId !== id) {
+      reset();
+      assetId = id;
+    }
+  }
+
+  function clearFailure() {
+    failedUrl = null;
+  }
+
+  function setUnavailable() {
+    gen++;
+    cancelPending();
+    images.cancel(img);
+    loadedUrl = null;
+    wantUrl = null;
+    failedUrl = null;
+    initOnLoad = null;
+    initOnError = null;
+    onStateChange?.({visible: false, empty: true, img});
+  }
+
+  function setUrl(url, {priority = 0, order = 0, fetchPriority = null} = {}) {
+    wantUrl = url || null;
+    if (!wantUrl) {
+      setUnavailable();
+      return;
+    }
+    if (loadedUrl && wantUrl === loadedUrl) {
+      if (pendingImg) {
+        gen++;
+        cancelPending();
+      }
+      failedUrl = null;
+      onStateChange?.({visible: true, empty: false, img});
+      return;
+    }
+    if (loadedUrl && wantUrl !== loadedUrl) {
+      // Flicker-free replacement for the same asset: never touch `img` until `stage` is decoded.
+      if (wantUrl === failedUrl) return;
+      if (pendingImg && pendingUrl === wantUrl && pendingOnLoad) {
+        images.schedule(pendingImg, {
+          url: wantUrl,
+          priority,
+          order,
+          fetchPriority,
+          onLoad: pendingOnLoad,
+          onError: pendingOnError,
+        });
+        return;
+      }
+      cancelPending();
+      const myGen = ++gen;
+      const myAsset = assetId;
+      const targetUrl = wantUrl;
+      const stage = createImage();
+      pendingImg = stage;
+      pendingUrl = targetUrl;
+      bumpStat("replacements");
+      pendingOnLoad = () => {
+        Promise.resolve(decodeImage(stage)).then((ok) => {
+          if (myGen !== gen || assetId !== myAsset || wantUrl !== targetUrl || pendingImg !== stage) {
+            bumpStat("replacementStale");
+            images.cancel(stage);
+            return;
+          }
+          if (!ok) {
+            bumpStat("replacementFailed");
+            images.cancel(stage);
+            pendingImg = null;
+            pendingUrl = null;
+            pendingOnLoad = null;
+            pendingOnError = null;
+            failedUrl = targetUrl;
+            return;
+          }
+          const prev = img;
+          replaceImage(prev, stage);
+          img = stage;
+          pendingImg = null;
+          pendingUrl = null;
+          pendingOnLoad = null;
+          pendingOnError = null;
+          loadedUrl = targetUrl;
+          failedUrl = null;
+          bumpStat("replacementCompleted");
+          onStateChange?.({visible: true, empty: false, img});
+          images.cancel(prev);
+        });
+      };
+      pendingOnError = () => {
+        if (myGen !== gen || assetId !== myAsset || pendingImg !== stage) {
+          bumpStat("replacementStale");
+          images.cancel(stage);
+          return;
+        }
+        bumpStat("replacementFailed");
+        images.cancel(stage);
+        pendingImg = null;
+        pendingUrl = null;
+        pendingOnLoad = null;
+        pendingOnError = null;
+        failedUrl = targetUrl;
+      };
+      images.schedule(stage, {
+        url: targetUrl,
+        priority,
+        order,
+        fetchPriority,
+        onLoad: pendingOnLoad,
+        onError: pendingOnError,
+      });
+      return;
+    }
+
+    // Cold initial load (no prior decoded bitmap for this asset yet).
+    if (wantUrl === failedUrl) return;
+    if (pendingImg) cancelPending();
+    if (images.urlOf(img) === wantUrl && initOnLoad) {
+      images.schedule(img, {
+        url: wantUrl,
+        priority,
+        order,
+        fetchPriority,
+        onLoad: initOnLoad,
+        onError: initOnError,
+      });
+      return;
+    }
+    const myGen = ++gen;
+    const myAsset = assetId;
+    const targetUrl = wantUrl;
+    initOnLoad = () => {
+      Promise.resolve(decodeImage(img)).then((ok) => {
+        if (myGen !== gen || assetId !== myAsset || wantUrl !== targetUrl) return;
+        if (!ok) {
+          failedUrl = targetUrl;
+          onStateChange?.({visible: false, empty: true, img});
+          return;
+        }
+        loadedUrl = targetUrl;
+        failedUrl = null;
+        onStateChange?.({visible: true, empty: false, img});
+      });
+    };
+    initOnError = () => {
+      if (myGen !== gen || assetId !== myAsset || wantUrl !== targetUrl) return;
+      failedUrl = targetUrl;
+      onStateChange?.({visible: false, empty: true, img});
+    };
+    images.schedule(img, {
+      url: targetUrl,
+      priority,
+      order,
+      fetchPriority,
+      onLoad: initOnLoad,
+      onError: initOnError,
+    });
+  }
+
+  return {
+    bind,
+    setUrl,
+    setUnavailable,
+    clearFailure,
+    reset,
+    get img() { return img; },
+    get assetId() { return assetId; },
+    get loadedUrl() { return loadedUrl; },
+    get wantUrl() { return wantUrl; },
+    get pendingUrl() { return pendingUrl; },
+    get failedUrl() { return failedUrl; },
+  };
+}
 
 // Pure Lightroom-like multi-selection state for the Develop filmstrip (unit-tested under Node).
 // Selection lives independently of the rendered window / available strip list:
@@ -229,6 +468,7 @@ export function createStripSelection() {
 
 export function buildFilmstrip({
   thumbURL, onSelect, onStep, onContext,
+  onSummaries = null,
   api = null,
   canWarm = () => false,
   maxConcurrent = STRIP_IMAGE_CONCURRENCY,
@@ -242,11 +482,13 @@ export function buildFilmstrip({
   const node = el("div.filmstrip", el("div.filmstrip-bar", prev, count, next, selCount), list);
   const images = createImageScheduler({maxConcurrent});
   const warmer = createPreviewWarmup({api, enabled: canWarm});
+  const replaceStats = {replacements: 0, replacementCompleted: 0, replacementFailed: 0, replacementStale: 0};
 
   // Virtualized full-order state + bounded LRU summary cache fetched on demand.
   let order = [];
   let posMap = null;
   let current = null;
+  let dir = 1; // +1 forward, -1 backward: directs overscan & page-boundary lookahead
   let selected = new Set();
   let offset = 0;  // legacy window offset (0 in virtualized mode)
   let total = 0;
@@ -255,6 +497,7 @@ export function buildFilmstrip({
   let lastLeft = 0;
   let lastT = 0;
   let fast = false;
+  let priorityLoading = false;
   let settleTimer = 0;
   let disposed = false;
 
@@ -275,6 +518,14 @@ export function buildFilmstrip({
     }
     const idx = posMap.get(id);
     return idx === undefined ? -1 : idx;
+  }
+
+  function updateDirection(nextId) {
+    const prevIdx = indexOfId(current);
+    const nextIdx = indexOfId(nextId);
+    if (prevIdx >= 0 && nextIdx >= 0 && nextIdx !== prevIdx) {
+      dir = nextIdx > prevIdx ? 1 : -1;
+    }
   }
 
   function putCache(a) {
@@ -313,7 +564,8 @@ export function buildFilmstrip({
 
   function pumpBatches() {
     if (!api || disposed) return;
-    while (batchRunning < STRIP_BATCH_CONCURRENT && wanted.length) {
+    const maxBatch = priorityLoading ? 1 : STRIP_BATCH_CONCURRENT;
+    while (batchRunning < maxBatch && wanted.length) {
       const chunk = [];
       while (chunk.length < STRIP_BATCH && wanted.length) {
         const id = wanted.shift();
@@ -329,13 +581,13 @@ export function buildFilmstrip({
     for (const id of ids) inflight.add(id);
     const epoch = batchEpoch;
     const signal = batchCtl.signal;
-    let changed = false;
+    const arrived = [];
     try {
-      const res = await api.post("/api/assets/batch", {ids}, {quiet: true, signal});
+      const res = await api.post("/api/assets/batch", {ids}, {quiet: true, signal, priority: "low"});
       if (disposed || epoch !== batchEpoch) return;
       for (const a of res?.items || []) {
         putCache(a);
-        changed = true;
+        arrived.push(a);
       }
     } catch {
       /* aborted or offline: visible cells stay placeholder until next scroll/reload */
@@ -344,20 +596,40 @@ export function buildFilmstrip({
       batchRunning--;
     }
     if (disposed || epoch !== batchEpoch) return;
-    if (changed) scheduleVisible();
+    if (arrived.length) {
+      scheduleVisible();
+      onSummaries?.(arrived);
+    }
     pumpBatches();
   }
 
+  const makeThumbImg = () => el("img", {alt: "", decoding: "async", draggable: "false"});
+
   function newCell() {
-    const img = el("img", {alt: "", decoding: "async", draggable: "false"});
+    const img = makeThumbImg();
     const vc = el("span.filmstrip-vc", {hidden: true}, "VC");
     const cell = el("button.filmstrip-cell", {type: "button", role: "option"}, img, vc);
     cell._img = img;
     cell._vc = vc;
-    cell._want = null;
     cell._index = -1;
     cell._id = null;
     cell._summary = null;
+    cell._slot = createThumbSlot({
+      images,
+      initialImg: img,
+      createImage: makeThumbImg,
+      replaceImage: (prevImg, nextImg) => {
+        nextImg.hidden = false;
+        prevImg.replaceWith(nextImg);
+        cell._img = nextImg;
+      },
+      onStateChange: ({visible, empty, img: curImg}) => {
+        cell._img = curImg;
+        curImg.hidden = !visible;
+        cell.classList.toggle("noimg", Boolean(empty));
+      },
+      stats: replaceStats,
+    });
     cell.addEventListener("mousedown", (e) => {
       if (e.shiftKey) e.preventDefault();
     });
@@ -373,10 +645,8 @@ export function buildFilmstrip({
   }
 
   function clearCellImage(cell) {
-    images.cancel(cell._img);
-    cell._want = null;
-    cell._img.hidden = false;
-    cell.classList.remove("noimg");
+    cell._slot.reset();
+    cell._img = cell._slot.img;
   }
 
   function paintCellSelection(cell) {
@@ -401,7 +671,8 @@ export function buildFilmstrip({
       cell._id = id;
       cell._summary = null;
       cell.dataset.id = String(id);
-      clearCellImage(cell);
+      cell._slot.bind(id);
+      cell._img = cell._slot.img;
     }
     const a = cache.get(id) || null;
     if (cell._summary !== a) {
@@ -490,21 +761,48 @@ export function buildFilmstrip({
 
     const inViewFirst = Math.max(0, Math.floor((left - DEV_LIST_PAD) / DEV_CELL_PITCH));
     const inViewLast = Math.min(n - 1, Math.floor((left + w - DEV_LIST_PAD) / DEV_CELL_PITCH));
-    const first = Math.max(0, inViewFirst - DEV_OVERSCAN);
-    const last = Math.min(n - 1, inViewLast + DEV_OVERSCAN);
+    const behind = dir > 0 ? DEV_OVERSCAN_BEHIND : DEV_OVERSCAN_AHEAD;
+    const ahead = dir > 0 ? DEV_OVERSCAN_AHEAD : DEV_OVERSCAN_BEHIND;
+    const first = Math.max(0, inViewFirst - behind);
+    const last = Math.min(n - 1, inViewLast + ahead);
 
     const curIdx = indexOfId(current);
     const orderedVis = stripPriorityIndices(inViewFirst, inViewLast, curIdx);
     const visOrder = new Map();
-    const visibleIds = [];
+    const warmIds = [];
+    const warmSeen = new Set();
+    const pushWarm = (idx) => {
+      if (idx < 0 || idx >= n) return;
+      const id = order[idx];
+      if (id == null || warmSeen.has(id)) return;
+      const a = cache.get(id);
+      if (a && !thumbURL(a)) return;
+      warmSeen.add(id);
+      warmIds.push(id);
+    };
     for (let k = 0; k < orderedVis.length; k++) {
       const idx = orderedVis[k];
       visOrder.set(idx, k);
-      const id = order[idx];
-      if (id == null) continue;
-      const a = cache.get(id);
-      if (a && !thumbURL(a)) continue;
-      visibleIds.push(id);
+      pushWarm(idx);
+    }
+    // When the active photo sits at/near a visible page boundary, promote the next 2 immediate
+    // lookahead cells across that boundary so stepping past the edge never stalls behind far cells.
+    const boundaryAhead = new Map();
+    if (curIdx >= inViewFirst && curIdx <= inViewLast) {
+      for (let step = 1; step <= 2; step++) {
+        const idx = curIdx + step * dir;
+        if (idx >= first && idx <= last && (idx < inViewFirst || idx > inViewLast)) {
+          boundaryAhead.set(idx, step);
+        }
+      }
+    }
+    // Include bounded upcoming lookahead across page boundaries in warm hints (travel direction first).
+    if (dir > 0) {
+      for (let i = inViewLast + 1; i <= last; i++) pushWarm(i);
+      for (let i = inViewFirst - 1; i >= first; i--) pushWarm(i);
+    } else {
+      for (let i = inViewFirst - 1; i >= first; i--) pushWarm(i);
+      for (let i = inViewLast + 1; i <= last; i++) pushWarm(i);
     }
 
     images.batch(() => {
@@ -526,38 +824,32 @@ export function buildFilmstrip({
         paintCellMeta(cell, i, id);
         const a = cache.get(id);
         if (!a) {
-          clearCellImage(cell);
+          if (!cell._slot.loadedUrl) {
+            cell._slot.reset();
+            cell._slot.bind(id);
+            cell._img = cell._slot.img;
+          }
           continue;
         }
         const url = thumbURL(a);
-        cell._want = url || null;
-        if (!url) {
-          images.cancel(cell._img);
-          cell._img.hidden = true;
-          cell.classList.add("noimg");
-          continue;
-        }
         const vis = visOrder.get(i);
-        const priority = vis !== undefined ? 0 : 1;
-        const priOrder = vis !== undefined
-          ? vis
-          : (i > inViewLast ? (i - inViewLast) * 2 : (inViewFirst - i) * 2 + 1);
-        images.schedule(cell._img, {
-          url,
+        const bStep = boundaryAhead.get(i);
+        const isActive = i === curIdx;
+        const priority = (vis !== undefined || bStep !== undefined) ? 0 : 1;
+        let priOrder;
+        if (vis !== undefined) {
+          priOrder = vis === 0 ? 0 : vis + 2;
+        } else if (bStep !== undefined) {
+          priOrder = bStep;
+        } else if (dir > 0) {
+          priOrder = i > inViewLast ? (i - inViewLast) * 2 : (inViewFirst - i) * 2 + 1;
+        } else {
+          priOrder = i < inViewFirst ? (inViewFirst - i) * 2 : (i - inViewLast) * 2 + 1;
+        }
+        cell._slot.setUrl(url, {
           priority,
           order: priOrder,
-          onLoad: () => {
-            if (cell._want === url) {
-              cell._img.hidden = false;
-              cell.classList.remove("noimg");
-            }
-          },
-          onError: () => {
-            if (cell._want === url) {
-              cell._img.hidden = true;
-              cell.classList.add("noimg");
-            }
-          },
+          fetchPriority: isActive ? "high" : vis !== undefined ? "auto" : "low",
         });
       }
       for (const cell of freeCells) {
@@ -570,18 +862,30 @@ export function buildFilmstrip({
           clearCellImage(cell);
         }
       }
-      if (!fast) {
-        warmer.hint(visibleIds, {immediate: immediateWarm || settled});
+      if (!fast && !priorityLoading) {
+        warmer.hint(warmIds, {immediate: immediateWarm || settled});
         images.setPaused(false);
+      } else {
+        images.setPaused(true);
+        if (priorityLoading) warmer.abort();
       }
     });
 
     if (last >= first) {
-      const primary = order.slice(inViewFirst, inViewLast + 1);
-      const secondary = fast ? [] : [
-        ...order.slice(inViewLast + 1, Math.min(n, last + 40)),
-        ...order.slice(Math.max(0, first - 40), inViewFirst).reverse(),
-      ];
+      // Always prioritize active photo + immediate upcoming neighbors across page & batch boundaries.
+      const nearActive = curIdx >= 0
+        ? [order[curIdx], order[curIdx + dir], order[curIdx + 2 * dir], order[curIdx + 3 * dir], order[curIdx - dir]].filter(validId)
+        : [];
+      const primary = [...nearActive, ...order.slice(inViewFirst, inViewLast + 1)];
+      const secondary = (fast || priorityLoading) ? [] : (dir > 0
+        ? [
+          ...order.slice(inViewLast + 1, Math.min(n, last + 40)),
+          ...order.slice(Math.max(0, first - 40), inViewFirst).reverse(),
+        ]
+        : [
+          ...order.slice(Math.max(0, first - 40), inViewFirst).reverse(),
+          ...order.slice(inViewLast + 1, Math.min(n, last + 40)),
+        ]);
       wantSummaries(primary, secondary);
     }
   }
@@ -632,6 +936,7 @@ export function buildFilmstrip({
     settleTimer = 0;
     fast = false;
     lastT = 0;
+    dir = 1;
     if (raf) { cancelAnimationFrame(raf); raf = 0; }
     images.clear();
     warmer.abort();
@@ -654,6 +959,23 @@ export function buildFilmstrip({
 
   return {
     node,
+    // Seed already-known summaries synchronously (e.g. Library -> Develop handoff).
+    seed(assets) {
+      if (!Array.isArray(assets)) return;
+      for (const a of assets) putCache(a);
+    },
+    // Pause/resume non-selected filmstrip thumbnail fetches while the selected photo opens/renders.
+    setPriorityLoading(on) {
+      const flag = Boolean(on);
+      if (priorityLoading === flag) return;
+      priorityLoading = flag;
+      if (priorityLoading) {
+        images.setPaused(true);
+        warmer.abort();
+      } else if (!disposed && !node.hidden && order.length) {
+        if (!fast) scheduleVisible({settled: true});
+      }
+    },
     // Virtualized full-order entry point: shows all items in `ids` with bounded DOM & on-demand metadata.
     setOrder(ids, currentId) {
       installOrder(ids, currentId, {windowOffset: 0, windowTotal: (ids || []).length});
@@ -669,6 +991,7 @@ export function buildFilmstrip({
     },
     setCurrent(id) {
       const changed = id !== current;
+      if (changed) updateDirection(id);
       current = id;
       paintCurrent({scroll: changed});
       if (changed && !node.hidden) {
@@ -681,6 +1004,7 @@ export function buildFilmstrip({
     },
     setSelection(ids, currentId = current) {
       const changed = currentId !== current;
+      if (changed) updateDirection(currentId);
       selected = new Set(uniqueIds(ids));
       current = currentId;
       paintCurrent({scroll: changed});
@@ -703,27 +1027,32 @@ export function buildFilmstrip({
       scheduleVisible({settled: true});
       return true;
     },
-    // Replace one item (a new edit_rev gives a new thumbnail URL).
+    // Replace one item (a new edit_rev gives a new thumbnail URL) without flashing blank.
     update(asset) {
       if (!asset || !validId(asset.id)) return;
       const prevAsset = cache.get(asset.id);
       if (prevAsset) putCache({...prevAsset, ...asset});
+      else if (asset.sha && asset.edit_rev != null) putCache({...asset});
       warmer.invalidate([asset.id]);
       const i = indexOfId(asset.id);
       const cell = i >= 0 ? activeCells.get(i) : null;
       const curAsset = cache.get(asset.id);
       const url = curAsset ? thumbURL(curAsset) : null;
-      if (cell && url !== cell._want) {
-        images.cancel(cell._img);
-        cell._want = null;
+      if (cell) {
         cell._summary = null;
-        scheduleVisible();
+        cell._slot.clearFailure();
+        if (url !== cell._slot.wantUrl || url !== cell._slot.loadedUrl) {
+          scheduleVisible();
+        } else {
+          paintCellMeta(cell, i, asset.id);
+        }
       }
     },
     get(id) { return cache.get(id) || null; },
+    indexOf(id) { return indexOfId(id); },
     hasId(id) { return indexOfId(id) >= 0; },
     invalidateWarm: (ids) => warmer.invalidate(ids),
-    onWarmConfigChange: () => { if (!node.hidden) warmer.onEnabledChange(); else warmer.abort(); },
+    onWarmConfigChange: () => { if (!node.hidden && !priorityLoading) warmer.onEnabledChange(); else warmer.abort(); },
     neighbour(step) {
       const i = indexOfId(current);
       if (i < 0) return null;
@@ -732,6 +1061,7 @@ export function buildFilmstrip({
       return cache.get(id) || {id};
     },
     get order() { return order.slice(); },
+    get direction() { return dir; },
     get items() {
       const out = [];
       for (const id of order) {
@@ -760,6 +1090,8 @@ export function buildFilmstrip({
         warmSent: ws.sent,
         warmAborted: ws.aborted,
         warmUnsupported: ws.unsupported,
+        priorityPaused: priorityLoading,
+        ...replaceStats,
       };
     },
     dispose() {
@@ -780,12 +1112,38 @@ export function buildFilmstrip({
 
 // Retain the order, not thousands of DOM nodes. The same list drives the
 // virtualized strip and speculation, so scrolling past 96 photos never drops items.
-export function createStripLoader(api, strip, {onOrder = null} = {}) {
+// Sends the full desired 1..3 ID lookahead window on each settled selection so a non-blocking
+// latest-wins POST /api/develop/prefetch backend never drops unstarted items from its queue.
+export function createStripLoader(api, strip, {onOrder = null, onUpcoming = null, isBusy = null} = {}) {
   let order = [], scope = null, paintedScope = null;
-  let ctl, timer, ready = false, upcoming = null, warmed = [], warmedAt = 0;
+  let currentId = null, dir = 1;
+  let ctl, timer, ready = false, upcoming = null, lastSentKey = "", lastSentAt = 0;
+
+  function pickUpcoming(id, direction = dir) {
+    const at = order.indexOf(id);
+    if (at < 0) return [];
+    const scan = (step) => {
+      const out = [];
+      for (let k = 1; k <= 48 && out.length < 3; k++) {
+        const idx = at + k * step;
+        if (idx < 0 || idx >= order.length) break;
+        const n = order[idx];
+        if (!validId(n) || n === id || out.includes(n)) continue;
+        const a = typeof strip.get === "function" ? strip.get(n) : strip.items?.find((item) => item.id === n);
+        if (a?.develop?.ok === false || (a?.kind && a.kind !== "raw")) continue;
+        out.push(n);
+      }
+      return out;
+    };
+    const step = direction < 0 ? -1 : 1;
+    const primary = scan(step);
+    if (primary.length || step > 0) return primary;
+    return scan(1);
+  }
 
   function cancel() {
     clearTimeout(timer);
+    timer = 0;
     ctl?.abort();
     ready = false;
     upcoming = null;
@@ -795,16 +1153,32 @@ export function createStripLoader(api, strip, {onOrder = null} = {}) {
   // current render has painted and the strip for this route is installed.
   function schedule() {
     if (!ready || !upcoming) return;
-    if (performance.now() - warmedAt > 30000) warmed = [];
-    const ids = upcoming.filter((id) => !warmed.includes(id));
+    if (isBusy?.()) {
+      clearTimeout(timer);
+      timer = setTimeout(() => { timer = 0; schedule(); }, 120);
+      return;
+    }
     const next = upcoming;
     upcoming = null;
-    if (!ids.length) return;
+    onUpcoming?.(next, {id: currentId, dir, order});
+    if (!next.length) return;
+    const now = performance.now();
+    if (now - lastSentAt > 30000) lastSentKey = "";
+    const key = next.join(",");
+    if (key === lastSentKey) return;
     const {signal} = ctl;
+    clearTimeout(timer);
     timer = setTimeout(async () => {
+      timer = 0;
+      if (signal.aborted) return;
+      if (isBusy?.()) {
+        upcoming = next;
+        schedule();
+        return;
+      }
       try {
-        await api.raw("POST", "/api/develop/prefetch", {asset_ids: ids}, {quiet: true, signal});
-        if (!signal.aborted) { warmed = next; warmedAt = performance.now(); }
+        await api.raw("POST", "/api/develop/prefetch", {asset_ids: next}, {quiet: true, signal, priority: "low"});
+        if (!signal.aborted) { lastSentKey = key; lastSentAt = performance.now(); }
       } catch { /* speculative, including older daemons */ }
     }, 100);
   }
@@ -812,6 +1186,7 @@ export function createStripLoader(api, strip, {onOrder = null} = {}) {
   async function load(id, ids, filter) {
     // A filter-only route change does not invalidate the current canvas.
     clearTimeout(timer);
+    timer = 0;
     ctl?.abort();
     upcoming = null;
     ctl = new AbortController();
@@ -827,10 +1202,14 @@ export function createStripLoader(api, strip, {onOrder = null} = {}) {
         if (opts.signal.aborted) return;
         scope = key;
         order = all;
-        warmed = [];
+        dir = 1;
+        lastSentKey = "";
         onOrder?.(order);
       }
+      const prevAt = currentId != null ? order.indexOf(currentId) : -1;
       const at = order.indexOf(id);
+      if (prevAt >= 0 && at >= 0 && at !== prevAt) dir = at > prevAt ? 1 : -1;
+      currentId = id;
       if (typeof strip.setOrder === "function") {
         if (paintedScope === key) {
           strip.setCurrent(id);
@@ -851,23 +1230,198 @@ export function createStripLoader(api, strip, {onOrder = null} = {}) {
         paintedScope = key;
       }
       if (at < 0) return;
-      upcoming = [];
-      for (let i = at + 1; i < Math.min(order.length, at + 49) && upcoming.length < 3; i++) {
-        const n = order[i];
-        if (!Number.isSafeInteger(n) || n <= 0 || n === id || upcoming.includes(n)) continue;
-        const a = typeof strip.get === "function" ? strip.get(n) : strip.items.find((item) => item.id === n);
-        if (a?.develop?.ok === false || (a?.kind && a.kind !== "raw")) continue;
-        upcoming.push(n);
-      }
+      upcoming = pickUpcoming(id, dir);
       schedule();
     } catch {
       if (!opts.signal.aborted && paintedScope !== key) strip.set([], id);
     }
   }
+
+  function refresh() {
+    if (!ready || currentId == null || !ctl || ctl.signal.aborted) return;
+    const next = pickUpcoming(currentId, dir);
+    onUpcoming?.(next, {id: currentId, dir, order});
+    if (!next.length) return;
+    const now = performance.now();
+    if (now - lastSentAt > 30000) lastSentKey = "";
+    if (next.join(",") === lastSentKey) return;
+    upcoming = next;
+    schedule();
+  }
+
   function invalidate() {
     scope = null;
     paintedScope = null;
-    warmed = [];
+    lastSentKey = "";
+    dir = 1;
   }
-  return {load, cancel, invalidate, painted() { ready = true; schedule(); }, get order() { return order.slice(); }};
+
+  return {
+    load,
+    cancel,
+    refresh,
+    invalidate,
+    painted() { ready = true; schedule(); },
+    get order() { return order.slice(); },
+    get direction() { return dir; },
+  };
+}
+
+// Bounded client-side decoded preview preloader for upcoming Develop photos:
+// - Keeps at most `max` low-priority /img/preview fetches in flight (gated after first canvas frame).
+// - Decodes images into a bounded LRU (`readyMax`) so clicking or stepping to an upcoming photo
+//   paints full-res synchronously with zero blank gap or blurry thumb transition.
+// - `pause({preserve})` aborts speculative fetches for other photos immediately on navigation while
+//   preserving the newly selected photo's preview if it is already loading or decoded.
+export function createPreviewPreloader({
+  delayMs = 90,
+  max = 2,
+  readyMax = 8,
+  decodeImage = defaultDecodeImage,
+} = {}) {
+  const cap = Math.max(1, Math.floor(Number(max) || 2));
+  const readyCap = Math.max(cap, Math.floor(Number(readyMax) || 8));
+  const loading = new Map(); // url -> {img, aborted}
+  const ready = new Map();   // url -> img (LRU order: oldest first, newest last)
+  let timer = 0;
+  const stats = {loads: 0, completed: 0, aborted: 0, errors: 0};
+
+  function evict(img) {
+    if (!img) return;
+    img.onload = null;
+    img.onerror = null;
+    if (!img.isConnected) img.removeAttribute?.("src");
+  }
+
+  function touchReady(url, img) {
+    if (!url || !img) return false;
+    const prev = ready.get(url);
+    if (prev && !prev.isConnected && img.isConnected) {
+      ready.delete(url);
+      ready.set(url, prev);
+      return false;
+    }
+    if (prev && prev !== img) evict(prev);
+    ready.delete(url);
+    ready.set(url, img);
+    while (ready.size > readyCap) {
+      const oldestKey = ready.keys().next().value;
+      const oldestImg = ready.get(oldestKey);
+      ready.delete(oldestKey);
+      evict(oldestImg);
+    }
+    return true;
+  }
+
+  function abortLoading(keepSet) {
+    for (const [url, rec] of [...loading]) {
+      if (keepSet && keepSet.has(url)) continue;
+      loading.delete(url);
+      rec.aborted = true;
+      stats.aborted++;
+      evict(rec.img);
+    }
+  }
+
+  function pause({preserve = null} = {}) {
+    clearTimeout(timer);
+    timer = 0;
+    const keep = preserve ? new Set(Array.isArray(preserve) ? preserve.filter(Boolean) : [preserve]) : null;
+    abortLoading(keep);
+  }
+
+  function update(urls, {delayMs: delayOverride = undefined, preserve = null} = {}) {
+    clearTimeout(timer);
+    timer = 0;
+    const unique = [...new Set((urls || []).filter(Boolean))];
+    const toFetch = [];
+    for (const url of unique) {
+      if (ready.has(url)) {
+        touchReady(url, ready.get(url));
+        continue;
+      }
+      if (toFetch.length < cap) toFetch.push(url);
+    }
+    const keep = new Set(toFetch);
+    if (preserve) {
+      for (const u of (Array.isArray(preserve) ? preserve : [preserve])) if (u) keep.add(u);
+    }
+    abortLoading(keep);
+
+    const missing = toFetch.filter((url) => !loading.has(url) && !ready.has(url));
+    if (!missing.length) return;
+
+    const wait = delayOverride === undefined ? delayMs : delayOverride;
+    const startFetch = () => {
+      timer = 0;
+      for (const url of toFetch) {
+        if (loading.has(url) || ready.has(url)) continue;
+        if (typeof globalThis.Image !== "function") break;
+        const img = new globalThis.Image();
+        if ("fetchPriority" in img) {
+          try { img.fetchPriority = "low"; } catch { /* ignore */ }
+        }
+        img.decoding = "async";
+        const rec = {img, aborted: false};
+        loading.set(url, rec);
+        stats.loads++;
+        const finish = () => {
+          if (rec.aborted || loading.get(url) !== rec) return;
+          img.onload = null;
+          img.onerror = null;
+          Promise.resolve(decodeImage(img)).then((ok) => {
+            if (rec.aborted || loading.get(url) !== rec) return;
+            loading.delete(url);
+            if (!ok) {
+              stats.errors++;
+              evict(img);
+              return;
+            }
+            touchReady(url, img);
+            stats.completed++;
+          });
+        };
+        img.onload = finish;
+        img.onerror = () => {
+          if (rec.aborted || loading.get(url) !== rec) return;
+          loading.delete(url);
+          stats.errors++;
+          evict(img);
+        };
+        img.src = url;
+        if (img.complete && img.naturalWidth > 0 && loading.get(url) === rec) finish();
+      }
+    };
+    if (wait > 0) timer = setTimeout(startFetch, wait);
+    else startFetch();
+  }
+
+  function retain(url, img) {
+    if (!url || !img) return false;
+    const inflight = loading.get(url);
+    if (inflight) {
+      loading.delete(url);
+      inflight.aborted = true;
+      if (inflight.img !== img) evict(inflight.img);
+    }
+    return touchReady(url, img);
+  }
+
+  function clear() {
+    clearTimeout(timer);
+    timer = 0;
+    abortLoading(null);
+    for (const img of ready.values()) evict(img);
+    ready.clear();
+  }
+
+  return {
+    update,
+    pause,
+    retain,
+    clear,
+    isReady: (url) => Boolean(url && ready.has(url)),
+    isLoading: (url) => Boolean(url && loading.has(url)),
+    stats: () => ({...stats, inFlight: loading.size, ready: ready.size, max: cap, readyMax: readyCap}),
+  };
 }

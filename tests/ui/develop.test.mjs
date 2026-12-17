@@ -20,7 +20,8 @@ const G = await import(join(DEV, "geometry.js"));
 const {createHistory} = await import(join(DEV, "history.js"));
 const {createLatestWins} = await import(join(DEV, "scheduler.js"));
 const {createSaver} = await import(join(DEV, "saver.js"));
-const {createStripSelection} = await import(join(DEV, "filmstrip.js"));
+const {createStripSelection, createThumbSlot, createStripLoader, createPreviewPreloader} = await import(join(DEV, "filmstrip.js"));
+const {createImageScheduler} = await import(join(STATIC, "lib", "img-scheduler.js"));
 const MP = await import(join(STATIC, "mock", "params.js"));
 const MR = await import(join(STATIC, "mock", "render.js"));
 const paramsDoc = readFileSync(join(here, "..", "..", "docs", "PARAMS.md"), "utf8");
@@ -1044,4 +1045,300 @@ test("filmstrip selection: Shift+click first to last and selectAll cover entire 
   assert.equal(sel.size, order.length);
   assert.equal(sel.has(order[0]), true);
   assert.equal(sel.has(order.at(-1)), true);
+});
+
+// ---- flicker-free thumbnail replacement, direction-aware strip loader & preview preloader -------
+
+function makeThumbSlotHarness() {
+  const started = [];
+  const detached = [];
+  const replacements = [];
+  const stateChanges = [];
+  const stats = {replacements: 0, replacementCompleted: 0, replacementFailed: 0, replacementStale: 0};
+  let imgSeq = 0;
+  const makeImg = () => ({id: `img-${++imgSeq}`, src: null, hidden: false, naturalWidth: 120});
+  const sched = createImageScheduler({
+    maxConcurrent: 3,
+    attach: (target, url, {fetchPriority, onLoad, onError}) => {
+      target.src = url;
+      started.push({target, url, fetchPriority, onLoad, onError});
+    },
+    detach: (target) => {
+      detached.push({target, prevSrc: target.src});
+      target.src = null;
+    },
+  });
+  let displayed = makeImg();
+  const decodeQueue = new Map(); // img -> Promise<boolean> | resolver
+  const slot = createThumbSlot({
+    images: sched,
+    initialImg: displayed,
+    createImage: makeImg,
+    replaceImage: (prev, next) => {
+      replacements.push({prev, next, prevSrc: prev.src, nextSrc: next.src});
+      displayed = next;
+    },
+    decodeImage: (img) => {
+      const hook = decodeQueue.get(img.src);
+      if (hook) return hook();
+      return Promise.resolve(true);
+    },
+    onStateChange: (st) => stateChanges.push({...st}),
+    stats,
+  });
+  return {
+    started, detached, replacements, stateChanges, stats, sched, slot, decodeQueue,
+    get displayed() { return displayed; },
+  };
+}
+
+const flushMicro = () => new Promise((r) => setImmediate(r));
+
+test("createThumbSlot: slow replacement keeps prior bitmap until decoded, then swaps atomically", async () => {
+  const h = makeThumbSlotHarness();
+  h.slot.bind(10);
+  h.slot.setUrl("/img/thumb/aaa/0", {priority: 0, order: 0});
+  assert.equal(h.started.length, 1);
+  const initialImg = h.displayed;
+  h.started[0].onLoad();
+  await flushMicro();
+  assert.equal(h.slot.loadedUrl, "/img/thumb/aaa/0");
+  assert.equal(h.displayed, initialImg);
+  assert.equal(h.displayed.src, "/img/thumb/aaa/0");
+
+  // Edit rev 0 -> 1 with a slow decode gate: prior bitmap must stay untouched and never detached.
+  const decodeGate = Promise.withResolvers();
+  h.decodeQueue.set("/img/thumb/aaa/1", () => decodeGate.promise);
+  h.slot.setUrl("/img/thumb/aaa/1", {priority: 0, order: 0});
+  assert.equal(h.started.length, 2);
+  assert.notEqual(h.started[1].target, initialImg, "replacement loads in off-DOM staging image");
+  assert.equal(h.displayed, initialImg, "prior bitmap stays displayed while loading");
+  assert.equal(h.displayed.src, "/img/thumb/aaa/0", "prior src untouched while loading");
+  assert.equal(h.detached.length, 0, "prior image not detached before replacement decodes");
+
+  // onload fires, but decode() has not resolved yet -> still showing prior bitmap!
+  h.started[1].onLoad();
+  await flushMicro();
+  assert.equal(h.displayed, initialImg, "prior bitmap stays displayed until decode() resolves");
+  assert.equal(h.displayed.src, "/img/thumb/aaa/0");
+  assert.equal(h.replacements.length, 0);
+
+  // decode() resolves -> atomic swap to decoded staging image, old detached only after swap!
+  decodeGate.resolve(true);
+  await flushMicro();
+  assert.equal(h.replacements.length, 1);
+  assert.equal(h.displayed.src, "/img/thumb/aaa/1");
+  assert.equal(h.slot.loadedUrl, "/img/thumb/aaa/1");
+  assert.equal(h.detached.length, 1);
+  assert.equal(h.detached[0].target, initialImg);
+  assert.equal(h.stats.replacements, 1);
+  assert.equal(h.stats.replacementCompleted, 1);
+  assert.equal(h.stateChanges.some((s) => s.empty), false, "never flashed empty state");
+});
+
+test("createThumbSlot: failed load or failed decode keeps prior bitmap visible without flashing empty", async () => {
+  const h = makeThumbSlotHarness();
+  h.slot.bind(20);
+  h.slot.setUrl("/img/thumb/bbb/0", {priority: 0, order: 0});
+  const initialImg = h.displayed;
+  h.started[0].onLoad();
+  await flushMicro();
+  assert.equal(h.slot.loadedUrl, "/img/thumb/bbb/0");
+
+  // Network/HTTP error on replacement rev 1 -> prior bitmap stays displayed!
+  h.slot.setUrl("/img/thumb/bbb/1", {priority: 0, order: 0});
+  h.started[1].onError();
+  await flushMicro();
+  assert.equal(h.displayed, initialImg);
+  assert.equal(h.displayed.src, "/img/thumb/bbb/0");
+  assert.equal(h.slot.loadedUrl, "/img/thumb/bbb/0");
+  assert.equal(h.slot.failedUrl, "/img/thumb/bbb/1");
+  assert.equal(h.stats.replacementFailed, 1);
+  assert.equal(h.stateChanges.some((s) => s.empty), false, "failed replacement must not show empty/noimg");
+
+  // Re-scheduling the same failed URL does not retry-loop until clearFailure().
+  h.slot.setUrl("/img/thumb/bbb/1", {priority: 0, order: 0});
+  assert.equal(h.started.length, 2, "does not infinite-retry failed URL");
+
+  // Explicit clearFailure() retries; decode failure also keeps prior bitmap visible!
+  h.slot.clearFailure();
+  h.decodeQueue.set("/img/thumb/bbb/1", () => Promise.resolve(false));
+  h.slot.setUrl("/img/thumb/bbb/1", {priority: 0, order: 0});
+  assert.equal(h.started.length, 3);
+  h.started[2].onLoad();
+  await flushMicro();
+  assert.equal(h.displayed, initialImg);
+  assert.equal(h.displayed.src, "/img/thumb/bbb/0");
+  assert.equal(h.stats.replacementFailed, 2);
+  assert.equal(h.stateChanges.some((s) => s.empty), false);
+});
+
+test("createThumbSlot: rapid edits cancel superseded staging loads and ignore late stale decodes", async () => {
+  const h = makeThumbSlotHarness();
+  h.slot.bind(30);
+  h.slot.setUrl("/img/thumb/ccc/0", {priority: 0, order: 0});
+  const img0 = h.displayed;
+  h.started[0].onLoad();
+  await flushMicro();
+
+  // Rev 1 starts and enters slow decode.
+  const slowDecode1 = Promise.withResolvers();
+  h.decodeQueue.set("/img/thumb/ccc/1", () => slowDecode1.promise);
+  h.slot.setUrl("/img/thumb/ccc/1", {priority: 0, order: 0});
+  h.started[1].onLoad();
+
+  // Before rev 1 decodes, rev 2 arrives and finishes quickly!
+  h.slot.setUrl("/img/thumb/ccc/2", {priority: 0, order: 0});
+  assert.equal(h.displayed, img0, "prior bitmap rev 0 stays visible during rapid edit");
+  h.started[2].onLoad();
+  await flushMicro();
+  assert.equal(h.displayed.src, "/img/thumb/ccc/2");
+  assert.equal(h.slot.loadedUrl, "/img/thumb/ccc/2");
+
+  // Late decode from rev 1 resolves -> MUST be ignored, never overwriting rev 2!
+  slowDecode1.resolve(true);
+  await flushMicro();
+  assert.equal(h.displayed.src, "/img/thumb/ccc/2", "stale rev 1 did not clobber rev 2");
+  assert.equal(h.stats.replacementStale, 1);
+  assert.equal(h.stateChanges.some((s) => s.empty), false);
+});
+
+test("createThumbSlot: cell recycle clears old asset immediately and rejects stale replacement", async () => {
+  const h = makeThumbSlotHarness();
+  h.slot.bind(40);
+  h.slot.setUrl("/img/thumb/ddd/0", {priority: 0, order: 0});
+  h.started[0].onLoad();
+  await flushMicro();
+
+  const slowDecode = Promise.withResolvers();
+  h.decodeQueue.set("/img/thumb/ddd/1", () => slowDecode.promise);
+  h.slot.setUrl("/img/thumb/ddd/1", {priority: 0, order: 0});
+  h.started[1].onLoad();
+
+  // Recycle cell to a completely different asset 41!
+  h.slot.bind(41);
+  assert.equal(h.slot.assetId, 41);
+  assert.equal(h.slot.loadedUrl, null, "old asset bitmap cleared on recycle");
+  h.slot.setUrl("/img/thumb/eee/0", {priority: 0, order: 0});
+
+  // Late decode of asset 40 rev 1 resolves -> MUST be rejected!
+  slowDecode.resolve(true);
+  await flushMicro();
+  assert.equal(h.slot.assetId, 41);
+  assert.notEqual(h.slot.loadedUrl, "/img/thumb/ddd/1");
+  assert.equal(h.stats.replacementStale, 1);
+
+  h.started[2].onLoad();
+  await flushMicro();
+  assert.equal(h.slot.loadedUrl, "/img/thumb/eee/0");
+  assert.equal(h.displayed.src, "/img/thumb/eee/0");
+});
+
+test("createStripLoader: direction-aware full-window prefetch, non-RAW skipping on summary arrival, and busy deferral", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const calls = [];
+  const upcomingEvents = [];
+  const cache = new Map();
+  let busy = false;
+  const strip = {
+    setOrder() {},
+    set() {},
+    setCurrent() {},
+    get: (id) => cache.get(id) || null,
+  };
+  const api = {
+    query: () => "",
+    get: async () => ({ids: [10, 20, 30, 40, 50, 60]}),
+    post: async () => ({items: []}),
+    raw: async (...args) => { calls.push(args); return new Response(null, {status: 204}); },
+  };
+  const loader = createStripLoader(api, strip, {
+    onUpcoming: (ids, info) => upcomingEvents.push({ids: ids.slice(), dir: info.dir}),
+    isBusy: () => busy,
+  });
+
+  // 1. Busy (active slider drag) defers prefetch until idle.
+  busy = true;
+  await loader.load(20, [10, 20, 30, 40, 50, 60]);
+  loader.painted();
+  t.mock.timers.tick(150);
+  assert.equal(calls.length, 0, "prefetch deferred while busy");
+  busy = false;
+  t.mock.timers.tick(150);
+  t.mock.timers.tick(150);
+  await flushMicro();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0][2].asset_ids, [30, 40, 50]);
+  assert.equal(calls[0][3].priority, "low");
+
+  // 2. Summaries arrive showing 30 is a JPEG (undevelopable) -> refresh() skips 30 and sends [40, 50, 60].
+  cache.set(30, {id: 30, kind: "jpeg", develop: {ok: false, reason: "jpeg"}});
+  loader.refresh();
+  t.mock.timers.tick(150);
+  await flushMicro();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1][2].asset_ids, [40, 50, 60]);
+
+  // 3. Stepping backward (40 -> 30 or 50 -> 40) reverses lookahead direction to backward RAWs!
+  loader.cancel();
+  await loader.load(50, [10, 20, 30, 40, 50, 60]);
+  loader.painted();
+  t.mock.timers.tick(150);
+  await flushMicro();
+  loader.cancel();
+  await loader.load(40, [10, 20, 30, 40, 50, 60]);
+  loader.painted();
+  t.mock.timers.tick(150);
+  await flushMicro();
+  assert.equal(loader.direction, -1);
+  // Looking backward from 40 skips JPEG 30 and picks [20, 10]!
+  assert.deepEqual(calls.at(-1)[2].asset_ids, [20, 10]);
+  assert.ok(upcomingEvents.length >= 2);
+  loader.cancel();
+});
+
+test("createPreviewPreloader: bounds concurrency, decodes into LRU, preserves selected on pause, drops decode failures", async (t) => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const created = new Map();
+  const removed = [];
+  globalThis.Image = class {
+    set src(url) { this.url = url; created.set(url, this); }
+    removeAttribute() { removed.push(this.url); }
+  };
+  t.after(() => delete globalThis.Image);
+
+  let failDecode = new Set(["/img/preview/bad/0"]);
+  const pre = createPreviewPreloader({
+    delayMs: 50,
+    max: 2,
+    readyMax: 2,
+    decodeImage: (img) => Promise.resolve(!failDecode.has(img.url)),
+  });
+
+  pre.update(["/img/preview/p1/0", "/img/preview/p2/0", "/img/preview/p3/0"]);
+  t.mock.timers.tick(60);
+  assert.equal(pre.isLoading("/img/preview/p1/0"), true);
+  assert.equal(pre.isLoading("/img/preview/p2/0"), true);
+  assert.equal(pre.isLoading("/img/preview/p3/0"), false, "bounded to max=2");
+
+  // Pause preserving p2 (user clicked photo 2 while p1 & p2 were warming): aborts p1, keeps p2!
+  pre.pause({preserve: "/img/preview/p2/0"});
+  assert.equal(pre.isLoading("/img/preview/p1/0"), false);
+  assert.equal(pre.isLoading("/img/preview/p2/0"), true);
+  assert.ok(removed.includes("/img/preview/p1/0"));
+
+  created.get("/img/preview/p2/0").onload();
+  await flushMicro();
+  assert.equal(pre.isReady("/img/preview/p2/0"), true);
+
+  // Decode failure does not enter ready LRU.
+  pre.update(["/img/preview/bad/0"]);
+  t.mock.timers.tick(60);
+  created.get("/img/preview/bad/0").onload();
+  await flushMicro();
+  assert.equal(pre.isReady("/img/preview/bad/0"), false);
+  assert.equal(pre.stats().errors, 1);
+
+  pre.clear();
+  assert.equal(pre.isReady("/img/preview/p2/0"), false);
 });
