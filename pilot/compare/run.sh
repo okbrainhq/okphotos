@@ -5,10 +5,8 @@
 #   sh pilot/compare/run.sh
 #
 # Environment (all optional):
-#   OKCORE_SDK       verified OkCore 0.2.x/0.3.x SDK with bin/ok-compare.mjs, used for the grid and the
-#                    timing (default build/okcore-0.3.0; fetched from OKCORE_SDK_SRC if missing)
-#   OKCORE_SDK_SRC   local, read-only SDK to fetch from (default ../okcore/build/sdk, the sibling
-#                    okcore checkout)
+#   OKCORE_SDK       verified OkCore 0.2+/0.4.2 SDK with bin/ok-compare.mjs, used for the grid and
+#                    the timing (default in-tree third_party/okcore/<os>-<arch>/)
 #   COMPARE_ASSETS   fixture size (default 300, 12..100000)
 #   COMPARE_ROUNDS   ok-compare --rounds (default 6)
 #   COMPARE_REQUESTS ok-compare --requests (default 200)
@@ -28,8 +26,11 @@ TOP=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$TOP"
 [ -f pilot/compare/goref/main.go ] && [ -f pilot/fixture/seed.sh ] || die "run from an okphotos checkout"
 BUILD=$TOP/build
-OKCORE_SDK=${OKCORE_SDK:-$BUILD/okcore-0.3.0}
-OKCORE_SDK_SRC=${OKCORE_SDK_SRC:-$TOP/../okcore/build/sdk}
+SDK_SOURCE=override
+[ -z "${OKCORE_SDK:-}" ] && [ -z "${NATIVE_SDK:-}" ] && SDK_SOURCE=vendored
+OKCORE_SDK=$(sh "$TOP/third_party/okcore/resolve-sdk.sh" --path) || die "cannot resolve OkCore SDK"
+SDK_PIN=$(sh "$TOP/third_party/okcore/resolve-sdk.sh" --pin)
+PLAT=$(sh "$TOP/third_party/okcore/resolve-sdk.sh" --platform 2>/dev/null || true)
 ASSETS=${COMPARE_ASSETS:-300}
 ROUNDS=${COMPARE_ROUNDS:-6}
 REQUESTS=${COMPARE_REQUESTS:-200}
@@ -65,20 +66,15 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-# 1. One verified OkCore 0.2.x or 0.3.x SDK with the built-in comparator (fetched offline if missing; an
-# existing copy is never overwritten), then the core, the grid and the Go reference.
-if [ ! -e "$OKCORE_SDK" ]; then
-  [ -f "$OKCORE_SDK_SRC/bin/ok-sdk" ] || die "no OkCore SDK at $OKCORE_SDK_SRC (OKCORE_SDK_SRC=...)"
-  make -s -C "$OKCORE_SDK_SRC" fetch DEST="$OKCORE_SDK" >&2 || die "SDK fetch into $OKCORE_SDK failed"
-fi
-[ -f "$OKCORE_SDK/bin/ok-sdk" ] && sh "$OKCORE_SDK/bin/ok-sdk" verify "$OKCORE_SDK" >/dev/null ||
-  die "$OKCORE_SDK does not verify against its SHA256SUMS"
-case $(cat "$OKCORE_SDK/VERSION") in 0.2.*|0.3.*) ;; *) die "$OKCORE_SDK is SDK $(cat "$OKCORE_SDK/VERSION"), want 0.2.x or 0.3.x";; esac
+# 1. One verified OkCore 0.2+ SDK with the built-in comparator (checked against its pinned
+# SHA256SUMS BEFORE executing anything from the SDK), then the core, grid, and Go reference.
+sh "$TOP/third_party/okcore/verify-sdk.sh" \
+  --sdk "$OKCORE_SDK" --sha256 "$SDK_PIN" --min-version 0.2.0 \
+  --platform "$PLAT" --source "$SDK_SOURCE" --label compare \
+  --require-file bin/ok-compare.mjs || die "$OKCORE_SDK failed SDK verification"
 TOOL=$OKCORE_SDK/bin/ok-compare.mjs
-grep -q '  bin/ok-compare\.mjs$' "$OKCORE_SDK/SHA256SUMS" ||
-  die "$OKCORE_SDK has no bin/ok-compare.mjs (stale SDK copy? remove it to refetch from $OKCORE_SDK_SRC)"
 say "building (core, okphotos-grid, goref)"
-make -s core okcore-pilot OKCORE_SDK="$OKCORE_SDK" >&2
+make -s core okcore-pilot OKCORE_SDK="$OKCORE_SDK" OKCORE_SDK_SHA256="$SDK_PIN" >&2
 mkdir -p "$BUILD/compare/results"
 CGO_ENABLED=1 CGO_CFLAGS="-g -O2 -I$TOP/core/include -DOKP_LIB_STAMP=$(cksum < "$BUILD/libokphoto.a" | tr -c '0-9\n' '_')" \
   CGO_LDFLAGS="-L$BUILD" "$GO" build -tags okpcompare -o "$BUILD/compare/goref" ./pilot/compare/goref

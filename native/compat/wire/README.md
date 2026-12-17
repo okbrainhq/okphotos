@@ -26,12 +26,10 @@ routes (reports written), `1` setup failure, `2` usage.
   `-L` directory (`build/`), and fail on the native objects or a `TMPDIR` placed there.
 - `HOME`, `TMPDIR`, `GOCACHE`, `GOPATH` below `build/compat-wire/`; `GOPROXY=off`,
   `GOTOOLCHAIN=local`, `GOENV=off`, proxies unset, `umask 077`.
-- The only read outside the repository is the OkCore SDK, fetched only when
-  `build/okcore-$OKCORE_VERSION` is missing: `make -C $OKCORE_SDK_SRC fetch DEST=$PWD/build/okcore-$OKCORE_VERSION`.
-  `OKCORE_VERSION` defaults to `0.3.0` (the release `native/native.mk` pins). Another release,
-  e.g. `OKCORE_VERSION=0.4.0 sh native/compat/wire/run.sh HEAD`, must pass `ok-sdk verify`; its
-  manifest hash is then passed as `NATIVE_SDK_SHA256` (or give `NATIVE_SDK_SHA256` yourself).
-  `NATIVE_SDK=DIR` picks a copy elsewhere (its `VERSION` names the release).
+- The OkCore SDK defaults to the vendored in-tree copy at `third_party/okcore/<os>-<arch>/`
+  (`OKCORE_VERSION` defaults to `0.4.2`, pinned in `third_party/okcore/sdk.mk`) and is verified via
+  `third_party/okcore/verify-sdk.sh` before building. To test another local SDK, pass
+  `NATIVE_SDK=DIR` (or `OKCORE_SDK=DIR`) and `NATIVE_SDK_SHA256=<64-hex>`.
 - Two fresh runtime trees with one layout, `build/compat-wire/run/{go,native}`:
   `state/ cache/ temp/ originals/{working,picked}/ backup/ export/ inbox/shoot/`. Go gets
   `--state/--cache/--temp`; the native root comes from its own `init`. Storage roots are

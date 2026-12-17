@@ -23,18 +23,24 @@ pilot root). The program itself: `build/okphotos-grid --root DIR [--port N]`. It
 
 The pilot needs the OkCore SDK **0.2.0 or newer** (`ok_config.workers`, `ok_config.fallback`
 for `/img/thumb/...`, `OK_MAX_BYTES` = 2 MiB response bodies, `ok_req_header`, `ok_res_cache`,
-`ok_res_not_modified`, `ok_res_header`; 0.1's 16 KiB limit is smaller than real thumbnails). `OKCORE_SDK` defaults to `$(abspath build/okcore-0.3.0)` (0.3.0 is the current release; 0.2.x still builds) (ignored by git).
-Fetch a verified, offline copy from a local okcore checkout:
+`ok_res_not_modified`, `ok_res_header`; 0.1's 16 KiB limit is smaller than real thumbnails).
+`OKCORE_SDK` defaults to the vendored in-tree OkCore 0.4.2 SDK at
+`third_party/okcore/<os>-<arch>/` (pinned in `third_party/okcore/sdk.mk`; see
+`third_party/okcore/README.md`).
+
+Every build checks the pinned `SHA256SUMS` digest and verifies every file in the SDK through
+`third_party/okcore/verify-sdk.sh` **before** running `ok-embed` or linking `libokcore.a`, and
+refuses a 0.1 SDK (`pilot/src/main.c` also fails to compile against one). To use a different
+verified local SDK (for example an older 0.2.x or 0.3.x copy), pass both the path and its
+manifest SHA-256 explicitly:
 
 ```
-make -C /home/azero/data/projects/okcore/build/sdk fetch DEST=$PWD/build/okcore-0.3.0
+SHA=$( (sha256sum < /path/to/okcore-sdk/SHA256SUMS 2>/dev/null || shasum -a 256 < /path/to/okcore-sdk/SHA256SUMS) | cut -c1-64 )
+make okcore-pilot OKCORE_SDK=/path/to/okcore-sdk OKCORE_SDK_SHA256="$SHA"
 ```
 
-(`ok-sdk fetch` copies exactly the files listed in `SHA256SUMS` and verifies them; it never
-overwrites `DEST`.) Every build checks the SDK with `ok-sdk verify` and refuses a 0.1 SDK with a
-message; `pilot/src/main.c` also fails to compile against one. The build relinks only when the
-*contents* of the SDK (`SHA256SUMS`), the sources or the web files change, or the SDK path or the
-compiler flags (cksum stamps in `pilot.mk`, not mtimes).
+The build relinks only when the *contents* of the SDK (`SHA256SUMS`), the sources or the web
+files change, or the SDK path or the compiler flags (cksum stamps in `pilot.mk`, not mtimes).
 
 Build and run need only `cc`, `make` and the system `libsqlite3` (the daemon's existing
 dependency); the fixture and tests add the `sqlite3` CLI, `sha256sum`, `curl` and `jq`. No Go,

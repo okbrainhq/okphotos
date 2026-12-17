@@ -9,16 +9,15 @@ sh pilot/compare/run.sh
 ```
 
 Options (environment): `COMPARE_ASSETS` (fixture size, default 300), `COMPARE_ROUNDS` (6),
-`COMPARE_REQUESTS` (200), `COMPARE_CONC` (`1,4`), `OKCORE_SDK` (default `build/okcore-0.3.0`),
-`OKCORE_SDK_SRC` (local SDK to fetch from, default `../okcore/build/sdk`, the sibling checkout),
-`GO`. Needs `make`, `cc`, Go, `node`, `curl`, `jq`, `sqlite3`, `sha256sum`.
+`COMPARE_REQUESTS` (200), `COMPARE_CONC` (`1,4`), `OKCORE_SDK` (default in-tree
+`third_party/okcore/<os>-<arch>/`), `OKCORE_SDK_SHA256` / `NATIVE_SDK_SHA256` (optional override
+pin), `GO`. Needs `make`, `cc`, Go, `node`, `curl`, `jq`, `sqlite3`, `sha256sum`.
 
 ## What it does
 
-1. Fetches the SDK into `build/okcore-0.3.0` if missing (`ok-sdk fetch`, read-only source; an
-   existing copy is never overwritten), then requires it to verify against its `SHA256SUMS`, be
-   version 0.2.x or 0.3.x (anything else, e.g. 0.1 or 0.4, is refused) and include `bin/ok-compare.mjs` — otherwise it stops before building (a stale
-   copy without the comparator must be removed by hand). Builds the core, the grid and `goref`
+1. Verifies the resolved SDK (`third_party/okcore/<os>-<arch>/` by default) against its pinned
+   `SHA256SUMS` digest and full file set via `third_party/okcore/verify-sdk.sh` (requiring 0.2+
+   and `bin/ok-compare.mjs`) before executing anything, then builds the core, the grid and `goref`
    (`GOTOOLCHAIN=local GOPROXY=off`).
 2. Seeds a fresh pilot root (`pilot/fixture/seed.sh`, synthetic images from the core, production
    catalog schema) in a private `mktemp -d` directory `build/compare/run.XXXXXX/`. Cleanup only

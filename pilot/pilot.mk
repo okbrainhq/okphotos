@@ -9,12 +9,16 @@
 #   make okcore-fixture  seed a fresh pilot root at OKCORE_FIXTURE=/abs/dir (must not exist) with
 #                        OKCORE_ASSETS assets (default 500), e.g. for benchmarks
 #
-# The SDK is a local, offline copy (pilot/README.md "SDK"), for example
-#   make -C ../okcore/build/sdk fetch DEST=$(abspath build/okcore-0.3.0)
+# The SDK defaults to the in-tree vendored copy under third_party/okcore/<os>-<arch>/ with its
+# per-platform SHA256SUMS manifest digest pinned in third_party/okcore/sdk.mk (override with
+# OKCORE_SDK=DIR and OKCORE_SDK_SHA256=<64-hex> or NATIVE_SDK_SHA256=<64-hex>).
 # No Go, Python, npm or network. Needs cc, libsqlite3, and for the fixture and tests the sqlite3
 # CLI, sha256sum, curl and jq.
 
-OKCORE_SDK    ?= $(abspath build/okcore-0.3.0)
+ifeq ($(OKCORE_VERIFY_SDK),)
+$(error pilot/pilot.mk: include it after third_party/okcore/sdk.mk)
+endif
+
 OKCORE_PORT   ?= 0
 OKCORE_ROOT   ?=
 OKCORE_ASSETS ?= 500
@@ -43,15 +47,19 @@ okcore-pilot: $(PILOT_GRID)
 pilot_stamp = @mkdir -p $(PILOT_OUT); t=$@.tmp.$$$$; { printf '%s\n' $(call pilot_sq,$(1)) && cksum $(2); } \
   > $$t || { rm -f $$t; exit 1; }; if cmp -s $$t $@; then rm -f $$t; else mv -f $$t $@; fi
 
-# Compiler, flags, SDK and sources. The SDK must be a verified 0.2+ copy (ok-sdk verify, SHA256SUMS).
+# Compiler, flags, SDK and sources. Verify the pinned SHA256SUMS digest and all SDK files
+# BEFORE executing ok-embed or linking libokcore.a (needs OkCore SDK 0.2.0+).
 $(PILOT_OUT)/build.stamp: FORCE
-	@test -f $(call pilot_sq,$(OKCORE_SDK)/VERSION) || { \
-	  echo "okcore: no OkCore SDK at $(OKCORE_SDK) (OKCORE_SDK=...). Fetch a local copy, offline:" >&2; \
-	  echo "  make -C /path/to/okcore/build/sdk fetch DEST=$(OKCORE_SDK)" >&2; exit 1; }
-	@case "$$(cat $(call pilot_sq,$(OKCORE_SDK)/VERSION))" in 0.0.*|0.1.*) \
-	  echo "okcore: $(OKCORE_SDK) is SDK $$(cat $(call pilot_sq,$(OKCORE_SDK)/VERSION)); the pilot needs 0.2.0+" >&2; exit 1;; esac
-	@sh $(call pilot_sq,$(OKCORE_SDK)/bin/ok-sdk) verify $(call pilot_sq,$(OKCORE_SDK)) >/dev/null
-	$(call pilot_stamp,$(PILOT_CC) $(PILOT_LIBS),$(call pilot_sq,$(OKCORE_SDK)/SHA256SUMS) pilot/src/main.c $(PILOT_SRC) $(PILOT_WEB))
+	@sh $(call pilot_sq,$(OKCORE_VERIFY_SDK)) \
+	  --sdk $(call pilot_sq,$(OKCORE_SDK)) \
+	  --sha256 $(call pilot_sq,$(OKCORE_SDK_PIN)) \
+	  --min-version 0.2.0 \
+	  --platform $(call pilot_sq,$(OKCORE_PLATFORM)) \
+	  --host-os $(call pilot_sq,$(OKCORE_HOST_OS)) \
+	  --host-arch $(call pilot_sq,$(OKCORE_HOST_ARCH)) \
+	  --source $(call pilot_sq,$(OKCORE_SDK_SOURCE)) \
+	  --label okcore
+	$(call pilot_stamp,$(PILOT_CC) $(PILOT_LIBS) | $(OKCORE_SDK_PIN),$(call pilot_sq,$(OKCORE_SDK)/SHA256SUMS) pilot/src/main.c $(PILOT_SRC) $(PILOT_WEB))
 
 $(PILOT_OUT)/tests.stamp: FORCE
 	$(call pilot_stamp,tests,pilot/tests/unit.c pilot/tests/run.sh)

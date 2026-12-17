@@ -1,0 +1,3 @@
+# Preserve exact bytes of vendored OkCore SDKs (verified against pinned SHA256SUMS).
+third_party/okcore/*/* -text
+third_party/okcore/*/** -text
