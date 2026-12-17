@@ -43,7 +43,11 @@ try {
     await page.waitFor("location.hash.startsWith('#settings') && !!document.querySelector('.st-rootform, .st-rootrow')", {what: "Settings with the root form"});
     assert(await page.eval("/no library/.test(document.querySelector('.status-area').textContent)"), "status says no library");
     await h.shot(page, "states-no-library.png");
-    await h.clean(page, "no library", {allow: (f) => f.status === 409});
+    await h.clean(page, "no library", {
+      // C daemon (native/EXISTING.md "First start") returns 409 no_library for catalog routes and
+      // 503 unavailable for pre-library non-catalog routes until a library exists.
+      allow: (f) => f.status === 409 || (f.status === 503 && /^\/api\/(fs\/list|import\/sources|storage\/(cache|temp)|dev\/chart)(\?|$)/.test(f.url)),
+    });
     await page.close();
   });
 
@@ -75,11 +79,15 @@ try {
     const page = await h.page(`${lib.base}/?mock=0#storage`, {ready: "!!document.querySelector('.st-page[data-ready]') && document.querySelectorAll('.st-root[data-state=online]').length === 3"});
     const marker = join(lib.roots.working, ".okphotos");
     renameSync(marker, `${marker}-hidden`);
+    // C checks roots live on use (native/EXISTING.md) rather than via a background poll thread;
+    // touching /api/storage/plan triggers live observation and emits the `root` SSE event.
+    await lib.api("GET", "/api/storage/plan");
     await page.waitFor("document.querySelector('.root-pip[data-role=working]')?.dataset.state === 'offline' && document.querySelector('.st-root[data-role=working]')?.dataset.state === 'offline'", {timeout: 30000, what: "working shown offline"});
     await h.shot(page, "states-root-offline.png");
     await page.eval("location.hash = '#settings'");
     await page.waitFor("!!document.querySelector('.st-rootrow[data-role=working]') && document.querySelector('.st-rootrow[data-role=working] .st-probe-btn').disabled && !document.querySelector('.st-rootrow[data-role=working] .st-probe-reason').hidden", {timeout: 15000, what: "Probe disabled with a reason"});
     renameSync(`${marker}-hidden`, marker);
+    await lib.api("GET", "/api/storage/plan");
     await page.waitFor("document.querySelector('.root-pip[data-role=working]')?.dataset.state === 'online' && !document.querySelector('.st-rootrow[data-role=working] .st-probe-btn').disabled", {timeout: 30000, what: "working online again"});
     await h.clean(page, "root offline", {allow: (f) => f.status === 503});
     await page.close();

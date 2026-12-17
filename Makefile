@@ -148,3 +148,6 @@ include pilot/pilot.mk
 
 # Optional offline sample-drive corpus scanner/picker and LibRaw oracle (tools/corpus/README.md).
 -include tools/corpus/corpus.mk
+
+# Optional offline Go image-quality/reference checkers and goldendiff (core/tests/go_checks.mk).
+-include core/tests/go_checks.mk

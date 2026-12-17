@@ -2,12 +2,15 @@
 // daemon using isolated temporary fixtures ONLY:
 //   1. Create a real library, import a photo, take 2 valid backups + add a corrupt backup file.
 //   2. Delete var/ completely and start a fresh daemon on empty STATE/CACHE.
-//   3. Open #settings in Chromium: pick folders with the Browse folder picker, configure custom
-//      settings and custom temp var storage, click "Save storage folders only" (no empty catalog).
+//   3. Open #settings in Chromium: verify C's documented pre-library 503 unavailable on
+//      /api/fs/list and /api/storage/temp, configure custom settings and storage folders, click
+//      "Save storage folders only" (no empty catalog).
 //   4. Verify valid backups list newest-first in Settings with latest pre-selected and corrupt
 //      file safely skipped.
 //   5. Run safe explicit confirmed restore (Cancel focused by default, Mod+Enter blocked), verify
-//      catalog restored, custom settings and temp var storage preserved, and zero page errors.
+//      catalog restored and custom settings preserved.
+//   6. With the restored library active, verify the folder picker via GET /api/fs/list and the
+//      temp var storage picker + PUT /api/storage/temp save immediately with zero page errors.
 import {spawn} from "node:child_process";
 import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, existsSync, rmSync, realpathSync} from "node:fs";
 import {createServer} from "node:net";
@@ -162,6 +165,57 @@ try {
     assert(await q("document.querySelector('.st-roots-form').dataset.library === '0'"), "expected library=0");
     assert(await q("!document.querySelector('.st-save-roots-only').hidden"), "Save storage folders only visible");
     assert(await q("document.querySelector('.st-settings-recovery').dataset.state === 'unset'"), "recovery awaits configured folders");
+    // C daemon (native/EXISTING.md "First start") returns 503 unavailable for /api/fs/list and
+    // /api/storage/temp before a library exists.
+    const fsRes = await d2.api("GET", "/api/fs/list");
+    assert(fsRes.status === 503 && fsRes.data?.error === "unavailable", `pre-library /api/fs/list: ${JSON.stringify(fsRes)}`);
+    const tmpRes = await d2.api("GET", "/api/storage/temp");
+    assert(tmpRes.status === 503 && tmpRes.data?.error === "unavailable", `pre-library /api/storage/temp: ${JSON.stringify(tmpRes)}`);
+  });
+
+  await check("configure custom settings + Save storage folders only (no empty catalog created) + list valid backups newest-first", async () => {
+    await page.eval(setInput("[data-param=watchdog_seconds] input", "77"));
+    await page.eval("document.querySelector('[data-param=\"apply.policy\"] [data-value=scheduled]').click()");
+    await page.eval("document.querySelector('.st-save-settings').click()");
+    await page.waitFor("!!document.querySelector('.st-save-settings').parentNode.querySelector('.st-form-status').dataset.saved", {what: "custom settings saved"});
+
+    await page.eval(setInput(".st-rootrow[data-role=working] input", working));
+    await page.eval(setInput(".st-rootrow[data-role=picked] input", picked));
+    await page.eval(setInput(".st-rootrow[data-role=backup] input", backup));
+    await page.eval("document.querySelector('.st-save-roots-only').click()");
+    await page.waitFor("document.querySelector('.st-settings-recovery').dataset.state === 'ready'", {timeout: 20000, what: "valid backups listed in Settings"});
+
+    assert(await q("document.querySelector('.st-roots-form').dataset.library === '0'"), "still no empty catalog");
+    assert(!existsSync(join(var2, "state", "catalog", "okphotos.db")), "okphotos.db must not exist before restore");
+
+    const rows = await q("[...document.querySelectorAll('.st-recovery-list .st-recovery-row')].map((r) => ({name: r.dataset.name, latest: r.dataset.latest, checked: r.querySelector('input').checked}))");
+    assert(rows.length === 2, `expected 2 valid rows, got ${JSON.stringify(rows)}`);
+    assert(rows[0].name === snapLatest && rows[0].latest === "1" && rows[0].checked === true, `first row should be latest valid & pre-selected: ${JSON.stringify(rows)}`);
+    assert(rows[1].name === snapOlder && rows[1].latest === "0" && rows[1].checked === false, `second row should be older valid: ${JSON.stringify(rows)}`);
+
+    const invalidText = await q("document.querySelector('.st-recovery-invalid')?.textContent || ''");
+    assert(invalidText.includes(corruptName), `corrupt file should be reported as skipped: ${invalidText}`);
+  });
+
+  await check("explicit confirmed restore in Settings restores catalog and keeps settings + roots", async () => {
+    await page.eval("document.querySelector('.st-recovery-restore').click()");
+    await page.waitFor("!!document.querySelector('dialog[open] .st-confirm-btn')", {what: "restore confirmation dialog"});
+    assert(await q("document.activeElement?.textContent === 'Cancel'"), "Cancel must be focused by default");
+    await page.press("Enter", {mods: [MOD]});
+    await sleep(150);
+    assert(await q("!!document.querySelector('dialog[open] .st-confirm-btn')"), "Mod+Enter must not confirm restore");
+    await page.eval("document.querySelector('dialog[open] .st-confirm-btn').click()");
+    await page.waitFor("document.querySelector('.st-settings-recovery').dataset.outcome === 'done' && document.querySelector('.st-roots-form').dataset.library === '1' && !!document.querySelector('.st-recovery-outcome')", {timeout: 30000, what: "restore completed"});
+
+    const outcomeText = await q("document.querySelector('.st-recovery-outcome').textContent");
+    assert(/Catalog restored/.test(outcomeText) && outcomeText.includes(snapLatest) && /1 photos/.test(outcomeText), outcomeText);
+
+    const st = (await d2.api("GET", "/api/status")).data;
+    assert(st.library && st.library.assets === 1, `status after restore: ${JSON.stringify(st)}`);
+    const cfg = (await d2.api("GET", "/api/settings")).data;
+    assert(cfg.watchdog_seconds === 77 && cfg.apply.policy === "scheduled", `settings overwritten: ${JSON.stringify(cfg)}`);
+    const cfgRaw = JSON.parse(readFileSync(join(var2, "state", "config.json"), "utf8"));
+    assert(cfgRaw.roots.working === working && cfgRaw.roots.picked === picked && cfgRaw.roots.backup === backup, `roots: ${JSON.stringify(cfgRaw.roots)}`);
   });
 
   await check("folder picker navigates via GET /api/fs/list and fills Working folder", async () => {
@@ -182,6 +236,7 @@ try {
   });
 
   await check("temp var storage picker saves effective custom folder immediately and explains scope", async () => {
+    await page.waitFor("!!document.querySelector('.st-temp-effective')", {timeout: 15000, what: "temp section loaded after restore"});
     await page.eval("document.querySelector('.st-browse-temp').click()");
     await page.waitFor("!!document.querySelector('dialog.st-picker-dialog[open]')", {what: "temp folder picker open"});
     await page.eval(`(() => {
@@ -198,52 +253,8 @@ try {
     await page.waitFor(`document.querySelector('.st-temp-effective')?.textContent === ${JSON.stringify(customTemp)} && document.querySelector('.st-temp-section').dataset.source === 'config'`, {what: "temp saved and effective"});
     const scope = await q("document.querySelector('.st-temp-scope').textContent");
     assert(/--temp/.test(scope) && /OKPHOTOS_TEMP/.test(scope) && /immediately/.test(scope), scope);
-  });
-
-  await check("configure custom settings + Save storage folders only (no empty catalog created) + list valid backups newest-first", async () => {
-    await page.eval(setInput("[data-param=watchdog_seconds] input", "77"));
-    await page.eval("document.querySelector('[data-param=\"apply.policy\"] [data-value=scheduled]').click()");
-    await page.eval("document.querySelector('.st-save-settings').click()");
-    await page.waitFor("!!document.querySelector('.st-save-settings').parentNode.querySelector('.st-form-status').dataset.saved", {what: "custom settings saved"});
-
-    await page.eval(setInput(".st-rootrow[data-role=picked] input", picked));
-    await page.eval(setInput(".st-rootrow[data-role=backup] input", backup));
-    await page.eval("document.querySelector('.st-save-roots-only').click()");
-    await page.waitFor("document.querySelector('.st-settings-recovery').dataset.state === 'ready'", {timeout: 20000, what: "valid backups listed in Settings"});
-
-    assert(await q("document.querySelector('.st-roots-form').dataset.library === '0'"), "still no empty catalog");
-    assert(!existsSync(join(var2, "state", "catalog", "okphotos.db")), "okphotos.db must not exist before restore");
-
-    const rows = await q("[...document.querySelectorAll('.st-recovery-list .st-recovery-row')].map((r) => ({name: r.dataset.name, latest: r.dataset.latest, checked: r.querySelector('input').checked}))");
-    assert(rows.length === 2, `expected 2 valid rows, got ${JSON.stringify(rows)}`);
-    assert(rows[0].name === snapLatest && rows[0].latest === "1" && rows[0].checked === true, `first row should be latest valid & pre-selected: ${JSON.stringify(rows)}`);
-    assert(rows[1].name === snapOlder && rows[1].latest === "0" && rows[1].checked === false, `second row should be older valid: ${JSON.stringify(rows)}`);
-
-    const invalidText = await q("document.querySelector('.st-recovery-invalid')?.textContent || ''");
-    assert(invalidText.includes(corruptName), `corrupt file should be reported as skipped: ${invalidText}`);
-  });
-
-  await check("explicit confirmed restore in Settings restores catalog and keeps settings + temp var folder", async () => {
-    await page.eval("document.querySelector('.st-recovery-restore').click()");
-    await page.waitFor("!!document.querySelector('dialog[open] .st-confirm-btn')", {what: "restore confirmation dialog"});
-    assert(await q("document.activeElement?.textContent === 'Cancel'"), "Cancel must be focused by default");
-    await page.press("Enter", {mods: [MOD]});
-    await sleep(150);
-    assert(await q("!!document.querySelector('dialog[open] .st-confirm-btn')"), "Mod+Enter must not confirm restore");
-    await page.eval("document.querySelector('dialog[open] .st-confirm-btn').click()");
-    await page.waitFor("document.querySelector('.st-settings-recovery').dataset.outcome === 'done' && document.querySelector('.st-roots-form').dataset.library === '1'", {timeout: 30000, what: "restore completed"});
-
-    const outcomeText = await q("document.querySelector('.st-recovery-outcome').textContent");
-    assert(/Catalog restored/.test(outcomeText) && outcomeText.includes(snapLatest) && /1 photos/.test(outcomeText), outcomeText);
-
-    const st = (await d2.api("GET", "/api/status")).data;
-    assert(st.library && st.library.assets === 1, `status after restore: ${JSON.stringify(st)}`);
-    const cfg = (await d2.api("GET", "/api/settings")).data;
-    assert(cfg.watchdog_seconds === 77 && cfg.apply.policy === "scheduled", `settings overwritten: ${JSON.stringify(cfg)}`);
     const tmp = (await d2.api("GET", "/api/storage/temp")).data;
-    assert(tmp.effective_path === customTemp && tmp.source === "config", `temp path lost: ${JSON.stringify(tmp)}`);
-    const cfgRaw = JSON.parse(readFileSync(join(var2, "state", "config.json"), "utf8"));
-    assert(cfgRaw.roots.working === working && cfgRaw.roots.picked === picked && cfgRaw.roots.backup === backup, `roots: ${JSON.stringify(cfgRaw.roots)}`);
+    assert(tmp.effective_path === customTemp && tmp.source === "config", `temp path not saved: ${JSON.stringify(tmp)}`);
   });
 
   await check("zero uncaught exceptions, console errors, or CSP violations", async () => {
