@@ -15,12 +15,74 @@
 #include <unistd.h>
 
 struct go_store {
-    pthread_mutex_t mu; /* cur; never held while waiting for the network or a->mu */
+    pthread_mutex_t mu; /* cur and allow[ncli_allow..nallow); never held across network or a->mu */
     const go_layout *L;
     go_file cur;
-    int nallow;
-    od_uri allow[GO_MAX_OKDISK + GO_ROLES]; /* --okdisk, then --okdisk-from-config */
+    int ncli_allow;                         /* immutable --okdisk CLI grants: allow[0..ncli_allow) */
+    int nallow;                             /* total grants: CLI then config-derived */
+    int allow_hostnames;                    /* Mac app mode: allow validated DNS/mDNS hostnames */
+    int has_roots_cap;                      /* Mac app mode: per-launch roots-save capability set */
+    char roots_cap[65];                     /* 64 lowercase hex chars + NUL */
+    od_uri allow[GO_MAX_OKDISK + GO_ROLES]; /* --okdisk, then config-derived grants */
 };
+
+static int is_hex64(const char *s)
+{
+    if (!s) return 0;
+    for (int i = 0; i < 64; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return s[64] == '\0';
+}
+
+int go_okdisk_host_allowed(const od_uri *u, int allow_hostnames)
+{
+    if (!u) return 0;
+    if (u->numeric) return 1;
+    if (!allow_hostnames) return 0;
+    const char *h = u->host;
+    size_t n = strlen(h);
+    /* Well-validated DNS/mDNS hostname (RFC 1035 / RFC 1123 / RFC 6762): od_uri_parse already
+     * lowercased h and checked each dot-separated label is 1..63 chars of [a-z0-9-] with no
+     * leading/trailing '-'. Reject >253 chars, all-numeric final labels (shorthand/octal/malformed
+     * IPv4 like 127.1, 0177.0.0.1, 172.16.0.999, 2130706433), and 0x<hex> final labels
+     * (0x7f000001, 127.0.0.0x1). */
+    if (n == 0 || n > 253) return 0;
+    const char *last = strrchr(h, '.');
+    last = last ? last + 1 : h;
+    size_t ln = strlen(last);
+    if (ln == 0 || ln > 63) return 0;
+    int has_alpha = 0;
+    for (size_t i = 0; i < ln; i++)
+        if (last[i] >= 'a' && last[i] <= 'z') has_alpha = 1;
+    if (!has_alpha) return 0;
+    if (ln >= 3 && last[0] == '0' && last[1] == 'x') {
+        int all_hex = 1;
+        for (size_t i = 2; i < ln; i++) {
+            char c = last[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                all_hex = 0;
+                break;
+            }
+        }
+        if (all_hex) return 0;
+    }
+    return 1;
+}
+
+int go_store_okdisk_allow_hostnames(const go_store *s)
+{
+    return s && s->allow_hostnames;
+}
+
+int go_store_check_roots_cap(const go_store *s, const char *token)
+{
+    if (!s || !s->has_roots_cap || !is_hex64(token)) return 0;
+    volatile unsigned char diff = 0;
+    for (int i = 0; i < 64; i++) diff |= (unsigned char)(s->roots_cap[i] ^ token[i]);
+    return diff == 0;
+}
 
 int go_role_index(const char *name)
 {
@@ -360,9 +422,11 @@ int go_file_parse(const char *raw, go_file *f)
 
 /* ---- the store ----------------------------------------------------------------------------- */
 
-go_store *go_store_open(const go_layout *L, const char *const *allow, int nallow, char *err, size_t errcap)
+go_store *go_store_open_ex(const go_layout *L, const go_store_opts *opts, char *err, size_t errcap)
 {
-    if (nallow > GO_MAX_OKDISK + GO_ROLES) {
+    int ncli = opts ? opts->ncli_allow : 0;
+    int ncfg = opts ? opts->ncfg_allow : 0;
+    if (ncli < 0 || ncfg < 0 || ncli > GO_MAX_OKDISK || ncfg > GO_ROLES) {
         snprintf(err, errcap, "at most %d --okdisk endpoints", GO_MAX_OKDISK);
         return NULL;
     }
@@ -374,10 +438,34 @@ go_store *go_store_open(const go_layout *L, const char *const *allow, int nallow
     }
     pthread_mutex_init(&s->mu, NULL);
     s->L = L;
-    for (int i = 0; i < nallow; i++) {
+    s->allow_hostnames = opts && opts->allow_hostnames ? 1 : 0;
+    if (opts && opts->roots_cap && opts->roots_cap[0]) {
+        if (!s->allow_hostnames || !is_hex64(opts->roots_cap)) {
+            snprintf(err, errcap, "invalid roots capability");
+            goto fail;
+        }
+        memcpy(s->roots_cap, opts->roots_cap, 65);
+        s->has_roots_cap = 1;
+    }
+    for (int i = 0; i < ncli; i++) {
         od_uri u;
-        if (od_uri_parse(allow[i], &u) != 0 || !u.numeric) {
-            snprintf(err, errcap, "--okdisk %s: not an okdisk://IP[:PORT]/Share URI with a numeric host", allow[i]);
+        /* CLI --okdisk grants ALWAYS require numeric IPv4/IPv6 literals (never DNS). */
+        if (od_uri_parse(opts->cli_allow[i], &u) != 0 || !go_okdisk_host_allowed(&u, 0)) {
+            snprintf(err, errcap, "--okdisk %s: not an okdisk://IP[:PORT]/Share URI with a numeric host",
+                     opts->cli_allow[i]);
+            goto fail;
+        }
+        s->allow[s->nallow++] = u;
+    }
+    s->ncli_allow = s->nallow;
+    for (int i = 0; i < ncfg; i++) {
+        od_uri u;
+        if (od_uri_parse(opts->cfg_allow[i], &u) != 0 || !go_okdisk_host_allowed(&u, s->allow_hostnames)) {
+            snprintf(err, errcap,
+                     s->allow_hostnames
+                         ? "saved root %s: not an okdisk://HOST[:PORT]/Share URI with a numeric IP or valid DNS/mDNS hostname"
+                         : "saved root %s: not an okdisk://IP[:PORT]/Share URI with a numeric host",
+                     opts->cfg_allow[i]);
             goto fail;
         }
         s->allow[s->nallow++] = u;
@@ -395,9 +483,19 @@ fail:
     return NULL;
 }
 
+go_store *go_store_open(const go_layout *L, const char *const *allow, int nallow, char *err, size_t errcap)
+{
+    int ncli = nallow <= GO_MAX_OKDISK ? nallow : GO_MAX_OKDISK;
+    int ncfg = nallow > ncli ? nallow - ncli : 0;
+    go_store_opts opts = {.cli_allow = allow, .ncli_allow = ncli, .cfg_allow = ncfg ? allow + ncli : NULL, .ncfg_allow = ncfg};
+    return go_store_open_ex(L, &opts, err, errcap);
+}
+
 void go_store_free(go_store *s)
 {
     if (!s) return;
+    volatile char *p = s->roots_cap;
+    for (size_t i = 0; i < sizeof s->roots_cap; i++) p[i] = 0;
     pthread_mutex_destroy(&s->mu);
     free(s);
 }
@@ -542,8 +640,8 @@ int go_store_sync_catalog_locked(go_store *s, sqlite3 *db)
     return sync_catalog(&f, db);
 }
 
-int go_store_update(go_store *s, int (*fn)(go_file *f, void *arg), void *arg, sqlite3 *db, pthread_mutex_t *dbmu,
-                    char *param, size_t pcap, char *err, size_t errcap)
+int go_store_update_ex(go_store *s, int (*fn)(go_file *f, void *arg), void *arg, sqlite3 *db, pthread_mutex_t *dbmu,
+                       int refresh_okdisk_grants, char *param, size_t pcap, char *err, size_t errcap)
 {
     go_file *next = malloc(sizeof *next);
     if (param && pcap) param[0] = '\0';
@@ -567,6 +665,18 @@ int go_store_update(go_store *s, int (*fn)(go_file *f, void *arg), void *arg, sq
             rc = -1;
         } else {
             s->cur = *next;
+            if (refresh_okdisk_grants) {
+                /* Replace config-derived grants atomically with ONLY the saved okdisk:// roots. */
+                s->nallow = s->ncli_allow;
+                for (int r = 0; r < GO_ROLES; r++) {
+                    if (!s->cur.root_set[r] || strncmp(s->cur.root[r], "okdisk://", 9) != 0) continue;
+                    od_uri u;
+                    if (od_uri_parse(s->cur.root[r], &u) == 0 && go_okdisk_host_allowed(&u, s->allow_hostnames) &&
+                        s->nallow < GO_MAX_OKDISK + GO_ROLES) {
+                        s->allow[s->nallow++] = u;
+                    }
+                }
+            }
         }
     }
     pthread_mutex_unlock(&s->mu);
@@ -581,26 +691,45 @@ int go_store_update(go_store *s, int (*fn)(go_file *f, void *arg), void *arg, sq
     return rc;
 }
 
+int go_store_update(go_store *s, int (*fn)(go_file *f, void *arg), void *arg, sqlite3 *db, pthread_mutex_t *dbmu,
+                    char *param, size_t pcap, char *err, size_t errcap)
+{
+    return go_store_update_ex(s, fn, arg, db, dbmu, 0, param, pcap, err, errcap);
+}
+
 /* ---- roots --------------------------------------------------------------------------------- */
 
-int go_store_okdisk_allowed(const go_store *s, const char *uri)
+int go_store_okdisk_allowed(go_store *s, const char *uri)
 {
     od_uri u;
-    if (!uri || od_uri_parse(uri, &u) != 0 || !u.numeric) return 0;
+    if (!s || !uri || od_uri_parse(uri, &u) != 0 || !go_okdisk_host_allowed(&u, s->allow_hostnames)) return 0;
+    int ok = 0;
+    pthread_mutex_lock(&s->mu);
     for (int i = 0; i < s->nallow; i++) {
         const od_uri *a = &s->allow[i];
         size_t n = strlen(a->share);
         if (strcmp(a->host, u.host) == 0 && a->port == u.port && strncmp(a->share, u.share, n) == 0 &&
-            (u.share[n] == '\0' || u.share[n] == '/'))
-            return 1;
+            (u.share[n] == '\0' || u.share[n] == '/')) {
+            ok = 1;
+            break;
+        }
     }
-    return 0;
+    pthread_mutex_unlock(&s->mu);
+    return ok;
 }
 
-od_client *go_store_okdisk(go_store *s, const char *path, int role, char *err, size_t errcap)
+static od_client *open_okdisk_client(go_store *s, const char *path, int role, int cap_ok, char *err, size_t errcap)
 {
-    if (!go_store_okdisk_allowed(s, path)) {
-        snprintf(err, errcap, "the okdisk endpoint is not authorized for this daemon (--okdisk)");
+    od_uri u;
+    int allowed = go_store_okdisk_allowed(s, path);
+    if (!allowed) {
+        if (!cap_ok || !s || !s->has_roots_cap || od_uri_parse(path, &u) != 0 ||
+            !go_okdisk_host_allowed(&u, s->allow_hostnames)) {
+            snprintf(err, errcap, "the okdisk endpoint is not authorized for this daemon (--okdisk)");
+            return NULL;
+        }
+    } else if (od_uri_parse(path, &u) != 0) {
+        snprintf(err, errcap, "invalid okdisk URI");
         return NULL;
     }
     od_config cfg = {.uri = path,
@@ -608,7 +737,7 @@ od_client *go_store_okdisk(go_store *s, const char *path, int role, char *err, s
                      .role = role >= 0 ? go_role_names[role] : NULL,
                      .stall_ms = 10000,
                      .connect_ms = 3000,
-                     .numeric_host_only = 1};
+                     .numeric_host_only = u.numeric ? 1 : !s->allow_hostnames};
     if (role < 0) cfg.library_id = NULL;
     od_client *c = NULL;
     od_err e = od_open(&cfg, &c);
@@ -619,7 +748,17 @@ od_client *go_store_okdisk(go_store *s, const char *path, int role, char *err, s
     return c;
 }
 
-void go_root_check(go_store *s, int role, const char *path, go_root_view *v)
+od_client *go_store_okdisk(go_store *s, const char *path, int role, char *err, size_t errcap)
+{
+    return open_okdisk_client(s, path, role, 0, err, errcap);
+}
+
+od_client *go_store_okdisk_for_save(go_store *s, const char *path, int role, int cap_ok, char *err, size_t errcap)
+{
+    return open_okdisk_client(s, path, role, cap_ok, err, errcap);
+}
+
+void go_root_check_ex(go_store *s, int role, const char *path, int cap_ok, go_root_view *v)
 {
     memset(v, 0, sizeof *v);
     v->free_bytes = -1;
@@ -643,13 +782,16 @@ void go_root_check(go_store *s, int role, const char *path, go_root_view *v)
         }
         return;
     }
-    v->authorized = go_store_okdisk_allowed(s, path);
+    od_uri u;
+    v->authorized = go_store_okdisk_allowed(s, path) ||
+                    (cap_ok && s && s->has_roots_cap && od_uri_parse(path, &u) == 0 &&
+                     go_okdisk_host_allowed(&u, s->allow_hostnames));
     if (!v->authorized) {
         snprintf(v->why, sizeof v->why, "okdisk endpoint not authorized for the native daemon (start it with --okdisk URI)");
         return;
     }
     char err[160];
-    od_client *c = go_store_okdisk(s, path, -1, err, sizeof err);
+    od_client *c = open_okdisk_client(s, path, -1, cap_ok, err, sizeof err);
     if (!c) {
         snprintf(v->why, sizeof v->why, "%s", err);
         return;
@@ -673,9 +815,14 @@ void go_root_check(go_store *s, int role, const char *path, go_root_view *v)
         snprintf(v->why, sizeof v->why, "marker missing");
     } else {
         const char *d = od_last_detail(c);
-        snprintf(v->why, sizeof v->why, "%s%s%.120s", od_strerror(e), d && d[0] ? ": " : "", d ? d : "");
+        snprintf(v->why, sizeof v->why, "%s%s%.200s", od_strerror(e), d && d[0] ? ": " : "", d ? d : "");
     }
     od_close(c);
+}
+
+void go_root_check(go_store *s, int role, const char *path, go_root_view *v)
+{
+    go_root_check_ex(s, role, path, 0, v);
 }
 
 void go_store_root(go_store *s, int role, go_root_view *v)

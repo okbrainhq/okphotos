@@ -75,9 +75,13 @@ static int testMenuAndPersistence(void) {
         CHECK([cCmd.firstObject hasSuffix:@"/Contents/Helpers/okphotos-native"], "C command must run bundled okphotos-native");
         CHECK([cCmd containsObject:@"--state"] && [cCmd containsObject:@"--cache"] && [cCmd containsObject:@"--port"],
               "C command must pass explicit --state, --cache, and --port");
-        CHECK(![cCmd containsObject:@"--root"] && ![cCmd containsObject:@"--okdisk"] && ![cCmd containsObject:@"--okdisk-from-config"],
-              "C command must not pass --root or implicit OkDisk grants");
-        CHECK([[cCmd subarrayWithRange:NSMakeRange(1, cCmd.count - 1)]
+        CHECK([cCmd containsObject:@"--okdisk-mac-app"] &&
+              ![cCmd containsObject:@"--root"] && ![cCmd containsObject:@"--okdisk"] &&
+              ![cCmd containsObject:@"--okdisk-from-config"],
+              "C command must pass --okdisk-mac-app, never --root, static --okdisk, or CLI --okdisk-from-config");
+        CHECK(![goCmd containsObject:@"--okdisk-mac-app"] && ![goCmd containsObject:@"--okdisk-from-config"],
+              "Go command must not receive C-only OkDisk flags");
+        CHECK([[cCmd subarrayWithRange:NSMakeRange(1, goCmd.count - 1)]
                isEqualToArray:[goCmd subarrayWithRange:NSMakeRange(1, goCmd.count - 1)]],
               "Go and C commands must share identical --state, --cache, and --port arguments");
 

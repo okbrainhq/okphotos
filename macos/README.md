@@ -28,9 +28,30 @@ bundling both the Go daemon (`okphotosd` + `okphotoctl`) and the C daemon (`okph
 - **Shared state and OkDisk security:**
   - Both backends receive explicit `--state STATE --cache CACHE --port PORT`, sharing the library
     in place without destructive migration.
-  - `okphotos-native` is never passed `--okdisk-from-config` or implicit `--okdisk` grants: any
-    configured `okdisk://` roots stay offline under the C backend unless explicitly authorized via
-    the CLI (`make run BACKEND=c OKDISK=...`), or by switching back to the Go backend.
+  - When launched by `OKPhotos.app`, `okphotos-native` runs in its Mac-specific launch mode
+    (`--okdisk-mac-app`) so existing owner-configured `okdisk://` roots (numeric IPv4/IPv6
+    literals and well-validated DNS/mDNS hostnames such as `azero2.local` or `nas.home.arpa`) in
+    owner-owned `STATE/config.json` reconnect automatically on launch, restart, and Go↔C backend
+    switch without blocking startup when an endpoint is offline.
+  - For normal setup or adding/changing `okdisk://` roots from the macOS UI without switching to Go
+    or restarting, `OPLauncher` generates a fresh 256-bit random capability per C launch, passes it
+    privately to `okphotos-native` over an inherited pipe FD (`--okdisk-roots-cap-fd`, never in
+    argv, environment, disk, or logs), and passes it to the local UI only via the **Open OKPhotos**
+    URL fragment (`#okphotos-cap=...`), which `app.js` strips immediately via `history.replaceState`
+    and `api.js` attaches exclusively to same-origin `PUT /api/storage/roots` saves. Only the
+    requested roots from a successful save become authorized (failed saves leave grants unchanged;
+    removed roots are revoked immediately).
+  - Plain HTTP `PUT /api/storage/roots` requests without the per-launch capability are still
+    refused (`400 root_invalid` `not_authorized`) with zero outbound connections.
+  - Standalone CLI invocations of `okphotos-native` keep existing CLI policies: default-deny with
+    zero outbound connections unless explicitly opted in, and numeric IP literals only for
+    `--okdisk` and `--okdisk-from-config`.
+  - **macOS Local Network privacy:** `OKPhotos.app` declares `NSLocalNetworkUsageDescription` in
+    `Info.plist`. On macOS Sequoia (15+) and newer, if Local Network access is denied for
+    `OKPhotos.app` (or when running unsigned/headless CLI binaries outside a permitted app
+    session), connections to LAN IP or `.local` OKDisk hosts fail with `No route to host`
+    (`EHOSTUNREACH`) / `EPERM` and report an offline root with a pointer to
+    **System Settings → Privacy & Security → Local Network**.
 
 | File | What it is |
 |---|---|

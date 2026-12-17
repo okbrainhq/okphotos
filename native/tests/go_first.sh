@@ -278,7 +278,95 @@ C1=$(cat "$S/conns" 2>/dev/null || echo 0)
 eq "a request's new endpoint is refused" "$(send PUT /api/storage/roots "$(roots "okdisk://127.0.0.2:$LP/Other" "$T/p" "$T/b" ',"config_only":true')") $(jq -r .reason "$S/body")" "400 not_authorized"
 eq "nothing new contacted" "$(cat "$S/conns")" "$C1"
 stop
+# Existing CLI policies remain numeric-IP-only, while macOS --okdisk-mac-app allows saved
+# numeric IPs and well-validated DNS/mDNS hostnames (and optional private pipe capability).
+jq --arg w "okdisk://127.0.0.1:$LP/Share/w" --arg p "okdisk://azero2.local:$LP/Share/p" \
+   --arg b "okdisk://nas.home.arpa:$LP/Share/b" --arg v "okdisk://0177.0.0.1:$LP/Share/v" \
+   '.roots.working = $w | .roots.picked = $p | .roots.backup = $b | .roots.previews = $v' \
+   "$T4/state/config.json" >"$S/cfg" && cat "$S/cfg" >"$T4/state/config.json"
+start --state "$T4/state" --cache "$T4/cache" --okdisk-from-config || exit 1
+has "CLI --okdisk-from-config rejects .local" "the picked root okdisk://azero2.local:$LP/Share/p has no numeric host; not authorized" "$S/d.err"
+has "CLI --okdisk-from-config rejects DNS" "the backup root okdisk://nas.home.arpa:$LP/Share/b has no numeric host; not authorized" "$S/d.err"
+stop
+eq "CLI --okdisk rejects .local" "$("$BIN" --state "$T4/state" --cache "$T4/cache" --okdisk "okdisk://azero2.local:$LP/Share" --port 0 >/dev/null 2>&1; echo $?)" "1"
 eq "no network flags without --state" "$("$BIN" --root "$S/none" --okdisk-from-config >/dev/null 2>&1; echo $?)" "2"
+
+# Config trust: group-writable config.json is refused before startup.
+chmod 620 "$T4/state/config.json"
+eq "group-writable config.json refused" "$("$BIN" --state "$T4/state" --cache "$T4/cache" --okdisk-from-config --port 0 >/dev/null 2>&1; echo $?)" "1"
+chmod 600 "$T4/state/config.json"
+
+if [ "$(uname -s)" = Darwin ]; then
+  # Mac-specific launch mode (--okdisk-mac-app) authorizes saved numeric IPs + validated DNS/mDNS
+  # hostnames (e.g. azero2.local, nas.home.arpa), rejects malformed/octal/hex IP lookalikes,
+  # preserves numeric-only CLI --okdisk, and never authorizes plain HTTP requests without the
+  # private per-launch capability.
+  start --state "$T4/state" --cache "$T4/cache" --okdisk-mac-app || exit 1
+  has "mac-app grants saved IP" "authorized by the operator (--okdisk-mac-app): okdisk://127.0.0.1:$LP/Share/w" "$S/d.err"
+  has "mac-app grants saved .local" "authorized by the operator (--okdisk-mac-app): okdisk://azero2.local:$LP/Share/p" "$S/d.err"
+  has "mac-app grants saved DNS" "authorized by the operator (--okdisk-mac-app): okdisk://nas.home.arpa:$LP/Share/b" "$S/d.err"
+  has "mac-app refuses octal IP lookalike" "the previews root okdisk://0177.0.0.1:$LP/Share/v has no numeric IP or valid DNS/mDNS hostname; not authorized" "$S/d.err"
+  : >"$S/conns"
+  eq "plain HTTP PUT refused in mac-app mode" "$(send PUT /api/storage/roots "$(roots "okdisk://127.0.0.1:$LP/Other" "$T/p" "$T/b" ',"config_only":true')") $(jq -r .reason "$S/body")" "400 not_authorized"
+  [ ! -s "$S/conns" ] && pass || fail "refused PUT in mac-app mode opened connections"
+  stop
+  # Shorthand and hex IP lookalikes refused too.
+  jq --arg w "okdisk://127.1:$LP/Share/w" --arg p "okdisk://0x7f000001:$LP/Share/p" \
+     --arg b "okdisk://127.0.0.0x1:$LP/Share/b" --arg v "okdisk://nas:$LP/Share/v" \
+     '.roots.working = $w | .roots.picked = $p | .roots.backup = $b | .roots.previews = $v' \
+     "$T4/state/config.json" >"$S/cfg" && cat "$S/cfg" >"$T4/state/config.json"
+  start --state "$T4/state" --cache "$T4/cache" --okdisk-mac-app || exit 1
+  has "mac-app refuses shorthand IP 127.1" "the working root okdisk://127.1:$LP/Share/w has no numeric IP or valid DNS/mDNS hostname; not authorized" "$S/d.err"
+  has "mac-app refuses hex IP 0x7f000001" "the picked root okdisk://0x7f000001:$LP/Share/p has no numeric IP or valid DNS/mDNS hostname; not authorized" "$S/d.err"
+  has "mac-app refuses mixed hex IP 127.0.0.0x1" "the backup root okdisk://127.0.0.0x1:$LP/Share/b has no numeric IP or valid DNS/mDNS hostname; not authorized" "$S/d.err"
+  has "mac-app grants valid single-label DNS" "authorized by the operator (--okdisk-mac-app): okdisk://nas:$LP/Share/v" "$S/d.err"
+  stop
+  # CLI --okdisk STILL rejects hostnames even when --okdisk-mac-app is also passed.
+  eq "CLI --okdisk stays numeric even with --okdisk-mac-app" "$("$BIN" --state "$T4/state" --cache "$T4/cache" --okdisk-mac-app --okdisk "okdisk://azero2.local:$LP/Share" --port 0 >/dev/null 2>&1; echo $?)" "1"
+  eq "no --okdisk-mac-app without --state" "$("$BIN" --root "$S/none" --okdisk-mac-app >/dev/null 2>&1; echo $?)" "2"
+  eq "no --okdisk-roots-cap-fd without --okdisk-mac-app" "$("$BIN" --state "$T4/state" --cache "$T4/cache" --okdisk-roots-cap-fd 3 --port 0 3<<<"$(printf 'a%.0s' {1..64})" >/dev/null 2>&1; echo $?)" "2"
+  eq "bad capability on --okdisk-roots-cap-fd refused" "$("$BIN" --state "$T4/state" --cache "$T4/cache" --okdisk-mac-app --okdisk-roots-cap-fd 3 --port 0 3<<<"not-a-valid-hex-cap" >/dev/null 2>&1; echo $?)" "1"
+  # Valid capability over FD 3: never logged, wrong/missing cap refused with zero conns,
+  # invalid host or overlapping roots with cap refused with zero conns, failed save grants nothing.
+  CAP="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  printf '%s\n' "$CAP" >"$S/cap.in"
+  : >"$S/d.out"; : >"$S/d.err"; : >"$S/conns"
+  "$BIN" --state "$T4/state" --cache "$T4/cache" --okdisk-mac-app --okdisk-roots-cap-fd 3 --port 0 3<"$S/cap.in" >"$S/d.out" 2>"$S/d.err" </dev/null &
+  PID=$!
+  URL=""
+  for _ in $(seq 200); do
+    [ -s "$S/d.out" ] && { URL=$(head -n1 "$S/d.out"); break; }
+    kill -0 "$PID" 2>/dev/null || break
+    sleep 0.05
+  done
+  URL=${URL%/}
+  [ -n "$URL" ] && pass || { fail "mac-app daemon with cap-fd did not start: $(cat "$S/d.err")"; exit 1; }
+  has "cap loaded logged" "macOS app per-launch roots-save capability loaded" "$S/d.err"
+  grep -q "$CAP" "$S/d.err" && fail "capability leaked into stderr log!" || pass
+  # Wrong cap -> refused, zero connections.
+  C_CODE=$(curl -sS -o "$S/body" -w '%{http_code}' -X PUT -H 'X-OKPhotos: 1' -H "X-OKPhotos-Roots-Cap: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" \
+    -H 'Content-Type: application/json' --data "$(roots "okdisk://127.0.0.1:$LP/CapTest" "$T/p" "$T/b" ',"config_only":true')" "$URL/api/storage/roots")
+  eq "wrong cap refused" "$C_CODE $(jq -r .reason "$S/body")" "400 not_authorized"
+  [ ! -s "$S/conns" ] && pass || fail "wrong cap opened connections"
+  # Valid cap + invalid octal IP -> refused, zero connections.
+  C_CODE=$(curl -sS -o "$S/body" -w '%{http_code}' -X PUT -H 'X-OKPhotos: 1' -H "X-OKPhotos-Roots-Cap: $CAP" \
+    -H 'Content-Type: application/json' --data "$(roots "okdisk://0177.0.0.1:$LP/CapTest" "$T/p" "$T/b" ',"config_only":true')" "$URL/api/storage/roots")
+  eq "valid cap still refuses octal IP" "$C_CODE $(jq -r .reason "$S/body")" "400 not_authorized"
+  [ ! -s "$S/conns" ] && pass || fail "invalid host with cap opened connections"
+  # Valid cap + overlapping roots -> refused, zero connections.
+  C_CODE=$(curl -sS -o "$S/body" -w '%{http_code}' -X PUT -H 'X-OKPhotos: 1' -H "X-OKPhotos-Roots-Cap: $CAP" \
+    -H 'Content-Type: application/json' --data "$(roots "okdisk://127.0.0.1:$LP/Share" "okdisk://127.0.0.1:$LP/Share/sub" "$T/b" ',"config_only":true')" "$URL/api/storage/roots")
+  eq "valid cap + overlap refused before network" "$C_CODE $(jq -r .reason "$S/body")" "400 overlap"
+  [ ! -s "$S/conns" ] && pass || fail "overlapping roots with cap opened connections"
+  # Valid cap + failing server (closes immediately) -> 400 not_found, and endpoint is NOT persistently authorized!
+  C_CODE=$(curl -sS -o "$S/body" -w '%{http_code}' -X PUT -H 'X-OKPhotos: 1' -H "X-OKPhotos-Roots-Cap: $CAP" \
+    -H 'Content-Type: application/json' --data "$(roots "okdisk://127.0.0.1:$LP/FailShare" "$T/p" "$T/b" ',"config_only":true')" "$URL/api/storage/roots")
+  eq "valid cap + unreachable endpoint fails" "$C_CODE $(jq -r .reason "$S/body")" "400 not_found"
+  C_BEFORE=$(cat "$S/conns" 2>/dev/null || echo 0)
+  eq "failed cap save did not persistently grant endpoint" "$(send PUT /api/storage/roots "$(roots "okdisk://127.0.0.1:$LP/FailShare" "$T/p" "$T/b" ',"config_only":true')") $(jq -r .reason "$S/body")" "400 not_authorized"
+  eq "subsequent plain PUT opened zero connections" "$(cat "$S/conns" 2>/dev/null || echo 0)" "$C_BEFORE"
+  stop
+fi
 
 echo "go_first.sh: $PASSES passed, $FAILS failed"
 [ "$FAILS" = 0 ]

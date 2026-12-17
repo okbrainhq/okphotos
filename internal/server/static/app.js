@@ -6,7 +6,7 @@
 //             (GET /api/folders), that is, before WP-C2 has landed
 // Mock options: mock_assets=N (default 100000), mock_library=0 (first-run state, no library),
 // mock_latency=ms (per response), mock_speed=x (job speed multiplier).
-import {setBackend, HEADER} from "./api.js";
+import {setBackend, HEADER, consumeRootsCap} from "./api.js";
 import {startShell} from "./shell.js";
 
 async function daemonWantsMock() {
@@ -19,6 +19,9 @@ async function daemonWantsMock() {
 }
 
 async function boot() {
+  // Capture and immediately strip any per-launch macOS roots capability fragment before routing
+  // or making any network request.
+  consumeRootsCap();
   const params = new URLSearchParams(location.search);
   const choice = params.get("mock");
   const useMock = choice === "1" || (choice !== "0" && await daemonWantsMock());

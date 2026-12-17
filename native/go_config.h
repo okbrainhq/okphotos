@@ -87,11 +87,31 @@ typedef struct go_root_view {
 
 typedef struct go_store go_store;
 
+/* Options for go_store_open_ex: CLI --okdisk grants (always numeric IPv4/IPv6 only),
+ * config-derived grants (--okdisk-from-config or Mac app mode), hostname flag (Mac app mode
+ * only), and an optional 64-hex-char per-launch capability for owner PUT /api/storage/roots saves. */
+typedef struct go_store_opts {
+    const char *const *cli_allow;
+    int ncli_allow;
+    const char *const *cfg_allow;
+    int ncfg_allow;
+    int allow_hostnames;
+    const char *roots_cap;
+} go_store_opts;
+
 /* Make the store from the layout go_prepare checked (L stays owned by the caller and must
  * outlive the store), reading config.json once more. allow: the operator's okdisk endpoints
  * (--okdisk, then with --okdisk-from-config the okdisk roots of config.json at start; at most
- * GO_MAX_OKDISK + GO_ROLES; validated here: okdisk://, numeric host). NULL + err. */
+ * GO_MAX_OKDISK + GO_ROLES; numeric IPv4/IPv6 host). NULL + err. */
 go_store *go_store_open(const go_layout *L, const char *const *allow, int nallow, char *err, size_t errcap);
+go_store *go_store_open_ex(const go_layout *L, const go_store_opts *opts, char *err, size_t errcap);
+/* 1 when u's host is allowed: numeric IPv4/IPv6 literal, or a well-validated DNS/mDNS hostname
+ * when allow_hostnames is nonzero (Mac app launch mode only). */
+int go_okdisk_host_allowed(const od_uri *u, int allow_hostnames);
+/* 1 when this store allows well-validated DNS/mDNS hostnames for authorized okdisk endpoints. */
+int go_store_okdisk_allow_hostnames(const go_store *s);
+/* Constant-time verification of the per-launch roots-save capability (1 if valid, else 0). */
+int go_store_check_roots_cap(const go_store *s, const char *token);
 void go_store_free(go_store *s);
 const go_layout *go_store_layout(const go_store *s);
 
@@ -105,12 +125,17 @@ void go_store_get(go_store *s, go_file *out);
  * (err set; config.json unchanged). fn returns nonzero to abort (returned as is). */
 int go_store_update(go_store *s, int (*fn)(go_file *f, void *arg), void *arg, sqlite3 *db, pthread_mutex_t *dbmu,
                     char *param, size_t pcap, char *err, size_t errcap);
+/* Same as go_store_update; when refresh_okdisk_grants is nonzero, replaces the store's
+ * config-derived okdisk allowlist atomically after config.json is durably written with only the
+ * okdisk:// roots now saved in config.json (preserving CLI --okdisk grants). */
+int go_store_update_ex(go_store *s, int (*fn)(go_file *f, void *arg), void *arg, sqlite3 *db, pthread_mutex_t *dbmu,
+                       int refresh_okdisk_grants, char *param, size_t pcap, char *err, size_t errcap);
 
 /* The catalog copy of the current file (syncCatalogConfig), with dbmu held by the caller. */
 int go_store_sync_catalog_locked(go_store *s, sqlite3 *db);
 
 /* 1 when uri is an okdisk:// root at or below an endpoint the operator authorized. */
-int go_store_okdisk_allowed(const go_store *s, const char *uri);
+int go_store_okdisk_allowed(go_store *s, const char *uri);
 
 /* A live check of role (0..GO_ROLES-1) with the current path: local directories by their
  * marker, authorized okdisk roots by reading their marker over OKDisk, anything else offline.
@@ -118,10 +143,17 @@ int go_store_okdisk_allowed(const go_store *s, const char *uri);
 void go_store_root(go_store *s, int role, go_root_view *v);
 /* The same for a path that is not (yet) configured. */
 void go_root_check(go_store *s, int role, const char *path, go_root_view *v);
+/* Same as go_root_check; when cap_ok is nonzero (a capability-verified owner PUT /api/storage/roots
+ * save), validates and probes a requested okdisk:// root temporarily without modifying the
+ * daemon's persistent allowlist. */
+void go_root_check_ex(go_store *s, int role, const char *path, int cap_ok, go_root_view *v);
 
 /* An OKDisk client for an authorized okdisk:// path and role (identity: this library). NULL
  * when the path is not authorized or od_open refuses it (err set). */
 od_client *go_store_okdisk(go_store *s, const char *path, int role, char *err, size_t errcap);
+/* Same as go_store_okdisk; when cap_ok is nonzero (capability-verified owner PUT /api/storage/roots),
+ * opens a temporary client for a well-validated okdisk:// URI without mutating s->allow. */
+od_client *go_store_okdisk_for_save(go_store *s, const char *path, int role, int cap_ok, char *err, size_t errcap);
 
 /* Role index of a name, or -1. */
 int go_role_index(const char *name);

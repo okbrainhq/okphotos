@@ -2,11 +2,13 @@
 #import "AppConfigInternal.h"
 #import "Launcher.h"
 #import "MenuApp.h"
+#include <CommonCrypto/CommonDigest.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <libproc.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -64,7 +66,8 @@ static NSString *pidExecutablePath(pid_t pid) {
     return [[NSString alloc] initWithBytes:buf length:(NSUInteger)len encoding:NSUTF8StringEncoding];
 }
 
-static NSDictionary *httpJSON(uint16_t port, NSString *method, NSString *path, NSString *body, int *outCode) {
+static NSDictionary *httpJSONHeaders(uint16_t port, NSString *method, NSString *path, NSString *body,
+                                     NSDictionary<NSString *, NSString *> *extraHeaders, int *outCode) {
     if (outCode) *outCode = 0;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return nil;
@@ -77,6 +80,9 @@ static NSDictionary *httpJSON(uint16_t port, NSString *method, NSString *path, N
     if (body) {
         [req appendFormat:@"X-OKPhotos: 1\r\nContent-Type: application/json\r\nContent-Length: %lu\r\n",
          (unsigned long)bodyData.length];
+    }
+    for (NSString *k in extraHeaders) {
+        [req appendFormat:@"%@: %@\r\n", k, extraHeaders[k]];
     }
     [req appendString:@"\r\n"];
     NSMutableData *wire = [[req dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
@@ -131,6 +137,244 @@ static NSDictionary *httpJSON(uint16_t port, NSString *method, NSString *path, N
     return [json isKindOfClass:NSDictionary.class] ? json : nil;
 }
 
+static NSDictionary *httpJSON(uint16_t port, NSString *method, NSString *path, NSString *body, int *outCode) {
+    return httpJSONHeaders(port, method, path, body, nil, outCode);
+}
+
+static NSString *extractRootsCap(NSURL *url) {
+    NSString *frag = url.fragment;
+    if (![frag hasPrefix:@"okphotos-cap="]) return nil;
+    NSString *tok = [frag substringFromIndex:[@"okphotos-cap=" length]];
+    if (tok.length != 64) return nil;
+    for (NSUInteger i = 0; i < 64; i++) {
+        unichar c = [tok characterAtIndex:i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return nil;
+    }
+    return tok;
+}
+
+static NSString *processCommandLine(pid_t pid) {
+    NSTask *t = [[NSTask alloc] init];
+    t.executableURL = [NSURL fileURLWithPath:@"/bin/ps"];
+    t.arguments = @[@"-p", [NSString stringWithFormat:@"%d", pid], @"-o", @"command="];
+    NSPipe *p = [NSPipe pipe];
+    t.standardOutput = p;
+    if (![t launchAndReturnError:nil]) return nil;
+    NSData *d = [p.fileHandleForReading readDataToEndOfFile];
+    [t waitUntilExit];
+    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+}
+
+static NSString *sha256Hex(NSData *data) {
+    unsigned char dig[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, dig);
+    char hex[65];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", dig[i]);
+    return [NSString stringWithUTF8String:hex];
+}
+
+static NSString *urlDecodeQueryValue(NSString *raw) {
+    NSString *sp = [raw stringByReplacingOccurrencesOfString:@"+" withString:@" "];
+    return [sp stringByRemovingPercentEncoding] ?: sp;
+}
+
+static NSDictionary<NSString *, NSString *> *parseQuery(NSString *qs) {
+    NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+    for (NSString *pair in [qs componentsSeparatedByString:@"&"]) {
+        NSRange eq = [pair rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        NSString *k = urlDecodeQueryValue([pair substringToIndex:eq.location]);
+        NSString *v = urlDecodeQueryValue([pair substringFromIndex:eq.location + 1]);
+        out[k] = v;
+    }
+    return out;
+}
+
+// Minimal in-memory loopback OKDisk v1 server for integrated macOS lifecycle tests.
+@interface OPMockOKDiskServer : NSObject
+@property(nonatomic, readonly) uint16_t port;
+- (instancetype)initWithShares:(NSArray<NSString *> *)shareNames;
+- (void)stop;
+@end
+
+@implementation OPMockOKDiskServer {
+    int _listenFD;
+    _Atomic int _stop;
+    NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSData *> *> *_shares;
+    NSLock *_lock;
+}
+
+- (instancetype)initWithShares:(NSArray<NSString *> *)shareNames {
+    if ((self = [super init])) {
+        _lock = [[NSLock alloc] init];
+        _shares = [NSMutableDictionary dictionary];
+        for (NSString *s in shareNames) _shares[s] = [NSMutableDictionary dictionary];
+        _port = reservePort(&_listenFD);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [self acceptLoop];
+        });
+    }
+    return self;
+}
+
+- (void)stop {
+    if (atomic_exchange(&_stop, 1) == 0 && _listenFD >= 0) {
+        shutdown(_listenFD, SHUT_RDWR);
+        close(_listenFD);
+        _listenFD = -1;
+    }
+}
+
+- (void)sendReply:(int)fd status:(int)status headers:(NSString *)extra body:(NSData *)body {
+    NSMutableString *hdr = [NSMutableString stringWithFormat:
+        @"HTTP/1.1 %d %@\r\nX-OKDisk-API: 1\r\nConnection: close\r\n",
+        status, status == 200 ? @"OK" : status == 204 ? @"No Content" : @"Error"];
+    if (extra.length) [hdr appendString:extra];
+    if (status != 204) [hdr appendFormat:@"Content-Length: %lu\r\n", (unsigned long)body.length];
+    [hdr appendString:@"\r\n"];
+    NSMutableData *wire = [[hdr dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    if (body.length && status != 204) [wire appendData:body];
+    const uint8_t *p = wire.bytes;
+    size_t sent = 0;
+    while (sent < wire.length) {
+        ssize_t n = send(fd, p + sent, wire.length - sent, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+}
+
+- (void)handleClient:(int)fd {
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+    NSMutableData *raw = [NSMutableData data];
+    char buf[4096];
+    NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
+    NSRange split = {NSNotFound, 0};
+    while (raw.length < 1024 * 1024) {
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        [raw appendBytes:buf length:(NSUInteger)n];
+        split = [raw rangeOfData:sep options:0 range:NSMakeRange(0, raw.length)];
+        if (split.location != NSNotFound) break;
+    }
+    if (split.location == NSNotFound) { close(fd); return; }
+    NSString *head = [[NSString alloc] initWithData:[raw subdataWithRange:NSMakeRange(0, split.location)]
+                                           encoding:NSUTF8StringEncoding];
+    NSArray<NSString *> *lines = [head componentsSeparatedByString:@"\r\n"];
+    NSArray<NSString *> *parts = [lines.firstObject componentsSeparatedByString:@" "];
+    if (parts.count < 2) { close(fd); return; }
+    NSString *method = parts[0];
+    NSString *target = parts[1];
+    NSUInteger contentLen = 0;
+    for (NSUInteger i = 1; i < lines.count; i++) {
+        if ([lines[i].lowercaseString hasPrefix:@"content-length:"]) {
+            contentLen = (NSUInteger)strtoull([lines[i] substringFromIndex:15].UTF8String, NULL, 10);
+        }
+    }
+    NSUInteger bodyStart = NSMaxRange(split);
+    NSMutableData *body = [[raw subdataWithRange:NSMakeRange(bodyStart, raw.length - bodyStart)] mutableCopy];
+    while (body.length < contentLen) {
+        ssize_t n = recv(fd, buf, MIN(sizeof(buf), contentLen - body.length), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        [body appendBytes:buf length:(NSUInteger)n];
+    }
+    NSRange qmark = [target rangeOfString:@"?"];
+    NSString *pathPart = qmark.location == NSNotFound ? target : [target substringToIndex:qmark.location];
+    NSString *qs = qmark.location == NSNotFound ? @"" : [target substringFromIndex:qmark.location + 1];
+    NSDictionary<NSString *, NSString *> *q = parseQuery(qs);
+    NSString *root = q[@"root"] ?: @"";
+    NSString *rel = q[@"path"] ?: @"";
+    NSString *to = q[@"to"] ?: @"";
+
+    [_lock lock];
+    NSMutableDictionary<NSString *, NSData *> *files = _shares[root];
+    if (!files) {
+        [_lock unlock];
+        [self sendReply:fd status:404 headers:@"Content-Type: application/json\r\n"
+                   body:[@"{\"error\":\"missing\"}" dataUsingEncoding:NSUTF8StringEncoding]];
+        close(fd);
+        return;
+    }
+    if ([method isEqualToString:@"GET"] && [pathPart isEqualToString:@"/_okdisk/v1/stat"]) {
+        if (rel.length == 0) {
+            [_lock unlock];
+            [self sendReply:fd status:200 headers:@"Content-Type: application/json\r\n"
+                       body:[@"{\"size\":0,\"mtime\":1700000000,\"dir\":true}" dataUsingEncoding:NSUTF8StringEncoding]];
+        } else if (files[rel]) {
+            NSUInteger sz = files[rel].length;
+            [_lock unlock];
+            NSString *js = [NSString stringWithFormat:@"{\"size\":%lu,\"mtime\":1700000000,\"dir\":false}", (unsigned long)sz];
+            [self sendReply:fd status:200 headers:@"Content-Type: application/json\r\n"
+                       body:[js dataUsingEncoding:NSUTF8StringEncoding]];
+        } else {
+            [_lock unlock];
+            [self sendReply:fd status:404 headers:@"Content-Type: application/json\r\n"
+                       body:[@"{\"error\":\"missing\"}" dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+    } else if ([method isEqualToString:@"GET"] && [pathPart isEqualToString:@"/_okdisk/v1/file"]) {
+        NSData *d = files[rel];
+        [_lock unlock];
+        if (!d) {
+            [self sendReply:fd status:404 headers:@"Content-Type: application/json\r\n"
+                       body:[@"{\"error\":\"missing\"}" dataUsingEncoding:NSUTF8StringEncoding]];
+        } else {
+            NSString *hdr = [NSString stringWithFormat:@"X-Content-SHA256: %@\r\n", sha256Hex(d)];
+            [self sendReply:fd status:200 headers:hdr body:d];
+        }
+    } else if ([method isEqualToString:@"POST"] && ([pathPart isEqualToString:@"/_okdisk/v1/init"] ||
+                                                    [pathPart isEqualToString:@"/_okdisk/v1/put"])) {
+        if (files[rel]) {
+            [_lock unlock];
+            [self sendReply:fd status:409 headers:@"Content-Type: application/json\r\n"
+                       body:[@"{\"error\":\"exists\"}" dataUsingEncoding:NSUTF8StringEncoding]];
+        } else {
+            files[rel] = [body copy];
+            [_lock unlock];
+            [self sendReply:fd status:204 headers:nil body:nil];
+        }
+    } else if ([method isEqualToString:@"POST"] && [pathPart isEqualToString:@"/_okdisk/v1/rename"]) {
+        if (!files[rel]) {
+            [_lock unlock];
+            [self sendReply:fd status:404 headers:@"Content-Type: application/json\r\n"
+                       body:[@"{\"error\":\"missing\"}" dataUsingEncoding:NSUTF8StringEncoding]];
+        } else {
+            files[to] = files[rel];
+            [files removeObjectForKey:rel];
+            [_lock unlock];
+            [self sendReply:fd status:204 headers:nil body:nil];
+        }
+    } else if ([method isEqualToString:@"POST"] && [pathPart isEqualToString:@"/_okdisk/v1/remove"]) {
+        [files removeObjectForKey:rel];
+        [_lock unlock];
+        [self sendReply:fd status:204 headers:nil body:nil];
+    } else if ([method isEqualToString:@"POST"] && ([pathPart isEqualToString:@"/_okdisk/v1/mkdir"] ||
+                                                    [pathPart isEqualToString:@"/_okdisk/v1/rmdir"])) {
+        [_lock unlock];
+        [self sendReply:fd status:204 headers:nil body:nil];
+    } else {
+        [_lock unlock];
+        [self sendReply:fd status:400 headers:@"Content-Type: application/json\r\n"
+                   body:[@"{\"error\":\"invalid\"}" dataUsingEncoding:NSUTF8StringEncoding]];
+    }
+    close(fd);
+}
+
+- (void)acceptLoop {
+    while (!atomic_load(&_stop)) {
+        int client = accept(_listenFD, NULL, NULL);
+        if (client < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        [self handleClient:client];
+    }
+}
+
+@end
+
 static NSDictionary *fetchStatus(uint16_t port) {
     return httpJSON(port, @"GET", @"/api/status", nil, NULL);
 }
@@ -165,15 +409,23 @@ static void testBundle(NSURL *scratch, OPConfigFactory makeConfig, uint16_t defa
     NSString *error = nil;
     OPConfig *defaults = makeConfig(bundle, @[], &error);
     CHECK(defaults != nil && defaults.port == defaultPort, error ?: @"Default port");
-    CHECK(defaults.initialBackend == OPBackendGo, @"Default backend must be Go");
+    if (![NSFileManager.defaultManager fileExistsAtPath:defaults.backendPreferenceURL.path]) {
+        CHECK(defaults.initialBackend == OPBackendGo, @"Default backend must be Go when no preference exists");
+    }
     CHECK([defaults.root.lastPathComponent isEqualToString:@"OKPhotos"] &&
           [defaults.root.URLByDeletingLastPathComponent.lastPathComponent isEqualToString:@"Logs"], @"Private default root in ~/Library/Logs");
-    CHECK([defaults.command containsObject:@"--state"] && [defaults.command containsObject:@"--cache"], @"STATE and CACHE are passed explicitly");
+    NSArray<NSString *> *goDefaults = [defaults commandForBackend:OPBackendGo];
+    CHECK([goDefaults containsObject:@"--state"] && [goDefaults containsObject:@"--cache"], @"STATE and CACHE are passed explicitly");
     NSArray<NSString *> *cDefaults = [defaults commandForBackend:OPBackendC];
     CHECK([cDefaults.firstObject hasSuffix:@"/Contents/Helpers/okphotos-native"] &&
           [cDefaults containsObject:@"--state"] && [cDefaults containsObject:@"--cache"] &&
+          [cDefaults containsObject:@"--okdisk-mac-app"] &&
           ![cDefaults containsObject:@"--root"] && ![cDefaults containsObject:@"--okdisk"] &&
-          ![cDefaults containsObject:@"--okdisk-from-config"], @"C backend command must use shared state/cache with no implicit OkDisk grants");
+          ![cDefaults containsObject:@"--okdisk-from-config"],
+          @"C backend command must use shared state/cache with --okdisk-mac-app only");
+    CHECK(![goDefaults containsObject:@"--okdisk-mac-app"] &&
+          ![goDefaults containsObject:@"--okdisk-from-config"],
+          @"Go backend command must not receive C-only OkDisk flags");
     NSBundle *emptyBundle = [NSBundle bundleWithURL:scratch];
     CHECK(makeConfig(emptyBundle, @[], &error) == nil && [error hasPrefix:@"Incomplete "],
           @"Missing packaged dependencies must fail cleanly");
@@ -399,6 +651,39 @@ static void testDualBackendSwitching(NSURL *scratch, OPConfigFactory makeConfig,
               @"Go must see settings written by C");
     }
 
+    // In integrated mode, verify:
+    //  a) Normal Go UI setup of an okdisk:// backup root -> Go->C switch / relaunch brings it
+    //     online automatically without further intervention.
+    //  b) Standalone CLI default deny: running okphotos-native directly without --okdisk /
+    //     --okdisk-from-config keeps configured okdisk:// roots offline with ZERO connections.
+    //  c) Per-launch capability privacy & boundary: C browserURL carries #okphotos-cap=<64-hex>
+    //     (Go has no fragment); token is NOT in argv or service.log; plain HTTP PUT (no cap or
+    //     wrong cap) is refused (400) with ZERO outbound connections.
+    //  d) Owner Settings save WITH capability: adding a brand-new okdisk://localhost:... root
+    //     (real DNS hostname resolution) initializes marker, authorizes ONLY the saved root
+    //     immediately, failed saves authorize nothing, and removing the root revokes its grant.
+    //  e) Saved .local mDNS & DNS hostnames authorized in Mac C mode, malformed/octal IPs refused.
+    //  f) Offline recovery: stopping the okdisk server causes live checks to report offline
+    //     (not not_authorized), and launching C while offline does not block startup.
+    OPMockOKDiskServer *mockOKD = nil;
+    int trapFD = -1;
+    uint16_t trapPort = 0;
+    NSString *backupOKD = nil;
+    if (integrated) {
+        mockOKD = [[OPMockOKDiskServer alloc] initWithShares:@[@"BackupShare", @"PreviewsShare", @"UnusedShare"]];
+        backupOKD = [NSString stringWithFormat:@"okdisk://127.0.0.1:%u/BackupShare", mockOKD.port];
+        // Configure okdisk:// backup root via Go UI API while Go is running (before stopping Go).
+        int code = 0;
+        NSString *setBackupJSON = [NSString stringWithFormat:
+            @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"create_markers\":true}",
+            workingDir.path.stringByStandardizingPath,
+            pickedDir.path.stringByStandardizingPath,
+            backupOKD];
+        NSDictionary *goRoots = httpJSON(port, @"PUT", @"/api/storage/roots", setBackupJSON, &code);
+        CHECK(goRoots != nil && code == 200, @"Go must configure and initialize okdisk:// backup root");
+        CHECK(ctrl.launcher.browserURL.fragment == nil, @"Go browserURL must not carry a capability fragment");
+    }
+
     // 4. Stop Go, switch to C while stopped (no confirm, keeps stopped), then simulate relaunch.
     [ctrl stop:nil];
     phase(ctrl.launcher, OPStopped, 21);
@@ -408,18 +693,40 @@ static void testDualBackendSwitching(NSURL *scratch, OPConfigFactory makeConfig,
     CHECK(ctrl.backend == OPBackendC && ctrl.launcher.phase == OPStopped && ctrl.launcher.pid == 0,
           @"Switching while stopped must keep daemon stopped");
 
-    // In integrated mode, also prove C never implicitly contacts okdisk:// roots in config.json.
-    int trapFD = -1;
-    uint16_t trapPort = 0;
     if (integrated) {
         trapPort = reservePort(&trapFD);
         NSURL *cfgPath = [cfg.stateURL URLByAppendingPathComponent:@"config.json"];
-        NSData *rawCfg = [NSData dataWithContentsOfURL:cfgPath];
-        NSMutableDictionary *parsed = [[NSJSONSerialization JSONObjectWithData:rawCfg options:NSJSONReadingMutableContainers error:nil] mutableCopy];
+        NSData *savedCfg = [NSData dataWithContentsOfURL:cfgPath];
+        NSMutableDictionary *parsed = [[NSJSONSerialization JSONObjectWithData:savedCfg options:NSJSONReadingMutableContainers error:nil] mutableCopy];
         CHECK(parsed != nil && [parsed[@"roots"] isKindOfClass:NSMutableDictionary.class], @"Load Go config.json");
-        parsed[@"roots"][@"backup"] = [NSString stringWithFormat:@"okdisk://127.0.0.1:%u/TrapShare", trapPort];
-        NSData *updated = [NSJSONSerialization dataWithJSONObject:parsed options:NSJSONWritingPrettyPrinted error:nil];
-        CHECK([updated writeToURL:cfgPath atomically:YES], @"Write okdisk:// backup root into config.json");
+
+        // (b) Standalone CLI default deny against trapPort.
+        parsed[@"roots"][@"previews"] = [NSString stringWithFormat:@"okdisk://127.0.0.1:%u/TrapShare", trapPort];
+        NSData *trapCfg = [NSJSONSerialization dataWithJSONObject:parsed options:NSJSONWritingPrettyPrinted error:nil];
+        CHECK([trapCfg writeToURL:cfgPath atomically:YES], @"Write trap okdisk:// previews root into config.json");
+        NSString *cBin = [[app URLByAppendingPathComponent:@"Contents/Helpers/okphotos-native"] path];
+        uint16_t cliPort = scratchPort();
+        NSURL *cliRoot = [scratch URLByAppendingPathComponent:@"CLI Default Deny"];
+        OPLauncher *cliL = launcher(cliRoot, cliPort,
+                                    @[cBin, @"--state", cfg.stateURL.path, @"--cache", cfg.cacheURL.path,
+                                      @"--port", [@(cliPort) stringValue]], 30, 20);
+        [cliL start];
+        phase(cliL, OPReady, 31);
+        NSDictionary *cliRoots = httpJSON(cliPort, @"GET", @"/api/storage/roots", nil, NULL);
+        BOOL sawOfflineTrap = NO;
+        for (NSDictionary *entry in cliRoots[@"roots"]) {
+            if ([entry[@"role"] isEqualToString:@"previews"] && [entry[@"state"] isEqualToString:@"offline"]) {
+                sawOfflineTrap = YES;
+            }
+        }
+        CHECK(sawOfflineTrap, @"Standalone CLI C daemon must keep ungranted okdisk:// root offline");
+        struct pollfd tp = { .fd = trapFD, .events = POLLIN };
+        CHECK(poll(&tp, 1, 150) == 0, @"Standalone CLI C daemon must make ZERO connections to ungranted okdisk:// roots");
+        [cliL stop];
+        phase(cliL, OPStopped, 21);
+
+        // Restore Go-saved config.json (with owner-configured backupOKD, no trap previews).
+        CHECK([savedCfg writeToURL:cfgPath atomically:YES], @"Restore saved config.json");
     }
 
     // Simulate relaunch: fresh OPPhotosConfig + OPMenuController picks up persisted C backend.
@@ -442,25 +749,126 @@ static void testDualBackendSwitching(NSURL *scratch, OPConfigFactory makeConfig,
     CHECK([pidExecutablePath(relaunchCtrl.launcher.pid) hasSuffix:@"/Contents/Helpers/okphotos-native"],
           @"Relaunched app must launch persisted C backend");
     if (integrated) {
+        // (a) Saved owner-configured okdisk:// backup root must be online automatically.
         NSDictionary *rootsResp = httpJSON(port, @"GET", @"/api/storage/roots", nil, NULL);
-        BOOL sawOfflineBackup = NO;
+        BOOL sawOnlineBackup = NO;
         for (NSDictionary *entry in rootsResp[@"roots"]) {
-            if ([entry[@"role"] isEqualToString:@"backup"] && [entry[@"state"] isEqualToString:@"offline"]) {
-                sawOfflineBackup = YES;
+            if ([entry[@"role"] isEqualToString:@"backup"] && [entry[@"state"] isEqualToString:@"online"]) {
+                sawOnlineBackup = YES;
             }
         }
-        CHECK(sawOfflineBackup, @"C backend must keep ungranted okdisk:// root offline");
-        struct pollfd p = { .fd = trapFD, .events = POLLIN };
-        CHECK(poll(&p, 1, 150) == 0, @"C backend must make ZERO implicit connections to okdisk:// roots");
+        CHECK(sawOnlineBackup, @"Mac app C backend must auto-authorize existing owner-configured okdisk:// root on launch");
+
+        // (c) Capability token privacy + plain HTTP refusal with ZERO connections.
+        NSString *cap = extractRootsCap(relaunchCtrl.launcher.browserURL);
+        CHECK(cap != nil, @"Mac app C browserURL must carry a valid 64-hex #okphotos-cap fragment");
+        NSString *cLog = [NSString stringWithContentsOfURL:relaunchCtrl.launcher.logURL encoding:NSUTF8StringEncoding error:nil];
+        CHECK(cLog != nil && ![cLog containsString:cap], @"Per-launch capability must never appear in service.log");
+        NSString *cArgv = processCommandLine(relaunchCtrl.launcher.pid);
+        CHECK(cArgv != nil && ![cArgv containsString:cap], @"Per-launch capability must never appear in daemon argv");
+
+        int code = 0;
+        NSString *rogueBody = [NSString stringWithFormat:
+            @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":\"okdisk://127.0.0.1:%u/RogueShare\"}",
+            workingDir.path.stringByStandardizingPath,
+            pickedDir.path.stringByStandardizingPath,
+            backupOKD, trapPort];
+        CHECK(httpJSON(port, @"PUT", @"/api/storage/roots", rogueBody, &code) == nil && code == 400,
+              @"Plain HTTP PUT without capability must be refused (400)");
+        CHECK(httpJSONHeaders(port, @"PUT", @"/api/storage/roots", rogueBody,
+                              @{@"X-OKPhotos-Roots-Cap": @"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}, &code) == nil && code == 400,
+              @"PUT with wrong capability must be refused (400)");
+        struct pollfd tp = { .fd = trapFD, .events = POLLIN };
+        CHECK(poll(&tp, 1, 150) == 0, @"Refused PUTs must make ZERO outbound connections");
         close(trapFD);
         trapFD = -1;
+
+        // (d) Owner save WITH capability: failed save (missing marker without create_markers -> 409)
+        //     must NOT persistently authorize UnusedShare; successful save of a brand-new DNS
+        //     okdisk://localhost:<port>/PreviewsShare initializes marker and comes online immediately;
+        //     removing previews revokes its grant immediately.
+        NSString *unusedOKD = [NSString stringWithFormat:@"okdisk://localhost:%u/UnusedShare", mockOKD.port];
+        NSString *unusedBody = [NSString stringWithFormat:
+            @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":\"%@\"}",
+            workingDir.path.stringByStandardizingPath, pickedDir.path.stringByStandardizingPath, backupOKD, unusedOKD];
+        CHECK(httpJSONHeaders(port, @"PUT", @"/api/storage/roots", unusedBody, @{@"X-OKPhotos-Roots-Cap": cap}, &code) == nil && code == 409,
+              @"Cap-authorized PUT without create_markers on unmarked share must return 409 marker_missing");
+        CHECK(httpJSON(port, @"PUT", @"/api/storage/roots", unusedBody, &code) == nil && code == 400,
+              @"Failed cap-authorized PUT must NOT persistently grant UnusedShare");
+
+        NSString *previewsOKD = [NSString stringWithFormat:@"okdisk://localhost:%u/PreviewsShare", mockOKD.port];
+        NSString *addPreviewsBody = [NSString stringWithFormat:
+            @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":\"%@\",\"create_markers\":true}",
+            workingDir.path.stringByStandardizingPath, pickedDir.path.stringByStandardizingPath, backupOKD, previewsOKD];
+        NSDictionary *addedResp = httpJSONHeaders(port, @"PUT", @"/api/storage/roots", addPreviewsBody, @{@"X-OKPhotos-Roots-Cap": cap}, &code);
+        CHECK(addedResp != nil && code == 200, @"Cap-authorized owner PUT must add brand-new DNS okdisk://localhost previews share");
+        NSDictionary *afterAdd = httpJSON(port, @"GET", @"/api/storage/roots", nil, NULL);
+        BOOL sawOnlinePreviews = NO;
+        for (NSDictionary *entry in afterAdd[@"roots"]) {
+            if ([entry[@"role"] isEqualToString:@"previews"] && [entry[@"state"] isEqualToString:@"online"]) {
+                sawOnlinePreviews = YES;
+            }
+        }
+        CHECK(sawOnlinePreviews, @"Newly saved DNS okdisk://localhost previews root must be online immediately");
+
+        // Removing previews with capability must immediately revoke its grant.
+        NSString *clearPreviewsBody = [NSString stringWithFormat:
+            @"{\"working\":\"%@\",\"picked\":\"%@\",\"backup\":\"%@\",\"previews\":null}",
+            workingDir.path.stringByStandardizingPath, pickedDir.path.stringByStandardizingPath, backupOKD];
+        CHECK(httpJSONHeaders(port, @"PUT", @"/api/storage/roots", clearPreviewsBody, @{@"X-OKPhotos-Roots-Cap": cap}, &code) != nil && code == 200,
+              @"Cap-authorized PUT must clear previews root");
+        CHECK(httpJSON(port, @"PUT", @"/api/storage/roots", addPreviewsBody, &code) == nil && code == 400,
+              @"Clearing previews root with capability must immediately revoke its okdisk grant");
     }
 
     CHECK(![relaunchCtrl beginQuit], @"Quit while running must wait for graceful shutdown");
     CHECK(waitFor(21, ^BOOL{ return finishedQuit && relaunchCtrl.launcher.pid == 0; }),
           @"Graceful quit must finish after C daemon stops");
     CHECK(portFree(port), @"Port must be free after quit");
-    printf("OKPhotos dual-backend switching (%s): Go -> C -> Go, persistence, OkDisk safety and quit passed\n",
+
+    if (integrated) {
+        // (e) Saved .local mDNS hostname authorized in Mac C mode, while octal IP lookalike stays refused.
+        NSURL *cfgPath = [relaunchCfg.stateURL URLByAppendingPathComponent:@"config.json"];
+        NSData *rawCfg = [NSData dataWithContentsOfURL:cfgPath];
+        NSMutableDictionary *parsed = [[NSJSONSerialization JSONObjectWithData:rawCfg options:NSJSONReadingMutableContainers error:nil] mutableCopy];
+        parsed[@"roots"][@"previews"] = @"okdisk://azero2.local:18973/PrevShare";
+        NSData *localCfg = [NSJSONSerialization dataWithJSONObject:parsed options:NSJSONWritingPrettyPrinted error:nil];
+        CHECK([localCfg writeToURL:cfgPath atomically:YES], @"Write saved .local previews root into config.json");
+
+        // (f) Offline recovery: stop mockOKD before restart; daemon must still start cleanly and report offline.
+        [mockOKD stop];
+        error = nil;
+        OPConfig *restartCfg = makeConfig(bundle, @[@"--state-root", root.path, @"--port", [@(port) stringValue]], &error);
+        CHECK(restartCfg != nil && restartCfg.initialBackend == OPBackendC, @"Restart keeps persisted C backend");
+        OPMenuController *restartCtrl = [[OPMenuController alloc] initWithName:@"OKPhotos"
+                                                                     openTitle:@"Open OKPhotos"
+                                                                        config:restartCfg
+                                                                   configError:nil
+                                                                    startGrace:30
+                                                                     stopGrace:20
+                                                                        button:button];
+        [launchers addObject:restartCtrl.launcher];
+        __block BOOL restartQuit = NO;
+        restartCtrl.didFinishQuit = ^{ restartQuit = YES; };
+        [restartCtrl startInitial];
+        phase(restartCtrl.launcher, OPReady, 31);
+        NSString *logText = [NSString stringWithContentsOfURL:restartCtrl.launcher.logURL encoding:NSUTF8StringEncoding error:nil];
+        CHECK([logText containsString:@"okdisk endpoint authorized by the operator (--okdisk-mac-app): okdisk://azero2.local:18973/PrevShare"],
+              @"Mac app C backend must authorize saved mDNS .local hostname");
+        NSDictionary *offlineResp = httpJSON(port, @"GET", @"/api/storage/roots", nil, NULL);
+        BOOL backupOfflineNotUnauth = NO;
+        for (NSDictionary *entry in offlineResp[@"roots"]) {
+            if ([entry[@"role"] isEqualToString:@"backup"] && [entry[@"state"] isEqualToString:@"offline"] &&
+                ![entry[@"error"] containsString:@"not authorized"]) {
+                backupOfflineNotUnauth = YES;
+            }
+        }
+        CHECK(backupOfflineNotUnauth, @"Offline authorized okdisk:// root must report offline (not not_authorized)");
+        CHECK(![restartCtrl beginQuit], @"Quit after offline restart test");
+        CHECK(waitFor(21, ^BOOL{ return restartQuit && restartCtrl.launcher.pid == 0; }), @"Clean quit after offline restart test");
+        CHECK(portFree(port), @"Port free after offline restart test");
+    }
+    printf("OKPhotos dual-backend switching (%s): Go -> C -> Go, persistence, OkDisk auto/DNS/cap/CLI-deny and quit passed\n",
            integrated ? "integrated" : "stand-ins");
 }
 
