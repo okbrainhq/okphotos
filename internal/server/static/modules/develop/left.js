@@ -23,6 +23,7 @@ export function buildLeft(h) {
   const pasteBtn = button("Paste", () => h.onPaste(), {glyph: "paste", cls: "small", keys: "Mod+Shift+V", title: "Paste settings"});
   const syncBtn = button("Sync…", () => h.onSync(), {glyph: "refresh", cls: "small", keys: "Mod+Shift+S", title: "Sync settings to the other selected photos"});
   const resetBtn = button("Reset", () => h.onReset(), {cls: "small destructive", title: "Reset all settings to the image defaults"});
+  const resetLabel = resetBtn.querySelector("span") || resetBtn;
   copyBtn.dataset.action = "copy";
   pasteBtn.dataset.action = "paste";
   syncBtn.dataset.action = "sync";
@@ -31,55 +32,75 @@ export function buildLeft(h) {
   const node = el("div.dev-left",
     panelSection("Photo", info, {id: "dev-left-photo"}),
     panelSection("Presets", presetList, {actions: [addPreset], id: "dev-left-presets"}),
-    panelSection("History", el("div", historyList, savedHead, savedList), {actions: [undoBtn, redoBtn], id: "dev-left-history"}),
-    panelSection("Settings", el("div.dev-actions", el("div.dev-row.wrap", copyBtn, pasteBtn, syncBtn, resetBtn), clip), {id: "dev-left-settings"}));
+    panelSection("Settings", el("div.dev-actions", el("div.dev-action-grid", copyBtn, pasteBtn, syncBtn, resetBtn), clip), {id: "dev-left-settings"}),
+    panelSection("History", el("div", historyList, savedHead, savedList), {actions: [undoBtn, redoBtn], id: "dev-left-history"}));
 
   let disabled = false;
   let canBatch = false;
   let syncCount = 0;
   let selectedCount = 0;
+  const infoRows = []; // [{dt, dd}]
+  const historyRows = []; // [{li, btn, label}]
+  const savedRows = []; // [{li, btn, label, meta}]
+
+  const setBtnDisabled = (btn, off) => { if (btn.disabled !== off) btn.disabled = off; };
 
   function paintControls() {
     const multi = selectedCount > 1;
     const singleEditable = !disabled && !multi;
     const batchAllowed = multi ? canBatch : !disabled;
 
-    copyBtn.disabled = !singleEditable;
+    setBtnDisabled(copyBtn, !singleEditable);
     setTip(copyBtn, multi ? "Select a single photo to copy its settings" : "Copy settings", "Mod+Shift+C");
 
-    pasteBtn.disabled = !batchAllowed;
+    setBtnDisabled(pasteBtn, !batchAllowed);
     setTip(pasteBtn, multi ? `Paste settings to all ${selectedCount.toLocaleString("en-US")} selected photos` : "Paste settings", "Mod+Shift+V");
 
-    syncBtn.disabled = disabled || syncCount < 1;
-    setTip(syncBtn, syncCount ? `Sync settings to the ${syncCount.toLocaleString("en-US")} other selected photo${syncCount === 1 ? "" : "s"}` : "Select multiple photos in the filmstrip or Library to sync", "Mod+Shift+S");
+    setBtnDisabled(syncBtn, disabled || !multi || syncCount < 1);
+    setTip(syncBtn, multi && syncCount ? `Sync settings to the ${syncCount.toLocaleString("en-US")} other selected photo${syncCount === 1 ? "" : "s"}` : "Select multiple photos in the filmstrip or Library to sync", "Mod+Shift+S");
 
-    resetBtn.disabled = !batchAllowed;
-    setText(resetBtn, multi ? "Reset all" : "Reset");
+    setBtnDisabled(resetBtn, !batchAllowed);
+    setText(resetLabel, multi ? "Reset all" : "Reset");
     setTip(resetBtn, multi ? `Reset all ${selectedCount.toLocaleString("en-US")} selected photos to their initial defaults` : "Reset all settings to the image defaults");
 
-    addPreset.disabled = !singleEditable;
+    setBtnDisabled(addPreset, !singleEditable);
     setTip(addPreset, multi ? "Select a single photo to save a preset" : "Save the current settings as a preset", "Mod+Shift+N");
 
     for (const b of presetList.querySelectorAll("button")) {
-      b.disabled = !batchAllowed;
+      setBtnDisabled(b, !batchAllowed);
     }
     for (const b of historyList.querySelectorAll("button")) {
-      b.disabled = !singleEditable;
+      setBtnDisabled(b, !singleEditable);
     }
     for (const b of savedList.querySelectorAll("button")) {
-      b.disabled = !singleEditable;
+      setBtnDisabled(b, !singleEditable);
     }
   }
 
   return {
     node,
     setInfo(pairs) {
-      info.replaceChildren(...pairs.filter(Boolean).map(([k, v]) => {
-        const text = v ?? "–";
-        const dd = el("dd", text);
-        if (text && text !== "–") setTip(dd, String(text));
-        return [el("dt", k), dd];
-      }).flat());
+      const list = pairs.filter(Boolean);
+      for (let i = 0; i < list.length; i++) {
+        const [k, v] = list[i];
+        const text = String(v ?? "–");
+        let row = infoRows[i];
+        if (!row) {
+          row = {dt: el("dt", k), dd: el("dd", text)};
+          infoRows.push(row);
+          info.append(row.dt, row.dd);
+        } else {
+          setText(row.dt, k);
+          setText(row.dd, text);
+        }
+        if (text && text !== "–") setTip(row.dd, text);
+        else delete row.dd.dataset.tip;
+      }
+      while (infoRows.length > list.length) {
+        const row = infoRows.pop();
+        row.dt.remove();
+        row.dd.remove();
+      }
     },
     setPresets(list, {busy = false} = {}) {
       presetList.replaceChildren();
@@ -98,25 +119,56 @@ export function buildLeft(h) {
     },
     // entries: history entries (oldest first), index: the current one; saved: server items.
     setHistory(entries, index, saved = []) {
-      historyList.replaceChildren();
-      for (let i = entries.length - 1; i >= 0; i--) {
+      const count = entries.length;
+      for (let pos = 0; pos < count; pos++) {
+        const i = count - 1 - pos;
         const e = entries[i];
-        const b = el("button.dev-item", {type: "button", dataset: {step: String(i)}, class: i > index ? "undone" : null, "aria-current": i === index ? "step" : null}, el("span.dev-item-label", e.label));
-        b.addEventListener("click", () => h.onHistory(i));
-        historyList.append(el("li", b));
+        let row = historyRows[pos];
+        if (!row) {
+          const label = el("span.dev-item-label", e.label);
+          const btn = el("button.dev-item", {type: "button"}, label);
+          btn.addEventListener("click", () => h.onHistory(Number(btn.dataset.step)));
+          const li = el("li", btn);
+          row = {li, btn, label};
+          historyRows.push(row);
+          historyList.append(li);
+        } else {
+          setText(row.label, e.label);
+        }
+        row.btn.dataset.step = String(i);
+        row.btn.classList.toggle("undone", i > index);
+        if (i === index) row.btn.setAttribute("aria-current", "step");
+        else row.btn.removeAttribute("aria-current");
       }
+      while (historyRows.length > count) historyRows.pop().li.remove();
+
       savedHead.hidden = !saved.length;
-      savedList.replaceChildren();
-      for (const s of saved) {
+      for (let pos = 0; pos < saved.length; pos++) {
+        const s = saved[pos];
         const when = String(s.at || "").replace("T", " ").replace(/:\d\dZ$/, "");
-        const b = el("button.dev-item", {type: "button", dataset: {rev: String(s.rev)}}, el("span.dev-item-label", s.label), el("span.dev-item-meta", when));
-        setTip(b, `Go back to this saved state (revision ${s.rev})`);
-        b.addEventListener("click", () => h.onSavedHistory(s));
-        savedList.append(el("li", b));
+        let row = savedRows[pos];
+        if (!row) {
+          const label = el("span.dev-item-label", s.label);
+          const meta = el("span.dev-item-meta", when);
+          const btn = el("button.dev-item", {type: "button"}, label, meta);
+          btn.addEventListener("click", () => h.onSavedHistory(btn._savedItem));
+          const li = el("li", btn);
+          row = {li, btn, label, meta};
+          savedRows.push(row);
+          savedList.append(li);
+        } else {
+          setText(row.label, s.label);
+          setText(row.meta, when);
+        }
+        row.btn._savedItem = s;
+        row.btn.dataset.rev = String(s.rev);
+        setTip(row.btn, `Go back to this saved state (revision ${s.rev})`);
       }
+      while (savedRows.length > saved.length) savedRows.pop().li.remove();
+
       if (!globalHistoryBound) {
-        undoBtn.disabled = index <= 0;
-        redoBtn.disabled = index >= entries.length - 1;
+        setBtnDisabled(undoBtn, index <= 0);
+        setBtnDisabled(redoBtn, index >= entries.length - 1);
       }
       paintControls();
     },
@@ -124,8 +176,8 @@ export function buildLeft(h) {
       globalHistoryBound = true;
       const undoTip = hs.undoLabel ? `Undo: ${hs.undoLabel}` : "Nothing to undo";
       const redoTip = hs.redoLabel ? `Redo: ${hs.redoLabel}` : "Nothing to redo";
-      undoBtn.disabled = !hs.canUndo || !!hs.busy;
-      redoBtn.disabled = !hs.canRedo || !!hs.busy;
+      setBtnDisabled(undoBtn, !hs.canUndo || !!hs.busy);
+      setBtnDisabled(redoBtn, !hs.canRedo || !!hs.busy);
       undoBtn.setAttribute("aria-label", undoTip);
       redoBtn.setAttribute("aria-label", redoTip);
       setTip(undoBtn, undoTip, undoKey);
@@ -133,13 +185,17 @@ export function buildLeft(h) {
     },
     setClipboard(text) { setText(clip, text || "Clipboard empty"); },
     setSync(n, totalSelected = n + 1) {
+      if (syncCount === n && selectedCount === totalSelected) return;
       syncCount = n;
       selectedCount = totalSelected;
       paintControls();
     },
     setDisabled(on, {allowBatch = false} = {}) {
-      disabled = !!on;
-      canBatch = !!allowBatch;
+      const nextDisabled = !!on;
+      const nextBatch = !!allowBatch;
+      if (disabled === nextDisabled && canBatch === nextBatch) return;
+      disabled = nextDisabled;
+      canBatch = nextBatch;
       paintControls();
     },
   };
