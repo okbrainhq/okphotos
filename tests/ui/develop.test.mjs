@@ -21,6 +21,7 @@ const {createHistory} = await import(join(DEV, "history.js"));
 const {createLatestWins} = await import(join(DEV, "scheduler.js"));
 const {createSaver} = await import(join(DEV, "saver.js"));
 const {createStripSelection, createThumbSlot, createStripLoader, createPreviewPreloader} = await import(join(DEV, "filmstrip.js"));
+const H = await import(join(DEV, "histogram.js"));
 const {createImageScheduler} = await import(join(STATIC, "lib", "img-scheduler.js"));
 const MP = await import(join(STATIC, "mock", "params.js"));
 const MR = await import(join(STATIC, "mock", "render.js"));
@@ -1350,4 +1351,59 @@ test("createPreviewPreloader: bounds concurrency, decodes into LRU, preserves se
 
   pre.clear();
   assert.equal(pre.isReady("/img/preview/p2/0"), false);
+});
+
+// ---- histogram normalisation and transition interpolation --------------------------------------
+
+test("normalizeHistogram scales by tallest inner bin with sqrt response and clamps clipped ends", () => {
+  const mk = (fill) => Array.from({length: 256}, (_, i) => fill(i));
+  const raw = {
+    bins: 256,
+    pixels: 10000,
+    // End bin 0 has a massive clip spike (5000); tallest inner bin is 100 at index 100.
+    r: mk((i) => (i === 0 ? 5000 : i === 100 ? 100 : i === 50 ? 25 : 0)),
+    g: mk((i) => (i === 255 ? 4000 : i === 128 ? 64 : 0)),
+    b: mk(() => 0),
+  };
+  const n = H.normalizeHistogram(raw);
+  assert.equal(n.bins, 256);
+  assert.equal(n.r[0], 1, "clipped shadow end bin clamps to 1 without crushing inner bins");
+  assert.ok(Math.abs(n.r[100] - 1) < 1e-6, "tallest inner bin normalises to 1");
+  assert.ok(Math.abs(n.r[50] - 0.5) < 1e-6, "sqrt(25/100) == 0.5");
+  assert.ok(Math.abs(n.g[128] - 0.8) < 1e-6, "sqrt(64/100) == 0.8");
+  assert.equal(n.g[255], 1, "clipped highlight end bin clamps to 1");
+  assert.equal(H.normalizeHistogram(null), null);
+  assert.deepEqual(H.clipState(raw), {shadows: ["r"], highlights: ["g"]});
+});
+
+test("interpolateHistogram and easeOutCubic produce exact endpoints, smooth midpoints, and handle bin mismatches", () => {
+  assert.equal(H.easeOutCubic(0), 0);
+  assert.equal(H.easeOutCubic(1), 1);
+  assert.ok(H.easeOutCubic(0.5) > 0.5 && H.easeOutCubic(0.5) < 1);
+
+  const a = {bins: 4, r: new Float32Array([0, 0.2, 0.8, 1]), g: new Float32Array([1, 0, 0, 0]), b: new Float32Array([0, 0, 0, 0])};
+  const b = {bins: 4, r: new Float32Array([1, 0.6, 0.2, 0]), g: new Float32Array([0, 0.5, 1, 0.5]), b: new Float32Array([0.4, 0.4, 0.4, 0.4])};
+  const scratch = {bins: 4, r: new Float32Array(4), g: new Float32Array(4), b: new Float32Array(4)};
+
+  const at0 = H.interpolateHistogram(a, b, 0, scratch);
+  assert.equal(at0, scratch, "reuses matching output buffer");
+  assert.equal(H.sameNormalized(at0, a), true);
+
+  const atMid = H.interpolateHistogram(a, b, 0.5, scratch);
+  assert.ok(Math.abs(atMid.r[0] - 0.5) < 1e-6);
+  assert.ok(Math.abs(atMid.r[1] - 0.4) < 1e-6);
+  assert.ok(Math.abs(atMid.g[2] - 0.5) < 1e-6);
+  assert.ok(Math.abs(atMid.b[3] - 0.2) < 1e-6);
+  assert.equal(H.sameNormalized(atMid, a), false);
+  assert.equal(H.sameNormalized(atMid, b), false);
+
+  const at1 = H.interpolateHistogram(a, b, 1, scratch);
+  assert.equal(H.sameNormalized(at1, b), true);
+
+  // Different bin counts resample cleanly without throwing.
+  const narrow = {bins: 2, r: new Float32Array([0, 1]), g: new Float32Array([0, 0]), b: new Float32Array([1, 1])};
+  const resampled = H.interpolateHistogram(narrow, b, 0.5);
+  assert.equal(resampled.bins, 4);
+  assert.ok(Math.abs(resampled.r[0] - 0.5) < 1e-6);
+  assert.ok(Math.abs(resampled.r[3] - 0.5) < 1e-6);
 });

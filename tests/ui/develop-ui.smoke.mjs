@@ -635,6 +635,545 @@ try {
     }
   });
 
+  // ---- 4. Switch stability, multi-select lock, unsupported/error & smooth histogram -------------
+  const putEdit = (id, params, label = "Seed") => page.eval(`okphotosMock.fetch('/api/assets/${id}/edit', {
+    method: 'PUT', headers: {'X-OKPhotos': '1', 'Content-Type': 'application/json'},
+    body: JSON.stringify({params: ${JSON.stringify(params)}, label: ${JSON.stringify(label)}}),
+  }).then((r) => r.json())`);
+  const restoreMockBackend = () => page.eval(`(async () => {
+    const api = await import('/static/api.js');
+    const m = globalThis.okphotosMock;
+    api.setBackend({mode: 'mock', fetch: m.fetch, EventSource: m.EventSource, imageURL: m.imageURL});
+  })()`);
+  const readNonEditable = () => page.eval(`(() => {
+    const cv = document.querySelector('.histogram-canvas');
+    const px = cv.getContext('2d').getImageData(0, 0, cv.width || 1, cv.height || 1).data;
+    let histNonZero = 0;
+    for (let i = 3; i < px.length; i += 4) if (px[i] > 0) histNonZero++;
+    return {
+      panelsDisabled: document.querySelector('.dev-panels').classList.contains('disabled'),
+      resetDisabled: document.querySelector('[data-action=reset]').disabled,
+      histState: document.querySelector('.histogram').dataset.state,
+      histNonZero,
+      targetHidden: document.querySelector('.layer-target-bar').hidden,
+      globalLockHidden: [...document.querySelectorAll('.global-lock-bar')].every((n) => n.hidden),
+      historyItems: document.querySelectorAll('.history-list .dev-item').length,
+    };
+  })()`);
+
+  await check("Develop photo switch keeps left buttons and right panels visually steady, preserves focus/scroll, blocks stale edits, and closes active drags", async () => {
+    const [pA, pB, pC] = ids;
+    await putEdit(pA, {v: 1, exposure: 0.4}, "Step 1");
+    await putEdit(pA, {v: 1, exposure: 0.4, contrast: 10}, "Step 2");
+    await putEdit(pA, {v: 1, exposure: 0.4, contrast: 10, shadows: 15}, "Step 3");
+    await putEdit(pA, {v: 1, exposure: 0.4, contrast: 10, shadows: 15, highlights: -10}, "Step 4");
+    await putEdit(pB, null, "Reset");
+    await putEdit(pC, {v: 1, exposure: -0.6}, "C1");
+    await putEdit(pC, {v: 1, exposure: -0.6, contrast: -15}, "C2");
+    await putEdit(pC, {v: 1, exposure: -0.6, contrast: -15, vibrance: 20}, "C3");
+
+    await page.eval(`(() => {
+      const d = okphotosMock.control.state.develop;
+      const origOpen = d.open.bind(d);
+      window.__restoreSwitchOpen = () => { d.open = origOpen; };
+      d.open = (body) => {
+        const res = origOpen(body);
+        if ([${pA}, ${pB}, ${pC}].includes(body.id) && res.capabilities?.lens) {
+          res.capabilities.lens = {distortion: true, vignette: false, ca: true};
+        }
+        return res;
+      };
+    })()`);
+
+    try {
+      await page.eval(`location.hash = '#develop?id=${pB}&ids=${pA},${pB},${pC}'`);
+      await waitDevEdit(pB);
+      await page.eval(`location.hash = '#develop?id=${pA}&ids=${pA},${pB},${pC}'`);
+      await waitDevEdit(pA);
+      await page.eval(`document.querySelector('.filmstrip-cell[data-id="${pA}"]')?.click()`);
+      await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled");
+      await page.waitFor("document.querySelectorAll('.history-saved .dev-item').length >= 4 && document.querySelectorAll('.preset-list .dev-item').length >= 1", {timeout: 10000, what: "saved history & presets loaded"});
+
+      await page.eval(`(() => {
+        document.querySelector('aside[data-side=right] .side-panel-scroll').scrollTop = 120;
+        const reset = document.querySelector('[data-action=reset]');
+        reset.focus({preventScroll: true});
+        window.__refs = {
+          reset,
+          resetSpan: reset.querySelector('span'),
+          baseRow: document.querySelector('.layer-row-base'),
+          baseBtn: document.querySelector('[data-layer-select="-1"]'),
+          expInput: document.querySelector('.dev-slider[data-param=exposure] input'),
+          firstInfoDD: document.querySelector('.dev-info dd'),
+        };
+        window.__effOpacity = (el) => {
+          let o = 1;
+          for (let n = el; n && n.nodeType === 1; n = n.parentElement) o *= Number(getComputedStyle(n).opacity);
+          return +o.toFixed(3);
+        };
+        window.__rect = (sel) => {
+          const b = document.querySelector(sel).getBoundingClientRect();
+          return {x: +b.x.toFixed(1), y: +b.y.toFixed(1), w: +b.width.toFixed(1), h: +b.height.toFixed(1)};
+        };
+      })()`);
+
+      const snapshotUI = () => page.eval(`(() => {
+        const g = window.__rect;
+        const o = window.__effOpacity;
+        const more = document.querySelector('.preset-list .dev-item-more');
+        return {
+          rects: {
+            settings: g('#dev-left-settings'), copy: g('[data-action=copy]'), paste: g('[data-action=paste]'),
+            sync: g('[data-action=sync]'), reset: g('[data-action=reset]'),
+            histogram: g('.histogram'), layers: g('#dev-panel-layers'), basic: g('#dev-panel-basic'),
+          },
+          opacity: {
+            reset: o(document.querySelector('[data-action=reset]')),
+            presetMore: more ? +Number(getComputedStyle(more).opacity).toFixed(3) : 0,
+          },
+          disabled: {
+            sync: document.querySelector('[data-action=sync]').disabled,
+            distortion: document.querySelector('.lens-row .check[data-param="lens.distortion"] input').disabled,
+            vignette: document.querySelector('.lens-row .check[data-param="lens.vignette"] input').disabled,
+          },
+          scrollTop: Math.round(document.querySelector('aside[data-side=right] .side-panel-scroll').scrollTop),
+          focusKept: document.activeElement === window.__refs.reset,
+        };
+      })()`);
+
+      const baseSnap = await snapshotUI();
+      assert.equal(baseSnap.opacity.reset, 1);
+      assert.equal(baseSnap.opacity.presetMore, 0);
+      assert.equal(baseSnap.disabled.sync, true);
+      assert.equal(baseSnap.disabled.distortion, false);
+      assert.equal(baseSnap.disabled.vignette, true);
+      assert.ok(baseSnap.scrollTop > 0);
+      assert.equal(baseSnap.focusKept, true);
+
+      await page.eval(`(async () => {
+        const api = await import('/static/api.js');
+        const m = globalThis.okphotosMock;
+        window.__gates = {openHit: false, openRelease: null, histRelease: null, cHistHit: false, cHistRelease: null};
+        api.setBackend({mode: 'mock', EventSource: m.EventSource, imageURL: m.imageURL, fetch: async (path, init) => {
+          if (path === '/api/develop/open' && JSON.parse(init.body).id === ${pB}) {
+            window.__gates.openHit = true;
+            await new Promise((r) => { window.__gates.openRelease = r; });
+          } else if (path.startsWith('/api/assets/${pB}/edit/history')) {
+            await new Promise((r) => { window.__gates.histRelease = r; });
+          } else if (path.startsWith('/api/assets/${pC}/edit/history')) {
+            window.__gates.cHistHit = true;
+            await new Promise((r) => { window.__gates.cHistRelease = r; });
+          }
+          return m.fetch(path, init);
+        }});
+        window.__switchSamples = [];
+        window.__sampling = true;
+        const sample = () => {
+          const o = window.__effOpacity;
+          const more = document.querySelector('.preset-list .dev-item-more');
+          const rb = window.__rect('[data-action=reset]');
+          window.__switchSamples.push({
+            minOp: Math.min(...['[data-action=reset]', '[data-action=copy]', '.preset-list .dev-item', '.histogram', '.dev-panels', '.dev-slider[data-param=exposure]', '.curve-editor', '#dev-panel-layers'].map((s) => o(document.querySelector(s)))),
+            moreOp: more ? +Number(getComputedStyle(more).opacity).toFixed(3) : 0,
+            syncDisabled: document.querySelector('[data-action=sync]').disabled,
+            vigDisabled: document.querySelector('.lens-row .check[data-param="lens.vignette"] input').disabled,
+            distDisabled: document.querySelector('.lens-row .check[data-param="lens.distortion"] input').disabled,
+            resetX: rb.x, resetY: rb.y, settingsY: window.__rect('#dev-left-settings').y,
+            focusKept: document.activeElement === window.__refs.reset,
+          });
+          if (window.__sampling) requestAnimationFrame(sample);
+        };
+        requestAnimationFrame(sample);
+      })()`);
+
+      await page.press("ArrowRight");
+      await page.waitFor("window.__gates.openHit === true", {timeout: 10000, what: "pB open gated"});
+      await new Promise((r) => setTimeout(r, 70));
+
+      // Attempt stale click on Reset and lens checkbox while pB is still loading: must be blocked!
+      const blocked = await page.eval(`(() => {
+        document.querySelector('[data-action=reset]').click();
+        const cb = document.querySelector('.lens-row .check[data-param="lens.distortion"] input');
+        const before = cb.checked;
+        cb.click();
+        return {mode: okDevelop.state?.mode, before, after: cb.checked};
+      })()`);
+      assert.equal(blocked.mode, "loading");
+      assert.equal(blocked.after, blocked.before, "lens checkbox must not toggle while switching");
+
+      await page.eval("window.__gates.openRelease()");
+      await waitDevEdit(pB);
+      await new Promise((r) => setTimeout(r, 50));
+      const afterBOpen = await snapshotUI();
+      await page.eval("window.__gates.histRelease?.()");
+
+      // Switch pB -> pC holding pC's delayed saved history, then release: Settings must never shift!
+      await page.press("ArrowRight");
+      await waitDevEdit(pC);
+      await page.waitFor("window.__gates.cHistHit === true", {timeout: 10000, what: "pC history gated"});
+      const beforeCHist = await snapshotUI();
+      await page.eval("window.__gates.cHistRelease()");
+      await page.waitFor("document.querySelectorAll('.history-saved .dev-item').length >= 3", {timeout: 10000, what: "pC saved history loaded"});
+      await new Promise((r) => setTimeout(r, 50));
+      const afterCHist = await snapshotUI();
+
+      await page.eval("window.__sampling = false");
+      const samples = await page.eval("window.__switchSamples");
+      assert.ok(samples.length >= 4);
+      assert.deepEqual(samples.filter((s) => s.minOp < 1), [], "opacity dipped during photo switch");
+      assert.deepEqual(samples.filter((s) => s.moreOp > 0), [], "preset .dev-item-more flashed visible during switch");
+      assert.deepEqual(samples.filter((s) => !s.syncDisabled), [], "Sync button must remain disabled on single select");
+      assert.deepEqual(samples.filter((s) => !s.vigDisabled || s.distDisabled), [], "lens disabled states flipped mid-switch");
+      assert.deepEqual(samples.filter((s) => s.resetY !== baseSnap.rects.reset.y || s.resetX !== baseSnap.rects.reset.x || s.settingsY !== baseSnap.rects.settings.y), [], "Reset/Settings shifted during switch");
+      assert.deepEqual(samples.filter((s) => !s.focusKept), [], "focus on Reset button must be preserved across ArrowRight");
+
+      assert.deepEqual(afterBOpen.rects, baseSnap.rects, "panel rects identical after switching to 0-history photo");
+      assert.deepEqual(beforeCHist.rects, baseSnap.rects, "panel rects identical before delayed saved history");
+      assert.deepEqual(afterCHist.rects, baseSnap.rects, "panel rects identical after delayed saved history arrived");
+      assert.equal(afterBOpen.scrollTop, baseSnap.scrollTop, "right panel scrollTop preserved on switch");
+      assert.equal(afterCHist.scrollTop, baseSnap.scrollTop, "right panel scrollTop preserved across second switch");
+
+      const identity = await page.eval(`({
+        reset: document.querySelector('[data-action=reset]') === window.__refs.reset,
+        resetSpan: document.querySelector('[data-action=reset] span') === window.__refs.resetSpan,
+        baseRow: document.querySelector('.layer-row-base') === window.__refs.baseRow,
+        baseBtn: document.querySelector('[data-layer-select="-1"]') === window.__refs.baseBtn,
+        expInput: document.querySelector('.dev-slider[data-param=exposure] input') === window.__refs.expInput,
+        firstInfoDD: document.querySelector('.dev-info dd') === window.__refs.firstInfoDD,
+        expVal: document.querySelector('.dev-slider[data-param=exposure]').get(),
+      })`);
+      assert.deepEqual(identity, {reset: true, resetSpan: true, baseRow: true, baseBtn: true, expInput: true, firstInfoDD: true, expVal: -0.6});
+
+      // Switch during an active slider drag on pC: closes drag onto pC, updates slider to pB, and late window pointerup must NOT leak into pB!
+      await restoreMockBackend();
+      await page.eval(`(() => {
+        const s = document.querySelector('.dev-slider[data-param=exposure]');
+        const inp = s.querySelector('input');
+        inp.dispatchEvent(new PointerEvent('pointerdown', {button: 0, bubbles: true}));
+        inp.value = '1.75';
+        inp.dispatchEvent(new Event('input', {bubbles: true}));
+      })()`);
+      assert.equal(await page.eval("document.querySelector('.dev-slider[data-param=exposure]').isDragging()"), true, "slider dragging started");
+      await page.eval(`location.hash = '#develop?id=${pB}&ids=${pA},${pB},${pC}'`);
+      await waitDevEdit(pB);
+      // Fire late window pointerup after landing on pB: must NOT overwrite pB with pC's 1.75!
+      await page.eval("window.dispatchEvent(new PointerEvent('pointerup', {button: 0, bubbles: true}))");
+      await new Promise((r) => setTimeout(r, 80));
+      const dragSwitch = await page.eval(`(async () => ({
+        dragging: document.querySelector('.dev-slider[data-param=exposure]').isDragging(),
+        bSlider: document.querySelector('.dev-slider[data-param=exposure]').get(),
+        bParam: okDevelop.state.params.exposure,
+        cSaved: (await okphotosMock.fetch('/api/assets/${pC}/edit').then((r) => r.json())).params?.exposure,
+      }))()`);
+      assert.equal(dragSwitch.dragging, false, "slider dragging cleared on switch");
+      assert.equal(dragSwitch.bSlider, 0, "pB slider synced to pB's own value");
+      assert.equal(dragSwitch.bParam, 0, "late pointerup did not leak pC's dragged exposure into pB");
+      assert.equal(dragSwitch.cSaved, 1.75, "outgoing drag closed out and saved on pC");
+
+      // Narrow sidebar width (200/260) + Reset <-> Reset all toggle must never reflow rows or overflow!
+      await page.eval(`(() => {
+        const st = document.createElement('style');
+        st.id = 'test-narrow-scrollbars';
+        st.textContent = '::-webkit-scrollbar { width: 12px; height: 12px; }';
+        document.head.append(st);
+        document.querySelector('aside[data-side=left]').style.cssText = 'width:200px;flex-basis:200px';
+        document.querySelector('aside[data-side=right]').style.cssText = 'width:260px;flex-basis:260px';
+      })()`);
+      const readActions = () => page.eval(`(() => {
+        const g = window.__rect;
+        const ls = document.querySelector('aside[data-side=left] .side-panel-scroll');
+        return {
+          rects: {copy: g('[data-action=copy]'), paste: g('[data-action=paste]'), sync: g('[data-action=sync]'), reset: g('[data-action=reset]')},
+          text: document.querySelector('[data-action=reset]').textContent,
+          hasSpan: !!document.querySelector('[data-action=reset] span'),
+          overflow: ls.scrollWidth > ls.clientWidth,
+        };
+      })()`);
+      const singleNarrow = await readActions();
+      assert.equal(singleNarrow.overflow, false, "no horizontal overflow at 200px");
+      await page.eval("document.activeElement?.blur()");
+      await page.press("a", {mods: [MOD]});
+      await page.waitFor("okDevelop.state.selection.length === 3");
+      const multiNarrow = await readActions();
+      assert.equal(multiNarrow.text, "Reset all");
+      assert.equal(multiNarrow.hasSpan, true);
+      assert.equal(multiNarrow.overflow, false);
+      assert.deepEqual(multiNarrow.rects, singleNarrow.rects, "Settings buttons never reflow on Reset <-> Reset all at 200px");
+    } finally {
+      await page.eval(`(() => {
+        window.__sampling = false;
+        window.__gates?.openRelease?.();
+        window.__gates?.histRelease?.();
+        window.__gates?.cHistRelease?.();
+        window.__restoreSwitchOpen?.();
+        document.getElementById('test-narrow-scrollbars')?.remove();
+        const l = document.querySelector('aside[data-side=left]');
+        const r = document.querySelector('aside[data-side=right]');
+        if (l) l.style.width = l.style.flexBasis = '240px';
+        if (r) r.style.width = r.style.flexBasis = '310px';
+      })()`);
+      await restoreMockBackend();
+      await putEdit(pA, null);
+      await putEdit(pB, null);
+      await putEdit(pC, null);
+    }
+  });
+
+  await check("Develop switch preserves multi-select lock during ArrowRight, collapses cleanly on click, and disables properly on unsupported/error", async () => {
+    const [pA, pB, pC] = ids;
+    const unsupId = await page.eval(`(async () => {
+      const res = await okphotosMock.fetch('/api/assets?limit=200').then((r) => r.json());
+      return res.items.find((a) => a.develop && !a.develop.ok)?.id ?? null;
+    })()`);
+    assert.ok(unsupId, "expected an unsupported asset in mock library");
+
+    try {
+      await page.eval(`document.querySelector('aside[data-side=right] .side-panel-scroll').scrollTop = 0; location.hash = '#develop?id=${pA}&ids=${pA},${pB},${pC},${ids[3]}'`);
+      await waitDevEdit(pA);
+      await page.waitFor("okDevelop.state.selection.length === 4 && okDevelop.state.multiDisabled === true");
+
+      const histTopBefore = await page.eval("+document.querySelector('.histogram').getBoundingClientRect().y.toFixed(1)");
+      await page.eval(`(async () => {
+        const api = await import('/static/api.js');
+        const m = globalThis.okphotosMock;
+        window.__mGate = {hit: false, release: null, failId: null};
+        api.setBackend({mode: 'mock', EventSource: m.EventSource, imageURL: m.imageURL, fetch: async (path, init) => {
+          if (path === '/api/develop/open') {
+            const id = JSON.parse(init.body).id;
+            if (id === ${pB} && !window.__mGate.failId) {
+              window.__mGate.hit = true;
+              await new Promise((r) => { window.__mGate.release = r; });
+            }
+            if (id === window.__mGate.failId) {
+              return new Response(JSON.stringify({error: 'io_error', message: 'Injected open failure'}), {status: 500, headers: {'Content-Type': 'application/json'}});
+            }
+          }
+          return m.fetch(path, init);
+        }});
+        window.__mSamples = [];
+        window.__mRun = true;
+        const tick = () => {
+          const r = document.querySelector('.dev-right');
+          window.__mSamples.push({
+            bannerHidden: document.querySelector('.dev-multi-banner').hidden,
+            multiCls: r.classList.contains('is-multi-disabled'),
+            inert: r.inert,
+            resetDisabled: document.querySelector('[data-action=reset]').disabled,
+            syncDisabled: document.querySelector('[data-action=sync]').disabled,
+            histTop: +document.querySelector('.histogram').getBoundingClientRect().y.toFixed(1),
+          });
+          if (window.__mRun) requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      })()`);
+
+      await page.eval("document.activeElement?.blur()");
+      await page.press("ArrowRight");
+      await page.waitFor("window.__mGate.hit === true", {timeout: 10000, what: "multi ArrowRight open gated"});
+      await new Promise((r) => setTimeout(r, 70));
+      await page.eval("window.__mGate.release()");
+      await waitDevEdit(pB);
+      await page.eval("window.__mRun = false");
+
+      const badMulti = (await page.eval("window.__mSamples")).filter((s) => s.bannerHidden || !s.multiCls || !s.inert || s.resetDisabled || s.syncDisabled || s.histTop !== histTopBefore);
+      assert.deepEqual(badMulti, [], `multi-select lock flickered during ArrowRight: histTopBefore=${histTopBefore} bad=${JSON.stringify(badMulti.slice(0, 3))}`);
+
+      // Plain click collapses cleanly to single selection and keeps Reset label span intact.
+      await page.eval(`document.querySelector('.filmstrip-cell[data-id="${pC}"]').click()`);
+      await waitDevEdit(pC);
+      assert.deepEqual(await page.eval(`({selLen: okDevelop.state.selection.length, multiDisabled: okDevelop.state.multiDisabled, resetText: document.querySelector('[data-action=reset]').textContent, hasSpan: !!document.querySelector('[data-action=reset] span')})`), {selLen: 1, multiDisabled: false, resetText: "Reset", hasSpan: true});
+
+      // Select a brush layer on pC, then switch to single unsupported asset -> layer lock, histogram & history clear and controls disable.
+      await page.click('[data-action="add-layer"]');
+      await page.waitFor("okDevelop.state.selectedLayer === 0 && !document.querySelector('.layer-target-bar').hidden");
+      await page.press("Enter");
+      await page.waitFor("okDevelop.state.tool === null");
+      await page.waitFor("document.querySelector('.histogram')?.dataset.state === 'ready'", {timeout: 10000});
+
+      await page.eval(`location.hash = '#develop?id=${unsupId}&ids=${unsupId}'`);
+      await page.waitFor(`okDevelop.state?.id === ${unsupId} && okDevelop.state?.mode === 'unsupported'`, {timeout: 10000});
+      assert.deepEqual(await readNonEditable(), {panelsDisabled: true, resetDisabled: true, histState: "empty", histNonZero: 0, targetHidden: true, globalLockHidden: true, historyItems: 0});
+
+      // Back to editable pA, then open pB with injected 500 error -> disabled & histogram cleared.
+      await page.eval(`location.hash = '#develop?id=${pA}&ids=${pA},${pB}'`);
+      await waitDevEdit(pA);
+      await page.waitFor("document.querySelector('.histogram')?.dataset.state === 'ready'", {timeout: 10000});
+      await page.eval(`window.__mGate.failId = ${pB}; document.querySelector('.filmstrip-cell[data-id="${pB}"]').click();`);
+      await page.waitFor(`okDevelop.state?.id === ${pB} && okDevelop.state?.mode === 'error'`, {timeout: 10000});
+      const errState = await readNonEditable();
+      assert.equal(errState.panelsDisabled, true);
+      assert.equal(errState.resetDisabled, true);
+      assert.equal(errState.histState, "empty");
+      assert.equal(errState.histNonZero, 0);
+    } finally {
+      await page.eval("window.__mRun = false; window.__mGate?.release?.();");
+      await restoreMockBackend();
+      await putEdit(pC, null);
+    }
+  });
+
+  await check("Develop histogram smoothly transitions across photo switches, handles rapid switches/late responses/errors, and respects reduced motion", async () => {
+    const [pA, pB, pC] = ids;
+    await putEdit(pA, {v: 1, exposure: -2.5}, "HistSeed");
+    await putEdit(pB, {v: 1, exposure: 2.5}, "HistSeed");
+    await putEdit(pC, {v: 1, exposure: 0.2}, "HistSeed");
+
+    try {
+      await page.eval(`location.hash = '#develop?id=${pA}&ids=${pA},${pB},${pC}'`);
+      await waitDevEdit(pA);
+      await page.eval(`document.querySelector('.filmstrip-cell[data-id="${pA}"]')?.click()`);
+      await page.waitFor("okDevelop.state.selection.length === 1 && !okDevelop.state.multiDisabled");
+      await page.waitFor("document.querySelector('.histogram')?.dataset.state === 'ready'", {timeout: 10000});
+
+      await page.eval(`(async () => {
+        window.__histPixels = () => {
+          const cv = document.querySelector('.histogram-canvas');
+          const d = cv.getContext('2d').getImageData(0, 0, cv.width || 1, cv.height || 1).data;
+          let nonZero = 0;
+          const out = new Uint8Array(d.length / 4);
+          for (let i = 0, j = 0; i < d.length; i += 4, j++) {
+            const m = Math.max(d[i], d[i + 1], d[i + 2]);
+            out[j] = m;
+            if (d[i + 3] > 0 && m > 0) nonZero++;
+          }
+          return {nonZero, buf: out};
+        };
+        window.__pixDiff = (a, b) => {
+          if (!a || !b || a.buf.length !== b.buf.length) return Infinity;
+          let diff = 0;
+          for (let i = 0; i < a.buf.length; i++) if (Math.abs(a.buf[i] - b.buf[i]) > 6) diff++;
+          return diff;
+        };
+        window.__pixA = window.__histPixels();
+        const api = await import('/static/api.js');
+        const m = globalThis.okphotosMock;
+        window.__hCtl = {hold: false, failNext: false, delayNextMs: 0, held: [], hits: 0};
+        api.setBackend({mode: 'mock', EventSource: m.EventSource, imageURL: m.imageURL, fetch: async (path, init) => {
+          if (path === '/api/develop/histogram') {
+            window.__hCtl.hits++;
+            if (window.__hCtl.failNext) {
+              window.__hCtl.failNext = false;
+              return new Response(JSON.stringify({error: 'decode_failed', message: 'Injected hist failure'}), {status: 500, headers: {'Content-Type': 'application/json'}});
+            }
+            if (window.__hCtl.delayNextMs > 0) {
+              const ms = window.__hCtl.delayNextMs;
+              window.__hCtl.delayNextMs = 0;
+              const res = await m.fetch(path, {...init, signal: undefined});
+              await new Promise((r) => setTimeout(r, ms));
+              return res;
+            }
+            if (window.__hCtl.hold) {
+              const res = await m.fetch(path, {...init, signal: undefined});
+              await new Promise((r) => window.__hCtl.held.push(r));
+              return res;
+            }
+          }
+          return m.fetch(path, init);
+        }});
+      })()`);
+      assert.ok(await page.eval("window.__pixA.nonZero > 200"));
+
+      // 1 & 2. Pending histogram holds A's visual curve (no blank flash), then smoothly morphs to B.
+      await page.eval("window.__hCtl.hold = true; window.__hCtl.held.length = 0;");
+      await page.press("ArrowRight");
+      await waitDevEdit(pB);
+      await page.waitFor("window.__hCtl.held.length >= 1", {timeout: 10000, what: "histogram B gated"});
+      assert.deepEqual(await page.eval("({state: document.querySelector('.histogram').dataset.state, diffFromA: window.__pixDiff(window.__histPixels(), window.__pixA)})"), {state: "switching", diffFromA: 0});
+
+      await page.eval(`(() => {
+        window.__animFrames = [];
+        window.__animRun = true;
+        const step = () => {
+          window.__animFrames.push({animating: document.querySelector('.histogram').dataset.animating === 'true', pix: window.__histPixels()});
+          if (window.__animRun) requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+        window.__hCtl.hold = false;
+        while (window.__hCtl.held.length) window.__hCtl.held.shift()();
+      })()`);
+      await page.waitFor("document.querySelector('.histogram').dataset.state === 'ready' && document.querySelector('.histogram').dataset.animating !== 'true'", {timeout: 5000, what: "histogram B settled"});
+      await new Promise((r) => setTimeout(r, 40));
+      const morph = await page.eval(`(() => {
+        window.__animRun = false;
+        window.__pixB = window.__histPixels();
+        return {
+          abDiff: window.__pixDiff(window.__pixA, window.__pixB),
+          intermediates: window.__animFrames.filter((f) => window.__pixDiff(f.pix, window.__pixA) > 25 && window.__pixDiff(f.pix, window.__pixB) > 25).length,
+          sawAnimating: window.__animFrames.some((f) => f.animating),
+        };
+      })()`);
+      assert.ok(morph.abDiff > 200 && morph.sawAnimating && morph.intermediates >= 1, `expected smooth morph: ${JSON.stringify(morph)}`);
+
+      // 3a. Rapid A -> B -> C mid-animation cancels B's RAF and lands cleanly on C.
+      await page.press("ArrowLeft");
+      await waitDevEdit(pA);
+      await page.waitFor("document.querySelector('.histogram').dataset.state === 'ready' && document.querySelector('.histogram').dataset.animating !== 'true'", {timeout: 5000});
+      await page.press("ArrowRight");
+      await waitDevEdit(pB);
+      await page.waitFor("document.querySelector('.histogram').dataset.animating === 'true'", {timeout: 5000, what: "B animating"});
+      await page.press("ArrowRight");
+      await waitDevEdit(pC);
+      await page.waitFor("document.querySelector('.histogram').dataset.state === 'ready' && document.querySelector('.histogram').dataset.animating !== 'true'", {timeout: 5000, what: "C settled"});
+      await page.eval("window.__pixC = window.__histPixels();");
+      assert.ok(await page.eval("window.__pixDiff(window.__pixC, window.__pixB) > 200"));
+      await new Promise((r) => setTimeout(r, 220));
+      assert.equal(await page.eval("window.__pixDiff(window.__histPixels(), window.__pixC)"), 0, "interrupted B animation never wrote stale frame onto C");
+
+      // 3b. Late histogram response (deaf to abort) from superseded B is dropped and never clobbers C.
+      await page.press("ArrowLeft");
+      await waitDevEdit(pB);
+      await page.press("ArrowLeft");
+      await waitDevEdit(pA);
+      await page.waitFor("document.querySelector('.histogram').dataset.state === 'ready' && document.querySelector('.histogram').dataset.animating !== 'true'", {timeout: 5000});
+      const hitsBefore = await page.eval("window.__hCtl.hits");
+      await page.eval("window.__hCtl.delayNextMs = 260;");
+      await page.press("ArrowRight");
+      await waitDevEdit(pB);
+      await page.waitFor(`window.__hCtl.hits > ${hitsBefore}`, {timeout: 5000});
+      await page.press("ArrowRight");
+      await waitDevEdit(pC);
+      await page.waitFor("document.querySelector('.histogram').dataset.state === 'ready' && document.querySelector('.histogram').dataset.animating !== 'true'", {timeout: 5000});
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(await page.eval("window.__pixDiff(window.__histPixels(), window.__pixC)"), 0, "late histogram from superseded B must not clobber C");
+
+      // 4. Histogram error after switch clears cleanly instead of holding stale shape forever.
+      await page.eval("window.__hCtl.failNext = true;");
+      await page.press("ArrowLeft");
+      await waitDevEdit(pB);
+      await page.waitFor("document.querySelector('.histogram').dataset.state === 'empty'", {timeout: 10000});
+      assert.equal(await page.eval("window.__histPixels().nonZero"), 0);
+
+      // 5. Reduced motion snaps directly to final histogram without RAF animation.
+      await page.send("Emulation.setEmulatedMedia", {features: [{name: "prefers-reduced-motion", value: "reduce"}]});
+      await page.press("ArrowLeft");
+      await waitDevEdit(pA);
+      await page.waitFor("document.querySelector('.histogram').dataset.state === 'ready'", {timeout: 5000});
+      await page.eval("window.__hCtl.hold = true; window.__hCtl.held.length = 0;");
+      await page.press("ArrowRight");
+      await waitDevEdit(pB);
+      await page.waitFor("window.__hCtl.held.length >= 1", {timeout: 10000});
+      const reducedRes = await page.eval(`(async () => {
+        let sawAnimating = false;
+        const mo = new MutationObserver(() => { if (document.querySelector('.histogram').dataset.animating === 'true') sawAnimating = true; });
+        mo.observe(document.querySelector('.histogram'), {attributes: true, attributeFilter: ['data-animating']});
+        window.__hCtl.hold = false;
+        while (window.__hCtl.held.length) window.__hCtl.held.shift()();
+        const end = performance.now() + 3000;
+        while (performance.now() < end && document.querySelector('.histogram').dataset.state !== 'ready') await new Promise((r) => setTimeout(r, 5));
+        mo.disconnect();
+        return {sawAnimating, immediateDiff: window.__pixDiff(window.__histPixels(), window.__pixB), state: document.querySelector('.histogram').dataset.state};
+      })()`);
+      assert.deepEqual(reducedRes, {sawAnimating: false, immediateDiff: 0, state: "ready"});
+    } finally {
+      await page.send("Emulation.setEmulatedMedia", {features: []}).catch(() => {});
+      await page.eval("window.__animRun = false; while (window.__hCtl?.held?.length) window.__hCtl.held.shift()();");
+      await restoreMockBackend();
+      await putEdit(pA, null);
+      await putEdit(pB, null);
+      await putEdit(pC, null);
+    }
+  });
+
   await check("develop-ui pass: no exceptions, console errors or CSP violations", async () => {
     const csp = await page.eval("window.__csp || []");
     const problems = [...page.problems.map((p) => `${p.kind}: ${p.text}`), ...csp.map((c) => `csp: ${c}`)];

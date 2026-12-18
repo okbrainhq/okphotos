@@ -194,9 +194,24 @@ export function curveEditor({rows, getCurve, onChange}) {
 
   return {
     node,
-    sync() { if (!drag) draw(); },
+    sync() {
+      if (drag) return;
+      if (selected >= pts().length) selected = -1;
+      draw();
+    },
+    finishInteraction({commit: doCommit = true} = {}) {
+      const d = drag;
+      drag = null;
+      if (d && doCommit && (d.moved || d.added)) commit(d.points, true, d.moved ? "move" : "add");
+      if (selected !== -1) { selected = -1; draw(); }
+    },
     setHistogram(h) { hist = h; if (!drag) draw(); },
-    setDisabled(on) { disabled = !!on; node.classList.toggle("disabled", disabled); },
+    setDisabled(on) {
+      const next = !!on;
+      if (next === disabled) return;
+      disabled = next;
+      node.classList.toggle("disabled", disabled);
+    },
     get channel() { return channel; },
     destroy() { ro.disconnect(); },
   };

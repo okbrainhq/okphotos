@@ -131,7 +131,7 @@ function createDevelop(root, ctx) {
     inspectMask: false,
     before: false, clipping: false,
     paintedSeq: -1, lastFinalKey: null, baseState: null,
-    loadToken: 0, mode: "empty", selection: [],
+    loadToken: 0, mode: "empty", switching: false, selection: [],
     stopped: false, presets: null,
   };
 
@@ -299,9 +299,8 @@ function createDevelop(root, ctx) {
   const saveBadge = el("button.dev-save.badge", {type: "button", dataset: {state: "idle"}}, "–");
   saveBadge.addEventListener("click", () => S.saver?.flush());
   const exportBtn = iconButton("upload", "Export this photo", () => exportPhoto(), {keys: "Mod+Shift+E", cls: "small dev-export"});
-  const toolbar = el("div.dev-toolbar",
-    el("div.dev-heading", title, sub),
-    el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, brushBtn, clipBtn, fullscreenBtn, el("span.sep"), saveBadge, exportBtn));
+  const devTools = el("div.dev-tools", zoomSeg, zoomPct, el("span.sep"), beforeBtn, cropBtn, pickBtn, brushBtn, clipBtn, fullscreenBtn, el("span.sep"), saveBadge, exportBtn);
+  const toolbar = el("div.dev-toolbar", el("div.dev-heading", title, sub), devTools);
 
   const stripLoader = createStripLoader(api, strip, {
     onOrder: (ids) => stripSel.setOrder(ids),
@@ -335,6 +334,23 @@ function createDevelop(root, ctx) {
   const startPage = el("div.page.dev-start", {hidden: true});
   root.append(editor, startPage);
   view.paintNow();
+
+  // While transiently switching between editable photos, keep sidebar & toolbar controls visually
+  // steady (no disabled opacity flash or focus loss) while blocking mutating clicks/keys on stale state.
+  const blockWhileSwitching = (e) => {
+    if (!S.switching || (e.target?.closest?.("summary") && !e.target?.closest?.(".panel-actions"))) return;
+    if (e.type === "keydown") {
+      const isNav = /^(Arrow|Home|End|Page|Delete|Backspace)/.test(e.key) && e.target?.matches?.("input, select, [role=radio], [role=application]");
+      if (e.key !== "Enter" && e.key !== " " && !isNav) return;
+    }
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  };
+  for (const target of [left.node, rightScroll, devTools]) {
+    for (const type of ["pointerdown", "click", "dblclick", "contextmenu", "input", "change", "keydown"]) {
+      target.addEventListener(type, blockWhileSwitching, true);
+    }
+  }
 
   // ---- rendering -----------------------------------------------------------------------------
   const renderLW = createLatestWins({
@@ -409,7 +425,16 @@ function createDevelop(root, ctx) {
       panels.curve()?.setHistogram(h);
       debug.push("histograms", {seq: job.seq, t: now()});
     },
-    fail: (err, job) => { if (err?.code === "session_gone") reopenSession(); else debug.push("errors", {where: "histogram", code: err?.code, message: err?.message, seq: job.seq}); },
+    fail: (err, job) => {
+      if (err?.code === "session_gone") reopenSession();
+      else {
+        if (!S.stopped && job?.payload?.token === S.loadToken && !hist.data) {
+          hist.set(null);
+          panels.curve()?.setHistogram(null);
+        }
+        debug.push("errors", {where: "histogram", code: err?.code, message: err?.message, seq: job.seq});
+      }
+    },
   });
 
   // The params the canvas shows: the "before" picture, or the crop tool's draft geometry.
@@ -1738,9 +1763,23 @@ function createDevelop(root, ctx) {
         requestHistogram();
       }
     }
+    const switching = S.mode === "loading" && S.switching;
     const singleEditable = canSingleEdit();
-    const multiLock = multi && (S.mode === "edit" || S.mode === "unsupported");
-    const rightDisabled = !singleEditable;
+    const multiLock = multi && S.mode !== "empty" && S.mode !== "error";
+    const rightDisabled = switching ? multiLock : !singleEditable;
+    const leftDisabled = switching ? false : S.mode !== "edit";
+    const leftAllowBatch = switching ? multi : canBatchEdit();
+    const toolsDisabled = switching ? multi : !singleEditable;
+
+    if (switching) {
+      editor.dataset.switching = "true";
+      left.node.setAttribute("aria-busy", "true");
+      rightScroll.setAttribute("aria-busy", "true");
+    } else {
+      delete editor.dataset.switching;
+      left.node.removeAttribute("aria-busy");
+      rightScroll.removeAttribute("aria-busy");
+    }
 
     panels.setDisabled(rightDisabled);
     layersUI.setDisabled(rightDisabled);
@@ -1751,10 +1790,12 @@ function createDevelop(root, ctx) {
     multiBanner.hidden = !multiLock;
     if (multiLock) setText(multiBannerTitle, `${S.selection.length.toLocaleString("en-US")} photos selected`);
 
-    left.setDisabled(S.mode !== "edit", {allowBatch: canBatchEdit()});
-    left.setSync(others().length, S.selection.length);
+    left.setDisabled(leftDisabled, {allowBatch: leftAllowBatch});
+    const syncActiveId = stripSel.active ?? S.id;
+    const syncOthers = S.selection.filter((id) => id !== syncActiveId).length;
+    left.setSync(syncOthers, S.selection.length);
 
-    for (const b of [beforeBtn, cropBtn, pickBtn, brushBtn]) b.disabled = !singleEditable;
+    for (const b of [beforeBtn, cropBtn, pickBtn, brushBtn]) b.disabled = toolsDisabled;
     clipBtn.disabled = multiLock;
     fullscreenBtn.disabled = S.mode === "empty" || !S.id;
     setTip(exportBtn, multi ? `Export ${S.selection.length.toLocaleString("en-US")} selected photos` : "Export this photo", "Mod+Shift+E");
@@ -1898,6 +1939,7 @@ function createDevelop(root, ctx) {
   // When switching to a different photo (`waitSave: false`), the flush starts immediately in the
   // background instead of stalling the next photo's /api/develop/open.
   async function closePhoto({waitSave = true} = {}) {
+    panels.finishInteraction({commit: S.mode === "edit"});
     dragging = false;
     endPriorityLoading();
     clearTimeout(deferredTimer);
@@ -1950,11 +1992,21 @@ function createDevelop(root, ctx) {
 
   function setMode(mode) {
     if (mode === "empty" && fsActive) exitFullscreen({restoreFocus: false});
+    if (mode !== "loading") S.switching = false;
     S.mode = mode;
     editor.hidden = mode === "empty";
     startPage.hidden = mode !== "empty";
     syncInteractionState();
     root.dataset.state = mode;
+  }
+
+  function clearNonEditablePanels() {
+    hist.set(null);
+    panels.curve()?.setHistogram(null);
+    panels.clearLayerLock();
+    layersUI.sync({params: null, selectedLayer: -1, painting: false, brush: S.brush, inspectMask: false});
+    left.setHistory([], -1, []);
+    paintSave("idle");
   }
 
   // Separate from the editable canvas. Only a current revision may cover the
@@ -2117,16 +2169,23 @@ function createDevelop(root, ctx) {
     debug.push("opens", openRec);
 
     const prevAsset = S.asset;
+    const preserveUI = S.mode === "edit" || (S.mode === "loading" && S.switching);
     clearOpening();
-    setMode("loading");
     closePhoto({waitSave: false});
+    S.switching = preserveUI;
     Object.assign(S, {id, asset: null, open: null, caps: null, params: null, defaults: null, history: null, saved: [], before: false, selectedLayer: -1, inspectMask: false, paintedSeq: -1, lastFinalKey: null});
     stripSel.ensureActive(id);
-    paintSelection();
+    S.selection = stripSel.ids;
+    strip.setSelection(S.selection, stripSel.active ?? S.id);
+    setMode("loading");
     setBefore(false);
     if (S.tool) setTool(null);
     view.clear();
-    hist.set(null);
+    if (preserveUI) hist.beginSwitch();
+    else {
+      hist.set(null);
+      panels.curve()?.setHistogram(null);
+    }
     if (known) setAsset(!known.folder && prevAsset?.folder && prevAsset.folder_id === known.folder_id ? {...known, folder: prevAsset.folder} : known);
     else {
       setText(title, `Photo ${id}`);
@@ -2134,7 +2193,7 @@ function createDevelop(root, ctx) {
       hist.setInfo("");
       left.setInfo([["File", "–"], ["Folder", "–"], ["Camera", "–"], ["Lens", "–"], ["Exposure", "–"], ["Captured", "–"], ["Size", "–"]]);
     }
-    paintSave("idle");
+    if (!preserveUI || saveBadge.dataset.state !== "saved") paintSave("idle");
     stageMsg.hidden = false;
     stageMsg.replaceChildren(spinner(), el("span.muted", "Opening…"));
     if (known) showOpening(known);
@@ -2183,6 +2242,7 @@ function createDevelop(root, ctx) {
       }
       if (!current()) return;
       endPriorityLoading();
+      clearNonEditablePanels();
       setMode("error");
       showStageMessage(err?.code === "not_implemented" ? "Develop is not available from the daemon yet." : err?.code === "root_offline" ? "The original is on a storage root that is offline." : "This photo could not be opened.", err);
       debug.push("errors", {where: "open", code: err?.code, message: err?.message});
@@ -2202,6 +2262,7 @@ function createDevelop(root, ctx) {
     S.sha = open.sha;
     if (!open.capabilities?.develop) {
       endPriorityLoading();
+      clearNonEditablePanels();
       setMode("unsupported");
       const reason = open.capabilities?.reason || "other";
       stageMsg.hidden = false;
@@ -2327,6 +2388,8 @@ function createDevelop(root, ctx) {
   // ---- start page (no photo) -----------------------------------------------------------------------
   let chart = null;
   async function showStart() {
+    hist.set(null);
+    panels.curve()?.setHistogram(null);
     setMode("empty");
     ctx.setTitle("Develop");
     if (startPage.childElementCount) return;

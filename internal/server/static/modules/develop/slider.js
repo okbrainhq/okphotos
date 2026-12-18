@@ -35,6 +35,8 @@ export function devSlider(row, {index = null, label = row.label, reset, onInput,
   let dragging = false;
   let repeating = false;
   let disabled = false;
+  let cancelEditFn = null;
+  let endDragFn = null;
 
   const toPos = (v) => (mired ? Math.round(tempToPos(v) * POS_STEPS) : v);
   const fromPos = (p) => (mired ? quantise(row, posToTemp(p / POS_STEPS)) : quantise(row, p));
@@ -55,18 +57,22 @@ export function devSlider(row, {index = null, label = row.label, reset, onInput,
 
   range.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 || disabled) return;
+    endDragFn?.(false);
     dragging = true;
     node.classList.add("dragging");
-    const up = () => {
-      removeEventListener("pointerup", up, true);
-      removeEventListener("pointercancel", up, true);
+    const up = (commit = true) => {
+      removeEventListener("pointerup", onUp, true);
+      removeEventListener("pointercancel", onUp, true);
+      if (endDragFn === up) endDragFn = null;
       if (!dragging) return;
       dragging = false;
       node.classList.remove("dragging");
-      emit(value, true);
+      if (commit) emit(value, true);
     };
-    addEventListener("pointerup", up, true);
-    addEventListener("pointercancel", up, true);
+    const onUp = () => up(true);
+    endDragFn = up;
+    addEventListener("pointerup", onUp, true);
+    addEventListener("pointercancel", onUp, true);
   });
   range.addEventListener("input", (e) => {
     const v = fromPos(Number(range.value));
@@ -112,9 +118,10 @@ export function devSlider(row, {index = null, label = row.label, reset, onInput,
     input.focus();
     input.select();
     let finished = false;
-    const done = (commit) => {
+    const done = (commit, {restoreFocus = true} = {}) => {
       if (finished) return;
       finished = true;
+      cancelEditFn = null;
       if (input.isConnected) input.replaceWith(out);
       const v = Number(input.value);
       if (commit && input.value.trim() !== "" && Number.isFinite(v)) {
@@ -124,8 +131,9 @@ export function devSlider(row, {index = null, label = row.label, reset, onInput,
           emit(c, true);
         }
       }
-      range.focus();
+      if (restoreFocus) range.focus();
     };
+    cancelEditFn = () => done(false, {restoreFocus: false});
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); done(true); }
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); }
@@ -144,9 +152,19 @@ export function devSlider(row, {index = null, label = row.label, reset, onInput,
     paint();
   };
   node.setDisabled = (on) => {
-    disabled = !!on;
+    const next = !!on;
+    if (next === disabled) return;
+    disabled = next;
     range.disabled = disabled;
     node.classList.toggle("disabled", disabled);
+  };
+  node.finishInteraction = ({commit = true} = {}) => {
+    cancelEditFn?.();
+    if (dragging) endDragFn?.(commit);
+    if (repeating) {
+      repeating = false;
+      if (commit) emit(value, true);
+    }
   };
   node.isDragging = () => dragging;
   range.value = String(toPos(value));

@@ -174,7 +174,64 @@ export function buildLayers(h) {
 
   let disabled = false;
   let currentIndex = -1;
-  let lastState = null;
+  let lastLayerCount = 0;
+
+  // Persistent implicit Base (global) row always sits at the bottom of the stack.
+  const baseBtn = el("button.dev-item.layer-select.layer-base", {
+    type: "button",
+    "aria-current": "true",
+    dataset: {layerSelect: "-1"},
+  }, icon("layers"), el("span.dev-item-label", "Base"), el("span.dev-item-meta", "Global"));
+  setTip(baseBtn, "Global Base adjustments (Profile, WB, Tone, Presence, Curves, HSL, Crop, Lens, Detail)");
+  baseBtn.addEventListener("click", () => h.onSelect(-1));
+  const baseRow = el("li.layer-row.layer-row-base.is-selected", {dataset: {layerIndex: "-1"}}, baseBtn);
+  list.append(baseRow);
+
+  const layerRows = []; // persistent DOM rows for layers, top-down order before baseRow
+
+  function createLayerRow() {
+    const visBtn = iconButton("eye", "Hide layer", (e) => {
+      e.stopPropagation();
+      h.onToggleVisible(row.index);
+    }, {cls: "small layer-vis-btn"});
+    const labelEl = el("span.dev-item-label", "");
+    const metaEl = el("span.dev-item-meta", "");
+    const selectBtn = el("button.dev-item.layer-select", {type: "button"}, labelEl, metaEl);
+    selectBtn.addEventListener("click", () => h.onSelect(row.index));
+    selectBtn.addEventListener("dblclick", (e) => { e.stopPropagation(); h.onRename(row.index); });
+    selectBtn.addEventListener("contextmenu", (e) => { e.preventDefault(); if (row.layer) openLayerMenu(row.index, row.layer, e); });
+    const paintBtn = iconButton("brush", "Edit mask", (e) => {
+      e.stopPropagation();
+      if (row.painting) h.onFinishBrush();
+      else h.onStartBrush(row.index);
+    }, {cls: "small layer-row-btn", pressed: false});
+    const moreBtn = iconButton("more", "More", (e) => {
+      e.stopPropagation();
+      if (row.layer) openLayerMenu(row.index, row.layer, e.currentTarget);
+    }, {cls: "small layer-row-btn layer-more-btn"});
+    const li = el("li.layer-row", visBtn, selectBtn, paintBtn, moreBtn);
+    const row = {li, visBtn, visGlyph: "eye", selectBtn, labelEl, metaEl, paintBtn, moreBtn, index: -1, layer: null, painting: false};
+    return row;
+  }
+
+  function applyDisabled() {
+    const atMax = lastLayerCount >= LAYER_LIMITS.maxLayers;
+    addBtn.disabled = disabled || atMax;
+    baseBtn.disabled = disabled;
+    for (const row of layerRows) {
+      row.visBtn.disabled = disabled;
+      row.selectBtn.disabled = disabled;
+      row.paintBtn.disabled = disabled;
+      row.moreBtn.disabled = disabled;
+    }
+    for (const b of [editMaskBtn, inspectOverlayBtn, renameBtn, deleteBtn]) b.disabled = disabled;
+    sizeSlider.setDisabled(disabled);
+    featherSlider.setDisabled(disabled);
+    overlayCheck.input.disabled = disabled;
+    doneBtn.disabled = disabled;
+    for (const b of modeSeg.querySelectorAll("button")) b.disabled = disabled;
+    toBaseBtn.disabled = disabled;
+  }
 
   function openLayerMenu(idx, layer, anchor) {
     if (disabled) return;
@@ -189,72 +246,80 @@ export function buildLayers(h) {
   }
 
   function render(state) {
-    lastState = state;
     const {params, selectedLayer = -1, painting = false, brush = {erase: false, size: 0.1, feather: 0.5, overlay: true}, inspectMask = false} = state;
     const layers = layersOf(params);
     const stats = docStrokeStats(params);
+    lastLayerCount = layers.length;
     currentIndex = selectedLayer >= 0 && selectedLayer < layers.length ? selectedLayer : -1;
 
     const atMax = layers.length >= LAYER_LIMITS.maxLayers;
     addBtn.disabled = disabled || atMax;
     setTip(addBtn, atMax ? `Maximum of ${LAYER_LIMITS.maxLayers} layers reached` : "Add a brush layer and start painting", atMax ? null : "K");
 
-    list.replaceChildren();
-    // Display top-down (topmost layer first, Base at bottom) while preserving wire indices (0 = bottom).
-    for (let i = layers.length - 1; i >= 0; i--) {
+    // Display top-down (topmost layer first, persistent Base at bottom) while preserving wire indices (0 = bottom).
+    for (let pos = 0; pos < layers.length; pos++) {
+      const i = layers.length - 1 - pos;
       const layer = layers[i];
       const active = i === currentIndex;
       const isPaintingThis = active && painting;
       const ls = layerStrokeStats(layer);
 
-      const visBtn = iconButton(layer.visible ? "eye" : "eye-off", layer.visible ? `Hide ${layer.name}` : `Show ${layer.name}`, (e) => {
-        e.stopPropagation();
-        h.onToggleVisible(i);
-      }, {cls: "small layer-vis-btn", pressed: !layer.visible ? false : null, disabled});
-      visBtn.setAttribute("aria-pressed", String(!!layer.visible));
-      visBtn.dataset.layerVisible = String(i);
+      let row = layerRows[pos];
+      if (!row) {
+        row = createLayerRow();
+        layerRows.push(row);
+        list.insertBefore(row.li, baseRow);
+      }
+      row.index = i;
+      row.layer = layer;
+      row.painting = isPaintingThis;
+      row.li.dataset.layerIndex = String(i);
+      row.li.classList.toggle("is-selected", active);
+
+      const wantGlyph = layer.visible ? "eye" : "eye-off";
+      if (row.visGlyph !== wantGlyph) {
+        row.visGlyph = wantGlyph;
+        row.visBtn.replaceChildren(icon(wantGlyph));
+      }
+      const visLabel = layer.visible ? `Hide ${layer.name}` : `Show ${layer.name}`;
+      row.visBtn.setAttribute("aria-label", visLabel);
+      setTip(row.visBtn, visLabel);
+      row.visBtn.setAttribute("aria-pressed", String(!!layer.visible));
+      row.visBtn.dataset.layerVisible = String(i);
+      row.visBtn.disabled = disabled;
 
       const metaText = !layer.visible ? "hidden" : ls.strokes === 0 ? "empty" : `${ls.strokes}`;
-      const selectBtn = el("button.dev-item.layer-select", {
-        type: "button",
-        disabled,
-        class: [!layer.visible ? "is-hidden-layer" : null, isPaintingThis ? "is-painting" : null].filter(Boolean).join(" ") || null,
-        "aria-current": active ? "true" : null,
-        dataset: {layerSelect: String(i)},
-      }, el("span.dev-item-label", layer.name), el("span.dev-item-meta", metaText));
-      setTip(selectBtn, `${layer.name} · ${ls.strokes} ${ls.strokes === 1 ? "stroke" : "strokes"}${layer.visible ? "" : " · hidden"}. Double-click to rename.`);
-      selectBtn.addEventListener("click", () => h.onSelect(i));
-      selectBtn.addEventListener("dblclick", (e) => { e.stopPropagation(); h.onRename(i); });
-      selectBtn.addEventListener("contextmenu", (e) => { e.preventDefault(); openLayerMenu(i, layer, e); });
+      setText(row.labelEl, layer.name);
+      setText(row.metaEl, metaText);
+      row.selectBtn.disabled = disabled;
+      row.selectBtn.classList.toggle("is-hidden-layer", !layer.visible);
+      row.selectBtn.classList.toggle("is-painting", isPaintingThis);
+      if (active) row.selectBtn.setAttribute("aria-current", "true");
+      else row.selectBtn.removeAttribute("aria-current");
+      row.selectBtn.dataset.layerSelect = String(i);
+      setTip(row.selectBtn, `${layer.name} · ${ls.strokes} ${ls.strokes === 1 ? "stroke" : "strokes"}${layer.visible ? "" : " · hidden"}. Double-click to rename.`);
 
-      const paintBtn = iconButton("brush", isPaintingThis ? `Finish painting ${layer.name}` : `Edit mask of ${layer.name}`, (e) => {
-        e.stopPropagation();
-        if (isPaintingThis) h.onFinishBrush();
-        else h.onStartBrush(i);
-      }, {cls: "small layer-row-btn", pressed: isPaintingThis, disabled});
-      paintBtn.dataset.layerPaint = String(i);
+      const paintLabel = isPaintingThis ? `Finish painting ${layer.name}` : `Edit mask of ${layer.name}`;
+      row.paintBtn.setAttribute("aria-label", paintLabel);
+      setTip(row.paintBtn, paintLabel);
+      row.paintBtn.setAttribute("aria-pressed", String(isPaintingThis));
+      row.paintBtn.dataset.layerPaint = String(i);
+      row.paintBtn.disabled = disabled;
 
-      const moreBtn = iconButton("more", `More for ${layer.name}`, (e) => {
-        e.stopPropagation();
-        openLayerMenu(i, layer, e.currentTarget);
-      }, {cls: "small layer-row-btn layer-more-btn", disabled});
-      moreBtn.dataset.layerMenu = String(i);
-
-      const li = el("li.layer-row", {dataset: {layerIndex: String(i)}, class: active ? "is-selected" : null}, visBtn, selectBtn, paintBtn, moreBtn);
-      list.append(li);
+      const moreLabel = `More for ${layer.name}`;
+      row.moreBtn.setAttribute("aria-label", moreLabel);
+      setTip(row.moreBtn, moreLabel);
+      row.moreBtn.dataset.layerMenu = String(i);
+      row.moreBtn.disabled = disabled;
     }
+    while (layerRows.length > layers.length) layerRows.pop().li.remove();
 
-    // Implicit Base (global) always sits at the bottom of the stack.
+    // Update persistent Base row in place.
     const baseSelected = currentIndex < 0;
-    const baseBtn = el("button.dev-item.layer-select.layer-base", {
-      type: "button",
-      disabled,
-      "aria-current": baseSelected ? "true" : null,
-      dataset: {layerSelect: "-1"},
-    }, icon("layers"), el("span.dev-item-label", "Base"), el("span.dev-item-meta", "Global"));
-    setTip(baseBtn, "Global Base adjustments (Profile, WB, Tone, Presence, Curves, HSL, Crop, Lens, Detail)");
-    baseBtn.addEventListener("click", () => h.onSelect(-1));
-    list.append(el("li.layer-row.layer-row-base", {dataset: {layerIndex: "-1"}, class: baseSelected ? "is-selected" : null}, baseBtn));
+    baseRow.classList.toggle("is-selected", baseSelected);
+    baseBtn.disabled = disabled;
+    if (baseSelected) baseBtn.setAttribute("aria-current", "true");
+    else baseBtn.removeAttribute("aria-current");
 
     // Selected layer controls vs Brush drawer
     const activeLayer = currentIndex >= 0 ? layers[currentIndex] : null;
@@ -302,10 +367,11 @@ export function buildLayers(h) {
     section,
     sync: render,
     setDisabled(on) {
-      disabled = !!on;
+      const next = !!on;
+      if (next === disabled) return;
+      disabled = next;
       root.classList.toggle("disabled", disabled);
-      if (lastState) render(lastState);
-      else addBtn.disabled = disabled;
+      applyDisabled();
     },
   };
 }

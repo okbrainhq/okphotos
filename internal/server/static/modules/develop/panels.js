@@ -33,6 +33,7 @@ export function buildPanels(h) {
   let globalDisabled = false;
   let activeLayerRef = null;
   let lastAsShot = null;
+  let clearProfLock = null;
   const cropUI = {};
 
   const getBaseParams = () => (h.baseParams ? h.baseParams() : h.params());
@@ -70,7 +71,10 @@ export function buildPanels(h) {
       case "segmented": return rows.map((r) => {
         const seg = segmented(r.values.map((v) => ({value: v, label: v[0].toUpperCase() + v.slice(1)})), {value: r.def, label: r.label, onChange: (v) => h.onParam(r.key, v, {final: true, label: r.label})});
         seg.dataset.param = r.key;
-        updaters.push(({localTarget}) => seg.set(getPath(localTarget, r.key)));
+        updaters.push(({localTarget}) => {
+          const v = getPath(localTarget, r.key);
+          if (seg.value !== v) seg.set(v);
+        });
         return el("div.dev-row", el("span.dev-row-label", r.label), seg);
       });
       case "wb-mode": return rows.map((r) => {
@@ -80,10 +84,11 @@ export function buildPanels(h) {
         const asShotOpt = sel.querySelector('option[value="as_shot"]');
         const pick = iconButton("eyedropper", "White-balance picker: click a neutral point", () => h.onPickWB(), {keys: "W", cls: "small wb-pick-btn"});
         updaters.push(({localTarget, isLayer}) => {
-          if (asShotOpt) asShotOpt.textContent = isLayer ? "Inherit (Base)" : WB_LABELS.as_shot;
-          sel.value = getPath(localTarget, r.key);
-          sel.disabled = globalDisabled;
-          pick.disabled = globalDisabled;
+          if (asShotOpt) setText(asShotOpt, isLayer ? "Inherit (Base)" : WB_LABELS.as_shot);
+          const v = getPath(localTarget, r.key);
+          if (sel.value !== v) sel.value = v;
+          if (sel.disabled !== globalDisabled) sel.disabled = globalDisabled;
+          if (pick.disabled !== globalDisabled) pick.disabled = globalDisabled;
         });
         cropUI.wbPick = pick;
         return el("div.dev-row.wb-row", el("span.dev-row-label", r.label), sel, pick);
@@ -203,6 +208,11 @@ export function buildPanels(h) {
       const profSection = el("div.dev-subsection.dev-profile-sub",
         el("div.dev-row.dev-subtitle-row", el("p.dev-subtitle", "Profile"), profPill),
         profLock, treatments, prof);
+      clearProfLock = () => {
+        profSection.classList.remove("global-locked");
+        profPill.hidden = true;
+        profLock.hidden = true;
+      };
       updaters.push(({baseParams, isLayer}) => {
         const defaults = getBaseDefaults();
         original.hidden = !isOriginal(defaults);
@@ -297,13 +307,31 @@ export function buildPanels(h) {
       if (on) sections.get("crop").open = true;
     },
     setCropInfo({aspect, portrait, text}) {
-      if (aspect) cropUI.aspect.value = aspect;
+      if (aspect && cropUI.aspect.value !== aspect) cropUI.aspect.value = aspect;
       cropUI.orient.setAttribute("aria-pressed", String(!!portrait));
       setText(cropUI.size, text || "");
     },
     setPicking(on) { cropUI.wbPick?.setAttribute("aria-pressed", String(!!on)); },
+    clearLayerLock() {
+      activeLayerRef = null;
+      body.classList.remove("editing-layer");
+      clearProfLock?.();
+      for (const meta of panelMeta.values()) {
+        if (!meta.isGlobalPanel) continue;
+        const det = sections.get(meta.lockBar.dataset.globalLock);
+        det?.classList.remove("global-locked");
+        if (meta.globalPill) meta.globalPill.hidden = true;
+        if (meta.lockBar) meta.lockBar.hidden = true;
+      }
+    },
+    finishInteraction(opts) {
+      for (const s of sliders.values()) s.finishInteraction?.(opts);
+      curve?.finishInteraction?.(opts);
+    },
     setDisabled(on) {
-      globalDisabled = !!on;
+      const next = !!on;
+      if (next === globalDisabled) return;
+      globalDisabled = next;
       body.classList.toggle("disabled", globalDisabled);
       for (const s of sliders.values()) s.setDisabled(globalDisabled);
       // Re-enabling is followed by sync(), which disables what the photo or layer lock forbids.
