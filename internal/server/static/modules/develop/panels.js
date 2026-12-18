@@ -207,8 +207,10 @@ export function buildPanels(h) {
         const defaults = getBaseDefaults();
         original.hidden = !isOriginal(defaults);
         treatments.hidden = original.hidden && defaults.saturation !== -100;
-        setText(prof, treatments.hidden ? `Profile: ${baseParams.profile}` :
-          isOriginal(baseParams) ? "Source: embedded Leica JPEG" : "Source: DNG sensor data (RAW)");
+        const profText = treatments.hidden ? `Profile: ${baseParams.profile}` :
+          isOriginal(baseParams) ? "Source: embedded Leica JPEG" : "Source: DNG sensor data (RAW)";
+        setText(prof, profText);
+        setTip(prof, profText);
         profSection.classList.toggle("global-locked", isLayer);
         profPill.hidden = !isLayer;
         profLock.hidden = !isLayer;

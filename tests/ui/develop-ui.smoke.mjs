@@ -497,6 +497,144 @@ try {
     await page.setViewport(1440, 900);
   });
 
+  await check("Develop left and right side panels never change size or jiggle when switching photos", async () => {
+    const vcId = await page.eval(`(async () => {
+      const r = await okphotosMock.fetch('/api/assets/virtual-copy', {
+        method: 'POST',
+        headers: {'X-OKPhotos': '1', 'Content-Type': 'application/json'},
+        body: JSON.stringify({ids: [${ids[0]}]}),
+      }).then((x) => x.json());
+      return r.assets[0].id;
+    })()`);
+    const diverse = await page.eval(`(async () => {
+      const res = await okphotosMock.fetch('/api/assets?kind=raw&limit=200').then((r) => r.json());
+      const seen = new Set();
+      const picks = [${ids[0]}, ${vcId}];
+      for (const a of res.items) {
+        const key = [a.model, a.lens, a.folder_id].join('|');
+        if (!seen.has(key) && !picks.includes(a.id)) { seen.add(key); picks.push(a.id); }
+        if (picks.length >= 7) break;
+      }
+      return picks;
+    })()`);
+    assert.ok(diverse.length >= 4, `expected diverse photos, got ${JSON.stringify(diverse)}`);
+
+    // Include a short viewport with classic-width scrollbars to verify scrollbar-gutter stability too.
+    await page.setViewport(1280, 620);
+    await page.eval(`(() => {
+      const st = document.createElement('style');
+      st.id = 'test-classic-scrollbars';
+      st.textContent = '::-webkit-scrollbar { width: 12px; height: 12px; }';
+      document.head.append(st);
+    })()`);
+    try {
+      await page.eval(`location.hash = '#develop?id=${diverse[0]}&ids=${diverse.join(",")}'`);
+      await waitDevEdit(diverse[0]);
+      await page.eval(`document.querySelector('.filmstrip-cell[data-id="${diverse[0]}"]')?.click()`);
+      await page.waitFor("okDevelop.state.selection.length === 1");
+
+      for (const [lw, rw] of [[240, 310], [200, 260]]) {
+        await page.eval(`(() => {
+          const l = document.querySelector('aside[data-side=left]');
+          const r = document.querySelector('aside[data-side=right]');
+          l.style.width = l.style.flexBasis = '${lw}px';
+          r.style.width = r.style.flexBasis = '${rw}px';
+        })()`);
+
+        const measure = () => page.eval(`(() => {
+          const g = (sel) => {
+            const el = document.querySelector(sel);
+            const b = el.getBoundingClientRect();
+            return {w: +b.width.toFixed(1), h: +b.height.toFixed(1), cw: el.clientWidth, sw: el.scrollWidth};
+          };
+          const dts = [...document.querySelectorAll('.dev-info dt')].map((d) => +d.getBoundingClientRect().width.toFixed(1));
+          return {
+            leftAside: g('aside[data-side=left]'),
+            leftScroll: g('aside[data-side=left] .side-panel-scroll'),
+            leftPhoto: g('#dev-left-photo'),
+            devInfo: g('.dev-info'),
+            dtWidths: [...new Set(dts)],
+            rightAside: g('aside[data-side=right]'),
+            rightScroll: g('aside[data-side=right] .side-panel-scroll'),
+            histogram: g('.histogram'),
+            histInfo: g('.histogram-info'),
+            profile: g('.profile-readout'),
+            cropSize: g('.crop-size'),
+          };
+        })()`);
+
+        // Settle observer after resizing sidebars, then clear initial callback.
+        await page.eval(`(() => {
+          window.__panelResizes = [];
+          window.__panelRO?.disconnect();
+          const sels = [
+            'aside[data-side=left]',
+            'aside[data-side=left] .side-panel-scroll',
+            '#dev-left-photo',
+            '.dev-info',
+            'aside[data-side=right]',
+            'aside[data-side=right] .side-panel-scroll',
+            '.histogram',
+            '.histogram-info',
+            '.profile-readout',
+          ];
+          window.__panelRO = new ResizeObserver((entries) => {
+            for (const e of entries) {
+              const b = e.target.getBoundingClientRect();
+              window.__panelResizes.push({
+                id: e.target.id || e.target.className,
+                w: +b.width.toFixed(1),
+                h: +b.height.toFixed(1),
+              });
+            }
+          });
+          for (const s of sels) { const el = document.querySelector(s); if (el) window.__panelRO.observe(el); }
+        })()`);
+        await new Promise((r) => setTimeout(r, 80));
+        await page.eval("window.__panelResizes.length = 0");
+
+        const baseline = await measure();
+        assert.equal(baseline.leftScroll.sw <= baseline.leftScroll.cw, true, `left scroll no horizontal overflow at ${lw}px: ${JSON.stringify(baseline.leftScroll)}`);
+        assert.equal(baseline.rightScroll.sw <= baseline.rightScroll.cw, true, `right scroll no horizontal overflow at ${rw}px: ${JSON.stringify(baseline.rightScroll)}`);
+
+        for (let i = 1; i < diverse.length; i++) {
+          await page.press("ArrowRight");
+          await waitDevEdit(diverse[i]);
+          await new Promise((r) => setTimeout(r, 120));
+          const cur = await measure();
+          assert.deepEqual(cur.leftAside, baseline.leftAside, `left aside size unchanged on photo ${diverse[i]} (${lw}px)`);
+          assert.deepEqual(cur.leftScroll, baseline.leftScroll, `left scroll size unchanged on photo ${diverse[i]} (${lw}px)`);
+          assert.deepEqual(cur.leftPhoto, baseline.leftPhoto, `left photo info panel size unchanged on photo ${diverse[i]} (${lw}px)`);
+          assert.deepEqual(cur.devInfo, baseline.devInfo, `dev-info size unchanged on photo ${diverse[i]} (${lw}px)`);
+          assert.deepEqual(cur.dtWidths, baseline.dtWidths, `dev-info label column width unchanged on photo ${diverse[i]} (${lw}px)`);
+          assert.deepEqual(cur.rightAside, baseline.rightAside, `right aside size unchanged on photo ${diverse[i]} (${rw}px)`);
+          assert.deepEqual(cur.rightScroll, baseline.rightScroll, `right scroll size unchanged on photo ${diverse[i]} (${rw}px)`);
+          assert.deepEqual(cur.histogram, baseline.histogram, `histogram size unchanged on photo ${diverse[i]} (${rw}px)`);
+          assert.deepEqual(cur.histInfo, baseline.histInfo, `histogram info size unchanged on photo ${diverse[i]} (${rw}px)`);
+          assert.deepEqual(cur.profile, baseline.profile, `profile readout size unchanged on photo ${diverse[i]} (${rw}px)`);
+          assert.equal(cur.cropSize.h, baseline.cropSize.h, `crop size line height unchanged on photo ${diverse[i]} (${rw}px)`);
+        }
+
+        const midSwitchResizes = await page.eval("window.__panelResizes");
+        assert.deepEqual(midSwitchResizes, [], `expected zero mid-switch resize events at ${lw}/${rw}px`);
+
+        // Step back to diverse[0] for next width iteration.
+        await page.eval(`location.hash = '#develop?id=${diverse[0]}&ids=${diverse.join(",")}'`);
+        await waitDevEdit(diverse[0]);
+      }
+    } finally {
+      await page.eval(`(() => {
+        window.__panelRO?.disconnect();
+        document.getElementById('test-classic-scrollbars')?.remove();
+        const l = document.querySelector('aside[data-side=left]');
+        const r = document.querySelector('aside[data-side=right]');
+        if (l) l.style.width = l.style.flexBasis = '240px';
+        if (r) r.style.width = r.style.flexBasis = '310px';
+      })()`);
+      await page.setViewport(1440, 900);
+    }
+  });
+
   await check("develop-ui pass: no exceptions, console errors or CSP violations", async () => {
     const csp = await page.eval("window.__csp || []");
     const problems = [...page.problems.map((p) => `${p.kind}: ${p.text}`), ...csp.map((c) => `csp: ${c}`)];

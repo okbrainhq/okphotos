@@ -2116,6 +2116,7 @@ function createDevelop(root, ctx) {
     activeOpenRec = openRec;
     debug.push("opens", openRec);
 
+    const prevAsset = S.asset;
     clearOpening();
     setMode("loading");
     closePhoto({waitSave: false});
@@ -2126,8 +2127,13 @@ function createDevelop(root, ctx) {
     if (S.tool) setTool(null);
     view.clear();
     hist.set(null);
-    if (known) setAsset(known);
-    else { setText(title, `Photo ${id}`); setText(sub, ""); }
+    if (known) setAsset(!known.folder && prevAsset?.folder && prevAsset.folder_id === known.folder_id ? {...known, folder: prevAsset.folder} : known);
+    else {
+      setText(title, `Photo ${id}`);
+      setText(sub, "");
+      hist.setInfo("");
+      left.setInfo([["File", "–"], ["Folder", "–"], ["Camera", "–"], ["Lens", "–"], ["Exposure", "–"], ["Captured", "–"], ["Size", "–"]]);
+    }
     paintSave("idle");
     stageMsg.hidden = false;
     stageMsg.replaceChildren(spinner(), el("span.muted", "Opening…"));
@@ -2284,9 +2290,9 @@ function createDevelop(root, ctx) {
     ctx.setTitle(`${a.name} · Develop`);
     left.setInfo([
       ["File", a.name],
-      a.copy_of ? ["Virtual copy", `${a.copy_name || "Copy"}${a.copy_master_name ? ` (shares ${a.copy_master_name})` : ""}`] : null,
       ["Folder", a.folder || null], ["Camera", a.model || "–"], ["Lens", a.lens || "–"], ["Exposure", exp || "–"],
       ["Captured", a.captured_at ? a.captured_at.replace("T", " ") : "–"], ["Size", a.width ? `${a.width} × ${a.height}` : "–"],
+      a.copy_of ? ["Copy", `${a.copy_name || "Copy"}${a.copy_master_name ? ` (shares ${a.copy_master_name})` : ""}`] : null,
     ].filter(Boolean));
   }
 
