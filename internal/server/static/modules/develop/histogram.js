@@ -92,7 +92,11 @@ export function histogramView({onToggleClipping}) {
       shadowBtn.disabled = off;
       highBtn.disabled = off;
     },
-    setInfo(text) { setText(info, text || ""); },
+    setInfo(text) {
+      setText(info, text || "");
+      if (text) setTip(info, text);
+      else delete info.dataset.tip;
+    },
     get data() { return data; },
     destroy() { ro.disconnect(); },
   };

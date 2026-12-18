@@ -74,7 +74,12 @@ export function buildLeft(h) {
   return {
     node,
     setInfo(pairs) {
-      info.replaceChildren(...pairs.filter(Boolean).map(([k, v]) => [el("dt", k), el("dd", v ?? "–")]).flat());
+      info.replaceChildren(...pairs.filter(Boolean).map(([k, v]) => {
+        const text = v ?? "–";
+        const dd = el("dd", text);
+        if (text && text !== "–") setTip(dd, String(text));
+        return [el("dt", k), dd];
+      }).flat());
     },
     setPresets(list, {busy = false} = {}) {
       presetList.replaceChildren();
